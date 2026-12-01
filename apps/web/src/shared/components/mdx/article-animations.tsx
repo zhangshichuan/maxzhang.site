@@ -90,7 +90,7 @@ export function ArticleFlow({ kicker, title, label, caption, stages }: FlowAnima
           const x = xs[index]
           return (
             <g key={`${stage}-${index}`}>
-              <circle cx={x} cy="110" r="20" fill="var(--ni-panel)" stroke="var(--ni-line)" strokeWidth="1" />
+              <circle cx={x} cy="110" r="20" fill="var(--ni-bg)" stroke="var(--ni-line)" strokeWidth="1" />
               <circle
                 className="rag-pipeline-halo"
                 cx={x}
@@ -142,6 +142,117 @@ export function ArticleFlow({ kicker, title, label, caption, stages }: FlowAnima
           }
         />
       </svg>
+    </Scene>
+  )
+}
+
+interface ScalingLawChartProps {
+  kicker?: string
+  title?: string
+  label?: string
+  caption?: string
+}
+
+export function ScalingLawChart({
+  kicker = 'Fig. 01 / Scaling Law',
+  title = '越大越强，也越大越贵',
+  label = '示意图：横轴表示参数、数据或算力的投入规模，纵轴表示模型损失。投入增加时损失下降，但曲线逐渐变平，说明边际收益递减。',
+  caption = '读图方式：从左往右，投入变大；从上往下，损失变小。曲线前半段下降快，后半段越来越平——继续加规模，提升会越来越贵。',
+}: ScalingLawChartProps) {
+  const reduceMotion = useReducedMotion()
+  const points = Array.from({ length: 64 }, (_, index) => {
+    const t = index / 63
+    return {
+      x: 94 + t * 560,
+      y: 62 + 168 * (1 - Math.pow(1 - t, 2.2)),
+    }
+  })
+  const line = points
+    .map((point, index) => `${index === 0 ? 'M' : 'L'} ${point.x.toFixed(1)} ${point.y.toFixed(1)}`)
+    .join(' ')
+  const area = `${line} L 654 246 L 94 246 Z`
+
+  return (
+    <Scene className="scaling-law" kicker={kicker} title={title} label={label} caption={caption}>
+      <svg className="rag-svg" viewBox="0 0 720 320" aria-hidden="true">
+        <defs>
+          <pattern id="scaling-law-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+            <path d="M 24 0 L 0 0 0 24" fill="none" stroke="var(--ni-line-2)" strokeWidth="1" />
+          </pattern>
+          <linearGradient id="scaling-law-fill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stopColor="var(--ni-mint)" stopOpacity="0.04" />
+            <stop offset="1" stopColor="var(--ni-mint)" stopOpacity="0.2" />
+          </linearGradient>
+          <filter id="scaling-law-glow" x="-200%" y="-200%" width="400%" height="400%">
+            <feGaussianBlur stdDeviation="5" result="blur" />
+            <feMerge>
+              <feMergeNode in="blur" />
+              <feMergeNode in="SourceGraphic" />
+            </feMerge>
+          </filter>
+        </defs>
+
+        <rect width="720" height="320" fill="url(#scaling-law-grid)" opacity="0.4" />
+
+        {[96, 146, 196, 246].map((y) => (
+          <line key={y} x1="94" y1={y} x2="654" y2={y} stroke="var(--ni-line-2)" strokeWidth="1" />
+        ))}
+        <line x1="94" y1="52" x2="94" y2="246" stroke="var(--ni-line)" strokeWidth="1" />
+        <line x1="94" y1="246" x2="654" y2="246" stroke="var(--ni-line)" strokeWidth="1" />
+
+        <path d={area} fill="url(#scaling-law-fill)" />
+        <motion.path
+          d={line}
+          fill="none"
+          stroke="var(--ni-mint)"
+          strokeWidth="2.5"
+          strokeLinecap="round"
+          initial={reduceMotion ? false : { pathLength: 0 }}
+          whileInView={reduceMotion ? undefined : { pathLength: 1 }}
+          viewport={{ once: true, amount: 0.4 }}
+          transition={{ duration: 1.4, ease: [0.22, 1, 0.36, 1] }}
+        />
+
+        <circle cx="214" cy="127" r="4" fill="var(--ni-mint)" filter="url(#scaling-law-glow)" />
+        <text x="214" y="110" textAnchor="middle" className="rag-svg-note">
+          早期：提升明显
+        </text>
+        <circle cx="542" cy="225" r="4" fill="var(--ni-amber)" />
+        <text x="530" y="208" textAnchor="middle" className="rag-svg-note">
+          后期：提升变贵
+        </text>
+
+        <text x="82" y="56" textAnchor="end" className="rag-svg-index">
+          损失高
+        </text>
+        <text x="82" y="246" textAnchor="end" className="rag-svg-index">
+          损失低
+        </text>
+        <text x="374" y="282" textAnchor="middle" className="rag-svg-label">
+          投入规模：参数 / 数据 / 算力 →
+        </text>
+        <text x="374" y="300" textAnchor="middle" className="rag-svg-note">
+          曲线是示意，不是精确数值
+        </text>
+      </svg>
+
+      <div className="scaling-law-facts">
+        <div>
+          <span>N</span>
+          <strong>参数</strong>
+          <small>模型容量</small>
+        </div>
+        <div>
+          <span>D</span>
+          <strong>数据</strong>
+          <small>学习材料</small>
+        </div>
+        <div>
+          <span>C</span>
+          <strong>算力</strong>
+          <small>训练预算</small>
+        </div>
+      </div>
     </Scene>
   )
 }
@@ -310,7 +421,7 @@ export function ArticleLoop({ kicker, title, label, caption, nodes }: LoopAnimat
                 y={position.y - 14}
                 width="80"
                 height="28"
-                fill="var(--ni-panel)"
+                fill="var(--ni-bg)"
                 stroke="var(--ni-line)"
               />
               <text x={position.x} y={position.y + 4} textAnchor="middle" className="rag-svg-label">

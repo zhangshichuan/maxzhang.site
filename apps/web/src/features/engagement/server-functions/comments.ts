@@ -37,7 +37,7 @@ export const getRemainingComments = createServerFn({ method: 'GET' })
  * 新增评论或回复。
  */
 export const addComment = createServerFn({ method: 'POST' })
-  .validator((data: { slug: string; content: string; fingerprint: string; parentId?: number }) => data)
+  .validator((data: { slug: string; content: string; fingerprint: string; parentId?: number; quote?: string }) => data)
   .handler(async ({ data }): Promise<{ success: boolean; error?: string; remaining?: number }> =>
-    addCommentService(data.slug, data.content, data.fingerprint, data.parentId),
+    addCommentService(data.slug, data.content, data.fingerprint, data.parentId, data.quote),
   )

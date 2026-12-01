@@ -1,7 +1,16 @@
 import { getRemainingComments } from '@/src/features/engagement/queries'
+import { MAX_QUOTE_LENGTH } from '@/src/features/engagement/model'
 import { engagementRules, validateCommentInput } from '@/src/features/engagement/services/comment-validation'
 import { escapeHtml } from '@/src/shared/utils'
 import { prisma } from '@/src/server/db'
+
+function normalizeQuote(quote?: string): string | null {
+  const trimmed = quote?.trim()
+  if (!trimmed) return null
+
+  const bounded = trimmed.length > MAX_QUOTE_LENGTH ? `${trimmed.slice(0, MAX_QUOTE_LENGTH - 1)}…` : trimmed
+  return escapeHtml(bounded)
+}
 
 /**
  * 评论写入服务
@@ -14,6 +23,7 @@ export async function addComment(
   content: string,
   fingerprint: string,
   parentId?: number,
+  quote?: string,
 ): Promise<{ success: boolean; error?: string; remaining?: number }> {
   const validation = validateCommentInput(content, fingerprint)
   if (!validation.ok) {
@@ -32,6 +42,7 @@ export async function addComment(
 
   // 入库前先转义 HTML，避免评论内容被当成可执行标记渲染。
   const safeContent = escapeHtml(validation.trimmedContent)
+  const safeQuote = normalizeQuote(quote)
   const remainingBeforeSubmit = await getRemainingComments(slug, fingerprint, engagementRules.maxCommentsPerDay)
 
   if (remainingBeforeSubmit <= 0) {
@@ -48,6 +59,7 @@ export async function addComment(
         slug,
         fingerprint,
         content: safeContent,
+        quote: safeQuote,
         parentId: parentId ?? null,
       },
     }),

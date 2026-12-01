@@ -1,4 +1,4 @@
-import { Comment, ViewCounter } from '@/src/features/engagement'
+import { Comment, SelectionComment, ViewCounter } from '@/src/features/engagement'
 import type { Post } from '@/src/features/posts/model'
 import { AudioPlayer, BackToTop } from '@/src/shared/components'
 import { useTranslations } from '@/src/i18n/client'
@@ -28,19 +28,21 @@ export function PostPage({ post, commentCount, locale }: PostPageProps) {
 
           <h1 className="ni-article-title">{post.title}</h1>
 
-          <div className="ni-article-meta">
-            <span>{post.date}</span>
-            {post.updated && post.updated !== post.date && <span>{tPosts('updated', { date: post.updated })}</span>}
-            <span>{post.author}</span>
-            <ViewCounter slug={post.slug} locale={locale} />
-            <a href="#comments">
-              <MessageCircle aria-hidden="true" />
-              {commentCount}
-            </a>
-          </div>
+          <div className="ni-article-meta-row">
+            <div className="ni-article-meta">
+              <span>{post.date}</span>
+              {post.updated && post.updated !== post.date && <span>{tPosts('updated', { date: post.updated })}</span>}
+              <span>{post.author}</span>
+              <ViewCounter slug={post.slug} locale={locale} />
+              <a href="#comments">
+                <MessageCircle aria-hidden="true" />
+                {commentCount}
+              </a>
+            </div>
 
-          <div className="ni-article-tools">
-            <AudioPlayer slug={post.slug} lang={locale} />
+            <div className="ni-article-tools">
+              <AudioPlayer slug={post.slug} lang={locale} />
+            </div>
           </div>
         </header>
 
@@ -55,6 +57,8 @@ export function PostPage({ post, commentCount, locale }: PostPageProps) {
             <PostMdx locale={locale} slug={post.slug} />
           </Suspense>
         </div>
+
+        <SelectionComment slug={post.slug} />
       </article>
 
       <section id="comments" className="ni-comments" aria-label="Comments">

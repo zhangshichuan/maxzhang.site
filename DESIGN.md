@@ -322,12 +322,15 @@ separate visual systems.
 1. Kicker: category / reading time.
 2. H1 in page-title scale, max 18ch.
 3. Meta row: date, author, views, comments, AI-assisted tag.
-4. Tools row: audio player on the left, tags on the right.
+4. Meta row: date, author, views, comments, then audio player inline in the same
+   mono metadata style; wraps naturally on narrow screens.
 5. Prose column max 720px: 17px body, 1.7 line height, hairline code blocks,
    mint links, tables with hairline borders, figures with mono captions.
 6. Comments section below a section header; comment cards use hairline
    separators, mono fingerprints, and mint reply actions.
-7. Back-to-top as a square hairline button aligned to the content column's
+7. Selection comment: selecting prose opens an inline quote composer at the
+   selection; posting keeps the reader in place and refreshes the comments list.
+8. Back-to-top as a square hairline button aligned to the content column's
    right edge, never pinned to the viewport edge on wide screens.
 
 ### About (`/about`)

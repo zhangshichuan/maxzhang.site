@@ -104,6 +104,7 @@ describe('评论服务', () => {
         slug: 'post-1',
         fingerprint: 'fp-1',
         content: '&lt;b&gt;Hello&lt;/b&gt;',
+        quote: null,
         parentId: null,
       },
     })
@@ -114,5 +115,23 @@ describe('评论服务', () => {
       },
     })
     expect(transactionMock).toHaveBeenCalledWith(['comment-create-op', 'comment-log-op'])
+  })
+
+  it('会在写入前转义引用内容', async () => {
+    commentCreateMock.mockReturnValue('comment-create-op')
+    commentLogCreateMock.mockReturnValue('comment-log-op')
+    getRemainingCommentsMock.mockResolvedValue(3)
+
+    await addComment('post-1', 'hello', 'fp-1', undefined, ' <b>Quote</b> ')
+
+    expect(commentCreateMock).toHaveBeenCalledWith({
+      data: {
+        slug: 'post-1',
+        fingerprint: 'fp-1',
+        content: 'hello',
+        quote: '&lt;b&gt;Quote&lt;/b&gt;',
+        parentId: null,
+      },
+    })
   })
 })
