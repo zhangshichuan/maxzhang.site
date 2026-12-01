@@ -10,7 +10,7 @@ Contributor guide for the Max Zhang personal-site monorepo. Deeper references: `
 - Feature code lives in `src/features/<domain>/{components,queries,services,server-functions,model}`. Routes only compose; reads go in `queries/`, writes/orchestration in `services/`, client-callable entrypoints in `server-functions/`. Shared code is in `src/shared`, server infrastructure in `src/server`.
 - Pages and other features should import a feature through its `index.ts`, not deep paths. Server-only modules MUST end in `.server.ts`; importing one from client code fails the build. Public barrels must not re-export `.server.ts` modules.
 - Alias `@/*` maps to `apps/web/*`: imports are `@/src/features/...`, `@/i18n/routing`, `@/messages/en.json`.
-- Content: `apps/web/articles/{en,zh}/*.mdx`, paired by slug. Required frontmatter: `title`, `date`, `summary`, `tags`, `category` (`Frontend` | `Backend` | `DevOps`), `author`. Optional: `updated`, `aiAssisted`. Writing is published immediately. MDX is compiled into gitignored `src/features/posts/generated/`.
+- Content: `apps/web/articles/{en,zh}/*.mdx`, paired by slug. Required frontmatter: `title`, `date`, `summary`, `tags`, `category` (`Frontend` | `Backend` | `DevOps` | `AI`), `author`. Optional: `updated`, `aiAssisted`. Writing is published immediately. MDX is compiled into gitignored `src/features/posts/generated/`.
 - Backends: `apps/services/tts` (FastAPI + edge-tts, :8001), `apps/services/chat` (Go stdlib + DeepSeek, :9000), `apps/services/storage` (NestJS + sharp, :9001).
 
 ## Commands
