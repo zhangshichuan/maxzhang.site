@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url'
 import remarkFrontmatter from 'remark-frontmatter'
 import remarkGfm from 'remark-gfm'
 import rehypePrettyCode from 'rehype-pretty-code'
+import remarkTocLinks from './remark-toc-links.mjs'
 import { bundledThemes } from 'shiki/themes'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -26,7 +27,7 @@ const articlesDir = path.join(root, 'articles')
 const outDir = path.join(root, 'src', 'features', 'posts', 'generated')
 const watch = process.argv.includes('--watch')
 
-const remarkPlugins = [remarkFrontmatter, remarkGfm]
+const remarkPlugins = [remarkFrontmatter, remarkGfm, remarkTocLinks]
 
 // Shiki 4 默认包不含 Xcode 主题，采用同风格的 VS Code Light+/Dark+ 双主题
 const lightTheme = (await bundledThemes['light-plus']()).default

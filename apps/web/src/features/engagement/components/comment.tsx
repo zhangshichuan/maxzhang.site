@@ -9,6 +9,7 @@ import { useTranslations } from '@/src/i18n/client'
 import { getThumbmark } from '@thumbmarkjs/thumbmarkjs'
 import { AlertCircle, Clock, Reply, X } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
+import { subscribeCommentAdded } from '../model/comment-events'
 
 interface CommentProps {
   slug: string
@@ -110,6 +111,9 @@ function CommentItem({
             <span className="comment-time">{formatDate(comment.createdAt, locale)}</span>
           </div>
         </div>
+
+        {/* 引用选中内容；与正文一样在服务端转义后再输出 */}
+        {comment.quote && <blockquote className="comment-quote" dangerouslySetInnerHTML={{ __html: comment.quote }} />}
 
         {/* 评论正文：dangerouslySetInnerHTML 输出经 escapeHtml 转义的安全内容 */}
         <div className="comment-content" dangerouslySetInnerHTML={{ __html: comment.content }} />
@@ -222,6 +226,16 @@ export function Comment({ slug, locale }: CommentProps) {
     setCount(commentCount)
   }, [slug])
 
+  useEffect(
+    () =>
+      subscribeCommentAdded((event) => {
+        if (event.slug !== slug) return
+        void refreshComments()
+        if (typeof event.remaining === 'number') setRemaining(event.remaining)
+      }),
+    [slug, refreshComments],
+  )
+
   useEffect(() => {
     const init = async () => {
       try {
@@ -264,7 +278,8 @@ export function Comment({ slug, locale }: CommentProps) {
         } else {
           setError(result.error || t('error'))
         }
-      } catch {
+      } catch (err) {
+        console.error('Failed to post comment:', err)
         setError(t('error'))
       } finally {
         setIsSubmitting(false)

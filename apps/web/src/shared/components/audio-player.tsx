@@ -133,15 +133,25 @@ export function AudioPlayer({ slug, lang, className }: AudioPlayerProps) {
 
   return (
     <div className={cn('audio-player', className)}>
-      <button onClick={togglePlay} disabled={isLoading} className={cn('audio-btn', isPlaying && 'playing')}>
+      <button
+        type="button"
+        onClick={togglePlay}
+        disabled={isLoading}
+        className={cn('audio-play', isPlaying && 'is-playing')}
+        aria-label={isPlaying ? t('pause') : t('listen')}
+        title={isPlaying ? t('pause') : t('listen')}
+      >
         {isLoading ? (
-          <span className="size-4 animate-spin rounded-full border-2 border-current border-r-transparent" />
+          <span
+            className="size-3 animate-spin rounded-full border border-current border-r-transparent"
+            aria-hidden="true"
+          />
         ) : isPlaying ? (
-          <Pause className="size-4" />
+          <Pause className="size-3" aria-hidden="true" />
         ) : (
-          <Volume2 className="size-4" />
+          <Volume2 className="size-3" aria-hidden="true" />
         )}
-        <span className="hidden sm:inline">{isLoading ? t('loading') : isPlaying ? t('pause') : t('listen')}</span>
+        <span>{isLoading ? t('loading') : isPlaying ? t('pause') : t('listen')}</span>
       </button>
 
       {hasError && (
@@ -152,7 +162,7 @@ export function AudioPlayer({ slug, lang, className }: AudioPlayerProps) {
 
       {duration > 0 && (
         <div className="audio-progress">
-          <span>{formatTime(currentTime)}</span>
+          <span className="audio-time">{formatTime(currentTime)}</span>
           <input
             type="range"
             min={0}
@@ -163,26 +173,27 @@ export function AudioPlayer({ slug, lang, className }: AudioPlayerProps) {
               setCurrentTime(t)
               if (audioRef.current) audioRef.current.currentTime = t
             }}
+            className="audio-seek"
             aria-label={t('seek')}
           />
-          <span>{formatTime(duration)}</span>
+          <span className="audio-time">{formatTime(duration)}</span>
+          <div className="audio-skip">
+            <button type="button" onClick={() => skip(-10)} title={t('back10')} aria-label={t('back10')}>
+              <SkipBack className="size-3" aria-hidden="true" />
+            </button>
+            <button type="button" onClick={() => skip(10)} title={t('forward10')} aria-label={t('forward10')}>
+              <SkipForward className="size-3" aria-hidden="true" />
+            </button>
+          </div>
         </div>
       )}
-
-      <div className="hidden items-center gap-1 sm:inline-flex">
-        <button onClick={() => skip(-10)} className="audio-btn" title={t('back10')} aria-label={t('back10')}>
-          <SkipBack className="size-3.5" />
-        </button>
-        <button onClick={() => skip(10)} className="audio-btn" title={t('forward10')} aria-label={t('forward10')}>
-          <SkipForward className="size-3.5" />
-        </button>
-      </div>
 
       <select
         value={rate}
         onChange={(e) => handleRateChange(parseFloat(e.target.value))}
         className="audio-rate"
         aria-label={t('rate')}
+        title={t('rate')}
       >
         <option value={0.75}>0.75x</option>
         <option value={1}>1x</option>

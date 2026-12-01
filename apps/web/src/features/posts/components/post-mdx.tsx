@@ -3,6 +3,7 @@ import {
   ArticleFlow,
   ArticleLayers,
   ArticleLoop,
+  ScalingLawChart,
   SignalFusionAnimation,
 } from '@/src/shared/components/mdx/article-animations'
 import {
@@ -51,6 +52,7 @@ export function PostMdx({ locale, slug }: PostMdxProps) {
         ArticleFlow,
         ArticleLayers,
         ArticleLoop,
+        ScalingLawChart,
         RagPipelineAnimation,
         RagFailureModesAnimation,
         RagEvaluationLoopAnimation,
