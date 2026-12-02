@@ -213,17 +213,17 @@ html[data-theme='light'] {
 
 ### Meta row copy
 
-| Page        | Left label                                   |
-| ----------- | -------------------------------------------- |
-| Home        | `Chengdu / 2026 / Product-minded AI builder` |
-| Writing     | `Writing / 2026 / Index`                     |
-| Article     | `Writing / 2026 / File`                      |
-| About       | `File / 2026 / About`                        |
-| Photography | `Archive / 2026 / Photography`               |
-| Search      | `Index / 2026 / Search`                      |
-| Night Banquet | `Channel / 2026 / Night Banquet`           |
-| Admin       | `Private / 2026 / Admin`                     |
-| Login       | `Private / 2026 / Access`                    |
+| Page          | Left label                                   |
+| ------------- | -------------------------------------------- |
+| Home          | `Chengdu / 2026 / Product-minded AI builder` |
+| Writing       | `Writing / 2026 / Index`                     |
+| Article       | `Writing / 2026 / File`                      |
+| About         | `File / 2026 / About`                        |
+| Photography   | `Archive / 2026 / Photography`               |
+| Search        | `Index / 2026 / Search`                      |
+| Night Banquet | `Channel / 2026 / Night Banquet`             |
+| Admin         | `Private / 2026 / Admin`                     |
+| Login         | `Private / 2026 / Access`                    |
 
 The right side shows `Open to AI product collaborations`. On small screens the
 status hides; the Day/Night control lives in the rail/top bar instead.
@@ -298,6 +298,39 @@ hairline for inactive. On light mode the active chip may use `--ni-mint-dim`.
 
 6px circle in mint with a 4px `--ni-mint-dim` halo. Availability rows use a
 static dot; streaming chat uses a pulse that is disabled under reduced motion.
+
+### MDX article components
+
+Ten content components are injected into every article: `Callout`, `Takeaways`,
+`Steps`, `Tabs`, `Figure`, `Compare`, `Timeline`, `Stats`, `Details`, and
+`LinkCard`. They live inside the 720px prose column and keep the same visual
+grammar as the rest of the site.
+
+| Component | Visual treatment                                                        |
+| --------- | ----------------------------------------------------------------------- |
+| Callout   | Panel with a 2px mint / amber / red left rule, icon, mono type label    |
+| Takeaways | Panel with a 2px mint top rule, numbered hairline rows                  |
+| Steps     | 28px numbered marker, 1px rail, 46px content inset                      |
+| Tabs      | Hairline tab row, 2px mint underline on the active tab, panel below     |
+| Figure    | 1px image border, mono credit, native dialog lightbox                   |
+| Compare   | 2–3 hairline panels, 2px mint / amber top rule, 12px gap                |
+| Timeline  | 1px rail, 7px mint dot with 4px halo, mono date                         |
+| Stats     | Hairline grid, 1px separators, 2px tone rule per cell, tabular numerals |
+| Details   | 1px panel, 48px summary row, rotating chevron                           |
+| LinkCard  | 1px panel, mono meta, 28px square arrow, mint hover                     |
+
+Rules:
+
+- Component body copy is 14.5–15.5px, captions 12.5px, mono labels 9–10px.
+- Only the callout, compare, and stat components use a 2px accent rule. Every
+  other boundary is a 1px hairline.
+- Mint marks information and sequence; amber marks cost or caution; red is
+  reserved for danger callouts.
+- All interactive controls are at least 44px on mobile. Focus uses the global
+  2px mint outline.
+- No component adds a radius, shadow, gradient, or hover lift.
+
+Authoring reference: `docs/mdx-components.md`.
 
 ---
 
@@ -461,6 +494,7 @@ separate visual systems.
 | Homepage                | `apps/web/src/features/home/components/night-home.tsx`         |
 | Writing index           | `apps/web/src/features/posts/components/posts-client.tsx`      |
 | Article                 | `apps/web/src/features/posts/components/post-page.tsx`         |
+| MDX article components  | `apps/web/src/shared/components/mdx/` + `src/styles/mdx.css`   |
 | About                   | `apps/web/src/features/about/components/about-page.tsx`        |
 | Photography             | `apps/web/src/features/photos/components/photos-index.tsx`     |
 | Search                  | `apps/web/src/features/posts/components/search-client.tsx`     |
