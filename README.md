@@ -77,18 +77,21 @@ Web 默认访问 `http://localhost:8001` 的 TTS 服务、`http://localhost:9000
 
 ## 常用命令
 
-| 命令                                     | 说明                                            |
-| ---------------------------------------- | ----------------------------------------------- |
-| `pnpm dev`                               | 一键拉起 Web + TTS + 聊天                       |
-| `pnpm dev:web`                           | 只起 Web 开发服务器（:3000）                    |
-| `pnpm dev:services`                      | 只起 TTS（:8001）+ 聊天（:9000）                |
-| `pnpm dev:otel` / `pnpm dev:otel:stop`   | 起 / 停可观测性全家桶                           |
-| `pnpm build`                             | 生成 MDX → 构建 `.output` → 类型检查            |
-| `pnpm start`                             | 运行生产服务（`node .output/server/index.mjs`） |
-| `pnpm lint`                              | tsc → eslint --fix → prettier → prisma format   |
-| `pnpm test` / `pnpm test:watch`          | Vitest 单次 / 监听                              |
-| `pnpm db:migrate` / `pnpm db:studio`     | Prisma 迁移 / 可视化数据库                      |
-| `cd apps/services/chat && go test ./...` | Go 聊天服务测试                                 |
+| 命令                                     | 说明                                                            |
+| ---------------------------------------- | --------------------------------------------------------------- |
+| `pnpm dev`                               | 一键拉起 Web + TTS + 聊天                                       |
+| `pnpm dev:web`                           | 只起 Web 开发服务器（:3000）                                    |
+| `pnpm dev:services`                      | 只起 TTS（:8001）+ 聊天（:9000）                                |
+| `pnpm dev:otel` / `pnpm dev:otel:stop`   | 起 / 停可观测性全家桶                                           |
+| `pnpm build`                             | 生成 MDX → 构建 `.output` → 类型检查                            |
+| `pnpm start`                             | 运行生产服务（`node .output/server/index.mjs`）                 |
+| `pnpm lint`                              | 只检查：tsc → eslint → prettier --check → prisma format --check |
+| `pnpm format`                            | 自动修复：eslint --fix → prettier --write → prisma format       |
+| `pnpm test` / `pnpm test:watch`          | Vitest 单次 / 监听                                              |
+| `pnpm db:migrate` / `pnpm db:studio`     | Prisma 迁移 / 可视化数据库                                      |
+| `cd apps/services/chat && go test ./...` | Go 聊天服务测试                                                 |
+
+提交时 Husky 的 pre-commit 只对已暂存文件运行 ESLint/Prettier（`lint-staged`），不会格式化或暂存工作区里的无关修改。
 
 ## 内容维护
 

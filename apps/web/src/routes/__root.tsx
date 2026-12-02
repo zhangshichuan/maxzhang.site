@@ -9,6 +9,7 @@ import { NotFoundPage } from '@/src/shared/components/not-found'
 import '@/src/styles/design-system.css'
 import '@/src/styles/instrument.css'
 import '@/src/styles/instrument-pages.css'
+import '@/src/styles/mdx.css'
 
 /**
  * 根路由
