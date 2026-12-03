@@ -17,6 +17,9 @@ const copy = {
       chat: 'Channel / 2026 / Night Banquet',
       admin: 'Private / 2026 / Admin',
       login: 'Private / 2026 / Access',
+      demo: 'Lab / 2026 / MDX components',
+      motion: 'Lab / 2026 / Motion components',
+      instruments: 'Lab / 2026 / Instruments',
     },
   },
   zh: {
@@ -31,6 +34,9 @@ const copy = {
       chat: '频道 / 2026 / 夜宴',
       admin: '私有 / 2026 / 后台',
       login: '私有 / 2026 / 登录',
+      demo: '实验室 / 2026 / MDX 组件',
+      motion: '实验室 / 2026 / 动画组件',
+      instruments: '实验室 / 2026 / 解释仪器',
     },
   },
 } as const
@@ -47,6 +53,9 @@ function getSection(internalPath: string): Section {
   if (internalPath === '/chat') return 'chat'
   if (internalPath === '/admin') return 'admin'
   if (internalPath === '/login') return 'login'
+  if (internalPath === '/mdx-demo') return 'demo'
+  if (internalPath === '/mdx-animations') return 'motion'
+  if (internalPath === '/mdx-instruments') return 'instruments'
   return 'home'
 }
 

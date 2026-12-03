@@ -196,7 +196,6 @@ export function SelectionComment({ slug }: SelectionCommentProps) {
         placeholder={t('placeholder')}
         maxLength={1000}
         disabled={isSubmitting}
-        className="ios-textarea"
       />
 
       {error && (

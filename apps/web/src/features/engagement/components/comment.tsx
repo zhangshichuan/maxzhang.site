@@ -98,7 +98,7 @@ function CommentItem({
       {depth > 0 && (
         <div
           className="absolute top-0 h-full w-px"
-          style={{ left: `${indentPx - 10}px`, background: 'var(--separator)' }}
+          style={{ left: `${indentPx - 10}px`, background: 'var(--ni-line)' }}
         />
       )}
 
@@ -122,7 +122,7 @@ function CommentItem({
         {remaining !== null && remaining > 0 && (
           <button
             onClick={() => onReply(comment.id)}
-            className="comment-actions text-primary flex cursor-pointer items-center gap-1 border-none bg-transparent text-xs"
+            className="comment-actions flex cursor-pointer items-center gap-1 border-none bg-transparent"
           >
             <Reply className="size-3" />
             {t('reply')}
@@ -139,16 +139,16 @@ function CommentItem({
               maxLength={1000}
               disabled={isReplying}
               autoFocus
-              className="ios-textarea min-h-20 disabled:cursor-not-allowed disabled:opacity-50"
+              className="min-h-20 disabled:cursor-not-allowed disabled:opacity-50"
             />
-            <div className="text-muted-foreground mt-2 flex items-center justify-between text-xs">
+            <div className="comment-reply-meta">
               <span>{replyContent.length}/1000</span>
               <div className="flex gap-2">
                 {/* 取消按钮：关闭回复框，清空内容 */}
                 <button
                   type="button"
                   onClick={onCancelReply}
-                  className="text-muted-foreground flex cursor-pointer items-center gap-1 border-none bg-transparent px-2 py-1 text-xs"
+                  className="flex cursor-pointer items-center gap-1 border-none bg-transparent px-2 py-1 text-xs"
                 >
                   <X className="size-3" />
                   {t('cancel')}
@@ -353,7 +353,7 @@ export function Comment({ slug, locale }: CommentProps) {
             placeholder={t('placeholder')}
             maxLength={1000}
             disabled={isSubmitting || remaining === 0}
-            className="ios-textarea min-h-30 disabled:cursor-not-allowed disabled:opacity-50"
+            className="min-h-30 disabled:cursor-not-allowed disabled:opacity-50"
           />
           <div className="comment-form-meta">
             <span>{content.length}/1000</span>
@@ -413,7 +413,7 @@ export function Comment({ slug, locale }: CommentProps) {
           ))}
         </div>
       ) : (
-        <p className="text-sm" style={{ color: 'var(--label-secondary)' }}>
+        <p className="text-sm" style={{ color: 'var(--ni-muted)' }}>
           {t('empty')}
         </p>
       )}

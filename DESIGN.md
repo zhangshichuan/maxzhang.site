@@ -161,17 +161,18 @@ html[data-theme='light'] {
 
 ### Scale in use
 
-| Role           | Size                       | Weight | Tracking   | Notes                        |
-| -------------- | -------------------------- | ------ | ---------- | ---------------------------- |
-| Hero H1        | `clamp(48px, 6vw, 78px)`   | 480    | `-0.055em` | Max 12.5ch, line-height 1.01 |
-| Page H1        | `clamp(40px, 5vw, 64px)`   | 470    | `-0.05em`  | Inner pages, same rhythm     |
-| Section title  | `clamp(22px, 2.3vw, 29px)` | 470    | `-0.035em` | Section header               |
-| Case H3        | `clamp(34px, 3.8vw, 50px)` | 450    | `-0.055em` | Max 10ch                     |
-| Metric value   | `clamp(34px, 3.3vw, 50px)` | 430    | `-0.06em`  | Tabular numerals             |
-| Body           | `15.5px`                   | 400    | `-0.012em` | Line-height 1.55             |
-| Secondary body | `12.5–13px`                | 400    | 0          | Line-height 1.55             |
-| Mono label     | `9–10px`                   | 400    | `0.1em`    | Uppercase, JetBrains Mono    |
-| Article prose  | `17px`                     | 400    | `0`        | Line-height 1.7, max 720px   |
+| Role               | Size                       | Weight | Tracking   | Notes                        |
+| ------------------ | -------------------------- | ------ | ---------- | ---------------------------- |
+| Hero H1            | `clamp(48px, 6vw, 78px)`   | 480    | `-0.055em` | Max 12.5ch, line-height 1.01 |
+| Page H1            | `clamp(40px, 5vw, 64px)`   | 470    | `-0.05em`  | Inner pages, same rhythm     |
+| Section title      | `clamp(22px, 2.3vw, 29px)` | 470    | `-0.035em` | Section header               |
+| Case H3            | `clamp(34px, 3.8vw, 50px)` | 450    | `-0.055em` | Max 10ch                     |
+| Metric value       | `clamp(34px, 3.3vw, 50px)` | 430    | `-0.06em`  | Tabular numerals             |
+| Body               | `15.5px`                   | 400    | `-0.012em` | Line-height 1.55             |
+| Secondary body     | `12.5–13px`                | 400    | 0          | Line-height 1.55             |
+| Mono label         | `9–10px`                   | 400    | `0.1em`    | Uppercase, JetBrains Mono    |
+| Article prose (zh) | `19px`                     | 400    | `0`        | Line-height 1.8, max 1000px  |
+| Article prose (en) | `18px`                     | 400    | `0`        | Line-height 1.75, max 880px  |
 
 - Mono labels are always uppercase in English and keep `0.04em` tracking in
   Chinese.
@@ -301,10 +302,12 @@ static dot; streaming chat uses a pulse that is disabled under reduced motion.
 
 ### MDX article components
 
-Ten content components are injected into every article: `Callout`, `Takeaways`,
-`Steps`, `Tabs`, `Figure`, `Compare`, `Timeline`, `Stats`, `Details`, and
-`LinkCard`. They live inside the 720px prose column and keep the same visual
-grammar as the rest of the site.
+Eleven content components are injected into every article: `Callout`,
+`Takeaways`, `Steps`, `Tabs`, `Figure`, `Compare`, `Timeline`, `Stats`,
+`Details`, `Term`, and `LinkCard`. They live inside the shared prose measure
+(1000px Chinese / 880px English) and keep the same visual grammar as the rest
+of the site. Every MDX figure uses `width: 100%`, so text, tables, code, and
+instruments align on both edges.
 
 | Component | Visual treatment                                                        |
 | --------- | ----------------------------------------------------------------------- |
@@ -332,6 +335,72 @@ Rules:
 
 Authoring reference: `docs/mdx-components.md`.
 
+### Animated MDX figures
+
+Ten animated figures extend the same visual grammar. They explain relationships
+rather than decorate the page: sequence, feedback, hierarchy, branching,
+trade-offs, composition, before/after, magnitude, time, and trend.
+
+| Component     | Motion                                                     |
+| ------------- | ---------------------------------------------------------- |
+| `Flow`        | Connector draws, nodes settle, one pulse crosses           |
+| `Loop`        | Ring draws, nodes settle, one point orbits                 |
+| `Layers`      | Layers settle, one signal travels down the rail            |
+| `Tree`        | Branches settle in reading order                           |
+| `Matrix`      | Axes draw, items fade into position                        |
+| `Orbit`       | Spokes draw, satellites settle, one point crosses the ring |
+| `BeforeAfter` | Switch sides or wipe a divider; no autoplay                |
+| `Bars`        | Bars grow to their values                                  |
+| `Sequence`    | Rail settles, active stage moves on click / arrow keys     |
+| `Curve`       | Axes draw, the line draws, points settle                   |
+
+Rules:
+
+- One shot by default; continuous motion is opt-in (`Loop` / `Orbit`
+  `autoLoop`) and pauses offscreen.
+- SSR renders the final state. Figures already visible at mount stay static so
+  content never disappears and replays after hydration.
+- No ambient sweep, particles, parallax, scroll-jacking, or looping background
+  motion. No `drop-shadow` glow; use `--ni-mint-dim` halos.
+- 2px accent rules are reserved for the three static components above, active
+  tab/sequence indicators, and chart strokes. Component boundaries stay 1px.
+- Text-heavy figures use HTML/CSS; geometric figures use inline SVG. Both use
+  only `--ni-*` tokens.
+- All controls are 44px on mobile and keyboard reachable. Charts expose an
+  equivalent hidden table; plots and SVG nodes have visible HTML legends.
+- `prefers-reduced-motion: reduce` shows the final state immediately; content
+  and interactions remain available.
+
+Authoring reference: `docs/mdx-animations.md`.
+
+### Interactive instruments
+
+Eleven block instruments sit above the animated figures, plus an inline `Term`
+and a sandboxed `Sketch` escape hatch. They are question-shaped, not
+shape-shaped: a context budget, a sampling distribution, an eval failure grid,
+an agent trace, a cost/latency split, a prompt diff, a claim audit, a model
+frontier, a retrieval inspector, a predict-before-reveal chart, and a
+low-stakes check.
+
+Rules:
+
+- The frame is the same `AnimatedFigure` shell: 1px border, panel background,
+  mono kicker, no shadow, no radius, no glow.
+- Controls are a separate layer: range, segmented, toggle, step, action. They
+  use the same 1px border and `--ni-*` tokens. Controls are 44px on mobile.
+- No entry animation. State changes are CSS transitions; reduce-motion disables
+  them. No autoplay.
+- Charts expose a hidden table or a visible legend. The interactive plot is
+  `aria-hidden`; the values are always available in text.
+- Data provenance is part of the caption: real, illustrative, or user-provided.
+  Never present invented numbers as model output.
+- `Sketch` is the only escape hatch for a one-off interactive; it is a
+  sandboxed iframe with `allow-scripts` and without `allow-same-origin`.
+- Every instrument must be used in at least one article before another is
+  added; delete it if it is unused after three articles.
+
+Authoring reference: `docs/mdx-instruments.md`.
+
 ---
 
 ## 8. Page Templates
@@ -357,13 +426,20 @@ separate visual systems.
 3. Meta row: date, author, views, comments, AI-assisted tag.
 4. Meta row: date, author, views, comments, then audio player inline in the same
    mono metadata style; wraps naturally on narrow screens.
-5. Prose column max 720px: 17px body, 1.7 line height, hairline code blocks,
-   mint links, tables with hairline borders, figures with mono captions.
-6. Comments section below a section header; comment cards use hairline
+5. Reading layout: at `min-width: 1121px` the rail leaves the page entirely
+   and becomes an overlay drawer, opened by a fixed 40px menu button at the
+   top-left. The shell breadcrumb is hidden so the row reads menu + availability
+   status. The article canvas is 1000px; Chinese prose is 1000px at 19px / 1.8
+   and English prose is 880px at 18px / 1.75. MDX figures are 100% of the prose
+   measure, so text and instruments share identical edges. Below 1121px the rail
+   returns to the top bar with its breadcrumb and the button disappears.
+6. Prose details: hairline code blocks, mint links, tables with hairline
+   borders, figures with mono captions.
+7. Comments section below a section header; comment cards use hairline
    separators, mono fingerprints, and mint reply actions.
-7. Selection comment: selecting prose opens an inline quote composer at the
+8. Selection comment: selecting prose opens an inline quote composer at the
    selection; posting keeps the reader in place and refreshes the comments list.
-8. Back-to-top as a square hairline button aligned to the content column's
+9. Back-to-top as a square hairline button aligned to the content column's
    right edge, never pinned to the viewport edge on wide screens.
 
 ### About (`/about`)
@@ -451,6 +527,18 @@ separate visual systems.
 - Under `prefers-reduced-motion: reduce`, all transforms and reveals are
   disabled; content is fully visible immediately.
 - Focus states are always visible: 2px mint outline, 2px offset, square corners.
+
+### Animated figure timing
+
+- Easing: `cubic-bezier(0.22, 1, 0.36, 1)`.
+- Node reveal: 360ms, staggered 70ms.
+- Rule / connector draw: 500–650ms.
+- Chart path draw: 900ms.
+- Bar growth: 650ms, staggered 60ms.
+- Orbit revolution: 5s; one revolution by default.
+- Max travel is 8px; no scale above 1.02. Never animate layout properties.
+- Controls use the same 44px mobile target and focus ring as the rest of the
+  site.
 
 ---
 

@@ -52,38 +52,17 @@ export function ArticleFlow({ kicker, title, label, caption, stages }: FlowAnima
   return (
     <Scene className="rag-pipeline" kicker={kicker} title={title} label={label} caption={caption}>
       <svg className="rag-svg" viewBox="0 0 720 220" aria-hidden="true">
-        <defs>
-          <linearGradient id="article-flow-gradient" x1="0" x2="1">
-            <stop offset="0" stopColor="var(--ni-mint)" />
-            <stop offset="1" stopColor="var(--ni-amber)" />
-          </linearGradient>
-          <filter id="article-flow-glow" x="-200%" y="-200%" width="400%" height="400%">
-            <feGaussianBlur stdDeviation="5" result="blur" />
-            <feMerge>
-              <feMergeNode in="blur" />
-              <feMergeNode in="SourceGraphic" />
-            </feMerge>
-          </filter>
-          <pattern id="article-flow-grid" width="24" height="24" patternUnits="userSpaceOnUse">
-            <path d="M 24 0 L 0 0 0 24" fill="none" stroke="var(--ni-line-2)" strokeWidth="1" />
-          </pattern>
-        </defs>
-
-        <rect width="720" height="220" fill="url(#article-flow-grid)" opacity="0.55" />
         <path d={`M64 110 H${lastX}`} fill="none" stroke="var(--ni-line)" strokeWidth="1" />
         <motion.path
           d={`M64 110 H${lastX}`}
           fill="none"
-          stroke="url(#article-flow-gradient)"
+          stroke="var(--ni-mint)"
           strokeWidth="2"
           strokeLinecap="round"
-          initial={{ pathLength: 0 }}
-          animate={reduceMotion ? { pathLength: 1 } : { pathLength: [0, 1, 1, 0] }}
-          transition={
-            reduceMotion
-              ? { duration: 0 }
-              : { duration: 8, times: [0, 0.72, 0.9, 1], repeat: Infinity, ease: 'easeInOut' }
-          }
+          initial={reduceMotion ? { pathLength: 1 } : { pathLength: 0 }}
+          whileInView={{ pathLength: 1 }}
+          viewport={{ once: true, amount: 0.4 }}
+          transition={{ duration: 1.1, ease: [0.22, 1, 0.36, 1] }}
         />
 
         {stages.map((stage, index) => {
@@ -91,24 +70,7 @@ export function ArticleFlow({ kicker, title, label, caption, stages }: FlowAnima
           return (
             <g key={`${stage}-${index}`}>
               <circle cx={x} cy="110" r="20" fill="var(--ni-bg)" stroke="var(--ni-line)" strokeWidth="1" />
-              <circle
-                className="rag-pipeline-halo"
-                cx={x}
-                cy="110"
-                r="27"
-                fill="none"
-                stroke="var(--ni-mint)"
-                strokeWidth="1"
-                style={{ animationDelay: `${index * (8 / count)}s` }}
-              />
-              <circle
-                className="rag-pipeline-core"
-                cx={x}
-                cy="110"
-                r="4"
-                fill="var(--ni-muted-2)"
-                style={{ animationDelay: `${index * (8 / count)}s` }}
-              />
+              <circle cx={x} cy="110" r="4" fill="var(--ni-mint)" />
               <text x={x} y="72" textAnchor="middle" className="rag-svg-index">
                 {String(index + 1).padStart(2, '0')}
               </text>
@@ -124,22 +86,10 @@ export function ArticleFlow({ kicker, title, label, caption, stages }: FlowAnima
           cy="110"
           r="6"
           fill="var(--ni-mint)"
-          filter="url(#article-flow-glow)"
-          animate={
-            reduceMotion
-              ? { cx: lastX, opacity: 1 }
-              : { cx: xs, opacity: xs.map((_, index) => (index === count - 1 ? 0 : 1)) }
-          }
-          transition={
-            reduceMotion
-              ? { duration: 0 }
-              : {
-                  duration: 8,
-                  times: xs.map((_, index) => (index / Math.max(count - 1, 1)) * 0.8),
-                  repeat: Infinity,
-                  ease: 'easeInOut',
-                }
-          }
+          initial={reduceMotion ? { cx: lastX, opacity: 1 } : { cx: xs[0], opacity: 0 }}
+          whileInView={{ cx: lastX, opacity: 1 }}
+          viewport={{ once: true, amount: 0.4 }}
+          transition={{ duration: 1.4, ease: [0.22, 1, 0.36, 1] }}
         />
       </svg>
     </Scene>
