@@ -10,6 +10,8 @@ import '@/src/styles/design-system.css'
 import '@/src/styles/instrument.css'
 import '@/src/styles/instrument-pages.css'
 import '@/src/styles/mdx.css'
+import '@/src/styles/mdx-motion.css'
+import '@/src/styles/mdx-instruments.css'
 
 /**
  * 根路由

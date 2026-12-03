@@ -14,7 +14,23 @@ The visual rules come from `DESIGN.md`: hairline borders, square corners, mono
 labels, and the mint/amber/red role system. Components never introduce a new
 color, radius, or shadow.
 
-## Why these ten
+## Preview
+
+A live gallery renders every component in both themes and both locales:
+
+- Chinese: `/zh/mdx-demo`
+- English: `/mdx-demo`
+
+The gallery is marked `noindex` and is not linked from the site navigation. Use
+`?theme=light` or `?theme=dark` to pin a theme while reviewing it.
+
+The animated figures have their own gallery at `/zh/mdx-animations` and
+`/mdx-animations`. See `docs/mdx-animations.md` for their API and motion rules.
+
+The interactive instruments have their own gallery at `/zh/mdx-instruments` and
+`/mdx-instruments`. See `docs/mdx-instruments.md` for their API and data rules.
+
+## Why these components
 
 The set was chosen against established documentation systems (Docusaurus
 admonitions/tabs/details, Starlight asides/steps/tabs/cards/file tree/badges)
@@ -22,22 +38,24 @@ and against the actual shape of this site's writing: long technical and
 product essays in Chinese and English, heavy on tables, lists, caveats,
 procedures, and numeric examples.
 
-| Need                                         | Component   | Why not Markdown alone                                                          |
-| -------------------------------------------- | ----------- | ------------------------------------------------------------------------------- |
-| Mark a caveat without breaking the argument  | `Callout`   | Blockquotes cannot express note/tip/warning/danger or a type label              |
-| State the conclusions up front or at the end | `Takeaways` | A normal list has no visual boundary or summary semantics                       |
-| Walk through a procedure                     | `Steps`     | Ordered lists work, but a rail and numbered markers make the sequence scannable |
-| Show equivalent options one at a time        | `Tabs`      | Stacked code blocks make the page long and invite comparison mistakes           |
-| Show alternatives side by side               | `Compare`   | Tables flatten prose, code, and nested lists                                    |
-| Show a chronology                            | `Timeline`  | Tables hide the sense of progression                                            |
-| Highlight a few numbers                      | `Stats`     | A table is too heavy for two or three values                                    |
-| Present an image with context                | `Figure`    | Markdown images have no caption, credit, or full-size view                      |
-| Offer optional depth                         | `Details`   | Hidden content needs an accessible disclosure control                           |
-| Recommend substantial follow-up reading      | `LinkCard`  | Inline links disappear inside a paragraph                                       |
+| Need                                         | Component   | Why not Markdown alone                                                                    |
+| -------------------------------------------- | ----------- | ----------------------------------------------------------------------------------------- |
+| Mark a caveat without breaking the argument  | `Callout`   | Blockquotes cannot express note/tip/warning/danger or a type label                        |
+| State the conclusions up front or at the end | `Takeaways` | A normal list has no visual boundary or summary semantics                                 |
+| Walk through a procedure                     | `Steps`     | Ordered lists work, but a rail and numbered markers make the sequence scannable           |
+| Show equivalent options one at a time        | `Tabs`      | Tabs keep equivalent code variants compact; use `Compare` when both sides must be visible |
+| Show alternatives side by side               | `Compare`   | Tables flatten prose, code, and nested lists                                              |
+| Show a chronology                            | `Timeline`  | Tables hide the sense of progression                                                      |
+| Highlight a few numbers                      | `Stats`     | A table is too heavy for two or three values                                              |
+| Present an image with context                | `Figure`    | Markdown images have no caption, credit, or full-size view                                |
+| Offer optional depth                         | `Details`   | Hidden content needs an accessible disclosure control                                     |
+| Recommend substantial follow-up reading      | `LinkCard`  | Inline links disappear inside a paragraph                                                 |
+| Explain a term without breaking the sentence | `Term`      | A parenthetical or footnote interrupts the sentence                                       |
 
 Docs-only components such as file trees, badges, and icon sets were deliberately
-left out. If an article needs a causal process diagram, use the existing
-`ArticleFlow` / `ArticleLayers` / `ArticleLoop` visuals or a Mermaid block.
+left out. If an article needs a causal process diagram, use `Flow` / `Layers` /
+`Loop` or a Mermaid block. For an AI-specific question, use an instrument from
+`docs/mdx-instruments.md` rather than adding another diagram type.
 
 ## Authoring rules
 
@@ -307,22 +325,44 @@ A substantial reading recommendation or reference.
 Ordinary inline links should stay inline. Link cards are for follow-up reading
 that deserves its own block.
 
+## 11. Term
+
+An inline glossary term. Use it instead of a parenthetical aside when the term
+will recur in the article.
+
+```mdx
+<Term note="模型一次请求里能引用的全部文本，包括系统提示、工具定义、历史和输出预留。">上下文窗口</Term>
+```
+
+| Prop       | Type        | Default  | Notes                                      |
+| ---------- | ----------- | -------- | ------------------------------------------ |
+| `children` | `ReactNode` | required | The visible term                           |
+| `note`     | `ReactNode` | required | The definition, available on hover / focus |
+
+The note is always available to screen readers; the visual popover is CSS-only.
+Use it for vocabulary, not for every noun. If the explanation needs more than
+two sentences, use `Details` or a `Callout`.
+
 ## Selection cheat sheet
 
-| Situation                    | Use                                                       |
-| ---------------------------- | --------------------------------------------------------- |
-| One caveat or judgment       | `Callout`                                                 |
-| Three conclusions            | `Takeaways`                                               |
-| A procedure                  | `Steps`                                                   |
-| Package-manager commands     | `Tabs`                                                    |
-| Before/after or A/B          | `Compare`                                                 |
-| A chronology                 | `Timeline`                                                |
-| Two to six key numbers       | `Stats`                                                   |
-| An image with context        | `Figure`                                                  |
-| Optional calculation or FAQ  | `Details`                                                 |
-| Follow-up reading            | `LinkCard`                                                |
-| Four or more comparable rows | Markdown table                                            |
-| A causal process             | `ArticleFlow` / `ArticleLayers` / `ArticleLoop` / Mermaid |
+| Situation                       | Use                                                       |
+| ------------------------------- | --------------------------------------------------------- |
+| One caveat or judgment          | `Callout`                                                 |
+| Three conclusions               | `Takeaways`                                               |
+| A procedure                     | `Steps`                                                   |
+| Package-manager commands        | `Tabs`                                                    |
+| Before/after or A/B             | `Compare`                                                 |
+| A prompt edit                   | `PromptDiff` (see `docs/mdx-instruments.md`)              |
+| A chronology                    | `Timeline`                                                |
+| Two to six key numbers          | `Stats`                                                   |
+| A failure distribution          | `EvalScorecard` (see `docs/mdx-instruments.md`)           |
+| An image with context           | `Figure`                                                  |
+| Optional calculation or FAQ     | `Details`                                                 |
+| A term or acronym               | `Term`                                                    |
+| Follow-up reading               | `LinkCard`                                                |
+| Four or more comparable rows    | Markdown table                                            |
+| A causal process                | `Flow` / `Layers` / `Loop` / Mermaid                      |
+| A cost, token or trace question | `TokenBudget` / `Sampling` / `CostLatency` / `AgentTrace` |
 
 ## Research notes
 
@@ -336,7 +376,8 @@ systems, then removed components that only make sense for API docs:
 
 File trees, badges, icon sets, and link buttons were left out because this is an
 essay site, not a product manual. The essay-specific additions are `Takeaways`,
-`Compare`, `Timeline`, `Stats`, `Figure`, and `LinkCard`.
+`Compare`, `Timeline`, `Stats`, `Figure`, `LinkCard`, and `Term`. The
+AI-specific instruments are in `docs/mdx-instruments.md`.
 
 ## Implementation map
 
@@ -346,9 +387,14 @@ essay site, not a product manual. The essay-specific additions are `Takeaways`,
 | Public exports            | `apps/web/src/shared/components/mdx/index.ts`         |
 | Injection into MDX        | `apps/web/src/features/posts/components/post-mdx.tsx` |
 | Styles                    | `apps/web/src/styles/mdx.css`                         |
+| Instruments               | `docs/mdx-instruments.md`                             |
+| Instrument styles         | `apps/web/src/styles/mdx-instruments.css`             |
 | UI labels                 | `apps/web/messages/{en,zh}.json` → `Mdx`              |
 | Design rules              | `DESIGN.md` → MDX article components                  |
 
 When adding a component, update all five places plus this document. Components
 must remain usable in both locales, pass the keyboard/alt-text checks above,
-and respect `prefers-reduced-motion`.
+and respect `prefers-reduced-motion`. Before adding an instrument, apply the
+admission policy in `docs/mdx-instruments.md`: name the article section, the
+question, the fallback, and the data provenance, and use it in at least one
+article before adding another.

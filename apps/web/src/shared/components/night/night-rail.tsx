@@ -56,7 +56,7 @@ function activeKey(internalPath: string): string {
   return ''
 }
 
-export function NightRail() {
+export function NightRail({ onNavigate, onClose }: { onNavigate?: () => void; onClose?: () => void } = {}) {
   const locale = useLocale()
   const t = copy[locale === 'zh' ? 'zh' : 'en']
   const router = useRouter()
@@ -103,6 +103,14 @@ export function NightRail() {
             {menuOpen ? <X size={17} aria-hidden="true" /> : <Menu size={17} aria-hidden="true" />}
           </button>
         </div>
+        <button
+          type="button"
+          className="ni-rail-close"
+          onClick={() => onClose?.()}
+          aria-label={locale === 'zh' ? '关闭导航' : 'Close navigation'}
+        >
+          <X size={17} aria-hidden="true" />
+        </button>
       </div>
       <p className="ni-rail-sub ni-mono">
         {t.sub[0]}
@@ -118,10 +126,13 @@ export function NightRail() {
               key={item.href}
               className={isActive ? 'is-active' : undefined}
               aria-current={isActive ? 'page' : undefined}
-              onClick={() => setMenuOpen(false)}
+              onClick={() => {
+                setMenuOpen(false)
+                onNavigate?.()
+              }}
             >
               <span aria-hidden="true">{item.index}</span>
-              {item.label}
+              <span className="ni-rail-label">{item.label}</span>
             </Link>
           )
         })}

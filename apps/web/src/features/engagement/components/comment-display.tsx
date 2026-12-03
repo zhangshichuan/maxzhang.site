@@ -14,7 +14,7 @@ interface CommentDisplayProps {
 export function CommentDisplay({ comments }: CommentDisplayProps) {
   return (
     <span className="stat-pill">
-      <MessageCircle className="text-primary size-3.5" />
+      <MessageCircle className="size-3.5" style={{ color: 'var(--ni-mint)' }} />
       <span>{comments}</span>
     </span>
   )
