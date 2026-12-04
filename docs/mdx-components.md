@@ -359,8 +359,9 @@ will recur in the article.
 | `note`     | `ReactNode` | required | The definition, available on hover / focus |
 
 The note is always available to screen readers; the visual popover is CSS-only.
-Use it for vocabulary, not for every noun. If the explanation needs more than
-two sentences, use `Details` or a `Callout`.
+At 700px and below it becomes a fixed bottom sheet, so a term near the right
+edge cannot push the page sideways. Use it for vocabulary, not for every noun.
+If the explanation needs more than two sentences, use `Details` or a `Callout`.
 
 ## Selection cheat sheet
 
