@@ -331,6 +331,11 @@ Rules:
   reserved for danger callouts.
 - All interactive controls are at least 44px on mobile. Focus uses the global
   2px mint outline.
+- At 700px and below, `Matrix` shows numbered markers only and the legend
+  carries the titles; `Term` notes become a fixed bottom sheet so they cannot
+  overflow the viewport.
+- `Details` is a true disclosure: the closed body is hidden, and only the
+  summary row is visible.
 - No component adds a radius, shadow, gradient, or hover lift.
 
 Authoring reference: `docs/mdx-components.md`.

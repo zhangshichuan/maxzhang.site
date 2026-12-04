@@ -53,8 +53,9 @@ Both routes are `noindex` and are not linked from the site navigation. Add
   transitions become instantaneous.
 - **Both themes share one set of tokens.** Every color comes from `--ni-*`.
 - **Mobile is not a shrunken desktop.** `Flow`, `Sequence`, `Tree` and
-  `Layers` reflow vertically; `Matrix`, `Bars` and `Curve` keep labels readable;
-  controls are 44×44px.
+  `Layers` reflow vertically; `Matrix` collapses to numbered markers with the
+  legend carrying titles; `Bars` and `Curve` keep labels readable; controls are
+  44×44px.
 
 ## Authoring API
 
