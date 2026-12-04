@@ -433,8 +433,9 @@ separate visual systems.
    and English prose is 880px at 18px / 1.75. MDX figures are 100% of the prose
    measure, so text and instruments share identical edges. Below 1121px the rail
    returns to the top bar with its breadcrumb and the button disappears.
-6. Prose details: hairline code blocks, mint links, tables with hairline
-   borders, figures with mono captions.
+6. Prose details: hairline code blocks with a hover/focus copy control, mint
+   links, tables with hairline borders, figures with mono captions, and a
+   hover/focus `#` section link on every H2.
 7. Comments section below a section header; comment cards use hairline
    separators, mono fingerprints, and mint reply actions.
 8. Selection comment: selecting prose opens an inline quote composer at the

@@ -7,8 +7,10 @@
  * `docs/mdx-instruments.md` for the interactive instruments.
  */
 export { Callout } from './callout'
+export { CodeBlock } from './code-block'
 export { Compare, CompareItem } from './compare'
 export { Details } from './details'
+export { HeadingAnchor } from './heading-anchor'
 export { Figure } from './figure'
 export { LinkCard } from './link-card'
 export { Mermaid } from './mermaid-dynamic'
