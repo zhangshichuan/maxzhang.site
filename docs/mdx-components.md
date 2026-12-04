@@ -87,6 +87,25 @@ left out. If an article needs a causal process diagram, use `Flow` / `Layers` /
 - Use Markdown tables for row-level comparison of four or more items. Use
   `Compare` when the contrast is qualitative and each side needs prose.
 
+## Reading affordances
+
+Two small renderer-level affordances are applied to every article without
+author markup:
+
+- **H2 section links.** `scripts/remark-toc-links.mjs` assigns stable ids to
+  every H2 at build time. `HeadingAnchor` adds a hover/focus `#` link to that
+  id, so a section can be linked from the address bar or copied without JS.
+- **Code copy.** Fenced code blocks keep `rehype-pretty-code` highlighting and
+  gain a copy button (`CodeBlock`). Mermaid blocks still render through
+  `Mermaid`; the copy button is not shown for diagrams. File names and line
+  emphasis stay in the fence meta, for example `title="src/app.ts"` and
+  `{2,5-6}` after the language.
+
+Both are registered in the module-level `mdxComponents` map in
+`apps/web/src/features/posts/components/mdx-components.tsx`. Keep that map
+outside the component body: a new object on every render remounts the MDX
+subtree and resets copy buttons, tabs, and instruments.
+
 ## 1. Callout
 
 A short note that supplements the main argument: a caveat, a product judgment,
@@ -379,18 +398,24 @@ essay site, not a product manual. The essay-specific additions are `Takeaways`,
 `Compare`, `Timeline`, `Stats`, `Figure`, `LinkCard`, and `Term`. The
 AI-specific instruments are in `docs/mdx-instruments.md`.
 
+The broader survey of publishing and documentation component systems, plus the
+repo-specific adoption decisions, is in
+[`docs/research/content-components-research.md`](research/content-components-research.md)
+and
+[`docs/research/content-components-absorption.md`](research/content-components-absorption.md).
+
 ## Implementation map
 
-| Concern                   | File                                                  |
-| ------------------------- | ----------------------------------------------------- |
-| Component implementations | `apps/web/src/shared/components/mdx/*.tsx`            |
-| Public exports            | `apps/web/src/shared/components/mdx/index.ts`         |
-| Injection into MDX        | `apps/web/src/features/posts/components/post-mdx.tsx` |
-| Styles                    | `apps/web/src/styles/mdx.css`                         |
-| Instruments               | `docs/mdx-instruments.md`                             |
-| Instrument styles         | `apps/web/src/styles/mdx-instruments.css`             |
-| UI labels                 | `apps/web/messages/{en,zh}.json` → `Mdx`              |
-| Design rules              | `DESIGN.md` → MDX article components                  |
+| Concern                   | File                                                        |
+| ------------------------- | ----------------------------------------------------------- |
+| Component implementations | `apps/web/src/shared/components/mdx/*.tsx`                  |
+| Public exports            | `apps/web/src/shared/components/mdx/index.ts`               |
+| Injection into MDX        | `apps/web/src/features/posts/components/mdx-components.tsx` |
+| Styles                    | `apps/web/src/styles/mdx.css`                               |
+| Instruments               | `docs/mdx-instruments.md`                                   |
+| Instrument styles         | `apps/web/src/styles/mdx-instruments.css`                   |
+| UI labels                 | `apps/web/messages/{en,zh}.json` → `Mdx`                    |
+| Design rules              | `DESIGN.md` → MDX article components                        |
 
 When adding a component, update all five places plus this document. Components
 must remain usable in both locales, pass the keyboard/alt-text checks above,
