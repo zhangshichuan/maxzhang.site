@@ -5,4 +5,4 @@
  */
 
 export { cn } from './cn'
-export { escapeHtml } from './html'
+export { escapeHtml, unescapeHtml } from './html'

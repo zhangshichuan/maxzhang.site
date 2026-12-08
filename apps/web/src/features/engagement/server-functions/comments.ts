@@ -5,8 +5,9 @@ import {
   getComments as getCommentsQuery,
   getRemainingComments as getRemainingCommentsQuery,
 } from '@/src/features/engagement/queries/comments.server'
-import { engagementRules } from '@/src/features/engagement/services/comment-validation'
+import { engagementRules, type QuoteAnchorInput } from '@/src/features/engagement/services/comment-validation'
 import { addComment as addCommentService } from '@/src/features/engagement/services/comments.server'
+import type { AddCommentResult } from '@/src/features/engagement/services/comments.server'
 
 /**
  * 评论相关 Server Actions
@@ -37,7 +38,31 @@ export const getRemainingComments = createServerFn({ method: 'GET' })
  * 新增评论或回复。
  */
 export const addComment = createServerFn({ method: 'POST' })
-  .validator((data: { slug: string; content: string; fingerprint: string; parentId?: number; quote?: string }) => data)
-  .handler(async ({ data }): Promise<{ success: boolean; error?: string; remaining?: number }> =>
-    addCommentService(data.slug, data.content, data.fingerprint, data.parentId, data.quote),
+  .validator(
+    (
+      data: {
+        slug: string
+        content: string
+        fingerprint: string
+        parentId?: number
+        quote?: string
+        locale?: string
+      } & QuoteAnchorInput,
+    ) => data,
+  )
+  .handler(async ({ data }): Promise<AddCommentResult> =>
+    addCommentService(
+      data.slug,
+      data.content,
+      data.fingerprint,
+      data.parentId,
+      data.quote,
+      {
+        quoteStart: data.quoteStart,
+        quoteEnd: data.quoteEnd,
+        quotePrefix: data.quotePrefix,
+        quoteSuffix: data.quoteSuffix,
+      },
+      data.locale,
+    ),
   )

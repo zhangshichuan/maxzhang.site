@@ -1,16 +1,27 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { getRemainingCommentsMock, findFirstMock, commentCreateMock, commentLogCreateMock, transactionMock } =
-  vi.hoisted(() => ({
-    getRemainingCommentsMock: vi.fn(),
-    findFirstMock: vi.fn(),
-    commentCreateMock: vi.fn(),
-    commentLogCreateMock: vi.fn(),
-    transactionMock: vi.fn(),
-  }))
+const {
+  getRemainingCommentsMock,
+  findFirstMock,
+  commentCreateMock,
+  commentLogCreateMock,
+  transactionMock,
+  generateArticleReplyMock,
+} = vi.hoisted(() => ({
+  getRemainingCommentsMock: vi.fn(),
+  findFirstMock: vi.fn(),
+  commentCreateMock: vi.fn(),
+  commentLogCreateMock: vi.fn(),
+  transactionMock: vi.fn(),
+  generateArticleReplyMock: vi.fn(),
+}))
 
 vi.mock('@/src/features/engagement/queries', () => ({
   getRemainingComments: getRemainingCommentsMock,
+}))
+
+vi.mock('@/src/features/engagement/services/ai-reply.server', () => ({
+  generateArticleReply: generateArticleReplyMock,
 }))
 
 vi.mock('@/src/server/db', () => ({
@@ -28,9 +39,30 @@ vi.mock('@/src/server/db', () => ({
 
 import { addComment, engagementRules, validateCommentInput } from '@/src/features/engagement/services'
 
+const createdAt = new Date('2026-01-01T00:00:00.000Z')
+
+function createdComment(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 7,
+    slug: 'post-1',
+    fingerprint: 'fp-1',
+    content: 'hello',
+    quote: null,
+    quoteStart: null,
+    quoteEnd: null,
+    quotePrefix: null,
+    quoteSuffix: null,
+    isAi: false,
+    createdAt,
+    parentId: null,
+    ...overrides,
+  }
+}
+
 describe('评论服务', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    generateArticleReplyMock.mockResolvedValue({ status: 'skipped' })
   })
 
   it('会拒绝缺失指纹的输入', () => {
@@ -90,13 +122,16 @@ describe('评论服务', () => {
   })
 
   it('会在事务中写入转义后的评论和日志记录', async () => {
+    const comment = createdComment({ content: '&lt;b&gt;Hello&lt;/b&gt;' })
     commentCreateMock.mockReturnValue('comment-create-op')
     commentLogCreateMock.mockReturnValue('comment-log-op')
+    transactionMock.mockResolvedValue([comment])
     getRemainingCommentsMock.mockResolvedValue(3)
 
     await expect(addComment('post-1', ' <b>Hello</b> ', 'fp-1')).resolves.toEqual({
       success: true,
       remaining: 2,
+      comment,
     })
 
     expect(commentCreateMock).toHaveBeenCalledWith({
@@ -105,6 +140,10 @@ describe('评论服务', () => {
         fingerprint: 'fp-1',
         content: '&lt;b&gt;Hello&lt;/b&gt;',
         quote: null,
+        quoteStart: null,
+        quoteEnd: null,
+        quotePrefix: null,
+        quoteSuffix: null,
         parentId: null,
       },
     })
@@ -115,14 +154,26 @@ describe('评论服务', () => {
       },
     })
     expect(transactionMock).toHaveBeenCalledWith(['comment-create-op', 'comment-log-op'])
+    expect(generateArticleReplyMock).not.toHaveBeenCalled()
   })
 
-  it('会在写入前转义引用内容', async () => {
+  it('会在写入前转义引用内容并触发 AI 回复', async () => {
+    const comment = createdComment({ quote: '&lt;b&gt;Quote&lt;/b&gt;' })
+    const aiComment = createdComment({ id: 8, isAi: true, parentId: 7, content: 'AI reply' })
     commentCreateMock.mockReturnValue('comment-create-op')
     commentLogCreateMock.mockReturnValue('comment-log-op')
+    transactionMock.mockResolvedValue([comment])
+    generateArticleReplyMock.mockResolvedValue({ status: 'replied', comment: aiComment })
     getRemainingCommentsMock.mockResolvedValue(3)
 
-    await addComment('post-1', 'hello', 'fp-1', undefined, ' <b>Quote</b> ')
+    await expect(
+      addComment('post-1', 'hello', 'fp-1', undefined, ' <b>Quote</b> ', { quoteStart: 10, quoteEnd: 25 }, 'zh'),
+    ).resolves.toEqual({
+      success: true,
+      remaining: 2,
+      comment,
+      aiReply: aiComment,
+    })
 
     expect(commentCreateMock).toHaveBeenCalledWith({
       data: {
@@ -130,8 +181,31 @@ describe('评论服务', () => {
         fingerprint: 'fp-1',
         content: 'hello',
         quote: '&lt;b&gt;Quote&lt;/b&gt;',
+        quoteStart: 10,
+        quoteEnd: 25,
+        quotePrefix: null,
+        quoteSuffix: null,
         parentId: null,
       },
     })
+    expect(generateArticleReplyMock).toHaveBeenCalledWith(7, 'zh')
+  })
+
+  it('只会在直接回复 AI 时继续触发 AI', async () => {
+    const humanParent = createdComment({ id: 2 })
+    const aiParent = createdComment({ id: 3, isAi: true })
+    const reply = createdComment({ id: 9, parentId: 2 })
+    commentCreateMock.mockReturnValue('comment-create-op')
+    commentLogCreateMock.mockReturnValue('comment-log-op')
+    transactionMock.mockResolvedValue([reply])
+    getRemainingCommentsMock.mockResolvedValue(3)
+
+    findFirstMock.mockResolvedValueOnce(humanParent)
+    await addComment('post-1', 'reply', 'fp-1', 2)
+    expect(generateArticleReplyMock).not.toHaveBeenCalled()
+
+    findFirstMock.mockResolvedValueOnce(aiParent)
+    await addComment('post-1', 'reply', 'fp-1', 3)
+    expect(generateArticleReplyMock).toHaveBeenCalledWith(9, undefined)
   })
 })

@@ -5,6 +5,53 @@
  */
 const MAX_COMMENT_LENGTH = 1000
 const MAX_COMMENTS_PER_DAY = 5
+const MAX_QUOTE_CONTEXT_LENGTH = 64
+
+export interface QuoteAnchorInput {
+  quoteStart?: unknown
+  quoteEnd?: unknown
+  quotePrefix?: unknown
+  quoteSuffix?: unknown
+}
+
+export interface QuoteAnchor {
+  quoteStart: number
+  quoteEnd: number
+  quotePrefix: string
+  quoteSuffix: string
+}
+
+function normalizeAnchorText(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  return Array.from(value)
+    .filter((char) => {
+      const code = char.codePointAt(0) ?? 0
+      return code > 0x1f && code !== 0x7f
+    })
+    .join('')
+    .slice(0, MAX_QUOTE_CONTEXT_LENGTH)
+}
+
+/**
+ * 校验客户端传来的正文锚点。锚点只用于定位引用，不参与渲染；
+ * 非法值直接丢弃，客户端会回退到按 quote 文本搜索。
+ */
+export function normalizeQuoteAnchor(input: QuoteAnchorInput | undefined): QuoteAnchor | null {
+  if (!input) return null
+
+  const start = input.quoteStart
+  const end = input.quoteEnd
+  if (typeof start !== 'number' || typeof end !== 'number') return null
+  if (!Number.isInteger(start) || !Number.isInteger(end)) return null
+  if (start < 0 || end <= start || end > 2_000_000) return null
+
+  return {
+    quoteStart: start,
+    quoteEnd: end,
+    quotePrefix: normalizeAnchorText(input.quotePrefix),
+    quoteSuffix: normalizeAnchorText(input.quoteSuffix),
+  }
+}
 
 /**
  * 验证评论输入
