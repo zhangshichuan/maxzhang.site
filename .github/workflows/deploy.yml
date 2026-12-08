@@ -68,7 +68,8 @@ jobs:
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           script: |
-            cd ${{secrets.DEPLOY_PATH}}
+            set -euo pipefail
+            cd "${{ secrets.DEPLOY_PATH }}"
             cat > .env <<'EOF'
             DATABASE_URL=${{ secrets.DATABASE_URL }}
             DEEPSEEK_API_KEY=${{ secrets.DEEPSEEK_API_KEY }}
@@ -83,15 +84,23 @@ jobs:
             tar -xzf release.tar.gz
             rm release.tar.gz
 
-            # 构建镜像
+            # 构建镜像（先构建迁移镜像，迁移不依赖应用镜像）
+            docker compose build migrate
             docker compose build app
             docker compose build tts
             docker compose build chat
             docker compose build storage
-            docker compose build migrate
 
-            # 运行迁移
-            docker compose run --rm migrate
+            # 迁移期间停掉旧应用，避免 SQLite 被占用；失败时恢复旧容器并终止部署。
+            # 没有 set -e 时迁移失败会被忽略，新应用会带着旧 schema 启动。
+            docker compose stop app 2>/dev/null || true
+            if ! docker compose run --rm migrate; then
+              echo "数据库迁移失败，恢复旧应用并终止部署" >&2
+              docker compose start app 2>/dev/null || true
+              exit 1
+            fi
+            # 二次确认没有待执行的迁移；有则退出，避免带病发布。
+            docker compose run --rm migrate ./node_modules/.bin/prisma migrate status
 
             # 启动应用
             docker compose up -d
