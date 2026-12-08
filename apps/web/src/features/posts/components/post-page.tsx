@@ -1,4 +1,4 @@
-import { Comment, SelectionComment, ViewCounter } from '@/src/features/engagement'
+import { Comment, QuoteAnnotations, SelectionComment, ViewCounter } from '@/src/features/engagement'
 import type { Post } from '@/src/features/posts/model'
 import { AudioPlayer, BackToTop } from '@/src/shared/components'
 import { useTranslations } from '@/src/i18n/client'
@@ -58,7 +58,8 @@ export function PostPage({ post, commentCount, locale }: PostPageProps) {
           </Suspense>
         </div>
 
-        <SelectionComment slug={post.slug} />
+        <QuoteAnnotations slug={post.slug} locale={locale} />
+        <SelectionComment slug={post.slug} locale={locale} />
       </article>
 
       <section id="comments" className="ni-comments" aria-label="Comments">

@@ -100,6 +100,14 @@ Web 默认访问 `http://localhost:8001` 的 TTS 服务、`http://localhost:9000
 - `category` 仅允许 `Frontend` / `Backend` / `DevOps`，标签自由
 - 文章语音按需生成：以文本 SHA-256 为缓存键，内容更新后自动重新生成，仓库不保存任何音频文件
 
+## 文章批注与 AI 回复
+
+- 选中正文后可直接发表引用评论；被引用的文字会显示波浪线，hover 展开整条对话，并能在弹窗里继续回复。
+- 只有两种评论会触发 AI：新的引用根评论，以及直接回复 AI 评论的多轮对话。回复其他读者不触发。
+- AI 单条回复硬限制 300 字符，允许围绕文章主题做正常讨论、补充公开例子和产品类别，但会拦截写代码、长文、翻译整篇等长任务；服务端会校验 quote 确实来自文章，并清洗代码块与 Markdown。
+- 额度在数据库里硬门禁：全站每日 100 条（`AI_COMMENT_DAILY_LIMIT`），单指纹每日 10 条（`AI_COMMENT_PER_USER_DAILY_LIMIT`）；并发下用原子占坑，失败会释放。回复检测到“文章没写就拒绝”时会自动再答一次，重试仍只算一次回复。实现见 `apps/web/src/features/engagement/services/ai-reply.server.ts` 与 `apps/services/chat/main.go`。
+- 正文定位优先用创建评论时保存的 UTF-16 offset，文章修改后回退到 quote 文本匹配；划线用 CSS Custom Highlight API，不修改 React 管理的正文 DOM。
+
 ## 摄影模块
 
 - 摄影作品以“作品”为单元：一条作品可含 1～10 张照片（轮播），中英双语图注，读者可评论

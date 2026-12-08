@@ -6,10 +6,11 @@ import {
 } from '@/src/features/engagement/server-functions'
 import type { CommentWithReplies } from '@/src/features/engagement/model'
 import { useTranslations } from '@/src/i18n/client'
+import { cn } from '@/src/shared/utils/cn'
 import { getThumbmark } from '@thumbmarkjs/thumbmarkjs'
-import { AlertCircle, Clock, Reply, X } from 'lucide-react'
+import { AlertCircle, Clock, Reply, Sparkles, X } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
-import { subscribeCommentAdded } from '../model/comment-events'
+import { notifyCommentAdded, subscribeCommentAdded } from '../model/comment-events'
 
 interface CommentProps {
   slug: string
@@ -105,9 +106,18 @@ function CommentItem({
       {/* 【评论卡片主体】根据深度应用左侧缩进 */}
       <div className="comment-card" style={{ marginLeft: depth > 0 ? `${indentPx}px` : '0' }}>
         <div className="comment-head">
-          <div className="comment-avatar">{comment.fingerprint.slice(-1).toUpperCase()}</div>
+          <div className={cn('comment-avatar', comment.isAi && 'is-ai')}>
+            {comment.isAi ? (
+              <Sparkles className="size-3" aria-hidden="true" />
+            ) : (
+              comment.fingerprint.slice(-1).toUpperCase()
+            )}
+          </div>
           <div className="comment-meta">
-            <span className="comment-author">{comment.fingerprint.slice(-10)}</span>
+            <span className="comment-author">
+              {comment.isAi ? t('aiAuthor') : comment.fingerprint.slice(-10)}
+              {comment.isAi && <span className="comment-ai-badge">{t('aiBadge')}</span>}
+            </span>
             <span className="comment-time">{formatDate(comment.createdAt, locale)}</span>
           </div>
         </div>
@@ -135,7 +145,7 @@ function CommentItem({
             <textarea
               value={replyContent}
               onChange={(e) => onReplyContentChange(e.target.value)}
-              placeholder={t('replyPlaceholder')}
+              placeholder={comment.isAi ? t('replyToAi') : t('replyPlaceholder')}
               maxLength={1000}
               disabled={isReplying}
               autoFocus
@@ -159,7 +169,7 @@ function CommentItem({
                   disabled={!replyContent.trim() || isReplying}
                   className="btn btn-ghost flex cursor-pointer items-center gap-1 px-2 py-1 text-xs disabled:opacity-50"
                 >
-                  {isReplying ? t('submitting') : t('submit')}
+                  {isReplying ? (comment.isAi ? t('aiReplying') : t('submitting')) : t('submit')}
                 </button>
               </div>
             </div>
@@ -267,13 +277,19 @@ export function Comment({ slug, locale }: CommentProps) {
       try {
         const response = await getThumbmark()
         const fingerprint = response.thumbmark
-        const result = await addComment({ data: { slug, content, fingerprint } })
+        const result = await addComment({ data: { slug, content, fingerprint, locale } })
 
         if (result.success) {
           setContent('')
           setSuccess(true)
           await refreshComments()
+          notifyCommentAdded({ slug, remaining: result.remaining })
           setRemaining(result.remaining ?? 0)
+          if (result.aiError === 'DAILY_LIMIT' || result.aiError === 'USER_LIMIT') {
+            setError(t('aiLimit'))
+          } else if (result.aiError) {
+            setError(t('aiUnavailable'))
+          }
           setTimeout(() => setSuccess(false), 3000)
         } else {
           setError(result.error || t('error'))
@@ -285,7 +301,7 @@ export function Comment({ slug, locale }: CommentProps) {
         setIsSubmitting(false)
       }
     },
-    [content, isSubmitting, slug, t, refreshComments],
+    [content, isSubmitting, locale, slug, t, refreshComments],
   )
 
   const handleReplySubmit = useCallback(
@@ -301,15 +317,21 @@ export function Comment({ slug, locale }: CommentProps) {
         const response = await getThumbmark()
         const fingerprint = response.thumbmark
         const result = await addComment({
-          data: { slug, content: replyContent, fingerprint, parentId },
+          data: { slug, content: replyContent, fingerprint, parentId, locale },
         })
 
         if (result.success) {
           setReplyContent('')
           setReplyingTo(null)
-          setReplySuccess(true)
+          setReplySuccess(!result.aiError)
           await refreshComments()
+          notifyCommentAdded({ slug, remaining: result.remaining })
           setRemaining(result.remaining ?? 0)
+          if (result.aiError === 'DAILY_LIMIT' || result.aiError === 'USER_LIMIT') {
+            setReplyError(t('aiLimit'))
+          } else if (result.aiError) {
+            setReplyError(t('aiUnavailable'))
+          }
           setTimeout(() => setReplySuccess(false), 3000)
         } else {
           setReplyError(result.error || t('error'))
@@ -320,7 +342,7 @@ export function Comment({ slug, locale }: CommentProps) {
         setIsReplying(false)
       }
     },
-    [replyContent, isReplying, slug, t, refreshComments],
+    [locale, replyContent, isReplying, slug, t, refreshComments],
   )
 
   const cancelReply = useCallback(() => {

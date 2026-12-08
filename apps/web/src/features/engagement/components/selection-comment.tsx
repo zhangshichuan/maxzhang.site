@@ -2,27 +2,31 @@
 
 import { addComment } from '@/src/features/engagement/server-functions'
 import { MAX_QUOTE_LENGTH } from '../model/comment'
+import { anchorFromSelection, indexProse } from '../model/quote-anchor'
+import { quotePanelStyle } from './floating-panel-style'
 import { notifyCommentAdded } from '../model/comment-events'
 import { useTranslations } from '@/src/i18n/client'
 import { getThumbmark } from '@thumbmarkjs/thumbmarkjs'
 import { AlertCircle, MessageSquarePlus, X } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 
 interface SelectionCommentProps {
   slug: string
+  locale: string
 }
 
 interface SelectionAnchor {
   text: string
+  quoteStart: number | null
+  quoteEnd: number | null
+  quotePrefix: string | null
+  quoteSuffix: string | null
   triggerX: number
   triggerY: number
-  panelX: number
-  panelY: number
+  panelStyle: CSSProperties
 }
 
 const MIN_SELECTION_LENGTH = 2
-const PANEL_WIDTH = 360
-const PANEL_HEIGHT = 280
 
 function boundQuote(value: string) {
   const trimmed = value.trim()
@@ -30,7 +34,7 @@ function boundQuote(value: string) {
   return trimmed.length > MAX_QUOTE_LENGTH ? `${trimmed.slice(0, MAX_QUOTE_LENGTH - 1)}…` : trimmed
 }
 
-export function SelectionComment({ slug }: SelectionCommentProps) {
+export function SelectionComment({ slug, locale }: SelectionCommentProps) {
   const t = useTranslations('Comment')
   const [selected, setSelected] = useState<SelectionAnchor | null>(null)
   const [isComposing, setIsComposing] = useState(false)
@@ -49,15 +53,16 @@ export function SelectionComment({ slug }: SelectionCommentProps) {
         return
       }
 
-      const text = boundQuote(selection.toString())
-      if (!text || text.length < MIN_SELECTION_LENGTH) {
+      const range = selection.getRangeAt(0)
+      const prose = document.querySelector<HTMLElement>('.ni-prose')
+      if (!prose || !prose.contains(range.commonAncestorContainer)) {
         setSelected(null)
         return
       }
 
-      const range = selection.getRangeAt(0)
-      const prose = document.querySelector('.ni-prose')
-      if (!prose || !prose.contains(range.commonAncestorContainer)) {
+      const anchor = anchorFromSelection(indexProse(prose), range)
+      const text = anchor?.quote ?? boundQuote(selection.toString())
+      if (!text || text.length < MIN_SELECTION_LENGTH) {
         setSelected(null)
         return
       }
@@ -71,11 +76,17 @@ export function SelectionComment({ slug }: SelectionCommentProps) {
 
       const triggerX = Math.min(Math.max(rect.right, 110), window.innerWidth - 12)
       const triggerY = Math.min(rect.bottom + 8, window.innerHeight - 52)
-      const panelX = Math.min(Math.max(rect.left, 12), Math.max(12, window.innerWidth - PANEL_WIDTH - 12))
-      const below = rect.bottom + 8
-      const panelY = below + PANEL_HEIGHT > window.innerHeight ? Math.max(12, rect.top - PANEL_HEIGHT - 8) : below
 
-      setSelected({ text, triggerX, triggerY, panelX, panelY })
+      setSelected({
+        text,
+        quoteStart: anchor?.quoteStart ?? null,
+        quoteEnd: anchor?.quoteEnd ?? null,
+        quotePrefix: anchor?.quotePrefix ?? null,
+        quoteSuffix: anchor?.quoteSuffix ?? null,
+        triggerX,
+        triggerY,
+        panelStyle: quotePanelStyle(rect, true),
+      })
     })
   }, [isComposing])
 
@@ -117,6 +128,18 @@ export function SelectionComment({ slug }: SelectionCommentProps) {
     window.getSelection()?.removeAllRanges()
   }, [])
 
+  // 点击面板以外的空白区域直接关闭引用框，避免它一直挂在页面上。
+  useEffect(() => {
+    if (!isComposing) return
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target
+      if (target instanceof Element && target.closest('.selection-comment-panel')) return
+      cancel()
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    return () => document.removeEventListener('pointerdown', onPointerDown)
+  }, [cancel, isComposing])
+
   const handleSubmit = useCallback(
     async (event: React.FormEvent) => {
       event.preventDefault()
@@ -128,7 +151,17 @@ export function SelectionComment({ slug }: SelectionCommentProps) {
       try {
         const { thumbmark } = await getThumbmark()
         const result = await addComment({
-          data: { slug, content, fingerprint: thumbmark, quote: selected.text },
+          data: {
+            slug,
+            content,
+            fingerprint: thumbmark,
+            quote: selected.text,
+            quoteStart: selected.quoteStart ?? undefined,
+            quoteEnd: selected.quoteEnd ?? undefined,
+            quotePrefix: selected.quotePrefix ?? undefined,
+            quoteSuffix: selected.quoteSuffix ?? undefined,
+            locale,
+          },
         })
 
         if (result.success) {
@@ -147,7 +180,7 @@ export function SelectionComment({ slug }: SelectionCommentProps) {
         setIsSubmitting(false)
       }
     },
-    [content, isSubmitting, selected, slug, t],
+    [content, isSubmitting, locale, selected, slug, t],
   )
 
   if (!selected) return null
@@ -174,36 +207,51 @@ export function SelectionComment({ slug }: SelectionCommentProps) {
   return (
     <form
       className="selection-comment-panel"
-      style={{ left: selected.panelX, top: selected.panelY }}
+      style={selected.panelStyle}
       onSubmit={handleSubmit}
       onKeyDown={(event) => {
         if (event.key === 'Escape') cancel()
+        if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+          event.preventDefault()
+          event.currentTarget.requestSubmit()
+        }
       }}
     >
       <div className="selection-comment-head">
-        <span>{t('quoteSelection')}</span>
+        <span className="selection-comment-title">
+          <MessageSquarePlus className="size-3" aria-hidden="true" />
+          {t('quoteSelection')}
+        </span>
         <button type="button" onClick={cancel} aria-label={t('removeQuote')}>
           <X className="size-3" aria-hidden="true" />
         </button>
       </div>
 
-      <blockquote className="selection-comment-quote">{selected.text}</blockquote>
-
-      <textarea
-        ref={textareaRef}
-        value={content}
-        onChange={(event) => setContent(event.target.value)}
-        placeholder={t('placeholder')}
-        maxLength={1000}
-        disabled={isSubmitting}
-      />
-
-      {error && (
-        <div className="selection-comment-error" role="alert">
-          <AlertCircle className="size-3 shrink-0" aria-hidden="true" />
-          {error}
+      <div className="selection-comment-body">
+        <div className="selection-comment-context">
+          <span className="selection-comment-label">{t('quoteLabel')}</span>
+          <blockquote className="selection-comment-quote">{selected.text}</blockquote>
+          <p className="selection-comment-hint">{t('aiHint')}</p>
         </div>
-      )}
+
+        <div className="selection-comment-editor">
+          <textarea
+            ref={textareaRef}
+            value={content}
+            onChange={(event) => setContent(event.target.value)}
+            placeholder={t('placeholder')}
+            maxLength={1000}
+            disabled={isSubmitting}
+          />
+
+          {error && (
+            <div className="selection-comment-error" role="alert">
+              <AlertCircle className="size-3 shrink-0" aria-hidden="true" />
+              {error}
+            </div>
+          )}
+        </div>
+      </div>
 
       <div className="selection-comment-foot">
         <span>{content.length}/1000</span>
@@ -212,7 +260,7 @@ export function SelectionComment({ slug }: SelectionCommentProps) {
           disabled={!content.trim() || isSubmitting}
           className="btn btn-primary selection-comment-submit"
         >
-          {isSubmitting ? t('submitting') : t('submit')}
+          {isSubmitting ? t('aiReplying') : t('submit')}
         </button>
       </div>
     </form>
