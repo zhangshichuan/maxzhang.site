@@ -40,15 +40,23 @@ describe('quotePanelStyle', () => {
     expect(style).toMatchObject({ width: 1320, height: 980, left: 300, top: 50 })
   })
 
-  it('nearly fills a narrow viewport without horizontal overflow', () => {
+  it('uses a full-width bottom sheet on a narrow viewport', () => {
     setViewport(390, 844)
 
     const style = quotePanelStyle(anchorAt(400))
 
-    expect(style).toMatchObject({ width: 374, height: 828, left: 8, top: 8 })
+    expect(style).toMatchObject({ width: 390, height: 776, left: 0, top: 68 })
   })
 
-  it('keeps the first quote composer anchored and smaller than the discussion panel', () => {
+  it('anchors the mobile composer sheet to the bottom', () => {
+    setViewport(390, 844)
+
+    const style = quotePanelStyle(anchorAt(400), true)
+
+    expect(style).toMatchObject({ width: 390, height: 600, left: 0, top: 244 })
+  })
+
+  it('keeps the desktop quote composer anchored and smaller than the discussion panel', () => {
     setViewport(1440, 900)
 
     const style = quotePanelStyle(anchorAt(400), true)

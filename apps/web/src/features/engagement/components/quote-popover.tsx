@@ -4,6 +4,8 @@ import { addComment, getRemainingComments } from '@/src/features/engagement/serv
 import type { CommentWithReplies } from '@/src/features/engagement/model'
 import { notifyCommentAdded } from '@/src/features/engagement/model/comment-events'
 import { useTranslations } from '@/src/i18n/client'
+import { useBodyScrollLock } from '@/src/shared/hooks/use-body-scroll-lock'
+import { useMediaQuery } from '@/src/shared/hooks/use-media-query'
 import { unescapeHtml } from '@/src/shared/utils'
 import { cn } from '@/src/shared/utils/cn'
 import { getThumbmark } from '@thumbmarkjs/thumbmarkjs'
@@ -60,6 +62,7 @@ type PanelStyle = ReturnType<typeof quotePanelStyle>
 
 const KEEP_VISIBLE_X = 120
 const KEEP_VISIBLE_Y = 64
+const SHEET_DISMISS_DISTANCE = 120
 
 function numberValue(value: string | number | undefined): number {
   if (typeof value === 'number' && Number.isFinite(value)) return value
@@ -110,8 +113,14 @@ export function QuotePopover({
   const [remaining, setRemaining] = useState<number | null>(null)
   const [frame, setFrame] = useState<PanelFrame>(() => frameFromStyle(quotePanelStyle(anchorRect)))
   const [isDragging, setIsDragging] = useState(false)
+  const [pendingReply, setPendingReply] = useState<string | null>(null)
+  const [quoteExpanded, setQuoteExpanded] = useState(false)
+  const mobile = useMediaQuery('(max-width: 700px)')
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const threadRef = useRef<HTMLDivElement>(null)
   const movedRef = useRef(false)
+  const frameRef = useRef(frame)
+  frameRef.current = frame
   const dragRef = useRef<{
     pointerId: number
     startX: number
@@ -122,7 +131,10 @@ export function QuotePopover({
 
   const thread = useMemo(() => flattenThread(root), [root])
   const replyTarget = thread.find((item) => item.comment.id === replyTo)
-  const replyingToAi = replyTarget?.comment.isAi === true
+  const quoteText = useMemo(() => (root.quote ? unescapeHtml(root.quote).replace(/\s*\n+\s*/g, ' ') : ''), [root.quote])
+  const canExpandQuote = quoteText.length > 120
+
+  useBodyScrollLock(mobile)
 
   useEffect(() => {
     if (!thread.some((item) => item.comment.id === replyTo)) setReplyTo(root.id)
@@ -140,6 +152,11 @@ export function QuotePopover({
       const next = quotePanelStyle(anchorRect)
       const width = numberValue(next.width)
       const height = numberValue(next.height)
+      if (mobile) {
+        movedRef.current = false
+        setFrame({ left: 0, top: numberValue(next.top), width, height })
+        return
+      }
       setFrame((current) => {
         if (!movedRef.current) {
           return { left: numberValue(next.left), top: numberValue(next.top), width, height }
@@ -154,7 +171,7 @@ export function QuotePopover({
       window.removeEventListener('resize', sync)
       window.visualViewport?.removeEventListener('resize', sync)
     }
-  }, [anchorRect])
+  }, [anchorRect, mobile])
 
   const startDrag = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
@@ -176,31 +193,59 @@ export function QuotePopover({
     [frame.left, frame.top, onInteract],
   )
 
-  const moveDrag = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current
-    if (!drag || drag.pointerId !== event.pointerId) return
+  const moveDrag = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      const drag = dragRef.current
+      if (!drag || drag.pointerId !== event.pointerId) return
 
-    movedRef.current = true
-    setFrame((current) => ({
-      ...current,
-      ...clampOffset(
-        drag.originLeft + event.clientX - drag.startX,
-        drag.originTop + event.clientY - drag.startY,
-        current.width,
-      ),
-    }))
-  }, [])
+      movedRef.current = true
+      setFrame((current) => {
+        if (mobile) {
+          const sheetTop = window.innerHeight - current.height
+          const top = clamp(
+            drag.originTop + event.clientY - drag.startY,
+            sheetTop,
+            Math.max(sheetTop, window.innerHeight - KEEP_VISIBLE_Y),
+          )
+          return { ...current, left: 0, top }
+        }
 
-  const endDrag = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current
-    if (!drag || drag.pointerId !== event.pointerId) return
+        return {
+          ...current,
+          ...clampOffset(
+            drag.originLeft + event.clientX - drag.startX,
+            drag.originTop + event.clientY - drag.startY,
+            current.width,
+          ),
+        }
+      })
+    },
+    [mobile],
+  )
 
-    dragRef.current = null
-    setIsDragging(false)
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId)
-    }
-  }, [])
+  const endDrag = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      const drag = dragRef.current
+      if (!drag || drag.pointerId !== event.pointerId) return
+
+      dragRef.current = null
+      setIsDragging(false)
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId)
+      }
+
+      if (!mobile) return
+
+      const sheetTop = window.innerHeight - frameRef.current.height
+      const top = event.type === 'pointercancel' ? frameRef.current.top : drag.originTop + event.clientY - drag.startY
+      if (top > sheetTop + SHEET_DISMISS_DISTANCE) {
+        onClose()
+        return
+      }
+      setFrame((current) => ({ ...current, left: 0, top: sheetTop }))
+    },
+    [mobile, onClose],
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -230,6 +275,9 @@ export function QuotePopover({
       event.preventDefault()
       if (!content.trim() || isSubmitting || remaining === 0) return
 
+      const submitted = content
+      setContent('')
+      setPendingReply(submitted)
       setIsSubmitting(true)
       setError(null)
 
@@ -238,7 +286,7 @@ export function QuotePopover({
         const result = await addComment({
           data: {
             slug,
-            content,
+            content: submitted,
             fingerprint: thumbmark,
             parentId: replyTo,
             locale,
@@ -246,11 +294,12 @@ export function QuotePopover({
         })
 
         if (!result.success) {
+          setContent(submitted)
+          setPendingReply(null)
           setError(result.error || t('error'))
           return
         }
 
-        setContent('')
         if (typeof result.remaining === 'number') setRemaining(result.remaining)
         if (result.aiError === 'ARTICLE_LIMIT') {
           setError(t('aiArticleLimit'))
@@ -262,106 +311,165 @@ export function QuotePopover({
         notifyCommentAdded({ slug, remaining: result.remaining })
         await onRefresh()
       } catch {
+        setContent(submitted)
         setError(t('error'))
       } finally {
         setIsSubmitting(false)
+        setPendingReply(null)
       }
     },
     [content, isSubmitting, locale, onRefresh, remaining, replyTo, slug, t],
   )
 
+  useEffect(() => {
+    if (!pendingReply && !isSubmitting) return
+    const threadElement = threadRef.current
+    if (!threadElement) return
+
+    const frameId = window.requestAnimationFrame(() => {
+      threadElement.scrollTop = threadElement.scrollHeight
+    })
+    return () => window.cancelAnimationFrame(frameId)
+  }, [pendingReply, isSubmitting])
+
   const contentPortal = (
-    <div
-      className={cn('ni-quote-popover', isDragging && 'is-dragging')}
-      style={{ left: frame.left, top: frame.top, width: frame.width, height: frame.height }}
-      onPointerDownCapture={onInteract}
-      onFocusCapture={onInteract}
-      onPointerEnter={onPointerEnter}
-      onPointerLeave={onPointerLeave}
-      role="dialog"
-      aria-label={t('annotationTitle')}
-    >
+    <>
+      {mobile && <div className="ni-quote-scrim" onClick={onClose} aria-hidden="true" />}
       <div
-        className="ni-quote-popover-head"
-        onPointerDown={startDrag}
-        onPointerMove={moveDrag}
-        onPointerUp={endDrag}
-        onPointerCancel={endDrag}
+        className={cn('ni-quote-popover', isDragging && 'is-dragging', mobile && 'is-sheet')}
+        style={{ left: frame.left, top: frame.top, width: frame.width, height: frame.height }}
+        onPointerDownCapture={onInteract}
+        onFocusCapture={onInteract}
+        onPointerEnter={onPointerEnter}
+        onPointerLeave={onPointerLeave}
+        role="dialog"
+        aria-modal={mobile ? true : undefined}
+        aria-label={t('annotationTitle')}
       >
-        <span className="ni-quote-popover-grip" aria-hidden="true">
-          <GripHorizontal className="size-4" />
-        </span>
-        <div className="ni-quote-popover-heading">
-          <span className="ni-quote-popover-kicker">
-            <MessageSquare className="size-3" aria-hidden="true" />
-            {t('annotationTitle')}
+        <div
+          className="ni-quote-popover-head"
+          onPointerDown={startDrag}
+          onPointerMove={moveDrag}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+        >
+          <span className="ni-quote-popover-grip" aria-hidden="true">
+            <GripHorizontal className="size-4" />
           </span>
-          <span className="ni-quote-popover-count">{t('annotationCount', { count: thread.length })}</span>
-        </div>
-        <button type="button" onClick={onClose} aria-label={t('close')}>
-          <X className="size-3" aria-hidden="true" />
-        </button>
-      </div>
-
-      {root.quote && (
-        <blockquote className="ni-quote-popover-quote">
-          <span className="ni-quote-popover-quote-text">{unescapeHtml(root.quote).replace(/\s*\n+\s*/g, ' ')}</span>
-        </blockquote>
-      )}
-
-      <div className="ni-quote-thread">
-        {thread.map(({ comment, depth }) => (
-          <div
-            key={comment.id}
-            className={cn('ni-quote-message', comment.isAi && 'is-ai')}
-            style={{ marginLeft: `${Math.min(depth, 3) * 12}px` }}
-          >
-            <div className="ni-quote-message-head">
-              <span className="ni-quote-message-author">
-                {comment.isAi && <Sparkles className="size-3" aria-hidden="true" />}
-                {comment.isAi ? t('aiAuthor') : comment.fingerprint.slice(-10)}
-              </span>
-              <span className="ni-quote-message-time">{formatDate(comment.createdAt, locale)}</span>
-              <button type="button" onClick={() => startReply(comment.id)}>
-                {t('reply')}
-              </button>
-            </div>
-            <div className="ni-quote-message-content" dangerouslySetInnerHTML={{ __html: comment.content }} />
+          <div className="ni-quote-popover-heading">
+            <span className="ni-quote-popover-kicker">
+              <MessageSquare className="size-3" aria-hidden="true" />
+              {t('annotationTitle')}
+            </span>
+            <span className="ni-quote-popover-count">{t('annotationCount', { count: thread.length })}</span>
           </div>
-        ))}
-      </div>
-
-      <form className="ni-quote-reply" onSubmit={handleSubmit}>
-        {replyTo !== root.id && (
-          <div className="ni-quote-reply-target">
-            <span>{t('replyingTo', { name: replyTarget?.comment.isAi ? t('aiAuthor') : t('reader') })}</span>
-            <button type="button" onClick={() => setReplyTo(root.id)}>
-              {t('cancel')}
-            </button>
-          </div>
-        )}
-        <textarea
-          ref={textareaRef}
-          value={content}
-          onChange={(event) => setContent(event.target.value)}
-          placeholder={t('replyPlaceholder')}
-          maxLength={1000}
-          disabled={isSubmitting || remaining === 0}
-        />
-        {error && (
-          <div className="ni-quote-error" role="alert">
-            <AlertCircle className="size-3 shrink-0" aria-hidden="true" />
-            {error}
-          </div>
-        )}
-        <div className="ni-quote-reply-foot">
-          <span>{remaining !== null && remaining <= 0 ? t('noRemaining') : `${content.length}/1000`}</span>
-          <button type="submit" disabled={!content.trim() || isSubmitting || remaining === 0}>
-            {isSubmitting ? (replyingToAi ? t('aiReplying') : t('submitting')) : t('submit')}
+          <button type="button" onClick={onClose} aria-label={t('close')}>
+            <X className="size-3" aria-hidden="true" />
           </button>
         </div>
-      </form>
-    </div>
+
+        {root.quote && (
+          <div className="ni-quote-context">
+            <blockquote className={cn('ni-quote-popover-quote', quoteExpanded && 'is-expanded')}>
+              <span className={cn('ni-quote-popover-quote-text', quoteExpanded && 'is-expanded')}>{quoteText}</span>
+            </blockquote>
+            {canExpandQuote && (
+              <button
+                type="button"
+                className="ni-quote-quote-toggle"
+                aria-expanded={quoteExpanded}
+                onClick={() => setQuoteExpanded((value) => !value)}
+              >
+                {quoteExpanded ? t('collapseQuote') : t('expandQuote')}
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="ni-quote-thread" ref={threadRef}>
+          {thread.map(({ comment, depth }) => (
+            <div
+              key={comment.id}
+              className={cn('ni-quote-message', comment.isAi && 'is-ai')}
+              style={{ marginLeft: `${Math.min(depth, 3) * 12}px` }}
+            >
+              <div className="ni-quote-message-head">
+                <span className="ni-quote-message-author">
+                  {comment.isAi && <Sparkles className="size-3" aria-hidden="true" />}
+                  {comment.isAi ? t('aiAuthor') : comment.fingerprint.slice(-10)}
+                </span>
+                <span className="ni-quote-message-time">{formatDate(comment.createdAt, locale)}</span>
+                <button type="button" onClick={() => startReply(comment.id)}>
+                  {t('reply')}
+                </button>
+              </div>
+              <div className="ni-quote-message-content" dangerouslySetInnerHTML={{ __html: comment.content }} />
+            </div>
+          ))}
+
+          {pendingReply && (
+            <div className="ni-quote-message is-pending">
+              <div className="ni-quote-message-head">
+                <span className="ni-quote-message-author">{t('you')}</span>
+                <span className="ni-quote-message-time">{t('sending')}</span>
+              </div>
+              <div className="ni-quote-message-content">{pendingReply}</div>
+            </div>
+          )}
+
+          {isSubmitting && (
+            <div className="ni-quote-message is-ai is-pending" role="status" aria-label={t('aiReplying')}>
+              <div className="ni-quote-message-head">
+                <span className="ni-quote-message-author">
+                  <Sparkles className="size-3" aria-hidden="true" />
+                  {t('aiAuthor')}
+                </span>
+              </div>
+              <div className="ni-quote-typing" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </div>
+            </div>
+          )}
+        </div>
+
+        <form className="ni-quote-reply" onSubmit={handleSubmit}>
+          {replyTo !== root.id && (
+            <div className="ni-quote-reply-target">
+              <span>{t('replyingTo', { name: replyTarget?.comment.isAi ? t('aiAuthor') : t('reader') })}</span>
+              <button type="button" onClick={() => setReplyTo(root.id)}>
+                {t('cancel')}
+              </button>
+            </div>
+          )}
+          <div className="ni-quote-ai-hint">
+            <Sparkles className="size-3" aria-hidden="true" />
+            {t('aiThreadHint')}
+          </div>
+          <textarea
+            ref={textareaRef}
+            value={content}
+            onChange={(event) => setContent(event.target.value)}
+            placeholder={t('replyPlaceholder')}
+            maxLength={1000}
+            disabled={isSubmitting || remaining === 0}
+          />
+          {error && (
+            <div className="ni-quote-error" role="alert">
+              <AlertCircle className="size-3 shrink-0" aria-hidden="true" />
+              {error}
+            </div>
+          )}
+          <div className="ni-quote-reply-foot">
+            <span>{remaining !== null && remaining <= 0 ? t('noRemaining') : `${content.length}/1000`}</span>
+            <button type="submit" disabled={!content.trim() || isSubmitting || remaining === 0}>
+              {isSubmitting ? t('aiReplying') : t('submit')}
+            </button>
+          </div>
+        </form>
+      </div>
+    </>
   )
 
   return typeof document === 'undefined' ? null : createPortal(contentPortal, document.body)
