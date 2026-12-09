@@ -7,7 +7,7 @@ import { useTranslations } from '@/src/i18n/client'
 import { unescapeHtml } from '@/src/shared/utils'
 import { cn } from '@/src/shared/utils/cn'
 import { getThumbmark } from '@thumbmarkjs/thumbmarkjs'
-import { AlertCircle, MessageSquare, Sparkles, X } from 'lucide-react'
+import { AlertCircle, GripHorizontal, MessageSquare, Sparkles, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { quotePanelStyle } from './floating-panel-style'
@@ -19,6 +19,7 @@ interface QuotePopoverProps {
   anchorRect: DOMRect
   onClose: () => void
   onRefresh: () => Promise<void>
+  onInteract: () => void
   onPointerEnter: () => void
   onPointerLeave: () => void
 }
@@ -48,6 +49,48 @@ function formatDate(date: Date, locale: string): string {
   })
 }
 
+interface PanelFrame {
+  left: number
+  top: number
+  width: number
+  height: number
+}
+
+type PanelStyle = ReturnType<typeof quotePanelStyle>
+
+const KEEP_VISIBLE_X = 120
+const KEEP_VISIBLE_Y = 64
+
+function numberValue(value: string | number | undefined): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string') {
+    const parsed = Number.parseFloat(value)
+    return Number.isFinite(parsed) ? parsed : 0
+  }
+  return 0
+}
+
+function frameFromStyle(style: PanelStyle): PanelFrame {
+  return {
+    left: numberValue(style.left),
+    top: numberValue(style.top),
+    width: numberValue(style.width),
+    height: numberValue(style.height),
+  }
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max)
+}
+
+/** 允许把大面板拖开，但始终保留一部分标题栏在视口内。 */
+function clampOffset(left: number, top: number, width: number): Pick<PanelFrame, 'left' | 'top'> {
+  const minLeft = Math.min(0, KEEP_VISIBLE_X - width)
+  const maxLeft = Math.max(0, window.innerWidth - KEEP_VISIBLE_X)
+  const maxTop = Math.max(0, window.innerHeight - KEEP_VISIBLE_Y)
+  return { left: clamp(left, minLeft, maxLeft), top: clamp(top, 0, maxTop) }
+}
+
 export function QuotePopover({
   slug,
   locale,
@@ -55,6 +98,7 @@ export function QuotePopover({
   anchorRect,
   onClose,
   onRefresh,
+  onInteract,
   onPointerEnter,
   onPointerLeave,
 }: QuotePopoverProps) {
@@ -64,7 +108,17 @@ export function QuotePopover({
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [remaining, setRemaining] = useState<number | null>(null)
+  const [frame, setFrame] = useState<PanelFrame>(() => frameFromStyle(quotePanelStyle(anchorRect)))
+  const [isDragging, setIsDragging] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const movedRef = useRef(false)
+  const dragRef = useRef<{
+    pointerId: number
+    startX: number
+    startY: number
+    originLeft: number
+    originTop: number
+  } | null>(null)
 
   const thread = useMemo(() => flattenThread(root), [root])
   const replyTarget = thread.find((item) => item.comment.id === replyTo)
@@ -73,6 +127,80 @@ export function QuotePopover({
   useEffect(() => {
     if (!thread.some((item) => item.comment.id === replyTo)) setReplyTo(root.id)
   }, [replyTo, root.id, thread])
+
+  useEffect(() => {
+    const textarea = textareaRef.current
+    if (!textarea) return
+    textarea.style.height = 'auto'
+    textarea.style.height = `${Math.min(textarea.scrollHeight, 220)}px`
+  }, [content])
+
+  useEffect(() => {
+    const sync = () => {
+      const next = quotePanelStyle(anchorRect)
+      const width = numberValue(next.width)
+      const height = numberValue(next.height)
+      setFrame((current) => {
+        if (!movedRef.current) {
+          return { left: numberValue(next.left), top: numberValue(next.top), width, height }
+        }
+        return { ...clampOffset(current.left, current.top, width), width, height }
+      })
+    }
+
+    window.addEventListener('resize', sync)
+    window.visualViewport?.addEventListener('resize', sync)
+    return () => {
+      window.removeEventListener('resize', sync)
+      window.visualViewport?.removeEventListener('resize', sync)
+    }
+  }, [anchorRect])
+
+  const startDrag = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0) return
+      if (event.target instanceof Element && event.target.closest('button')) return
+
+      onInteract()
+      event.preventDefault()
+      dragRef.current = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        originLeft: frame.left,
+        originTop: frame.top,
+      }
+      event.currentTarget.setPointerCapture(event.pointerId)
+      setIsDragging(true)
+    },
+    [frame.left, frame.top, onInteract],
+  )
+
+  const moveDrag = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+
+    movedRef.current = true
+    setFrame((current) => ({
+      ...current,
+      ...clampOffset(
+        drag.originLeft + event.clientX - drag.startX,
+        drag.originTop + event.clientY - drag.startY,
+        current.width,
+      ),
+    }))
+  }, [])
+
+  const endDrag = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+
+    dragRef.current = null
+    setIsDragging(false)
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -124,7 +252,9 @@ export function QuotePopover({
 
         setContent('')
         if (typeof result.remaining === 'number') setRemaining(result.remaining)
-        if (result.aiError === 'DAILY_LIMIT' || result.aiError === 'USER_LIMIT') {
+        if (result.aiError === 'ARTICLE_LIMIT') {
+          setError(t('aiArticleLimit'))
+        } else if (result.aiError === 'DAILY_LIMIT' || result.aiError === 'USER_LIMIT') {
           setError(t('aiLimit'))
         } else if (result.aiError) {
           setError(t('aiUnavailable'))
@@ -142,24 +272,42 @@ export function QuotePopover({
 
   const contentPortal = (
     <div
-      className="ni-quote-popover"
-      style={quotePanelStyle(anchorRect)}
+      className={cn('ni-quote-popover', isDragging && 'is-dragging')}
+      style={{ left: frame.left, top: frame.top, width: frame.width, height: frame.height }}
+      onPointerDownCapture={onInteract}
+      onFocusCapture={onInteract}
       onPointerEnter={onPointerEnter}
       onPointerLeave={onPointerLeave}
       role="dialog"
       aria-label={t('annotationTitle')}
     >
-      <div className="ni-quote-popover-head">
-        <span className="ni-quote-popover-kicker">
-          <MessageSquare className="size-3" aria-hidden="true" />
-          {t('annotationTitle')}
+      <div
+        className="ni-quote-popover-head"
+        onPointerDown={startDrag}
+        onPointerMove={moveDrag}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+      >
+        <span className="ni-quote-popover-grip" aria-hidden="true">
+          <GripHorizontal className="size-4" />
         </span>
+        <div className="ni-quote-popover-heading">
+          <span className="ni-quote-popover-kicker">
+            <MessageSquare className="size-3" aria-hidden="true" />
+            {t('annotationTitle')}
+          </span>
+          <span className="ni-quote-popover-count">{t('annotationCount', { count: thread.length })}</span>
+        </div>
         <button type="button" onClick={onClose} aria-label={t('close')}>
           <X className="size-3" aria-hidden="true" />
         </button>
       </div>
 
-      {root.quote && <blockquote className="ni-quote-popover-quote">{unescapeHtml(root.quote)}</blockquote>}
+      {root.quote && (
+        <blockquote className="ni-quote-popover-quote">
+          <span className="ni-quote-popover-quote-text">{unescapeHtml(root.quote).replace(/\s*\n+\s*/g, ' ')}</span>
+        </blockquote>
+      )}
 
       <div className="ni-quote-thread">
         {thread.map(({ comment, depth }) => (

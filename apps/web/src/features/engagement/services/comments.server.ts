@@ -1,4 +1,4 @@
-import { getRemainingComments } from '@/src/features/engagement/queries'
+import { getRemainingComments, getRemainingCommentsForFingerprint } from '@/src/features/engagement/queries'
 import { MAX_QUOTE_LENGTH, type Comment } from '@/src/features/engagement/model'
 import {
   engagementRules,
@@ -67,7 +67,18 @@ export async function addComment(
   if (remainingBeforeSubmit <= 0) {
     return {
       success: false,
-      error: 'You have reached the maximum of 5 comments per 24 hours. Please try again later.',
+      error: `You have reached the maximum of ${engagementRules.maxCommentsPerDay} comments per article in 24 hours. Please try again later.`,
+    }
+  }
+
+  const remainingForFingerprint = await getRemainingCommentsForFingerprint(
+    fingerprint,
+    engagementRules.maxCommentsPerFingerprintPerDay,
+  )
+  if (remainingForFingerprint <= 0) {
+    return {
+      success: false,
+      error: `You have reached the maximum of ${engagementRules.maxCommentsPerFingerprintPerDay} comments in 24 hours. Please try again later.`,
     }
   }
 
@@ -100,8 +111,8 @@ export async function addComment(
     comment: createdComment as Comment,
   }
 
-  // 只有「新的引用根评论」和「直接回复 AI」会触发 AI；回复其他读者不触发。
-  const shouldAskAi = (!parentId && safeQuote !== null) || parentComment?.isAi === true
+  // 引用讨论里的根评论和任何回复都交给 AI；普通评论线程没有引用根，服务层会跳过。
+  const shouldAskAi = parentId !== undefined || safeQuote !== null
   if (shouldAskAi) {
     try {
       const aiResult = await generateArticleReply(createdComment.id, locale)

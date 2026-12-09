@@ -4,7 +4,8 @@
  * 提供评论内容验证和互动规则管理
  */
 const MAX_COMMENT_LENGTH = 1000
-const MAX_COMMENTS_PER_DAY = 5
+const MAX_COMMENTS_PER_DAY = 30
+const MAX_COMMENTS_PER_FINGERPRINT_PER_DAY = 50
 const MAX_QUOTE_CONTEXT_LENGTH = 64
 
 export interface QuoteAnchorInput {
@@ -95,4 +96,5 @@ export function validateCommentInput(
 export const engagementRules = {
   maxCommentLength: MAX_COMMENT_LENGTH,
   maxCommentsPerDay: MAX_COMMENTS_PER_DAY,
+  maxCommentsPerFingerprintPerDay: MAX_COMMENTS_PER_FINGERPRINT_PER_DAY,
 }
