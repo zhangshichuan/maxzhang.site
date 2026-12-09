@@ -93,7 +93,9 @@ export function SelectionComment({ slug, locale }: SelectionCommentProps) {
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined
     const hide = () => {
-      if (!isComposing) setSelected(null)
+      // 正在撰写时不要让页面滚动、窗口缩放把引用框收掉。
+      if (isComposing) return
+      setSelected(null)
     }
     const schedule = () => {
       clearTimeout(timer)
@@ -230,7 +232,9 @@ export function SelectionComment({ slug, locale }: SelectionCommentProps) {
       <div className="selection-comment-body">
         <div className="selection-comment-context">
           <span className="selection-comment-label">{t('quoteLabel')}</span>
-          <blockquote className="selection-comment-quote">{selected.text}</blockquote>
+          <blockquote className="selection-comment-quote">
+            <span className="selection-comment-quote-text">{selected.text.replace(/\s*\n+\s*/g, ' ')}</span>
+          </blockquote>
           <p className="selection-comment-hint">{t('aiHint')}</p>
         </div>
 

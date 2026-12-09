@@ -668,6 +668,33 @@ func writeCommentReply(w http.ResponseWriter, reply string) {
 	_ = json.NewEncoder(w).Encode(commentReplyResponse{Reply: reply})
 }
 
+var errCommentReplyBudget = errors.New("comment reply daily budget exhausted")
+
+// 批注回复和夜宴共用 CHAT_DAILY_BUDGET_CHARS、DEEPSEEK_DAILY_LIMIT 与并发闸门。
+// 先按最坏情况预留，再按输入加实际输出结算。
+func estimateCommentReplyChars(messages []map[string]string) int64 {
+	return messagesRunes(messages) + int64(maxCommentReplyTokens*3)
+}
+
+func callCommentReplyWithBudget(
+	ctx context.Context,
+	cfg config,
+	messages []map[string]string,
+) (string, error) {
+	estimate := estimateCommentReplyChars(messages)
+	if !quota.reserve(cfg.stateFile, estimate, cfg.dailyBudgetChars, cfg.dailyLimit) {
+		return "", errCommentReplyBudget
+	}
+
+	actual := messagesRunes(messages)
+	reply, err := requestCommentReplyCompletion(ctx, cfg, messages)
+	if reply != "" {
+		actual += messageRunes(reply)
+	}
+	quota.settle(estimate, actual)
+	return reply, err
+}
+
 func requestCommentReplyCompletion(ctx context.Context, cfg config, messages []map[string]string) (string, error) {
 	response, err := openDeepSeek(ctx, cfg, messages, maxCommentReplyTokens, false, 0.5)
 	if err != nil {
@@ -727,14 +754,26 @@ func handleCommentReply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !acquireConcurrency(cfg.maxConcurrency) {
+		log.Print("comment reply concurrency limit reached")
+		writeError(w, http.StatusTooManyRequests, errServiceBusy)
+		return
+	}
+	defer releaseConcurrency()
+
 	systemPrompt := buildCommentReplySystemPrompt(request)
 	messages := buildCommentReplyMessages(systemPrompt, request.Thread)
 
 	ctx, cancel := context.WithTimeout(r.Context(), cfg.commentTimeout)
 	defer cancel()
 
-	reply, err := requestCommentReplyCompletion(ctx, cfg, messages)
+	reply, err := callCommentReplyWithBudget(ctx, cfg, messages)
 	if err != nil {
+		if errors.Is(err, errCommentReplyBudget) {
+			log.Printf("comment reply daily budget exhausted")
+			writeError(w, http.StatusTooManyRequests, errServiceDailyLimit)
+			return
+		}
 		log.Printf("comment reply upstream failed: %v", err)
 		writeError(w, http.StatusBadGateway, errUpstreamError)
 		return
@@ -752,7 +791,7 @@ func handleCommentReply(w http.ResponseWriter, r *http.Request) {
 		log.Print("comment reply refusal detected; retrying with helpful addendum")
 		retryPrompt := systemPrompt + "\n\n" + commentReplyRetryAddendum(request.Locale)
 		retryMessages := buildCommentReplyMessages(retryPrompt, request.Thread)
-		if retryRaw, retryErr := requestCommentReplyCompletion(ctx, cfg, retryMessages); retryErr == nil {
+		if retryRaw, retryErr := callCommentReplyWithBudget(ctx, cfg, retryMessages); retryErr == nil {
 			retryReply := sanitizeCommentReply(retryRaw)
 			if retryReply != "" && !isLikelyRefusal(retryReply) {
 				reply = retryReply

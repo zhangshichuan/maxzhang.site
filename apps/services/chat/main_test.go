@@ -572,6 +572,26 @@ func TestCommentReplyProxiesDeepSeek(t *testing.T) {
 	}
 }
 
+func TestCommentReplyUsesSharedDailyBudget(t *testing.T) {
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+	t.Setenv("CHAT_DAILY_BUDGET_CHARS", "1")
+
+	recorder := httptest.NewRecorder()
+	req := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/comment/reply",
+		strings.NewReader(commentReplyBody("引用", commentReplyMessage{Role: "user", Content: "继续"})),
+	)
+	newCommentReplyMux().ServeHTTP(recorder, req)
+
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d; body = %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), errServiceDailyLimit) {
+		t.Fatalf("body = %s", recorder.Body.String())
+	}
+}
+
 func TestCommentReplySanitizesAndTruncatesOutput(t *testing.T) {
 	t.Setenv("DEEPSEEK_API_KEY", "test-key")
 

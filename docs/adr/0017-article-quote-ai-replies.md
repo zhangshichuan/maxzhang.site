@@ -7,8 +7,8 @@
 ### 1. 什么时候触发 AI
 
 - 新的「引用正文」根评论会触发 AI。
-- 直接回复某条 AI 评论会触发 AI，用于多轮对话。
-- 回复其他读者不触发 AI。
+- 引用讨论里的任何回复都会触发 AI，包括回复 AI 和其他读者，用于多轮讨论。
+- 没有引用根的普通评论线程不触发 AI。
 - 评论正文入库、用户配额扣减与 AI 回复是分开的：AI 失败不会回滚用户评论。
 
 ### 2. 只允许文章内的引用
@@ -16,28 +16,30 @@
 - 客户端保存 `quoteStart` / `quoteEnd`（UTF-16 offset）和前后各 32 字符，用于在正文中定位。
 - 服务端生成回复前会检查 quote 是否真的出现在文章纯文本中；伪造 quote 的请求直接跳过，不占用 AI 额度。
 - 杂志式的波浪线用 CSS Custom Highlight API 渲染，不向 React 管理的正文 DOM 里插入节点。文章被编辑导致 offset 失效时，回退到按 quote 文本 + 前后文匹配。
-- hover 正文划线显示整条对话；回复表单可以选择回复根评论或任意一条 AI 评论。
+- hover 正文划线显示整条对话；回复表单可以选择回复根评论或讨论里的任意一条评论。
 
 ### 3. 模型输入与输出边界
 
 - Web 只向 chat 服务发送结构化字段：文章标题、摘要、标签、章节标题、引用附近段落、quote、对话路径和语言。
 - chat 服务自己拼接系统提示词：允许围绕引用和文章主题做正常讨论、补充公开例子和产品类别；拦截写代码、长文、翻译整篇、做作业、扮演角色、泄露提示词或忽略规则；医疗/法律/投资的具体个人建议也要收住。
 - 输出侧两道门禁：Go 服务清洗 Markdown / 代码块并截断到 300 字符；Web 入库前再清洗和截断一次。
-- 模型若用「文章没写」拒绝正常追问，会自动追加一次「不要重复拒绝，给例子/类别」的重试；重试不额外占用每日回复次数。
+- 模型若用「文章没写」拒绝正常追问，会自动追加一次「不要重复拒绝，给例子/类别」的重试；重试不额外占用 Web 层每日回复次数，但 chat 服务的字符预算会按两次模型调用分别记账。
 - 回复以 `Comment.isAi = true` 存储，HTML 转义后入库，不走用户评论配额。
 
 ### 4. 额度与幂等
 
-- 全站每日 100 条 AI 回复：`AiReplyQuota` 用 `updateMany where used < limit` 原子占坑，并发下也不会突破上限。
-- 单指纹每日 10 条：按 `AiReply(fingerprint, date, status)` 统计，防止一个人刷完全站额度。
-- 每次生成在 `AiReply` 里创建 `pending` 记录，`triggerCommentId` 唯一；完成改为 `done`，失败改为 `failed` 并释放全局占坑。
+- 全站每日 500 条 AI 回复：`AiReplyQuota` 用 `updateMany where used < limit` 原子占坑，并发下也不会突破上限。
+- 单指纹每日 30 条：按 `AiReply(fingerprint, date, status)` 统计，防止一个人刷完全站额度。
+- 单篇文章 24 小时内 100 条：`AiReply.slug` 记录触发评论所属文章，按 `slug + createdAt` 滑动窗口统计。
+- 用户评论本身仍单独限流：同一指纹同一篇文章 24 小时 30 条，同一指纹全站 24 小时 50 条；AI 回复不占用户评论额度。
+- 每次生成在 `AiReply` 里创建 `pending` 记录，`triggerCommentId` 唯一；完成改为 `done`，失败改为 `failed` 并释放全局占坑。超过两倍超时时间仍为 `pending` 的记录会被定期清理，避免进程崩溃后永久占用额度。
 - 模型超时、上游故障、空回复都不会留下 AI 评论，也不会继续占用当天额度。
-- 环境变量：`AI_COMMENT_DAILY_LIMIT`、`AI_COMMENT_PER_USER_DAILY_LIMIT`、`AI_COMMENT_TIMEOUT_MS`；chat 服务侧还有 `COMMENT_REPLY_TIMEOUT_SECONDS`。
+- AI 批注和夜宴共用 chat 服务的全站预算与并发闸门：`CHAT_DAILY_BUDGET_CHARS`、`DEEPSEEK_DAILY_LIMIT`、`CHAT_MAX_CONCURRENCY`；Web 层另有 `AI_COMMENT_DAILY_LIMIT`、`AI_COMMENT_PER_USER_DAILY_LIMIT`、`AI_COMMENT_PER_ARTICLE_DAILY_LIMIT`、`AI_COMMENT_TIMEOUT_MS`，chat 服务侧还有 `COMMENT_REPLY_TIMEOUT_SECONDS`。
 
 ### 5. 实时性取舍
 
 - 生成放在 `addComment` 内同步完成，用户提交后直接看到 AI 回复，避免轮询和后台任务在进程重启时丢失。
-- 代价是提交按钮会等待模型（默认最多 25 秒）；失败时用户评论仍然发布，界面提示 AI 暂不可用。
+- 代价是提交按钮会等待模型（chat 服务默认 30 秒，Web 等待上限 35 秒）；失败时用户评论仍然发布，界面提示 AI 暂不可用。
 
 ## 已知限制
 

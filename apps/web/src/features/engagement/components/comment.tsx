@@ -285,7 +285,9 @@ export function Comment({ slug, locale }: CommentProps) {
           await refreshComments()
           notifyCommentAdded({ slug, remaining: result.remaining })
           setRemaining(result.remaining ?? 0)
-          if (result.aiError === 'DAILY_LIMIT' || result.aiError === 'USER_LIMIT') {
+          if (result.aiError === 'ARTICLE_LIMIT') {
+            setError(t('aiArticleLimit'))
+          } else if (result.aiError === 'DAILY_LIMIT' || result.aiError === 'USER_LIMIT') {
             setError(t('aiLimit'))
           } else if (result.aiError) {
             setError(t('aiUnavailable'))
@@ -327,7 +329,9 @@ export function Comment({ slug, locale }: CommentProps) {
           await refreshComments()
           notifyCommentAdded({ slug, remaining: result.remaining })
           setRemaining(result.remaining ?? 0)
-          if (result.aiError === 'DAILY_LIMIT' || result.aiError === 'USER_LIMIT') {
+          if (result.aiError === 'ARTICLE_LIMIT') {
+            setReplyError(t('aiArticleLimit'))
+          } else if (result.aiError === 'DAILY_LIMIT' || result.aiError === 'USER_LIMIT') {
             setReplyError(t('aiLimit'))
           } else if (result.aiError) {
             setReplyError(t('aiUnavailable'))
@@ -379,7 +383,7 @@ export function Comment({ slug, locale }: CommentProps) {
           />
           <div className="comment-form-meta">
             <span>{content.length}/1000</span>
-            {remaining !== null && remaining < 5 && (
+            {remaining !== null && remaining <= 10 && (
               <span className="flex items-center gap-1">
                 <Clock className="size-3" />
                 {remaining === 0 ? t('noRemaining') : t('remaining', { count: remaining })}

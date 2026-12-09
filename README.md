@@ -103,9 +103,9 @@ Web 默认访问 `http://localhost:8001` 的 TTS 服务、`http://localhost:9000
 ## 文章批注与 AI 回复
 
 - 选中正文后可直接发表引用评论；被引用的文字会显示波浪线，hover 展开整条对话，并能在弹窗里继续回复。
-- 只有两种评论会触发 AI：新的引用根评论，以及直接回复 AI 评论的多轮对话。回复其他读者不触发。
+- 引用讨论会触发 AI：新的引用根评论，以及引用讨论里的任何回复（回复 AI 或其他读者）。没有引用根的普通评论线程不触发。
 - AI 单条回复硬限制 300 字符，允许围绕文章主题做正常讨论、补充公开例子和产品类别，但会拦截写代码、长文、翻译整篇等长任务；服务端会校验 quote 确实来自文章，并清洗代码块与 Markdown。
-- 额度在数据库里硬门禁：全站每日 100 条（`AI_COMMENT_DAILY_LIMIT`），单指纹每日 10 条（`AI_COMMENT_PER_USER_DAILY_LIMIT`）；并发下用原子占坑，失败会释放。回复检测到“文章没写就拒绝”时会自动再答一次，重试仍只算一次回复。实现见 `apps/web/src/features/engagement/services/ai-reply.server.ts` 与 `apps/services/chat/main.go`。
+- 额度在数据库里硬门禁：全站每日 500 条（`AI_COMMENT_DAILY_LIMIT`），单指纹每日 30 条（`AI_COMMENT_PER_USER_DAILY_LIMIT`），单篇文章 24 小时内 100 条（`AI_COMMENT_PER_ARTICLE_DAILY_LIMIT`）；并发下用原子占坑，失败会释放。用户评论另有 30 条/文章/24h（单指纹）与 50 条/24h（全站单指纹）两道限制。AI 批注和夜宴还共用 chat 服务的每日字符预算、调用上限与并发闸门（`CHAT_DAILY_BUDGET_CHARS=8,000,000`、`DEEPSEEK_DAILY_LIMIT=1,500`、`CHAT_MAX_CONCURRENCY=6`）。回复检测到“文章没写就拒绝”时会自动再答一次，重试仍只算一次 Web 层回复，但 chat 预算会按两次调用分别记账。实现见 `apps/web/src/features/engagement/services/ai-reply.server.ts` 与 `apps/services/chat/main.go`。
 - 正文定位优先用创建评论时保存的 UTF-16 offset，文章修改后回退到 quote 文本匹配；划线用 CSS Custom Highlight API，不修改 React 管理的正文 DOM。
 
 ## 摄影模块

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const {
   getRemainingCommentsMock,
+  getRemainingCommentsForFingerprintMock,
   findFirstMock,
   commentCreateMock,
   commentLogCreateMock,
@@ -9,6 +10,7 @@ const {
   generateArticleReplyMock,
 } = vi.hoisted(() => ({
   getRemainingCommentsMock: vi.fn(),
+  getRemainingCommentsForFingerprintMock: vi.fn(),
   findFirstMock: vi.fn(),
   commentCreateMock: vi.fn(),
   commentLogCreateMock: vi.fn(),
@@ -18,6 +20,7 @@ const {
 
 vi.mock('@/src/features/engagement/queries', () => ({
   getRemainingComments: getRemainingCommentsMock,
+  getRemainingCommentsForFingerprint: getRemainingCommentsForFingerprintMock,
 }))
 
 vi.mock('@/src/features/engagement/services/ai-reply.server', () => ({
@@ -63,6 +66,7 @@ describe('评论服务', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     generateArticleReplyMock.mockResolvedValue({ status: 'skipped' })
+    getRemainingCommentsForFingerprintMock.mockResolvedValue(50)
   })
 
   it('会拒绝缺失指纹的输入', () => {
@@ -109,15 +113,31 @@ describe('评论服务', () => {
     expect(transactionMock).not.toHaveBeenCalled()
   })
 
-  it('会在每日额度耗尽后拒绝评论', async () => {
+  it('会在单篇文章每日额度耗尽后拒绝评论', async () => {
     getRemainingCommentsMock.mockResolvedValue(0)
 
     await expect(addComment('post-1', 'hello', 'fp-1')).resolves.toEqual({
       success: false,
-      error: 'You have reached the maximum of 5 comments per 24 hours. Please try again later.',
+      error: `You have reached the maximum of ${engagementRules.maxCommentsPerDay} comments per article in 24 hours. Please try again later.`,
     })
 
     expect(getRemainingCommentsMock).toHaveBeenCalledWith('post-1', 'fp-1', engagementRules.maxCommentsPerDay)
+    expect(transactionMock).not.toHaveBeenCalled()
+  })
+
+  it('会在全站指纹每日额度耗尽后拒绝评论', async () => {
+    getRemainingCommentsMock.mockResolvedValue(10)
+    getRemainingCommentsForFingerprintMock.mockResolvedValue(0)
+
+    await expect(addComment('post-1', 'hello', 'fp-1')).resolves.toEqual({
+      success: false,
+      error: `You have reached the maximum of ${engagementRules.maxCommentsPerFingerprintPerDay} comments in 24 hours. Please try again later.`,
+    })
+
+    expect(getRemainingCommentsForFingerprintMock).toHaveBeenCalledWith(
+      'fp-1',
+      engagementRules.maxCommentsPerFingerprintPerDay,
+    )
     expect(transactionMock).not.toHaveBeenCalled()
   })
 
@@ -191,7 +211,7 @@ describe('评论服务', () => {
     expect(generateArticleReplyMock).toHaveBeenCalledWith(7, 'zh')
   })
 
-  it('只会在直接回复 AI 时继续触发 AI', async () => {
+  it('会在引用讨论里回复读者和回复 AI 时都继续触发 AI', async () => {
     const humanParent = createdComment({ id: 2 })
     const aiParent = createdComment({ id: 3, isAi: true })
     const reply = createdComment({ id: 9, parentId: 2 })
@@ -202,10 +222,11 @@ describe('评论服务', () => {
 
     findFirstMock.mockResolvedValueOnce(humanParent)
     await addComment('post-1', 'reply', 'fp-1', 2)
-    expect(generateArticleReplyMock).not.toHaveBeenCalled()
+    expect(generateArticleReplyMock).toHaveBeenCalledWith(9, undefined)
 
     findFirstMock.mockResolvedValueOnce(aiParent)
     await addComment('post-1', 'reply', 'fp-1', 3)
-    expect(generateArticleReplyMock).toHaveBeenCalledWith(9, undefined)
+    expect(generateArticleReplyMock).toHaveBeenCalledTimes(2)
+    expect(generateArticleReplyMock).toHaveBeenLastCalledWith(9, undefined)
   })
 })

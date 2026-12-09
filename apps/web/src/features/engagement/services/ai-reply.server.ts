@@ -1,11 +1,12 @@
 /**
  * AI 批注回复服务
  *
- * 只在这两种情况下生成回复：
+ * 引用讨论里的消息会生成回复：
  * 1. 新的「引用正文」根评论；
- * 2. 直接回复 AI 评论（多轮对话）。
+ * 2. 引用讨论里的任何回复，包括回复 AI 和其他读者。
  *
- * 回复只基于文章主题 + 被引用的那段文字。每日总次数和单人次数都在
+ * 普通评论线程没有引用根，会在这里直接跳过。回复只基于文章主题 +
+ * 被引用的那段文字。全站每日、单指纹每日和单篇文章 24 小时次数都在
  * 数据库里做原子占坑，模型调用失败会释放占坑；任何失败都不会影响
  * 用户评论本身的发布。
  */
@@ -19,11 +20,14 @@ const AI_REPLY_PENDING = 'pending'
 const AI_REPLY_DONE = 'done'
 const AI_REPLY_FAILED = 'failed'
 
-const DEFAULT_DAILY_LIMIT = 100
-const DEFAULT_PER_USER_DAILY_LIMIT = 10
+const DEFAULT_DAILY_LIMIT = 500
+const DEFAULT_PER_USER_DAILY_LIMIT = 30
+const DEFAULT_PER_ARTICLE_DAILY_LIMIT = 100
 const DEFAULT_TIMEOUT_MS = 35_000
+const SLIDING_WINDOW_MS = 24 * 60 * 60 * 1000
 const MAX_THREAD_MESSAGES = 20
 const MAX_THREAD_CHARS = 6_000
+const MAX_CONTEXT_COMMENTS = 200
 const MAX_ARTICLE_EXCERPT_CHARS = 3_000
 const QUOTE_CONTEXT_RADIUS = 400
 
@@ -37,8 +41,13 @@ function envNonNegativeInt(name: string, fallback: number): number {
 export const aiReplyRules = {
   dailyLimit: envNonNegativeInt('AI_COMMENT_DAILY_LIMIT', DEFAULT_DAILY_LIMIT),
   perUserDailyLimit: envNonNegativeInt('AI_COMMENT_PER_USER_DAILY_LIMIT', DEFAULT_PER_USER_DAILY_LIMIT),
+  perArticleDailyLimit: envNonNegativeInt('AI_COMMENT_PER_ARTICLE_DAILY_LIMIT', DEFAULT_PER_ARTICLE_DAILY_LIMIT),
   timeoutMs: Math.max(1_000, envNonNegativeInt('AI_COMMENT_TIMEOUT_MS', DEFAULT_TIMEOUT_MS)),
 }
+
+const AI_REPLY_PENDING_TTL_MS = aiReplyRules.timeoutMs * 2 + 30_000
+const AI_REPLY_CLEANUP_INTERVAL_MS = 60_000
+let lastAiReplyCleanupAt = 0
 
 function localDateKey(): string {
   const now = new Date()
@@ -203,6 +212,44 @@ async function loadThreadPath(trigger: Comment): Promise<Comment[]> {
   return path
 }
 
+/**
+ * 取整条引用讨论作为 AI 上下文：祖先链 + 同线程的其他分支。
+ *
+ * 只沿 parentId 向上取会让 AI 看不到同一引用下已经发生的讨论，
+ * 回复另一个读者时容易重复甚至反驳自己上一轮的回答。
+ */
+async function loadThreadContext(root: Comment, path: Comment[], trigger: Comment): Promise<Comment[]> {
+  const byId = new Map<number, Comment>(path.map((comment) => [comment.id, comment]))
+  const expanded = new Set<number>()
+  const triggerTime = new Date(trigger.createdAt).getTime()
+  let frontier = [root.id]
+
+  while (frontier.length > 0 && byId.size < MAX_CONTEXT_COMMENTS) {
+    const next = frontier.filter((id) => !expanded.has(id))
+    if (next.length === 0) break
+    for (const id of next) expanded.add(id)
+
+    const children = await prisma.comment.findMany({
+      where: { parentId: { in: next } },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: MAX_CONTEXT_COMMENTS,
+    })
+    if (children.length === 0) break
+
+    for (const child of children) {
+      const createdAt = new Date(child.createdAt).getTime()
+      if (createdAt < triggerTime || (createdAt === triggerTime && child.id <= trigger.id)) {
+        byId.set(child.id, child)
+      }
+    }
+    frontier = children.map((child) => child.id)
+  }
+
+  return [...byId.values()].sort(
+    (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime() || a.id - b.id,
+  )
+}
+
 function toThreadMessages(path: Comment[]): ThreadMessage[] {
   const messages: ThreadMessage[] = []
   let total = 0
@@ -266,13 +313,16 @@ async function callCommentReplyService(
   }
 }
 
-type ReservationFailure = 'DAILY_LIMIT' | 'USER_LIMIT' | 'DUPLICATE' | 'PENDING'
+type ReservationFailure = 'DAILY_LIMIT' | 'USER_LIMIT' | 'ARTICLE_LIMIT' | 'DUPLICATE' | 'PENDING'
 
 type Reservation = { ok: true; id: number } | { ok: false; reason: ReservationFailure }
 
-async function reserveAiReply(triggerCommentId: number, fingerprint: string): Promise<Reservation> {
+async function reserveAiReply(triggerCommentId: number, fingerprint: string, slug: string): Promise<Reservation> {
   if (aiReplyRules.dailyLimit <= 0 || aiReplyRules.perUserDailyLimit <= 0) {
     return { ok: false, reason: 'DAILY_LIMIT' }
+  }
+  if (aiReplyRules.perArticleDailyLimit <= 0) {
+    return { ok: false, reason: 'ARTICLE_LIMIT' }
   }
 
   const date = localDateKey()
@@ -295,6 +345,18 @@ async function reserveAiReply(triggerCommentId: number, fingerprint: string): Pr
       return { ok: false, reason: 'USER_LIMIT' }
     }
 
+    // 单篇文章按最近 24 小时滑动计数，而不是按自然日。
+    const perArticleCount = await tx.aiReply.count({
+      where: {
+        slug,
+        status: { in: [AI_REPLY_PENDING, AI_REPLY_DONE] },
+        createdAt: { gte: new Date(Date.now() - SLIDING_WINDOW_MS) },
+      },
+    })
+    if (perArticleCount >= aiReplyRules.perArticleDailyLimit) {
+      return { ok: false, reason: 'ARTICLE_LIMIT' }
+    }
+
     await tx.aiReplyQuota.upsert({
       where: { date },
       create: { date, used: 0 },
@@ -312,10 +374,17 @@ async function reserveAiReply(triggerCommentId: number, fingerprint: string): Pr
     const reservation = existing
       ? await tx.aiReply.update({
           where: { triggerCommentId },
-          data: { fingerprint, date, status: AI_REPLY_PENDING, error: null },
+          data: {
+            fingerprint,
+            slug,
+            date,
+            status: AI_REPLY_PENDING,
+            error: null,
+            createdAt: new Date(),
+          },
         })
       : await tx.aiReply.create({
-          data: { triggerCommentId, fingerprint, date },
+          data: { triggerCommentId, fingerprint, slug, date },
         })
 
     return { ok: true, id: reservation.id }
@@ -338,6 +407,33 @@ async function releaseAiReply(reservationId: number, error: string): Promise<voi
       data: { used: { decrement: 1 } },
     })
   })
+}
+
+/**
+ * 进程在 reserve 之后、complete/release 之前被杀掉时，会留下永远 pending
+ * 的占坑记录。定期把超过两倍超时时间的 pending 标记为 failed 并释放额度。
+ */
+async function cleanupStaleAiReplies(): Promise<void> {
+  const now = Date.now()
+  if (now - lastAiReplyCleanupAt < AI_REPLY_CLEANUP_INTERVAL_MS) return
+  lastAiReplyCleanupAt = now
+
+  try {
+    const cutoff = new Date(now - AI_REPLY_PENDING_TTL_MS)
+    const stale = await prisma.aiReply.findMany({
+      where: { status: AI_REPLY_PENDING, createdAt: { lt: cutoff } },
+      select: { id: true },
+    })
+    for (const reservation of stale) {
+      try {
+        await releaseAiReply(reservation.id, 'STALE_TIMEOUT')
+      } catch (error) {
+        console.error('Failed to release stale AI reply reservation:', error)
+      }
+    }
+  } catch (error) {
+    console.error('Failed to clean stale AI reply reservations:', error)
+  }
 }
 
 async function completeAiReply(
@@ -396,8 +492,6 @@ export async function generateArticleReply(
   const trigger = await prisma.comment.findUnique({ where: { id: triggerCommentId } })
   if (!trigger || trigger.isAi) return { status: 'skipped' }
 
-  const parent = trigger.parentId === null ? null : await prisma.comment.findUnique({ where: { id: trigger.parentId } })
-  if (trigger.parentId !== null && (!parent || !parent.isAi)) return { status: 'skipped' }
   if (trigger.parentId === null && !trigger.quote) return { status: 'skipped' }
 
   const existing = await prisma.comment.findFirst({
@@ -416,7 +510,8 @@ export async function generateArticleReply(
   const article = await loadArticleContext(trigger.slug, locale ?? 'zh', quote)
   if (!article) return { status: 'skipped' }
 
-  const reservation = await reserveAiReply(trigger.id, trigger.fingerprint)
+  await cleanupStaleAiReplies()
+  const reservation = await reserveAiReply(trigger.id, trigger.fingerprint, trigger.slug)
   if (!reservation.ok) {
     if (reservation.reason === 'DUPLICATE') {
       const replied = await prisma.comment.findFirst({
@@ -430,7 +525,8 @@ export async function generateArticleReply(
   }
 
   try {
-    const raw = await callCommentReplyService(article, quote, toThreadMessages(path))
+    const threadContext = await loadThreadContext(root, path, trigger)
+    const raw = await callCommentReplyService(article, quote, toThreadMessages(threadContext))
     const content = sanitizeAiReply(raw)
     if (!content) {
       await releaseAiReply(reservation.id, 'EMPTY_REPLY')

@@ -29,6 +29,8 @@ interface AnnotationRange {
 interface ActiveAnnotation {
   root: CommentWithReplies
   rect: DOMRect
+  /** 点击或聚焦后固定，不因鼠标移出而关闭。 */
+  pinned: boolean
 }
 
 const HIGHLIGHT_NAME = 'ni-comment-quote'
@@ -114,16 +116,46 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
     closeTimerRef.current = null
   }, [])
 
+  const open = useCallback((annotation: ActiveAnnotation) => {
+    activeRef.current = annotation
+    setActive(annotation)
+  }, [])
+
   const close = useCallback(() => {
     clearHoverTimer()
     clearCloseTimer()
+    activeRef.current = null
     setActive(null)
   }, [clearCloseTimer, clearHoverTimer])
 
+  /** 面板被点击、聚焦或输入时固定下来，不再受鼠标移出、页面滚动影响。 */
+  const pin = useCallback(() => {
+    const current = activeRef.current
+    if (!current || current.pinned) return
+    const next = { ...current, pinned: true }
+    activeRef.current = next
+    setActive(next)
+  }, [])
+
+  const hasFocusInside = useCallback(() => {
+    if (activeRef.current?.pinned) return true
+    const popover = document.querySelector<HTMLElement>('.ni-quote-popover')
+    return popover !== null && popover.contains(document.activeElement)
+  }, [])
+
+  const isEngaged = useCallback(() => {
+    const popover = document.querySelector<HTMLElement>('.ni-quote-popover')
+    return hasFocusInside() || (popover !== null && popover.matches(':hover'))
+  }, [hasFocusInside])
+
   const scheduleClose = useCallback(() => {
     clearCloseTimer()
-    closeTimerRef.current = setTimeout(() => setActive(null), CLOSE_DELAY)
-  }, [clearCloseTimer])
+    closeTimerRef.current = setTimeout(() => {
+      if (isEngaged()) return
+      activeRef.current = null
+      setActive(null)
+    }, CLOSE_DELAY)
+  }, [clearCloseTimer, isEngaged])
 
   const refresh = useCallback(async () => {
     try {
@@ -133,7 +165,9 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
         if (!current) return null
         const root = findRoot(loaded, current.root.id)
         if (!root) return null
-        return { root, rect: current.rect }
+        const next = { root, rect: current.rect, pinned: current.pinned }
+        activeRef.current = next
+        return next
       })
     } catch (error) {
       console.error('Failed to refresh quote annotations:', error)
@@ -196,6 +230,7 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
 
     const current = activeRef.current
     if (current && !next.some((item) => item.rootId === current.root.id)) {
+      activeRef.current = null
       setActive(null)
     }
   }, [comments])
@@ -218,7 +253,8 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
     })
     observer.observe(prose, { childList: true, subtree: true, characterData: true })
     const onResize = () => {
-      close()
+      // 移动端弹出键盘也会触发 resize；正在输入时保留面板和草稿。
+      if (!isEngaged()) close()
       rebuildRanges()
     }
     window.addEventListener('resize', onResize)
@@ -229,7 +265,7 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
       window.removeEventListener('resize', onResize)
       highlightRegistry()?.delete(HIGHLIGHT_NAME)
     }
-  }, [close, rebuildRanges])
+  }, [close, isEngaged, rebuildRanges])
 
   const findHit = useCallback((x: number, y: number): { annotation: AnnotationRange; rect: DOMRect } | null => {
     const index = indexRef.current
@@ -266,16 +302,19 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
       const hit = findHit(event.clientX, event.clientY)
       if (hit) {
         clearCloseTimer()
-        if (activeRef.current?.root.id === hit.annotation.root.id) return
+        const current = activeRef.current
+        if (current?.root.id === hit.annotation.root.id) return
+        // 固定后的面板不因鼠标经过另一条批注而切换，避免丢掉正在写的内容。
+        if (current?.pinned) return
         clearHoverTimer()
         hoverTimerRef.current = setTimeout(() => {
-          setActive({ root: hit.annotation.root, rect: hit.rect })
+          open({ root: hit.annotation.root, rect: hit.rect, pinned: false })
         }, HOVER_DELAY)
         return
       }
 
       clearHoverTimer()
-      if (activeRef.current) scheduleClose()
+      if (activeRef.current && !hasFocusInside()) scheduleClose()
     }
 
     const onPointerUp = (event: PointerEvent) => {
@@ -293,7 +332,8 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
       if (window.getSelection()?.toString().trim()) return
       clearHoverTimer()
       clearCloseTimer()
-      setActive({ root: hit.annotation.root, rect: hit.rect })
+      // 点击批注打开的是可停留的重型面板，输入时不会被 hover 逻辑关掉。
+      open({ root: hit.annotation.root, rect: hit.rect, pinned: true })
     }
 
     const onKeyDown = (event: KeyboardEvent) => {
@@ -301,7 +341,8 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
     }
 
     const onScroll = () => {
-      if (activeRef.current) close()
+      if (!activeRef.current || isEngaged()) return
+      close()
     }
 
     document.addEventListener('pointermove', onPointerMove, { passive: true })
@@ -315,7 +356,7 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
       document.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('scroll', onScroll)
     }
-  }, [clearCloseTimer, clearHoverTimer, close, findHit, scheduleClose])
+  }, [clearCloseTimer, clearHoverTimer, close, findHit, hasFocusInside, isEngaged, open, scheduleClose])
 
   useEffect(
     () => () => {
@@ -329,17 +370,21 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
     if (!active) return null
     return (
       <QuotePopover
+        key={active.root.id}
         slug={slug}
         locale={locale}
         root={active.root}
         anchorRect={active.rect}
         onClose={close}
         onRefresh={refresh}
+        onInteract={pin}
         onPointerEnter={clearCloseTimer}
-        onPointerLeave={scheduleClose}
+        onPointerLeave={() => {
+          if (!hasFocusInside()) scheduleClose()
+        }}
       />
     )
-  }, [active, clearCloseTimer, close, locale, refresh, scheduleClose, slug])
+  }, [active, clearCloseTimer, close, hasFocusInside, locale, pin, refresh, scheduleClose, slug])
 
   return content
 }

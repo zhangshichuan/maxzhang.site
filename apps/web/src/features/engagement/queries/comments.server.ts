@@ -96,3 +96,23 @@ export async function getRemainingComments(slug: string, fingerprint: string, li
 
   return Math.max(0, limit - commentCount)
 }
+
+/**
+ * 统计当前指纹在最近 24 小时内，全站还能再提交多少条评论。
+ * 单篇文章的额度可以被多篇文章叠加，因此还需要一个全站指纹上限兜底。
+ */
+export async function getRemainingCommentsForFingerprint(fingerprint: string, limit: number): Promise<number> {
+  if (!fingerprint) return limit
+
+  const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000)
+  const commentCount = await prisma.commentLog.count({
+    where: {
+      fingerprint,
+      createdAt: {
+        gte: twentyFourHoursAgo,
+      },
+    },
+  })
+
+  return Math.max(0, limit - commentCount)
+}

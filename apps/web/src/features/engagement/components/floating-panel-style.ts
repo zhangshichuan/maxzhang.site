@@ -1,50 +1,79 @@
 import type { CSSProperties } from 'react'
 
+const MOBILE_BREAKPOINT = 700
+const DESKTOP_EDGE = 24
+const MOBILE_EDGE = 8
+const DISCUSSION_WIDTH = 1320
+const DISCUSSION_HEIGHT = 980
+const COMPOSER_WIDTH = 760
+const COMPOSER_MAX_HEIGHT = 600
+const COMPOSER_MIN_HEIGHT = 420
+const GAP = 14
+
 /**
- * 引用批注相关浮层的统一尺寸与定位。
+ * 引用批注相关浮层的尺寸与定位。
  *
- * 讨论面板和首次引用表单共用同一套宽高策略，避免读者点开引用后
- * 从一个很小的输入框跳到一个很大的讨论区。
+ * 讨论面板是一扇独立的大弹窗：宽度和高度直接按设备视口计算，
+ * 默认居中，之后由用户拖拽。首次引用表单仍然贴着选区显示，
+ * 但尺寸也更宽松，避免输入时被挤在小框里。
  */
-export function quotePanelStyle(anchorRect: DOMRect, fill = false): CSSProperties {
-  const width = Math.min(640, window.innerWidth - 24)
+export function quotePanelStyle(anchorRect: DOMRect, compact = false): CSSProperties {
+  const viewportWidth = window.innerWidth
+  const viewportHeight = window.innerHeight
+  const mobile = viewportWidth <= MOBILE_BREAKPOINT
+  const edge = mobile ? MOBILE_EDGE : DESKTOP_EDGE
+
+  if (!compact) {
+    const width = Math.min(DISCUSSION_WIDTH, viewportWidth - edge * 2)
+    const height = Math.min(DISCUSSION_HEIGHT, viewportHeight - edge * 2)
+    return {
+      left: Math.max(edge, Math.round((viewportWidth - width) / 2)),
+      top: Math.max(edge, Math.round((viewportHeight - height) / 2)),
+      width,
+      height,
+    }
+  }
+
+  const width = Math.min(COMPOSER_WIDTH, viewportWidth - edge * 2)
   const left = Math.min(
-    Math.max(anchorRect.left + anchorRect.width / 2 - width / 2, 12),
-    Math.max(12, window.innerWidth - width - 12),
+    Math.max(anchorRect.left + anchorRect.width / 2 - width / 2, edge),
+    Math.max(edge, viewportWidth - width - edge),
   )
-  const spaceBelow = window.innerHeight - anchorRect.bottom
-  const spaceAbove = anchorRect.top
-  const preferredHeight = Math.min(440, Math.round(window.innerHeight * 0.58))
+  const preferredHeight = Math.min(COMPOSER_MAX_HEIGHT, Math.round(viewportHeight * 0.66))
+  const minimumHeight = Math.min(COMPOSER_MIN_HEIGHT, viewportHeight - edge * 2)
 
-  const sizing = (maxHeight: number): CSSProperties =>
-    fill ? { height: maxHeight, maxHeight } : { minHeight: Math.min(360, Math.max(280, maxHeight)), maxHeight }
+  const sizing = (maxHeight: number): CSSProperties => {
+    const height = Math.max(0, maxHeight)
+    return { height, maxHeight: height }
+  }
 
-  if (spaceBelow >= 320) {
-    const maxHeight = Math.min(preferredHeight, spaceBelow - 20)
+  const spaceBelow = viewportHeight - anchorRect.bottom - GAP - edge
+  const spaceAbove = anchorRect.top - GAP - edge
+
+  if (spaceBelow >= minimumHeight) {
     return {
       left,
-      top: anchorRect.bottom + 12,
+      top: anchorRect.bottom + GAP,
       width,
-      ...sizing(maxHeight),
+      ...sizing(Math.min(preferredHeight, spaceBelow)),
     }
   }
 
-  if (spaceAbove >= 320) {
-    const maxHeight = Math.min(preferredHeight, spaceAbove - 20)
+  if (spaceAbove >= minimumHeight) {
     return {
       left,
-      bottom: window.innerHeight - anchorRect.top + 12,
+      bottom: viewportHeight - anchorRect.top + GAP,
       width,
-      ...sizing(maxHeight),
+      ...sizing(Math.min(preferredHeight, spaceAbove)),
     }
   }
 
-  // 视口很矮或引用正好在中间：退化为贴近视口的大面板，保证仍能读讨论。
-  const maxHeight = Math.min(preferredHeight, window.innerHeight - 24)
+  // 视口很矮或选区正好在中间：贴着视口放一个足够大的表单。
+  const height = Math.min(preferredHeight, viewportHeight - edge * 2)
   return {
     left,
-    top: 12,
+    top: Math.max(edge, Math.round((viewportHeight - height) / 2)),
     width,
-    ...sizing(maxHeight),
+    ...sizing(height),
   }
 }
