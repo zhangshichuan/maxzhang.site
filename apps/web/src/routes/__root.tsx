@@ -25,7 +25,10 @@ export const Route = createRootRoute({
     meta: [
       { title: 'Max Zhang — Product-minded AI builder' },
       { charSet: 'utf-8' },
-      { name: 'viewport', content: 'width=device-width, initial-scale=1, viewport-fit=cover' },
+      {
+        name: 'viewport',
+        content: 'width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content',
+      },
       { name: 'theme-color', content: '#0a0e11' },
       { name: 'color-scheme', content: 'dark light' },
     ],

@@ -24,12 +24,32 @@ export function quotePanelStyle(anchorRect: DOMRect, compact = false): CSSProper
   const edge = mobile ? MOBILE_EDGE : DESKTOP_EDGE
 
   if (!compact) {
+    if (mobile) {
+      const height = Math.min(DISCUSSION_HEIGHT, Math.round(viewportHeight * 0.92))
+      return {
+        left: 0,
+        top: Math.max(0, viewportHeight - height),
+        width: viewportWidth,
+        height,
+      }
+    }
+
     const width = Math.min(DISCUSSION_WIDTH, viewportWidth - edge * 2)
     const height = Math.min(DISCUSSION_HEIGHT, viewportHeight - edge * 2)
     return {
       left: Math.max(edge, Math.round((viewportWidth - width) / 2)),
       top: Math.max(edge, Math.round((viewportHeight - height) / 2)),
       width,
+      height,
+    }
+  }
+
+  if (mobile) {
+    const height = Math.min(COMPOSER_MAX_HEIGHT, Math.round(viewportHeight * 0.78))
+    return {
+      left: 0,
+      top: Math.max(0, viewportHeight - height),
+      width: viewportWidth,
       height,
     }
   }

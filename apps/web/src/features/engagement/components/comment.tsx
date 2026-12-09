@@ -114,10 +114,7 @@ function CommentItem({
             )}
           </div>
           <div className="comment-meta">
-            <span className="comment-author">
-              {comment.isAi ? t('aiAuthor') : comment.fingerprint.slice(-10)}
-              {comment.isAi && <span className="comment-ai-badge">{t('aiBadge')}</span>}
-            </span>
+            <span className="comment-author">{comment.isAi ? t('aiAuthor') : comment.fingerprint.slice(-10)}</span>
             <span className="comment-time">{formatDate(comment.createdAt, locale)}</span>
           </div>
         </div>

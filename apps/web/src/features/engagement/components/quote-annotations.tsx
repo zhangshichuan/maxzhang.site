@@ -105,6 +105,7 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
   const activeRef = useRef<ActiveAnnotation | null>(null)
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const tapStartRef = useRef<{ pointerId: number; x: number; y: number; at: number } | null>(null)
 
   const clearHoverTimer = useCallback(() => {
     if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current)
@@ -295,9 +296,11 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
   useEffect(() => {
     const isInsidePopover = (target: EventTarget | null) =>
       target instanceof Element && target.closest('.ni-quote-popover') !== null
+    const isOnScrim = (target: EventTarget | null) =>
+      target instanceof Element && target.closest('.ni-quote-scrim, .selection-comment-scrim') !== null
 
     const onPointerMove = (event: PointerEvent) => {
-      if (event.pointerType === 'touch' || isInsidePopover(event.target)) return
+      if (event.pointerType === 'touch' || isInsidePopover(event.target) || isOnScrim(event.target)) return
 
       const hit = findHit(event.clientX, event.clientY)
       if (hit) {
@@ -317,8 +320,31 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
       if (activeRef.current && !hasFocusInside()) scheduleClose()
     }
 
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.pointerType === 'mouse') return
+      tapStartRef.current = {
+        pointerId: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        at: performance.now(),
+      }
+    }
+
     const onPointerUp = (event: PointerEvent) => {
+      const tapStart = tapStartRef.current
+      tapStartRef.current = null
       if (isInsidePopover(event.target)) return
+      if (isOnScrim(event.target)) {
+        if (activeRef.current) close()
+        return
+      }
+
+      // 触摸端只有“短按且没有明显位移”才算点击，避免滑动手势误开面板。
+      if (tapStart) {
+        const moved = Math.hypot(event.clientX - tapStart.x, event.clientY - tapStart.y)
+        const duration = performance.now() - tapStart.at
+        if (tapStart.pointerId !== event.pointerId || moved > 10 || duration > 600) return
+      }
 
       const hit = findHit(event.clientX, event.clientY)
       if (!hit) {
@@ -345,12 +371,14 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
       close()
     }
 
+    document.addEventListener('pointerdown', onPointerDown, { passive: true })
     document.addEventListener('pointermove', onPointerMove, { passive: true })
     document.addEventListener('pointerup', onPointerUp)
     document.addEventListener('keydown', onKeyDown)
     window.addEventListener('scroll', onScroll, { passive: true })
 
     return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('pointermove', onPointerMove)
       document.removeEventListener('pointerup', onPointerUp)
       document.removeEventListener('keydown', onKeyDown)

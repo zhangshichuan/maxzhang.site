@@ -445,8 +445,15 @@ separate visual systems.
    separators, mono fingerprints, and mint reply actions.
 8. Selection comment: selecting prose opens an inline quote composer at the
    selection; posting keeps the reader in place and refreshes the comments list.
-9. Back-to-top as a square hairline button aligned to the content column's
-   right edge, never pinned to the viewport edge on wide screens.
+9. Mobile commentary: quote discussions and the selection composer become
+   full-width bottom sheets (92dvh / 78dvh max) over a dim scrim. Tapping a
+   highlight opens the sheet; tapping the scrim, the close control, or dragging
+   the header down closes it. Page scroll locks while open, inputs are 16px,
+   controls are at least 44px, and the composer stays above the keyboard via
+   `interactive-widget=resizes-content`. While a reply is generated, the thread
+   shows the pending message plus an AI typing state.
+10. Back-to-top as a square hairline button aligned to the content column's
+    right edge, never pinned to the viewport edge on wide screens.
 
 ### About (`/about`)
 

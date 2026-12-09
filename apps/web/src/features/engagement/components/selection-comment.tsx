@@ -6,6 +6,8 @@ import { anchorFromSelection, indexProse } from '../model/quote-anchor'
 import { quotePanelStyle } from './floating-panel-style'
 import { notifyCommentAdded } from '../model/comment-events'
 import { useTranslations } from '@/src/i18n/client'
+import { useBodyScrollLock } from '@/src/shared/hooks/use-body-scroll-lock'
+import { useMediaQuery } from '@/src/shared/hooks/use-media-query'
 import { getThumbmark } from '@thumbmarkjs/thumbmarkjs'
 import { AlertCircle, MessageSquarePlus, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
@@ -41,7 +43,10 @@ export function SelectionComment({ slug, locale }: SelectionCommentProps) {
   const [content, setContent] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const mobile = useMediaQuery('(max-width: 700px)')
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+
+  useBodyScrollLock(isComposing && mobile)
 
   const readSelection = useCallback(() => {
     if (isComposing) return
@@ -207,66 +212,72 @@ export function SelectionComment({ slug, locale }: SelectionCommentProps) {
   }
 
   return (
-    <form
-      className="selection-comment-panel"
-      style={selected.panelStyle}
-      onSubmit={handleSubmit}
-      onKeyDown={(event) => {
-        if (event.key === 'Escape') cancel()
-        if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-          event.preventDefault()
-          event.currentTarget.requestSubmit()
-        }
-      }}
-    >
-      <div className="selection-comment-head">
-        <span className="selection-comment-title">
-          <MessageSquarePlus className="size-3" aria-hidden="true" />
-          {t('quoteSelection')}
-        </span>
-        <button type="button" onClick={cancel} aria-label={t('removeQuote')}>
-          <X className="size-3" aria-hidden="true" />
-        </button>
-      </div>
-
-      <div className="selection-comment-body">
-        <div className="selection-comment-context">
-          <span className="selection-comment-label">{t('quoteLabel')}</span>
-          <blockquote className="selection-comment-quote">
-            <span className="selection-comment-quote-text">{selected.text.replace(/\s*\n+\s*/g, ' ')}</span>
-          </blockquote>
-          <p className="selection-comment-hint">{t('aiHint')}</p>
+    <>
+      {mobile && <div className="selection-comment-scrim" onClick={cancel} aria-hidden="true" />}
+      <form
+        className={mobile ? 'selection-comment-panel is-sheet' : 'selection-comment-panel'}
+        style={selected.panelStyle}
+        onSubmit={handleSubmit}
+        role="dialog"
+        aria-modal={mobile ? true : undefined}
+        aria-label={t('quoteSelection')}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') cancel()
+          if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+            event.preventDefault()
+            event.currentTarget.requestSubmit()
+          }
+        }}
+      >
+        <div className="selection-comment-head">
+          <span className="selection-comment-title">
+            <MessageSquarePlus className="size-3" aria-hidden="true" />
+            {t('quoteSelection')}
+          </span>
+          <button type="button" onClick={cancel} aria-label={t('removeQuote')}>
+            <X className="size-3" aria-hidden="true" />
+          </button>
         </div>
 
-        <div className="selection-comment-editor">
-          <textarea
-            ref={textareaRef}
-            value={content}
-            onChange={(event) => setContent(event.target.value)}
-            placeholder={t('placeholder')}
-            maxLength={1000}
-            disabled={isSubmitting}
-          />
+        <div className="selection-comment-body">
+          <div className="selection-comment-context">
+            <span className="selection-comment-label">{t('quoteLabel')}</span>
+            <blockquote className="selection-comment-quote">
+              <span className="selection-comment-quote-text">{selected.text.replace(/\s*\n+\s*/g, ' ')}</span>
+            </blockquote>
+            <p className="selection-comment-hint">{t('aiHint')}</p>
+          </div>
 
-          {error && (
-            <div className="selection-comment-error" role="alert">
-              <AlertCircle className="size-3 shrink-0" aria-hidden="true" />
-              {error}
-            </div>
-          )}
+          <div className="selection-comment-editor">
+            <textarea
+              ref={textareaRef}
+              value={content}
+              onChange={(event) => setContent(event.target.value)}
+              placeholder={t('placeholder')}
+              maxLength={1000}
+              disabled={isSubmitting}
+            />
+
+            {error && (
+              <div className="selection-comment-error" role="alert">
+                <AlertCircle className="size-3 shrink-0" aria-hidden="true" />
+                {error}
+              </div>
+            )}
+          </div>
         </div>
-      </div>
 
-      <div className="selection-comment-foot">
-        <span>{content.length}/1000</span>
-        <button
-          type="submit"
-          disabled={!content.trim() || isSubmitting}
-          className="btn btn-primary selection-comment-submit"
-        >
-          {isSubmitting ? t('aiReplying') : t('submit')}
-        </button>
-      </div>
-    </form>
+        <div className="selection-comment-foot">
+          <span>{content.length}/1000</span>
+          <button
+            type="submit"
+            disabled={!content.trim() || isSubmitting}
+            className="btn btn-primary selection-comment-submit"
+          >
+            {isSubmitting ? t('aiReplying') : t('submit')}
+          </button>
+        </div>
+      </form>
+    </>
   )
 }
