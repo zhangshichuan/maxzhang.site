@@ -86,12 +86,12 @@ export default function Mermaid({ chart }: MermaidProps) {
         setError(null)
       } catch (err) {
         console.error('Mermaid render error:', err)
-        setError('Failed to render diagram')
+        setError(t('failed'))
       }
     }
 
     renderChart()
-  }, [chart, theme])
+  }, [chart, theme, t])
 
   const toggleLightbox = () => {
     if (!isLightboxOpen) {

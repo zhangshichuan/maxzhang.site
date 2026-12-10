@@ -1,5 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { getAllPostsWithViewsFn, SearchClient } from '@/src/features/posts'
+import { pageHead } from '@/src/i18n/messages'
 
 export const Route = createFileRoute('/_en/search')({
   validateSearch: (search: Record<string, unknown>) => {
@@ -7,9 +8,7 @@ export const Route = createFileRoute('/_en/search')({
     return q ? { q } : {}
   },
   loader: ({ context }) => getAllPostsWithViewsFn({ data: { locale: context.locale } }),
-  head: () => ({
-    meta: [{ title: 'Search - Max Zhang' }, { name: 'description', content: 'Search posts.' }],
-  }),
+  head: () => pageHead('en', 'SearchPage'),
   component: SearchComponent,
 })
 

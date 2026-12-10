@@ -1,9 +1,11 @@
 'use client'
 
+import { useTranslations } from '@/src/i18n/client'
 import { ArrowUp } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
 export function BackToTop() {
+  const t = useTranslations('Common')
   const [isVisible, setIsVisible] = useState(false)
 
   useEffect(() => {
@@ -21,7 +23,7 @@ export function BackToTop() {
   if (!isVisible) return null
 
   return (
-    <button onClick={scrollToTop} aria-label="Back to top" className="ni-backtop">
+    <button onClick={scrollToTop} aria-label={t('backToTop')} title={t('backToTop')} className="ni-backtop">
       <ArrowUp className="size-4" />
     </button>
   )

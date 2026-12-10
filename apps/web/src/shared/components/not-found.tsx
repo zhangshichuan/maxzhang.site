@@ -1,6 +1,6 @@
 'use client'
 
-import { Link, useLocale, useTranslations } from '@/src/i18n/client'
+import { Link, useTranslations } from '@/src/i18n/client'
 
 /**
  * 全局 404 页面
@@ -9,12 +9,11 @@ import { Link, useLocale, useTranslations } from '@/src/i18n/client'
  */
 export function NotFoundPage() {
   const t = useTranslations('Common.notFound')
-  const locale = useLocale()
 
   return (
     <div className="ni-page">
       <div className="ni-404">
-        <p className="ni-kicker ni-mono">{locale === 'zh' ? '404 / 未找到' : '404 / Not found'}</p>
+        <p className="ni-kicker ni-mono">{t('kicker')}</p>
         <p className="ni-404-code" aria-hidden="true">
           404
         </p>

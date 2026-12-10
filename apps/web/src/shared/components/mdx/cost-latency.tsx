@@ -123,9 +123,9 @@ export function CostLatency({ label, caption, kicker, title, scenarios }: CostLa
           <caption>{label}</caption>
           <thead>
             <tr>
-              <th scope="col">Segment</th>
-              <th scope="col">Cost</th>
-              <th scope="col">Latency</th>
+              <th scope="col">{t('tableSegment')}</th>
+              <th scope="col">{t('cost')}</th>
+              <th scope="col">{t('latency')}</th>
             </tr>
           </thead>
           <tbody>
@@ -137,7 +137,7 @@ export function CostLatency({ label, caption, kicker, title, scenarios }: CostLa
               </tr>
             ))}
             <tr>
-              <th scope="row">Total</th>
+              <th scope="row">{t('tableTotal')}</th>
               <td>{formatCurrency(totalCost)}</td>
               <td>{formatSeconds(totalLatency)}</td>
             </tr>

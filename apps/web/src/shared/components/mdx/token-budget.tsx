@@ -177,8 +177,8 @@ export function TokenBudget({
           <caption>{label}</caption>
           <thead>
             <tr>
-              <th scope="col">Segment</th>
-              <th scope="col">Tokens</th>
+              <th scope="col">{t('tableSegment')}</th>
+              <th scope="col">{t('tableTokens')}</th>
             </tr>
           </thead>
           <tbody>
@@ -189,11 +189,11 @@ export function TokenBudget({
               </tr>
             ))}
             <tr>
-              <th scope="row">Total</th>
+              <th scope="row">{t('tableTotal')}</th>
               <td>{formatNumber(total)}</td>
             </tr>
             <tr>
-              <th scope="row">Window</th>
+              <th scope="row">{t('tableWindow')}</th>
               <td>{formatNumber(safeLimit)}</td>
             </tr>
           </tbody>

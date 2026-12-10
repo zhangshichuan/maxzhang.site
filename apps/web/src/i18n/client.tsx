@@ -2,16 +2,13 @@ import { Link as RouterLink, useRouterState } from '@tanstack/react-router'
 import * as React from 'react'
 import type { Locale } from '@/i18n/routing'
 import { getLocaleFromPathname, isExternalHref, localizePath, routing, stripLocale } from '@/i18n/routing'
-import enMessages from '@/messages/en.json'
-import zhMessages from '@/messages/zh.json'
+import type { Translator } from './messages'
+import { createTranslator } from './messages'
 
-const messageMap: Record<Locale, Record<string, unknown>> = {
-  zh: zhMessages as Record<string, unknown>,
-  en: enMessages as Record<string, unknown>,
-}
+export type { Translator }
 
 /**
- * 当前语言：与 URL 约定一致，/en 前缀 → en，其余 → zh。
+ * 当前语言：语言由 URL 决定，`/zh/...` → zh，其余 → en。
  * SSR 与客户端都从路由状态读取，保证水合一致。
  */
 export function useLocale(): Locale {
@@ -19,50 +16,18 @@ export function useLocale(): Locale {
   return getLocaleFromPathname(pathname)
 }
 
-type MessageNode = Record<string, unknown> | string | unknown[] | undefined
-
-function lookup(messages: Record<string, unknown>, path: string): MessageNode {
-  let node: MessageNode = messages
-  for (const key of path.split('.')) {
-    if (node && typeof node === 'object' && !Array.isArray(node)) {
-      node = (node as Record<string, unknown>)[key] as MessageNode
-    } else {
-      return undefined
-    }
-  }
-  return node
-}
-
-export interface Translator {
-  (key: string, params?: Record<string, string | number>): string
-  raw<T = unknown>(key: string): T
-  has(key: string): boolean
-}
-
 /**
  * 轻量 useTranslations：支持命名空间、{var} 插值、t.raw 取数组/对象。
- * 签名与 next-intl 常用子集保持一致，迁移期组件无需大改。
+ * 消息解析在 `messages.ts` 里完成，组件与路由 head 共用同一套保证。
  */
 export function useTranslations(namespace: string): Translator {
   const locale = useLocale()
-  const messages = messageMap[locale]
-
-  const t = ((key: string, params?: Record<string, string | number>) => {
-    const value = lookup(messages, `${namespace}.${key}`)
-    if (typeof value !== 'string') return String(value ?? key)
-    if (!params) return value
-    return value.replace(/\{(\w+)\}/g, (match, name: string) => (name in params ? String(params[name]) : match))
-  }) as Translator
-
-  t.raw = <T = unknown,>(key: string): T => lookup(messages, `${namespace}.${key}`) as T
-  t.has = (key: string): boolean => lookup(messages, `${namespace}.${key}`) !== undefined
-
-  return t
+  return React.useMemo(() => createTranslator(locale, namespace), [locale, namespace])
 }
 
 /**
  * 语言感知的 Link：
- * - 内部路径自动加 /en 前缀（zh 不加）
+ * - 内部路径自动加 /zh 前缀（en 为默认语言，不加前缀）
  * - 外部链接 / mailto / 锚点原样渲染
  * - href 可以是完整路径（含 query），交给 TanStack Router 的 href 导航
  */

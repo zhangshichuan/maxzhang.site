@@ -161,10 +161,10 @@ export function EvalScorecard({
           <caption>{label}</caption>
           <thead>
             <tr>
-              <th scope="col">Category</th>
-              <th scope="col">Severity</th>
-              <th scope="col">Count</th>
-              <th scope="col">Example</th>
+              <th scope="col">{t('category')}</th>
+              <th scope="col">{t('tableSeverity')}</th>
+              <th scope="col">{t('tableCount')}</th>
+              <th scope="col">{t('tableExample')}</th>
             </tr>
           </thead>
           <tbody>

@@ -1,5 +1,6 @@
 import { createFileRoute, notFound } from '@tanstack/react-router'
 import { loadPostPageFn, PostPage } from '@/src/features/posts'
+import { getMessage } from '@/src/i18n/messages'
 import { NotFoundPage } from '@/src/shared/components'
 
 export const Route = createFileRoute('/_en/posts/$slug')({
@@ -13,11 +14,11 @@ export const Route = createFileRoute('/_en/posts/$slug')({
   head: ({ loaderData }) => ({
     meta: loaderData
       ? [
-          { title: `${loaderData.post.title} - Max Zhang` },
+          { title: `${loaderData.post.title} — Max Zhang` },
           { name: 'description', content: loaderData.post.summary },
           { name: 'keywords', content: loaderData.post.tags.join(', ') },
         ]
-      : [{ title: 'Page not found - Max Zhang' }],
+      : [{ title: `${getMessage('en', 'Common.notFound.title')} — Max Zhang` }],
   }),
   component: PostComponent,
   notFoundComponent: NotFoundPage,

@@ -26,7 +26,7 @@ export function PostItem({ post, idx }: PostItemProps) {
           <span>{post.date}</span>
           <span>
             <BookOpen aria-hidden="true" />
-            {readingTime} min
+            {t('readingTime', { minutes: readingTime })}
           </span>
           {typeof post.views === 'number' && (
             <span>

@@ -1,5 +1,5 @@
 import type { PostSummaryWithViews } from '@/src/features/posts/model'
-import { Link, useLocale } from '@/src/i18n/client'
+import { Link, useTranslations } from '@/src/i18n/client'
 import Avatar from '@/src/features/about/avatar.jpg'
 import type { CSSProperties } from 'react'
 
@@ -7,356 +7,184 @@ interface NightHomeProps {
   posts: PostSummaryWithViews[]
 }
 
-const copy = {
-  en: {
-    hero: {
-      kicker: 'Personnel file 001 / Product-minded AI builder',
-      titleLead: 'Building AI products as a ',
-      titleAccent: 'product-minded builder.',
-      cnLine: '在成都，用产品思维把 AI 能力做成真正可用的产品。',
-      lede: 'Product-minded AI builder in Chengdu. Ten years turning ambiguous problems into shipped products — 0→1 launches, +80% retention, and the unglamorous work of making AI dependable.',
-      workCta: 'Inspect the work',
-      channelCta: 'Open channel',
-    },
-    personnel: {
-      live: 'Human in the loop',
-      fig: 'Fig. 01',
-      name: 'Max Zhang',
-      role: 'Product-minded AI builder',
-      location: 'Chengdu, China',
-      tag: 'OPEN / 2026',
-    },
-    metricsLabel: 'Key numbers',
-    metrics: [
-      {
-        label: 'Experience',
-        value: '10',
-        unit: '+ yrs',
-        width: '86%',
-        note: 'From 0→1 to platform scale',
-        tone: 'mint',
-      },
-      {
-        label: 'Products launched',
-        value: '0→1',
-        unit: '',
-        width: '62%',
-        note: 'Ambiguous capability → usable product',
-        tone: 'mint',
-      },
-      {
-        label: 'Retention lift',
-        value: '+80',
-        unit: '%',
-        width: '80%',
-        note: 'Built the loop, not just the launch',
-        tone: 'amber',
-      },
-      {
-        label: 'Native domain',
-        value: 'AI',
-        unit: '/ ML',
-        width: '74%',
-        note: 'Evaluation · guardrails · human-in-loop',
-        tone: 'mint',
-      },
-    ],
-    work: {
-      index: '02',
-      title: 'Selected signal',
-      link: 'Discuss this case',
-      caseLead: 'The team was the ',
-      caseAccent: 'bottleneck.',
-      lede: 'A media team needed to ship far more video without adding headcount. The constraint was not generation quality. It was the review loop.',
-      facts: [
-        {
-          label: 'Context',
-          body: 'Production capacity capped by senior editors. More demand meant more coordination, not more output.',
-        },
-        {
-          label: 'Decision',
-          body: 'Rebuild the workflow around judgment: brief → script → generation → review. Every step exposes a decision.',
-        },
-      ],
-      panelNumber: 'Case 01',
-      panelName: '/ AI video pipeline',
-      panelYear: '2025',
-      bars: [
-        { label: 'Delivery velocity', value: '+80%', width: '80%', tone: 'mint', accent: true },
-        { label: 'Cost / video · before', value: '¥2.5–3', width: '100%', tone: 'amber', accent: false },
-        { label: 'Cost / video · after', value: '¥0.5–1', width: '30%', tone: 'mint', accent: true },
-      ],
-      flowLabel: 'Workflow',
-      flow: ['Brief', 'Script', 'Generate', 'Review'],
-    },
-    principles: {
-      index: '03',
-      title: 'Operating principles',
-      link: 'Read the method',
-      items: [
-        {
-          title: 'Taste is a product skill.',
-          body: 'Model output is infinite. Selection is the job. The best interface is often a well-made cut.',
-        },
-        {
-          title: 'Ship trust, not demos.',
-          body: 'A demo shows capability; a product earns the second use. Design for the return visit.',
-        },
-        {
-          title: 'The model is never the product.',
-          body: 'The product is the workflow, the guardrails, and the feedback loop around it.',
-        },
-      ],
-    },
-    method: {
-      index: '04',
-      title: 'Method / four decisions',
-      link: 'Start a project',
-      steps: [
-        {
-          title: 'Frame the real job',
-          body: 'Interrogate the workflow before touching the model. Most AI briefs hide a process problem.',
-        },
-        {
-          title: 'Prototype the trust',
-          body: 'Put the smallest real loop in front of real people. Watch where they hesitate.',
-        },
-        {
-          title: 'Instrument the loop',
-          body: 'Measure where judgment is lost, not just clicks. Rejection reasons are product data.',
-        },
-        {
-          title: 'Ship and learn',
-          body: 'Small releases, brutal reviews, compounding quality. The second version is the product.',
-        },
-      ],
-    },
-    writing: {
-      index: '05',
-      title: 'Writing / field notes',
-      link: 'All writing',
-      empty: 'Field notes are being written.',
-    },
-  },
-  zh: {
-    hero: {
-      kicker: '人员档案 001 / Product-minded AI builder',
-      titleLead: '用产品思维，构建',
-      titleAccent: '真正可用的 AI 产品。',
-      cnLine: 'Product-minded AI builder，常驻成都。',
-      lede: '十年产品经验，把模糊问题做成真正上线的产品。0→1 落地、+80% 留存，以及那些让 AI 值得依赖、却不性感的工作。',
-      workCta: '查看作品',
-      channelCta: '联系我',
-    },
-    personnel: {
-      live: '人在回路',
-      fig: '图 01',
-      name: 'Max Zhang',
-      role: 'Product-minded AI builder',
-      location: '成都，中国',
-      tag: '开放 / 2026',
-    },
-    metricsLabel: '关键数字',
-    metrics: [
-      {
-        label: '产品经验',
-        value: '10',
-        unit: '+ 年',
-        width: '86%',
-        note: '从 0→1 到平台化规模',
-        tone: 'mint',
-      },
-      {
-        label: '从零到一',
-        value: '0→1',
-        unit: '',
-        width: '62%',
-        note: '把模糊的模型能力，变成用户会用的产品',
-        tone: 'mint',
-      },
-      {
-        label: '留存提升',
-        value: '+80',
-        unit: '%',
-        width: '80%',
-        note: '不只是一次发布，而是持续运转的闭环',
-        tone: 'amber',
-      },
-      {
-        label: '核心领域',
-        value: 'AI',
-        unit: '/ ML',
-        width: '74%',
-        note: '评测 · 护栏 · 模型在环工作流',
-        tone: 'mint',
-      },
-    ],
-    work: {
-      index: '02',
-      title: '精选信号',
-      link: '聊聊这个案例',
-      caseLead: '团队才是',
-      caseAccent: '瓶颈。',
-      lede: '一个内容团队需要在不增加人力的前提下，产出更多视频。瓶颈不在生成质量，而在审核闭环。',
-      facts: [
-        {
-          label: '背景',
-          body: '产能被资深编辑卡住。需求越多，协调越多，产出并没有变多。',
-        },
-        {
-          label: '决策',
-          body: '围绕判断力重构流程：简报 → 脚本 → 生成 → 审核。每一步都暴露一个决策。',
-        },
-      ],
-      panelNumber: '案例 01',
-      panelName: '/ AI 视频流水线',
-      panelYear: '2025',
-      bars: [
-        { label: '交付速度', value: '+80%', width: '80%', tone: 'mint', accent: true },
-        { label: '单条成本 · 之前', value: '¥2.5–3', width: '100%', tone: 'amber', accent: false },
-        { label: '单条成本 · 之后', value: '¥0.5–1', width: '30%', tone: 'mint', accent: true },
-      ],
-      flowLabel: '工作流',
-      flow: ['简报', '脚本', '生成', '审核'],
-    },
-    principles: {
-      index: '03',
-      title: '工作原则',
-      link: '阅读方法',
-      items: [
-        {
-          title: '品味是产品能力。',
-          body: '模型输出是无限的，选择才是工作。最好的界面，往往是一次好的取舍。',
-        },
-        {
-          title: '交付信任，不是 demo。',
-          body: 'demo 证明能力，产品赢得第二次使用。为回访而设计。',
-        },
-        {
-          title: '模型永远不是产品。',
-          body: '产品是工作流、护栏，以及围绕模型的反馈闭环。',
-        },
-      ],
-    },
-    method: {
-      index: '04',
-      title: '方法 / 四个决策',
-      link: '开始一个项目',
-      steps: [
-        {
-          title: '先定义真问题',
-          body: '在碰模型之前，先把工作流问清楚。多数 AI 需求背后，藏着一个流程问题。',
-        },
-        {
-          title: '先原型信任',
-          body: '把最小的真实闭环，放到真实用户面前。观察他们在哪里犹豫。',
-        },
-        {
-          title: '度量闭环',
-          body: '关注判断力在哪里流失，而不只是点击。拒绝理由也是产品数据。',
-        },
-        {
-          title: '发布与学习',
-          body: '小步发布，严格复盘，让质量复利。第二版才是产品。',
-        },
-      ],
-    },
-    writing: {
-      index: '05',
-      title: '写作 / 现场笔记',
-      link: '全部文章',
-      empty: '现场笔记正在写。',
-    },
-  },
-} as const
+type Tone = 'mint' | 'amber'
+
+interface HeroCopy {
+  kicker: string
+  titleLead: string
+  titleAccent: string
+  cnLine: string
+  lede: string
+  workCta: string
+  contactCta: string
+}
+
+interface PersonnelCopy {
+  live: string
+  fig: string
+  name: string
+  role: string
+  location: string
+  tag: string
+}
+
+interface MetricCopy {
+  label: string
+  value: string
+  unit: string
+  note: string
+}
+
+interface WorkCopy {
+  index: string
+  title: string
+  link: string
+  caseLead: string
+  caseAccent: string
+  lede: string
+  facts: { label: string; body: string }[]
+  panelNumber: string
+  panelName: string
+  panelYear: string
+  bars: { label: string; value: string }[]
+  flowLabel: string
+  flow: string[]
+}
+
+interface PrinciplesCopy {
+  index: string
+  title: string
+  link: string
+  items: { title: string; body: string }[]
+}
+
+interface MethodCopy {
+  index: string
+  title: string
+  link: string
+  steps: { title: string; body: string }[]
+}
+
+interface WritingCopy {
+  index: string
+  title: string
+  link: string
+  empty: string
+}
+
+/**
+ * Presentation stays in code; the message catalog only owns words and numbers.
+ * Metrics and bars are merged by position so translators never edit CSS widths.
+ */
+const METRIC_LAYOUT: { width: string; tone: Tone }[] = [
+  { width: '86%', tone: 'mint' },
+  { width: '62%', tone: 'mint' },
+  { width: '80%', tone: 'amber' },
+  { width: '74%', tone: 'mint' },
+]
+
+const BAR_LAYOUT: { width: string; tone: Tone; accent: boolean }[] = [
+  { width: '80%', tone: 'mint', accent: true },
+  { width: '100%', tone: 'amber', accent: false },
+  { width: '30%', tone: 'mint', accent: true },
+]
 
 export function NightHome({ posts }: NightHomeProps) {
-  const locale = useLocale()
-  const t = copy[locale === 'zh' ? 'zh' : 'en']
+  const t = useTranslations('HomePage')
+  const hero = t.raw<HeroCopy>('hero')
+  const personnel = t.raw<PersonnelCopy>('personnel')
+  const metrics = t.raw<MetricCopy[]>('metrics') ?? []
+  const work = t.raw<WorkCopy>('work')
+  const principles = t.raw<PrinciplesCopy>('principles')
+  const method = t.raw<MethodCopy>('method')
+  const writing = t.raw<WritingCopy>('writing')
   const featured = posts.slice(0, 3)
 
   return (
     <>
       <section className="ni-hero" aria-labelledby="ni-hero-title">
         <div>
-          <p className="ni-kicker ni-mono">{t.hero.kicker}</p>
+          <p className="ni-kicker ni-mono">{hero.kicker}</p>
           <h1 id="ni-hero-title">
-            {t.hero.titleLead}
-            <span className="ni-mint-text">{t.hero.titleAccent}</span>
+            {hero.titleLead}
+            <span className="ni-mint-text">{hero.titleAccent}</span>
           </h1>
-          <p className="ni-cn-line">{t.hero.cnLine}</p>
-          <p className="ni-lede">{t.hero.lede}</p>
+          <p className="ni-cn-line">{hero.cnLine}</p>
+          <p className="ni-lede">{hero.lede}</p>
           <div className="ni-actions">
             <a className="ni-btn" href="#work">
-              {t.hero.workCta} <span aria-hidden="true">↗</span>
+              {hero.workCta} <span aria-hidden="true">↗</span>
             </a>
             <a className="ni-btn ni-btn--ghost" href="mailto:zsc.guru@qq.com">
-              {t.hero.channelCta}
+              {hero.contactCta}
             </a>
           </div>
         </div>
 
-        <aside className="ni-personnel" aria-label={t.personnel.name}>
+        <aside className="ni-personnel" aria-label={personnel.name}>
           <div className="ni-personnel-top ni-mono">
             <span>
-              <b aria-hidden="true">●</b> {t.personnel.live}
+              <b aria-hidden="true">●</b> {personnel.live}
             </span>
-            <span>{t.personnel.fig}</span>
+            <span>{personnel.fig}</span>
           </div>
           <div className="ni-personnel-photo">
-            <img src={Avatar} alt={t.personnel.name} width={952} height={952} />
+            <img src={Avatar} alt={personnel.name} width={952} height={952} />
           </div>
           <div className="ni-personnel-cap">
             <div>
-              <h2>{t.personnel.name}</h2>
+              <h2>{personnel.name}</h2>
               <p>
-                {t.personnel.role}
+                {personnel.role}
                 <br />
-                {t.personnel.location}
+                {personnel.location}
               </p>
             </div>
-            <span className="ni-tag ni-mono">{t.personnel.tag}</span>
+            <span className="ni-tag ni-mono">{personnel.tag}</span>
           </div>
         </aside>
       </section>
 
-      <section className="ni-metrics" aria-label={t.metricsLabel}>
-        {t.metrics.map((metric, index) => (
-          <div className="ni-metric" data-tone={metric.tone === 'amber' ? 'amber' : undefined} key={metric.label}>
-            <div className="ni-metric-label ni-mono">
-              <span>{metric.label}</span>
-              <i aria-hidden="true">{String(index + 1).padStart(2, '0')}</i>
+      <section className="ni-metrics" aria-label={t('metricsLabel')}>
+        {metrics.map((metric, index) => {
+          const layout = METRIC_LAYOUT[index] ?? { width: '0%', tone: 'mint' as const }
+          return (
+            <div className="ni-metric" data-tone={layout.tone === 'amber' ? 'amber' : undefined} key={metric.label}>
+              <div className="ni-metric-label ni-mono">
+                <span>{metric.label}</span>
+                <i aria-hidden="true">{String(index + 1).padStart(2, '0')}</i>
+              </div>
+              <span className="ni-metric-value">
+                {metric.value}
+                {metric.unit ? <small>{metric.unit}</small> : null}
+              </span>
+              <div className="ni-bar">
+                <span style={{ '--w': layout.width } as CSSProperties} />
+              </div>
+              <span className="ni-metric-note">{metric.note}</span>
             </div>
-            <span className="ni-metric-value">
-              {metric.value}
-              {metric.unit ? <small>{metric.unit}</small> : null}
-            </span>
-            <div className="ni-bar">
-              <span style={{ '--w': metric.width } as CSSProperties} />
-            </div>
-            <span className="ni-metric-note">{metric.note}</span>
-          </div>
-        ))}
+          )
+        })}
       </section>
 
       <section className="ni-section" id="work" aria-labelledby="ni-work-title">
         <header className="ni-section-head">
-          <span className="ni-index ni-mono">{t.work.index}</span>
-          <h2 id="ni-work-title">{t.work.title}</h2>
+          <span className="ni-index ni-mono">{work.index}</span>
+          <h2 id="ni-work-title">{work.title}</h2>
           <Link className="ni-section-link" href="/about#contact">
-            {t.work.link} ↗
+            {work.link} ↗
           </Link>
         </header>
 
         <div className="ni-case">
           <div>
             <h3>
-              {t.work.caseLead}
-              <em>{t.work.caseAccent}</em>
+              {work.caseLead}
+              <em>{work.caseAccent}</em>
             </h3>
-            <p className="ni-lede">{t.work.lede}</p>
+            <p className="ni-lede">{work.lede}</p>
             <div className="ni-case-facts">
-              {t.work.facts.map((fact) => (
+              {work.facts.map((fact) => (
                 <div className="ni-fact" key={fact.label}>
                   <span className="ni-mono">{fact.label}</span>
                   <p>{fact.body}</p>
@@ -368,23 +196,26 @@ export function NightHome({ posts }: NightHomeProps) {
           <div className="ni-panel">
             <div className="ni-panel-head ni-mono">
               <span>
-                <b>{t.work.panelNumber}</b> {t.work.panelName}
+                <b>{work.panelNumber}</b> {work.panelName}
               </span>
-              <span>{t.work.panelYear}</span>
+              <span>{work.panelYear}</span>
             </div>
-            {t.work.bars.map((bar) => (
-              <div className="ni-bar-row" key={bar.label}>
-                <div className="ni-bar-label">
-                  <span>{bar.label}</span>
-                  <b className={bar.accent ? 'ni-mint-text' : undefined}>{bar.value}</b>
+            {work.bars.map((bar, index) => {
+              const layout = BAR_LAYOUT[index] ?? { width: '0%', tone: 'mint' as const, accent: false }
+              return (
+                <div className="ni-bar-row" key={bar.label}>
+                  <div className="ni-bar-label">
+                    <span>{bar.label}</span>
+                    <b className={layout.accent ? 'ni-mint-text' : undefined}>{bar.value}</b>
+                  </div>
+                  <div className="ni-track" data-tone={layout.tone === 'amber' ? 'amber' : undefined}>
+                    <span style={{ '--w': layout.width } as CSSProperties} />
+                  </div>
                 </div>
-                <div className="ni-track" data-tone={bar.tone === 'amber' ? 'amber' : undefined}>
-                  <span style={{ '--w': bar.width } as CSSProperties} />
-                </div>
-              </div>
-            ))}
-            <div className="ni-flow" aria-label={t.work.flowLabel}>
-              {t.work.flow.map((step, index) => (
+              )
+            })}
+            <div className="ni-flow" aria-label={work.flowLabel}>
+              {work.flow.map((step, index) => (
                 <div className="ni-flow-step" key={step}>
                   <span aria-hidden="true">{String(index + 1).padStart(2, '0')}</span>
                   <b>{step}</b>
@@ -397,14 +228,14 @@ export function NightHome({ posts }: NightHomeProps) {
 
       <section className="ni-section" id="principles" aria-labelledby="ni-principles-title">
         <header className="ni-section-head">
-          <span className="ni-index ni-mono">{t.principles.index}</span>
-          <h2 id="ni-principles-title">{t.principles.title}</h2>
+          <span className="ni-index ni-mono">{principles.index}</span>
+          <h2 id="ni-principles-title">{principles.title}</h2>
           <a className="ni-section-link" href="#method">
-            {t.principles.link} ↗
+            {principles.link} ↗
           </a>
         </header>
         <div className="ni-principles">
-          {t.principles.items.map((item, index) => (
+          {principles.items.map((item, index) => (
             <div className="ni-principle" key={item.title}>
               <span className="ni-index ni-mono">{String(index + 1).padStart(2, '0')}</span>
               <h3>{item.title}</h3>
@@ -416,14 +247,14 @@ export function NightHome({ posts }: NightHomeProps) {
 
       <section className="ni-section" id="method" aria-labelledby="ni-method-title">
         <header className="ni-section-head">
-          <span className="ni-index ni-mono">{t.method.index}</span>
-          <h2 id="ni-method-title">{t.method.title}</h2>
+          <span className="ni-index ni-mono">{method.index}</span>
+          <h2 id="ni-method-title">{method.title}</h2>
           <Link className="ni-section-link" href="/about#contact">
-            {t.method.link} ↗
+            {method.link} ↗
           </Link>
         </header>
         <div className="ni-method">
-          {t.method.steps.map((step, index) => (
+          {method.steps.map((step, index) => (
             <div className="ni-method-step" key={step.title}>
               <span className="ni-index ni-mono" aria-hidden="true">
                 {String(index + 1).padStart(2, '0')}
@@ -437,10 +268,10 @@ export function NightHome({ posts }: NightHomeProps) {
 
       <section className="ni-section" id="writing" aria-labelledby="ni-writing-title">
         <header className="ni-section-head">
-          <span className="ni-index ni-mono">{t.writing.index}</span>
-          <h2 id="ni-writing-title">{t.writing.title}</h2>
+          <span className="ni-index ni-mono">{writing.index}</span>
+          <h2 id="ni-writing-title">{writing.title}</h2>
           <Link className="ni-section-link" href="/posts">
-            {t.writing.link} ↗
+            {writing.link} ↗
           </Link>
         </header>
         <div className="ni-writing">
@@ -458,7 +289,7 @@ export function NightHome({ posts }: NightHomeProps) {
               </Link>
             ))
           ) : (
-            <p className="ni-lede">{t.writing.empty}</p>
+            <p className="ni-lede">{writing.empty}</p>
           )}
         </div>
       </section>

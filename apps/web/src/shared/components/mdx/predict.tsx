@@ -217,9 +217,9 @@ export function Predict({ label, caption, kicker, title, points, xLabel, yLabel 
             <caption>{label}</caption>
             <thead>
               <tr>
-                <th scope="col">Point</th>
-                <th scope="col">Actual</th>
-                <th scope="col">Guess</th>
+                <th scope="col">{t('tablePoint')}</th>
+                <th scope="col">{t('actual')}</th>
+                <th scope="col">{t('tableGuess')}</th>
               </tr>
             </thead>
             <tbody>

@@ -1,12 +1,11 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { PhotosIndex } from '@/src/features/photos'
 import { listPhotoWorksFn } from '@/src/features/photos/server-functions'
+import { pageHead } from '@/src/i18n/messages'
 
 export const Route = createFileRoute('/zh/photos/')({
   loader: ({ context }) => listPhotoWorksFn({ data: { locale: context.locale } }),
-  head: () => ({
-    meta: [{ title: '摄影 - Max Zhang' }, { name: 'description', content: '业余摄影，认真挑片。' }],
-  }),
+  head: () => pageHead('zh', 'PhotosPage'),
   component: PhotosIndexComponent,
 })
 
