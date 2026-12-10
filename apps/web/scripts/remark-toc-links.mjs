@@ -63,7 +63,7 @@ export default function remarkTocLinks() {
     const usedSlugs = new Map()
 
     walk(tree, (node) => {
-      if (node.type !== 'heading' || node.depth !== 2) return
+      if (node.type !== 'heading' || (node.depth !== 2 && node.depth !== 3)) return
 
       const text = textContent(node).trim()
       const base = slugify(text) || `section-${headings.length + 1}`
@@ -82,7 +82,7 @@ export default function remarkTocLinks() {
         },
       }
 
-      headings.push({ text, number: headingNumber(text), slug })
+      headings.push({ text, number: headingNumber(text), slug, depth: node.depth })
     })
 
     walk(tree, (node) => {
@@ -99,7 +99,7 @@ export default function remarkTocLinks() {
 
         const chapterLabel = textContent(chapterCell).trim()
         const label = textContent(contentCell).trim()
-        const target = findHeading(label, chapterLabel, headings)
+        const target = findHeading(label, chapterLabel, headings.filter((heading) => heading.depth === 2))
         if (!target) continue
 
         contentCell.children = [
