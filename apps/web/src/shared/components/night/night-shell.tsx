@@ -3,21 +3,11 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useRouterState } from '@tanstack/react-router'
 import { Menu, X } from 'lucide-react'
-import { useLocale } from '@/src/i18n/client'
+import { useTranslations } from '@/src/i18n/client'
 import { cn } from '@/src/shared/utils/cn'
 import { NightFooter } from './night-footer'
 import { NightMeta } from './night-meta'
 import { NightRail } from './night-rail'
-
-const skipLabel = {
-  en: 'Skip to content',
-  zh: '跳到正文',
-} as const
-
-const railLabel = {
-  en: { open: 'Open navigation', close: 'Close navigation' },
-  zh: { open: '打开导航', close: '关闭导航' },
-} as const
 
 type ShellVariant = 'page' | 'chat' | 'auth'
 
@@ -26,7 +16,7 @@ type ShellVariant = 'page' | 'chat' | 'auth'
  * Every page renders inside this shell; the old navbar/footer are retired.
  */
 export function NightShell({ children, variant = 'page' }: { children: ReactNode; variant?: ShellVariant }) {
-  const locale = useLocale()
+  const t = useTranslations('Common.nav')
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const [railOpen, setRailOpen] = useState(false)
   const menuButton = useRef<HTMLButtonElement>(null)
@@ -93,7 +83,7 @@ export function NightShell({ children, variant = 'page' }: { children: ReactNode
   return (
     <>
       <a className="ni-skip" href="#ni-content">
-        {skipLabel[locale]}
+        {t('skipToContent')}
       </a>
       <div className={cn('ni-shell', railOpen && 'ni-shell--rail-open')}>
         <button
@@ -103,7 +93,7 @@ export function NightShell({ children, variant = 'page' }: { children: ReactNode
           onClick={() => setRailOpen((open) => !open)}
           aria-expanded={railOpen}
           aria-controls="ni-rail-nav"
-          aria-label={railOpen ? railLabel[locale].close : railLabel[locale].open}
+          aria-label={railOpen ? t('closeNav') : t('openNav')}
         >
           {railOpen ? <X size={18} aria-hidden="true" /> : <Menu size={18} aria-hidden="true" />}
         </button>
@@ -111,7 +101,7 @@ export function NightShell({ children, variant = 'page' }: { children: ReactNode
           type="button"
           className="ni-reading-backdrop"
           tabIndex={-1}
-          aria-label={railLabel[locale].close}
+          aria-label={t('closeNav')}
           onClick={closeRail}
         />
         <NightRail onNavigate={() => setRailOpen(false)} onClose={closeRail} />

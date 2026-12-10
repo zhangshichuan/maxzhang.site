@@ -38,17 +38,18 @@ const PAD = { top: 24, right: 28, bottom: 48, left: 58 }
  * model comparison into a product decision: which models clear the bar, and
  * which is the cheapest one that does?
  */
-export function ModelFrontier({
-  label,
-  caption,
-  kicker,
-  title,
-  models,
-  defaultThreshold = 70,
-  xLabel = 'Cost per 1M tokens',
-  yLabel = 'Quality',
-}: ModelFrontierProps) {
+export function ModelFrontier(props: ModelFrontierProps) {
   const t = useTranslations('Mdx')
+  const {
+    label,
+    caption,
+    kicker,
+    title,
+    models,
+    defaultThreshold = 70,
+    xLabel = t('axisCost'),
+    yLabel = t('quality'),
+  } = props
   const [threshold, setThreshold] = useState(clamp(defaultThreshold, 0, 100))
 
   if (models.length === 0) return null
@@ -187,10 +188,10 @@ export function ModelFrontier({
           <caption>{label}</caption>
           <thead>
             <tr>
-              <th scope="col">Model</th>
-              <th scope="col">Quality</th>
-              <th scope="col">Cost</th>
-              <th scope="col">Qualified</th>
+              <th scope="col">{t('tableModel')}</th>
+              <th scope="col">{t('quality')}</th>
+              <th scope="col">{t('cost')}</th>
+              <th scope="col">{t('tableQualified')}</th>
             </tr>
           </thead>
           <tbody>

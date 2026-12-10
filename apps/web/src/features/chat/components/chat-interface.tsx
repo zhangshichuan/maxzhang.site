@@ -136,7 +136,7 @@ export function ChatInterface() {
   const placeholder = currentGuest
     ? t('placeholderOne', { name: guestName(currentGuest, locale, true) })
     : t('placeholderGroup')
-  const sendHint = locale === 'zh' ? 'ENTER 发言 · SHIFT+ENTER 换行' : 'ENTER TO SEND · SHIFT+ENTER FOR NEWLINE'
+  const sendHint = t('sendHint')
   const canRetry =
     !limited &&
     lastAttemptRef.current !== null &&
@@ -144,12 +144,12 @@ export function ChatInterface() {
     !isStreaming
 
   const status = limited
-    ? { key: 'limit', label: 'LIMIT', className: 'ch-status--limit' }
+    ? { key: 'limit', label: t('statusLimit'), className: 'ch-status--limit' }
     : isStreaming
-      ? { key: 'live', label: 'LISTENING', className: 'ch-status--live' }
+      ? { key: 'live', label: t('statusListening'), className: 'ch-status--live' }
       : errorText
-        ? { key: 'notice', label: 'NOTICE', className: 'ch-status--notice' }
-        : { key: 'ready', label: 'READY', className: 'ch-status--ready' }
+        ? { key: 'notice', label: t('statusNotice'), className: 'ch-status--notice' }
+        : { key: 'ready', label: t('statusReady'), className: 'ch-status--ready' }
 
   useEffect(() => {
     const today = localDateKey()
@@ -521,14 +521,14 @@ export function ChatInterface() {
               <span className="ch-mono ch-session-sep ch-meta-session" aria-hidden="true">
                 /
               </span>
-              <span className="ch-mono ch-session-date ch-meta-session">Table {displayDate}</span>
+              <span className="ch-mono ch-session-date ch-meta-session">{t('tableLabel', { date: displayDate })}</span>
               {view === 'chat' && (
                 <>
                   <span className="ch-mono ch-session-sep ch-meta-rounds" aria-hidden="true">
                     /
                   </span>
                   <span className="ch-mono ch-meta-rounds">
-                    Quota {creditsLabel} / {DAILY_CREDIT_LIMIT}
+                    {t('quota', { used: creditsLabel, limit: DAILY_CREDIT_LIMIT })}
                   </span>
                 </>
               )}
@@ -550,7 +550,7 @@ export function ChatInterface() {
                   )
                 })}
                 <span className="ch-mono ch-table-quota">
-                  Quota {creditsLabel} / {DAILY_CREDIT_LIMIT}
+                  {t('quota', { used: creditsLabel, limit: DAILY_CREDIT_LIMIT })}
                 </span>
                 <button type="button" className="ch-table-change" onClick={openLobby} disabled={isStreaming}>
                   {t('changeTable')} ↻
@@ -604,7 +604,7 @@ export function ChatInterface() {
 
         <div ref={bodyRef} className="ch-body" aria-busy={isStreaming}>
           {!hydrated ? (
-            <p className="ch-loading ch-mono">SETTING THE TABLE…</p>
+            <p className="ch-loading ch-mono">{t('loading')}</p>
           ) : view === 'lobby' ? (
             <GuestPicker
               selected={draftGuests}
@@ -620,10 +620,10 @@ export function ChatInterface() {
                 <div className="ch-empty ch-empty--table">
                   <div className="ch-empty-top">
                     <span className="ch-empty-mark" aria-hidden="true" />
-                    <span className="ch-mono">Table {displayDate}</span>
+                    <span className="ch-mono">{t('tableLabel', { date: displayDate })}</span>
                     <span className="ch-empty-line" aria-hidden="true" />
                     <span className="ch-mono">
-                      {guests.length === 1 ? 'One on one' : `Round table · ${guests.length}`}
+                      {guests.length === 1 ? t('oneOnOne') : t('roundTable', { count: guests.length })}
                     </span>
                   </div>
                   <p className="ch-empty-text">{t('emptyText')}</p>
@@ -713,7 +713,7 @@ export function ChatInterface() {
                   <span className="ch-mono ch-tray-cost">{t('roundCost', { cost: draftGuests.length })}</span>
                 )}
                 <span className="ch-mono ch-tray-quota">
-                  Quota {creditsLabel} / {DAILY_CREDIT_LIMIT}
+                  {t('quota', { used: creditsLabel, limit: DAILY_CREDIT_LIMIT })}
                 </span>
                 {limited && <span className="ch-tray-limit">{errorText ?? t('errors.dailyLimit')}</span>}
                 <div className="ch-tray-chips">

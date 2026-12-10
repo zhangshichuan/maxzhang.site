@@ -133,11 +133,11 @@ export function AgentTrace({ label, caption, kicker, title, steps }: AgentTraceP
           <caption>{label}</caption>
           <thead>
             <tr>
-              <th scope="col">Step</th>
-              <th scope="col">Type</th>
-              <th scope="col">Status</th>
-              <th scope="col">Duration</th>
-              <th scope="col">Tokens</th>
+              <th scope="col">{t('tableStep')}</th>
+              <th scope="col">{t('tableType')}</th>
+              <th scope="col">{t('tableStatus')}</th>
+              <th scope="col">{t('tableDuration')}</th>
+              <th scope="col">{t('tableTokens')}</th>
             </tr>
           </thead>
           <tbody>

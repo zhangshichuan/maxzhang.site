@@ -2,6 +2,7 @@
 
 import type { ReactElement, ReactNode } from 'react'
 import { Children, isValidElement } from 'react'
+import { useTranslations } from '@/src/i18n/client'
 import { AnimatedFigure } from './motion/animated-figure'
 import { clamp, monotonePath } from './motion/geometry'
 import { pad, stagger, toneClass } from './motion/tones'
@@ -49,6 +50,7 @@ function collectPoints(children: ReactNode): Array<ReactElement<CurvePointProps>
  * is for the shape of a relationship.
  */
 export function Curve({ label, caption, kicker, title, xLabel, yLabel, children }: CurveProps) {
+  const t = useTranslations('Mdx')
   const scene = useSceneMotion()
   const rawPoints = collectPoints(children).map((point) => point.props)
   const points = rawPoints
@@ -155,9 +157,9 @@ export function Curve({ label, caption, kicker, title, xLabel, yLabel, children 
           <caption>{label}</caption>
           <thead>
             <tr>
-              <th scope="col">X</th>
-              <th scope="col">Y</th>
-              <th scope="col">Label</th>
+              <th scope="col">{t('tableX')}</th>
+              <th scope="col">{t('tableY')}</th>
+              <th scope="col">{t('tableLabel')}</th>
             </tr>
           </thead>
           <tbody>

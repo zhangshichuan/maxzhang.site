@@ -1,6 +1,6 @@
 import { PostItem } from '@/src/features/posts/components'
 import type { PostSummaryWithViews } from '@/src/features/posts/model'
-import { useLocale, useTranslations } from '@/src/i18n/client'
+import { useTranslations } from '@/src/i18n/client'
 import Fuse from 'fuse.js'
 import { Search, X } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
@@ -14,7 +14,6 @@ interface SearchClientProps {
 
 export function SearchClient({ posts, initialSearch }: SearchClientProps) {
   const t = useTranslations('SearchPage')
-  const locale = useLocale()
 
   const [query, setQuery] = useState(initialSearch.q ?? '')
 
@@ -50,7 +49,7 @@ export function SearchClient({ posts, initialSearch }: SearchClientProps) {
   return (
     <div className="ni-page">
       <header className="ni-page-head">
-        <p className="ni-kicker ni-mono ni-page-kicker">{locale === 'zh' ? '索引 005 / 搜索' : 'Index 005 / Search'}</p>
+        <p className="ni-kicker ni-mono ni-page-kicker">{t('kicker')}</p>
         <div className="ni-page-head-grid">
           <h1 className="ni-page-title">{t('title')}</h1>
           <form className="ni-search-form" role="search" onSubmit={(event) => event.preventDefault()}>
@@ -102,7 +101,7 @@ export function SearchClient({ posts, initialSearch }: SearchClientProps) {
               filteredPosts.map((post, idx) => <PostItem key={post.slug} post={post} idx={idx} />)
             ) : (
               <div className="ni-empty">
-                <span className="ni-empty-code">000 / No match</span>
+                <span className="ni-empty-code">{t('noMatchCode')}</span>
                 <p className="ni-empty-title">{t('noResults')}</p>
                 <button type="button" onClick={clearFilters} className="ni-btn">
                   {t('clearFilters')}
@@ -111,7 +110,7 @@ export function SearchClient({ posts, initialSearch }: SearchClientProps) {
             )
           ) : (
             <div className="ni-empty">
-              <span className="ni-empty-code">000 / Query</span>
+              <span className="ni-empty-code">{t('queryCode')}</span>
               <p className="ni-empty-title">{t('startSearch')}</p>
             </div>
           )}

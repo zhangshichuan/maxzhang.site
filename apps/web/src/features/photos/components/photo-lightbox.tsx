@@ -36,7 +36,7 @@ const dialogTransition = { duration: 0.4, ease: [0.16, 1, 0.3, 1] as const }
  * 支持 ESC 关闭、← → 切换、触屏左右滑动切换、下滑关闭；EXIF 折叠展示，评论复用 Comment 组件。
  */
 export function PhotoLightbox({ slug, locale, onClose }: PhotoLightboxProps) {
-  const t = useTranslations('PhotoDetail')
+  const t = useTranslations('PhotoPage')
   const [work, setWork] = useState<PhotoWorkDetail | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(false)
@@ -267,23 +267,23 @@ export function PhotoLightbox({ slug, locale, onClose }: PhotoLightboxProps) {
             {!loading && !error && work && (
               <>
                 <div className="ni-lb-rail-head">
-                  <p className="ni-kicker ni-mono">Work — {pad(index + 1)}</p>
+                  <p className="ni-kicker ni-mono">{t('workLabel', { index: pad(index + 1) })}</p>
                   <h2 className="ni-lb-title">{work.caption}</h2>
                 </div>
 
                 <div className="ni-lb-meta">
                   <div className="ni-lb-meta-row">
-                    <span className="ni-lb-meta-label">Date</span>
+                    <span className="ni-lb-meta-label">{t('date')}</span>
                     <span className="ni-lb-meta-value">{formatDate(work.takenAt, locale)}</span>
                   </div>
                   {work.location && (
                     <div className="ni-lb-meta-row">
-                      <span className="ni-lb-meta-label">Place</span>
+                      <span className="ni-lb-meta-label">{t('place')}</span>
                       <span className="ni-lb-meta-value">{work.location}</span>
                     </div>
                   )}
                   <div className="ni-lb-meta-row">
-                    <span className="ni-lb-meta-label">Frames</span>
+                    <span className="ni-lb-meta-label">{t('frames')}</span>
                     <span className="ni-lb-meta-value">
                       {pad(index + 1)} / {pad(count)}
                     </span>
@@ -316,7 +316,7 @@ export function PhotoLightbox({ slug, locale, onClose }: PhotoLightboxProps) {
                   <Comment slug={work.slug} locale={locale} />
                 </div>
 
-                <p className="ni-lb-foot">Swipe ← → · Down to close</p>
+                <p className="ni-lb-foot">{t('swipeHint')}</p>
                 <p className="ni-lb-foot">
                   <span>{t('shortcuts')}</span>
                   <span>

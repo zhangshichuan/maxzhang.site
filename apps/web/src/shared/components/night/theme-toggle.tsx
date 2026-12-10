@@ -2,7 +2,7 @@
 
 import { Moon, Sun } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { useLocale } from '@/src/i18n/client'
+import { useTranslations } from '@/src/i18n/client'
 import { THEME_STORAGE_KEY, type Theme, applyTheme, resolveInitialTheme } from './theme'
 
 /**
@@ -12,7 +12,7 @@ import { THEME_STORAGE_KEY, type Theme, applyTheme, resolveInitialTheme } from '
  * keep following live system changes.
  */
 export function ThemeToggle() {
-  const locale = useLocale()
+  const t = useTranslations('Common.nav')
   const [theme, setTheme] = useState<Theme>('dark')
 
   useEffect(() => {
@@ -52,13 +52,8 @@ export function ThemeToggle() {
     }
   }
 
-  const labels =
-    locale === 'zh'
-      ? { toLight: '切换到浅色模式', toDark: '切换到深色模式' }
-      : { toLight: 'Switch to light mode', toDark: 'Switch to dark mode' }
-
   const next: Theme = theme === 'light' ? 'dark' : 'light'
-  const label = next === 'light' ? labels.toLight : labels.toDark
+  const label = next === 'light' ? t('themeLight') : t('themeDark')
 
   return (
     <button

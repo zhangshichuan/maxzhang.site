@@ -85,9 +85,9 @@ export function ClaimAudit({ label, caption, kicker, title, claims }: ClaimAudit
           <caption>{label}</caption>
           <thead>
             <tr>
-              <th scope="col">Claim</th>
-              <th scope="col">Status</th>
-              <th scope="col">Evidence</th>
+              <th scope="col">{t('tableClaim')}</th>
+              <th scope="col">{t('tableStatus')}</th>
+              <th scope="col">{t('tableEvidence')}</th>
             </tr>
           </thead>
           <tbody>

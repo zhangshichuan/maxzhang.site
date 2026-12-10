@@ -125,10 +125,10 @@ export function RAGInspector({ label, caption, kicker, title, scenarios }: RAGIn
           <caption>{label}</caption>
           <thead>
             <tr>
-              <th scope="col">Rank</th>
-              <th scope="col">Chunk</th>
-              <th scope="col">Score</th>
-              <th scope="col">Used</th>
+              <th scope="col">{t('tableRank')}</th>
+              <th scope="col">{t('tableChunk')}</th>
+              <th scope="col">{t('tableScore')}</th>
+              <th scope="col">{t('tableUsed')}</th>
             </tr>
           </thead>
           <tbody>

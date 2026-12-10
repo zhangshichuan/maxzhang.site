@@ -61,16 +61,12 @@ export function PhotosIndex({ works }: PhotosIndexProps) {
   return (
     <div className="ni-page">
       <header className="ni-page-head">
-        <p className="ni-kicker ni-mono ni-page-kicker">
-          {locale === 'zh' ? '档案 003 / 摄影' : 'Archive 003 / Photography'}
-        </p>
+        <p className="ni-kicker ni-mono ni-page-kicker">{t('kicker')}</p>
         <div className="ni-page-head-grid">
           <h1 className="ni-page-title">{t('title')}</h1>
           <div className="ni-page-aside">
             <p className="ni-page-desc">{t('description')}</p>
-            <p className="ni-page-note">
-              {pad(works.length)} Works — {pad(totalPhotos)} Frames
-            </p>
+            <p className="ni-page-note">{t('summary', { works: pad(works.length), frames: pad(totalPhotos) })}</p>
           </div>
         </div>
       </header>
@@ -78,53 +74,55 @@ export function PhotosIndex({ works }: PhotosIndexProps) {
       <section className="ni-metrics" aria-label={t('title')}>
         <div className="ni-metric">
           <div className="ni-metric-label ni-mono">
-            <span>Works</span>
+            <span>{t('metrics.works')}</span>
             <i aria-hidden="true">01</i>
           </div>
           <span className="ni-metric-value">{pad(works.length)}</span>
-          <span className="ni-metric-note">Curated sets</span>
+          <span className="ni-metric-note">{t('metrics.worksNote')}</span>
         </div>
         <div className="ni-metric">
           <div className="ni-metric-label ni-mono">
-            <span>Frames</span>
+            <span>{t('metrics.frames')}</span>
             <i aria-hidden="true">02</i>
           </div>
           <span className="ni-metric-value">{pad(totalPhotos)}</span>
-          <span className="ni-metric-note">Published images</span>
+          <span className="ni-metric-note">{t('metrics.framesNote')}</span>
         </div>
         <div className="ni-metric">
           <div className="ni-metric-label ni-mono">
-            <span>Author</span>
+            <span>{t('metrics.author')}</span>
             <i aria-hidden="true">03</i>
           </div>
           <span className="ni-metric-value ni-metric-value--date">{t('author')}</span>
-          <span className="ni-metric-note">Chengdu, China</span>
+          <span className="ni-metric-note">{t('metrics.authorNote')}</span>
         </div>
         <div className="ni-metric">
           <div className="ni-metric-label ni-mono">
-            <span>Year</span>
+            <span>{t('metrics.year')}</span>
             <i aria-hidden="true">04</i>
           </div>
           <span className="ni-metric-value ni-metric-value--date">{range}</span>
-          <span className="ni-metric-note">Archive range</span>
+          <span className="ni-metric-note">{t('metrics.yearNote')}</span>
         </div>
       </section>
 
       {works.length === 0 ? (
         <section className="ni-section" aria-label={t('title')}>
           <div className="ni-empty">
-            <span className="ni-empty-code">000 / Archive empty</span>
+            <span className="ni-empty-code">{t('emptyCode')}</span>
             <p className="ni-empty-title">{t('empty')}</p>
-            <p className="ni-empty-text">{t('author')} · Chengdu, China</p>
+            <p className="ni-empty-text">
+              {t('author')} · {t('location')}
+            </p>
           </div>
         </section>
       ) : (
         <section className="ni-section" aria-labelledby="ni-archive-index">
           <header className="ni-section-head">
             <span className="ni-index ni-mono">01</span>
-            <h2 id="ni-archive-index">Index</h2>
+            <h2 id="ni-archive-index">{t('index')}</h2>
             <span className="ni-section-link" aria-hidden="true">
-              {pad(works.length)} Works — {pad(totalPhotos)} Frames
+              {t('summary', { works: pad(works.length), frames: pad(totalPhotos) })}
             </span>
           </header>
 
@@ -144,7 +142,7 @@ export function PhotosIndex({ works }: PhotosIndexProps) {
                   </span>
                   {work.photoCount > 1 && (
                     <span className="ni-work-badge ni-mono" aria-hidden="true">
-                      {pad(work.photoCount)} Frames
+                      {t('framesCount', { count: pad(work.photoCount) })}
                     </span>
                   )}
                 </span>
@@ -157,15 +155,15 @@ export function PhotosIndex({ works }: PhotosIndexProps) {
                   {work.tags.slice(0, 3).map((tag) => (
                     <span key={tag}>#{tag}</span>
                   ))}
-                  <span style={{ marginLeft: 'auto' }}>{pad(work.commentCount)} Comments</span>
+                  <span style={{ marginLeft: 'auto' }}>{t('commentsCount', { count: pad(work.commentCount) })}</span>
                 </span>
               </button>
             ))}
           </div>
 
           <div className="ni-status" style={{ marginTop: 20 }}>
-            <span className="ni-status-count">{t('author')} — Photography</span>
-            <span className="ni-status-count">{range} · Archive</span>
+            <span className="ni-status-count">{t('archiveFooter', { author: t('author') })}</span>
+            <span className="ni-status-count">{t('rangeFooter', { range })}</span>
           </div>
         </section>
       )}

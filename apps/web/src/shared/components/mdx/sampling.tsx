@@ -122,9 +122,9 @@ export function Sampling({
           <caption>{label}</caption>
           <thead>
             <tr>
-              <th scope="col">Token</th>
-              <th scope="col">Probability</th>
-              <th scope="col">Kept</th>
+              <th scope="col">{t('tableToken')}</th>
+              <th scope="col">{t('tableProbability')}</th>
+              <th scope="col">{t('tableKept')}</th>
             </tr>
           </thead>
           <tbody>

@@ -1,6 +1,6 @@
 import { PostItem } from '@/src/features/posts/components'
 import type { PostSummaryWithViews } from '@/src/features/posts/model'
-import { useLocale, useTranslations } from '@/src/i18n/client'
+import { useTranslations } from '@/src/i18n/client'
 
 interface PostsClientProps {
   posts: PostSummaryWithViews[]
@@ -8,15 +8,12 @@ interface PostsClientProps {
 
 export function PostsClient({ posts }: PostsClientProps) {
   const t = useTranslations('PostsPage')
-  const locale = useLocale()
   const latest = posts[0]?.date ?? '—'
 
   return (
     <div className="ni-page">
       <header className="ni-page-head">
-        <p className="ni-kicker ni-mono ni-page-kicker">
-          {locale === 'zh' ? '人员档案 004 / 写作' : 'Personnel file 004 / Writing'}
-        </p>
+        <p className="ni-kicker ni-mono ni-page-kicker">{t('kicker')}</p>
         <div className="ni-page-head-grid">
           <h1 className="ni-page-title">{t('title')}</h1>
           <div className="ni-page-aside">
@@ -52,7 +49,7 @@ export function PostsClient({ posts }: PostsClientProps) {
           ))}
           {posts.length === 0 && (
             <div className="ni-empty">
-              <span className="ni-empty-code">000 / Empty</span>
+              <span className="ni-empty-code">{t('emptyCode')}</span>
               <p className="ni-empty-title">{t('noPosts')}</p>
             </div>
           )}

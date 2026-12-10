@@ -4,9 +4,12 @@ import { SiteLayout } from '@/src/shared/components'
 /**
  * zh 布局（路径无关）
  *
- * zh 是默认语言，URL 不带前缀：`/`、`/about`、`/posts/...` 全部挂在这里。
+ * 中文带 `/zh` 前缀：`/zh`、`/zh/about`、`/zh/posts/...`。
  */
 export const Route = createFileRoute('/zh')({
   beforeLoad: () => ({ locale: 'zh' as const }),
   component: SiteLayout,
+  head: () => ({
+    meta: [{ title: 'Max Zhang — Product-minded AI builder' }],
+  }),
 })
