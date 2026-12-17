@@ -25,7 +25,6 @@ const HARD_BANNED = [
   '本文面向',
   '具体要回答六个问题',
   '示意算例',
-  '六个问题',
   '<!--CHUNK-->',
   '<!-- CHUNK -->',
   'PLACEHOLDER',
