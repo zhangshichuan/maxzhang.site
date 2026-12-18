@@ -33,14 +33,19 @@ func envOr(key, fallback string) string {
 
 func loadConfig() Config {
 	cfg := Config{
-		Port:            envOr("PORT", defaultPort),
-		DataFile:        envOr("NEWS_DATA_FILE", defaultDataFile),
-		RefreshInterval: defaultRefreshInterval,
-		Retention:       defaultRetention,
-		MaxItems:        defaultMaxItems,
-		FetchTimeout:    defaultFetchTimeout,
-		RefreshToken:    strings.TrimSpace(os.Getenv("NEWS_REFRESH_TOKEN")),
-		Feeds:           append([]Feed(nil), defaultFeeds...),
+		Port:                        envOr("PORT", defaultPort),
+		DataFile:                    envOr("NEWS_DATA_FILE", defaultDataFile),
+		RefreshInterval:             defaultRefreshInterval,
+		Retention:                   defaultRetention,
+		MaxItems:                    defaultMaxItems,
+		FetchTimeout:                defaultFetchTimeout,
+		RefreshToken:                strings.TrimSpace(os.Getenv("NEWS_REFRESH_TOKEN")),
+		AllowUnauthenticatedRefresh: strings.TrimSpace(os.Getenv("NEWS_ALLOW_UNAUTHENTICATED_REFRESH")) == "1",
+		Feeds:                       append([]Feed(nil), defaultFeeds...),
+		DeepSeekAPIKey:              strings.TrimSpace(os.Getenv("DEEPSEEK_API_KEY")),
+		DeepSeekBaseURL:             envOr("DEEPSEEK_BASE_URL", defaultDeepSeekBaseURL),
+		DeepSeekModel:               envOr("DEEPSEEK_MODEL", defaultDeepSeekModel),
+		TranslateTimeout:            defaultTranslateTimeout,
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("NEWS_REFRESH_HOURS")); raw != "" {
@@ -71,6 +76,13 @@ func loadConfig() Config {
 			log.Printf("news: ignore invalid NEWS_FETCH_TIMEOUT_SECONDS=%q", raw)
 		}
 	}
+	if raw := strings.TrimSpace(os.Getenv("NEWS_TRANSLATE_TIMEOUT_SECONDS")); raw != "" {
+		if seconds, err := strconv.Atoi(raw); err == nil && seconds >= 5 && seconds <= 120 {
+			cfg.TranslateTimeout = time.Duration(seconds) * time.Second
+		} else {
+			log.Printf("news: ignore invalid NEWS_TRANSLATE_TIMEOUT_SECONDS=%q", raw)
+		}
+	}
 	return cfg
 }
 
@@ -79,7 +91,7 @@ func runScheduler(ctx context.Context, svc *service) {
 		if !svc.needsRefresh(svc.now()) {
 			return
 		}
-		refreshCtx, cancel := context.WithTimeout(ctx, svc.cfg.FetchTimeout+10*time.Second)
+		refreshCtx, cancel := context.WithTimeout(ctx, svc.refreshTimeout())
 		defer cancel()
 		if err := svc.refresh(refreshCtx); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("news: scheduled refresh failed: %v", err)
@@ -88,7 +100,19 @@ func runScheduler(ctx context.Context, svc *service) {
 		log.Printf("news: refresh finished, items=%d", len(svc.snapshot().Items))
 	}
 
+	translateIfNeeded := func() {
+		if !svc.translateRetryDue(svc.now()) {
+			return
+		}
+		translateCtx, cancel := context.WithTimeout(ctx, svc.translationTimeout())
+		defer cancel()
+		if err := svc.translatePending(translateCtx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("news: translation pass failed: %v", err)
+		}
+	}
+
 	refreshIfNeeded()
+	translateIfNeeded()
 	ticker := time.NewTicker(schedulerTick)
 	defer ticker.Stop()
 	for {
@@ -97,6 +121,7 @@ func runScheduler(ctx context.Context, svc *service) {
 			return
 		case <-ticker.C:
 			refreshIfNeeded()
+			translateIfNeeded()
 		}
 	}
 }
@@ -114,15 +139,28 @@ func main() {
 		Addr:              ":" + cfg.Port,
 		Handler:           svc.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      svc.refreshTimeout() + 15*time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 	go func() {
+		if cfg.RefreshToken == "" {
+			if cfg.AllowUnauthenticatedRefresh {
+				log.Printf("news: WARNING manual refresh is unauthenticated because NEWS_ALLOW_UNAUTHENTICATED_REFRESH=1")
+			} else {
+				log.Printf("news: manual refresh disabled until NEWS_REFRESH_TOKEN is configured")
+			}
+		}
 		log.Printf(
-			"AI news service listening on :%s (interval=%s, retention=%s, max_items=%d, feeds=%d)",
+			"AI news service listening on :%s (interval=%s, retention=%s, max_items=%d, feeds=%d, translation=%t, model=%s)",
 			cfg.Port,
 			cfg.RefreshInterval,
 			cfg.Retention,
 			cfg.MaxItems,
 			len(cfg.Feeds),
+			svc.translationEnabled(),
+			cfg.DeepSeekModel,
 		)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("news: server error: %v", err)

@@ -61,8 +61,6 @@ export function NewsFeed({ feed }: NewsFeedProps) {
         </span>
       </header>
 
-      <p className="ni-news-lede">{t('lede')}</p>
-
       {feed.items.length > 0 ? (
         <div className="ni-news-filters" role="group" aria-label={t('filtersLabel')}>
           {FILTERS.map((filter) => (
@@ -104,8 +102,6 @@ export function NewsFeed({ feed }: NewsFeedProps) {
           {feed.items.length === 0 ? (feed.available ? t('empty') : t('unavailable')) : t('emptyFilter')}
         </p>
       )}
-
-      <p className="ni-news-foot ni-mono">{t('footnote')}</p>
     </section>
   )
 }

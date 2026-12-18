@@ -75,7 +75,7 @@ pnpm dev:otel:stop    # 停掉可观测性全家桶
 - `apps/services/chat/.env`：`DEEPSEEK_API_KEY`、`DEEPSEEK_MODEL`、`DEEPSEEK_BASE_URL` 等，由 `scripts/dev.mjs` 读取并注入 `go run .`（**`.env` 优先于环境变量**，避免终端/父进程残留的旧 key 覆盖服务配置）；
 - `apps/services/tts/.env`：`TTS_CACHE_DIR` 等可选配置，由 `scripts/dev.mjs` 注入。
 - `apps/services/storage/.env`：`STORAGE_API_KEY`、`STORAGE_PROVIDER=local`、`PHOTOS_DIR` 等，由 `scripts/dev.mjs` 注入。
-- `apps/services/news/.env`：`NEWS_REFRESH_HOURS`、`NEWS_MAX_ITEMS`、`NEWS_DATA_FILE`、`NEWS_REFRESH_TOKEN` 等可选配置，由 `scripts/dev.mjs` 注入。
+- `apps/services/news/.env`：`NEWS_REFRESH_HOURS`、`NEWS_MAX_ITEMS`、`NEWS_DATA_FILE`、`NEWS_REFRESH_TOKEN`、`DEEPSEEK_API_KEY`/`DEEPSEEK_MODEL` 等可选配置；本地 `scripts/dev.mjs` 在未配置 DeepSeek 时会回退读取 `apps/services/chat/.env`。
 
 Web 默认访问 `http://localhost:8001` 的 TTS 服务、`http://localhost:9000` 的聊天服务、`http://localhost:9001` 的存储服务与 `http://localhost:9002` 的资讯服务。生产环境不读取 `.env`，密钥由部署平台/CI 注入。
 
@@ -144,8 +144,9 @@ Web 默认访问 `http://localhost:8001` 的 TTS 服务、`http://localhost:9000
 
 - 首页只保留 Hero 与人员卡片，下方为 AI 资讯信息流，按 `models` / `tools` / `embodied` / `industry` 分类，支持前端筛选。
 - `apps/services/news` 每天定时抓取公开的 RSS/Atom 源（OpenAI、Google DeepMind、Google AI、Hugging Face、TechCrunch AI、The Verge AI、MIT Technology Review、Ars Technica AI、TechCrunch Robotics、IEEE Spectrum Robotics、量子位），解析后按标题与摘要关键词粗分类、按链接去重、按发布时间排序，最多保留 120 条（30 天）。
-- 资讯只保存标题、短摘要、来源、发布时间与原文链接，首页标题都指向原始出处；抓取失败会保留上一次成功的数据，单源失败记录在 healthz 的 `lastError`/`failedFeeds` 中。
-- 微服务接口：`GET /healthz`、`GET /api/news?limit=30&category=models`、`POST /api/news/refresh`（配置 `NEWS_REFRESH_TOKEN` 后需携带 `Authorization: Bearer <token>` 或 `X-Refresh-Token`）。
+- 资讯只保存标题、短摘要、来源、发布时间与原文链接，首页标题都指向原始出处；抓取失败会保留上一次成功的数据，错误会脱敏后写入日志与状态文件，healthz 只暴露条目数、更新时间和未翻译计数等汇总状态。
+- 入库后资讯服务会用 `DEEPSEEK_API_KEY`（默认复用现有 chat key，模型 `deepseek-v4-flash`）把标题与摘要批量翻译成中英文两侧并随状态持久化；首页按页面语言优先显示译文，翻译失败时回退原文，并按 15 分钟到 6 小时的指数退避在后续调度中重试。
+- 微服务接口：`GET /healthz`、`GET /api/news?limit=30&category=models`、`POST /api/news/refresh`（需配置 `NEWS_REFRESH_TOKEN` 并携带 `Authorization: Bearer <token>` 或 `X-Refresh-Token`，未配置时默认返回 401；仅本地调试可显式设置 `NEWS_ALLOW_UNAUTHENTICATED_REFRESH=1`）；返回条目包含原文 `title`/`summary` 以及翻译后的 `titleZh`/`titleEn`/`summaryZh`/`summaryEn`。
 - Web 端通过 `NEWS_BASE_URL`（默认 `http://localhost:9002`）在服务端读取并做 4.5 秒超时兜底；资讯服务不可用时首页仍正常渲染 Hero，并显示暂不可用提示。
 
 ## 部署

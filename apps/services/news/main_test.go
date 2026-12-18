@@ -204,6 +204,10 @@ func TestCleanText(t *testing.T) {
 	if got := cleanText("5 < 10 and 7 > 3", 100); got != "5 < 10 and 7 > 3" {
 		t.Fatalf("comparison text should stay intact: %q", got)
 	}
+	bidi := cleanText("Hello \u202eWorld\u2066 test\u2069", 100)
+	if strings.ContainsAny(bidi, "\u202e\u2066\u2069") {
+		t.Fatalf("bidi control characters should be removed: %q", bidi)
+	}
 }
 
 func TestMergeItemsDedupeRetentionAndMax(t *testing.T) {
@@ -391,6 +395,134 @@ func TestHandlersAndRefreshAuth(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("refresh with token status=%d body=%s", rec.Code, rec.Body.String())
 	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/news/refresh", nil)
+	req.Header.Set("X-Refresh-Token", "secret-token")
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refresh with X-Refresh-Token status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/news/refresh", nil)
+	req.Header.Set("Authorization", "Bearer wrong-token")
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token should be 401, got %d", rec.Code)
+	}
+}
+
+func TestUnauthenticatedRefreshDisabledByDefault(t *testing.T) {
+	server := testServer(t)
+	defer server.Close()
+	cfg := testConfig(t, server.URL, "")
+	svc := newService(cfg)
+	svc.now = func() time.Time { return fixedNow }
+	rec := httptest.NewRecorder()
+	svc.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/news/refresh", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("refresh without configured token should be 401, got %d", rec.Code)
+	}
+	if len(svc.snapshot().Items) != 0 {
+		t.Fatal("unauthorized refresh should not fetch items")
+	}
+
+	optIn := testConfig(t, server.URL, "")
+	optIn.AllowUnauthenticatedRefresh = true
+	openSvc := newService(optIn)
+	openSvc.now = func() time.Time { return fixedNow }
+	rec = httptest.NewRecorder()
+	openSvc.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/news/refresh", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("explicit unauthenticated refresh opt-in status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRefreshConflictWhenBusy(t *testing.T) {
+	cfg := testConfig(t, "http://example.invalid", "secret-token")
+	svc := newService(cfg)
+	svc.refreshMu.Lock()
+	defer svc.refreshMu.Unlock()
+	req := httptest.NewRequest(http.MethodPost, "/api/news/refresh", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec := httptest.NewRecorder()
+	svc.handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("concurrent refresh should return 409, got %d", rec.Code)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("refresh response should be no-store, got %q", rec.Header().Get("Cache-Control"))
+	}
+}
+
+func TestHTTPClientRedirectPolicy(t *testing.T) {
+	client := newHTTPClient(time.Second)
+	via := []*http.Request{httptest.NewRequest(http.MethodGet, "https://example.com/feed", nil)}
+
+	cases := []struct {
+		target  string
+		wantErr bool
+	}{
+		{"https://example.com/feed2", false},
+		{"https://www.example.com/feed2", false},
+		{"https://evil.example.net/feed2", true},
+		{"http://example.com/feed2", true},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+		err := client.CheckRedirect(req, via)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("redirect to %s error=%v, wantErr=%v", tc.target, err, tc.wantErr)
+		}
+	}
+
+	loopbackVia := []*http.Request{httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8000/feed", nil)}
+	loopbackReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/internal", nil)
+	if err := client.CheckRedirect(loopbackReq, loopbackVia); err == nil || !strings.Contains(err.Error(), "private address blocked") {
+		t.Fatalf("expected private redirect to be blocked, got %v", err)
+	}
+}
+
+func TestNormalizeDeepSeekBaseURL(t *testing.T) {
+	if got := normalizeDeepSeekBaseURL("https://api.deepseek.com/"); got != "https://api.deepseek.com" {
+		t.Fatalf("unexpected https base: %q", got)
+	}
+	if got := normalizeDeepSeekBaseURL("http://127.0.0.1:8080"); got != "http://127.0.0.1:8080" {
+		t.Fatalf("loopback http should be allowed for local mocks: %q", got)
+	}
+	if got := normalizeDeepSeekBaseURL("http://evil.example.com"); got != defaultDeepSeekBaseURL {
+		t.Fatalf("insecure remote base should fallback: %q", got)
+	}
+}
+
+func TestStateFilePermissions(t *testing.T) {
+	server := testServer(t)
+	defer server.Close()
+	cfg := testConfig(t, server.URL, "")
+	svc := newService(cfg)
+	svc.now = func() time.Time { return fixedNow }
+	if err := svc.refresh(context.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	info, err := os.Stat(cfg.DataFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("state file permissions = %o, want 600", perm)
+	}
+}
+
+func TestRedactSecrets(t *testing.T) {
+	svc := newService(Config{DeepSeekAPIKey: "sk-super-secret-key", RefreshToken: "refresh-secret"})
+	got := svc.redact("Authorization: Bearer refresh-secret; key=sk-super-secret-key; other sk-abcdefghijklmnop")
+	for _, leaked := range []string{"refresh-secret", "sk-super-secret-key", "sk-abcdefghijklmnop"} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("secret %q not redacted: %q", leaked, got)
+		}
+	}
+	if !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("expected redaction marker: %q", got)
+	}
 }
 
 func TestNeedsRefresh(t *testing.T) {
@@ -426,6 +558,14 @@ func TestConfigAndBadEnvFallbacks(t *testing.T) {
 	if cfg.RefreshInterval != defaultRefreshInterval || cfg.MaxItems != defaultMaxItems || cfg.FetchTimeout != defaultFetchTimeout {
 		t.Fatalf("bad env values should fall back: %+v", cfg)
 	}
+	if cfg.DeepSeekBaseURL != defaultDeepSeekBaseURL || cfg.DeepSeekModel != defaultDeepSeekModel {
+		t.Fatalf("unexpected deepseek defaults: %+v", cfg)
+	}
+	t.Setenv("NEWS_ALLOW_UNAUTHENTICATED_REFRESH", "1")
+	if cfg = loadConfig(); !cfg.AllowUnauthenticatedRefresh {
+		t.Fatal("explicit unauthenticated refresh opt-in not applied")
+	}
+	t.Setenv("NEWS_ALLOW_UNAUTHENTICATED_REFRESH", "")
 	t.Setenv("NEWS_REFRESH_HOURS", "6")
 	t.Setenv("NEWS_MAX_ITEMS", "50")
 	t.Setenv("NEWS_FETCH_TIMEOUT_SECONDS", "10")

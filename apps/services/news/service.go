@@ -2,14 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,23 +22,32 @@ import (
 )
 
 const (
-	defaultRefreshInterval = 24 * time.Hour
-	defaultRetention       = 30 * 24 * time.Hour
-	defaultMaxItems        = 120
-	defaultFetchTimeout    = 15 * time.Second
-	minRetryInterval       = 15 * time.Minute
+	defaultRefreshInterval  = 24 * time.Hour
+	defaultRetention        = 30 * 24 * time.Hour
+	defaultMaxItems         = 120
+	defaultFetchTimeout     = 15 * time.Second
+	minRetryInterval        = 15 * time.Minute
+	defaultTranslateTimeout = 30 * time.Second
+	defaultDeepSeekBaseURL  = "https://api.deepseek.com"
+	defaultDeepSeekModel    = "deepseek-v4-flash"
 )
 
 // Config 控制资讯服务的抓取、存储与 HTTP 行为。
 type Config struct {
-	Port            string
-	DataFile        string
-	RefreshInterval time.Duration
-	Retention       time.Duration
-	MaxItems        int
-	FetchTimeout    time.Duration
-	RefreshToken    string
-	Feeds           []Feed
+	Port                        string
+	DataFile                    string
+	RefreshInterval             time.Duration
+	Retention                   time.Duration
+	MaxItems                    int
+	FetchTimeout                time.Duration
+	RefreshToken                string
+	AllowUnauthenticatedRefresh bool
+	Feeds                       []Feed
+
+	DeepSeekAPIKey   string
+	DeepSeekBaseURL  string
+	DeepSeekModel    string
+	TranslateTimeout time.Duration
 }
 
 // NewsItem 是返回给 Web 端的一条资讯。
@@ -48,6 +61,10 @@ type NewsItem struct {
 	Summary     string    `json:"summary"`
 	PublishedAt time.Time `json:"publishedAt"`
 	Language    string    `json:"language"`
+	TitleZh     string    `json:"titleZh,omitempty"`
+	TitleEn     string    `json:"titleEn,omitempty"`
+	SummaryZh   string    `json:"summaryZh,omitempty"`
+	SummaryEn   string    `json:"summaryEn,omitempty"`
 }
 
 type feedError struct {
@@ -56,11 +73,14 @@ type feedError struct {
 }
 
 type state struct {
-	Items         []NewsItem  `json:"items"`
-	LastAttemptAt *time.Time  `json:"lastAttemptAt,omitempty"`
-	LastSuccessAt *time.Time  `json:"lastSuccessAt,omitempty"`
-	LastError     string      `json:"lastError,omitempty"`
-	FailedFeeds   []feedError `json:"failedFeeds,omitempty"`
+	Items                  []NewsItem  `json:"items"`
+	LastAttemptAt          *time.Time  `json:"lastAttemptAt,omitempty"`
+	LastSuccessAt          *time.Time  `json:"lastSuccessAt,omitempty"`
+	LastError              string      `json:"lastError,omitempty"`
+	LastTranslateAttemptAt *time.Time  `json:"lastTranslateAttemptAt,omitempty"`
+	TranslateFailures      int         `json:"translateFailures,omitempty"`
+	LastTranslateError     string      `json:"lastTranslateError,omitempty"`
+	FailedFeeds            []feedError `json:"failedFeeds,omitempty"`
 }
 
 type service struct {
@@ -85,12 +105,20 @@ func newService(cfg Config) *service {
 	if cfg.FetchTimeout <= 0 {
 		cfg.FetchTimeout = defaultFetchTimeout
 	}
+	if cfg.TranslateTimeout <= 0 {
+		cfg.TranslateTimeout = defaultTranslateTimeout
+	}
+	cfg.DeepSeekBaseURL = normalizeDeepSeekBaseURL(cfg.DeepSeekBaseURL)
+	cfg.DeepSeekModel = strings.TrimSpace(cfg.DeepSeekModel)
+	if cfg.DeepSeekModel == "" {
+		cfg.DeepSeekModel = defaultDeepSeekModel
+	}
 	if len(cfg.Feeds) == 0 {
 		cfg.Feeds = append([]Feed(nil), defaultFeeds...)
 	}
 	svc := &service{
 		cfg:    cfg,
-		client: &http.Client{Timeout: cfg.FetchTimeout},
+		client: newHTTPClient(cfg.FetchTimeout),
 		now:    time.Now,
 	}
 	loaded, err := loadState(cfg.DataFile)
@@ -108,11 +136,14 @@ func (s *service) snapshot() state {
 	items := append([]NewsItem(nil), s.state.Items...)
 	failed := append([]feedError(nil), s.state.FailedFeeds...)
 	return state{
-		Items:         items,
-		LastAttemptAt: s.state.LastAttemptAt,
-		LastSuccessAt: s.state.LastSuccessAt,
-		LastError:     s.state.LastError,
-		FailedFeeds:   failed,
+		Items:                  items,
+		LastAttemptAt:          s.state.LastAttemptAt,
+		LastSuccessAt:          s.state.LastSuccessAt,
+		LastError:              s.state.LastError,
+		LastTranslateAttemptAt: s.state.LastTranslateAttemptAt,
+		TranslateFailures:      s.state.TranslateFailures,
+		LastTranslateError:     s.state.LastTranslateError,
+		FailedFeeds:            failed,
 	}
 }
 
@@ -137,7 +168,10 @@ type fetchOutcome struct {
 func (s *service) refresh(ctx context.Context) error {
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
+	return s.refreshLocked(ctx)
+}
 
+func (s *service) refreshLocked(ctx context.Context) error {
 	attempt := s.now().UTC()
 	feeds := s.cfg.Feeds
 	outcomes := make(chan fetchOutcome, len(feeds))
@@ -167,7 +201,7 @@ func (s *service) refresh(ctx context.Context) error {
 	failures := make([]feedError, 0)
 	for outcome := range outcomes {
 		if outcome.err != nil {
-			failures = append(failures, feedError{SourceID: outcome.sourceID, Message: outcome.err.Error()})
+			failures = append(failures, feedError{SourceID: outcome.sourceID, Message: s.redact(outcome.err.Error())})
 			continue
 		}
 		incoming = append(incoming, outcome.items...)
@@ -177,11 +211,14 @@ func (s *service) refresh(ctx context.Context) error {
 	s.mu.Lock()
 	previous := s.state
 	next := state{
-		Items:         append([]NewsItem(nil), previous.Items...),
-		LastAttemptAt: &attempt,
-		LastSuccessAt: previous.LastSuccessAt,
-		LastError:     previous.LastError,
-		FailedFeeds:   failures,
+		Items:                  append([]NewsItem(nil), previous.Items...),
+		LastAttemptAt:          &attempt,
+		LastSuccessAt:          previous.LastSuccessAt,
+		LastError:              previous.LastError,
+		LastTranslateAttemptAt: previous.LastTranslateAttemptAt,
+		TranslateFailures:      previous.TranslateFailures,
+		LastTranslateError:     previous.LastTranslateError,
+		FailedFeeds:            failures,
 	}
 	if len(incoming) > 0 {
 		next.Items = mergeItems(previous.Items, incoming, attempt, s.cfg.Retention, s.cfg.MaxItems)
@@ -194,11 +231,38 @@ func (s *service) refresh(ctx context.Context) error {
 			next.LastError = "no feeds returned usable items"
 		}
 	}
+	next.LastError = s.redact(next.LastError)
+	if !s.translationEnabled() {
+		next.LastTranslateError = ""
+		next.TranslateFailures = 0
+	}
 	s.state = next
 	s.mu.Unlock()
 
+	// 先落盘资讯本体，让 API 在翻译完成前也能返回原始标题与摘要。
 	if err := saveState(s.cfg.DataFile, next); err != nil {
 		log.Printf("news: save state failed: %v", err)
+		return err
+	}
+	if !s.translationEnabled() || len(next.Items) == 0 {
+		return nil
+	}
+
+	translated, _, translateErr := s.translateItems(ctx, next.Items)
+	final := next
+	final.Items = translated
+	final.LastTranslateError = s.redact(translateErr)
+	final.LastTranslateAttemptAt = &attempt
+	if translateErr != "" {
+		final.TranslateFailures++
+	} else {
+		final.TranslateFailures = 0
+	}
+	s.mu.Lock()
+	s.state = final
+	s.mu.Unlock()
+	if err := saveState(s.cfg.DataFile, final); err != nil {
+		log.Printf("news: save translated state failed: %v", err)
 		return err
 	}
 	return nil
@@ -306,7 +370,7 @@ func saveState(path string, current state) error {
 		return nil
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(current, "", "  ")
@@ -335,7 +399,7 @@ func saveState(path string, current state) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
+	if err := os.Chmod(tmpName, 0o600); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
@@ -403,41 +467,154 @@ func (s *service) handleNews(w http.ResponseWriter, r *http.Request) {
 
 func (s *service) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	current := s.snapshot()
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":            true,
-		"items":         len(current.Items),
-		"feeds":         len(s.cfg.Feeds),
-		"lastUpdated":   current.LastSuccessAt,
-		"lastAttemptAt": current.LastAttemptAt,
-		"lastError":     current.LastError,
-		"failedFeeds":   current.FailedFeeds,
+		"ok":                 true,
+		"items":              len(current.Items),
+		"feeds":              len(s.cfg.Feeds),
+		"lastUpdated":        current.LastSuccessAt,
+		"lastAttemptAt":      current.LastAttemptAt,
+		"translationEnabled": s.translationEnabled(),
+		"untranslatedItems":  countUntranslated(current.Items),
 	})
 }
 
 func (s *service) handleRefresh(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if !s.authorizedRefresh(r) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.FetchTimeout+5*time.Second)
+	if !s.refreshMu.TryLock() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "refresh already in progress"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), s.refreshTimeout())
 	defer cancel()
-	if err := s.refresh(ctx); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+	err := func() error {
+		defer s.refreshMu.Unlock()
+		return s.refreshLocked(ctx)
+	}()
+	if err != nil {
+		log.Printf("news: manual refresh failed: %s", s.redact(err.Error()))
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "refresh failed"})
 		return
 	}
 	current := s.snapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":            true,
-		"items":         len(current.Items),
-		"lastUpdated":   current.LastSuccessAt,
-		"lastAttemptAt": current.LastAttemptAt,
-		"lastError":     current.LastError,
+		"ok":                 true,
+		"items":              len(current.Items),
+		"lastUpdated":        current.LastSuccessAt,
+		"lastAttemptAt":      current.LastAttemptAt,
+		"translationEnabled": s.translationEnabled(),
+		"untranslatedItems":  countUntranslated(current.Items),
 	})
+}
+
+func newHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return errors.New("unsupported redirect scheme")
+			}
+			if !sameRedirectHost(via[0].URL.Hostname(), req.URL.Hostname()) {
+				return errors.New("cross-host redirect blocked")
+			}
+			if req.URL.Scheme == "http" && !isLoopbackHostname(req.URL.Hostname()) {
+				return errors.New("insecure redirect blocked")
+			}
+			if isPrivateHost(req.Context(), req.URL.Hostname()) {
+				return errors.New("redirect to private address blocked")
+			}
+			return nil
+		},
+	}
+}
+
+func isPrivateHost(ctx context.Context, host string) bool {
+	lower := strings.ToLower(strings.TrimSuffix(host, "."))
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(lower); ip != nil {
+		return isPrivateIP(ip)
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, lower)
+	if err != nil {
+		// 解析失败交给后续请求正常报错，只有确认私有地址才拦截。
+		return false
+	}
+	for _, addr := range ips {
+		if isPrivateIP(addr.IP) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPrivateIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+}
+
+func isLoopbackHostname(host string) bool {
+	lower := strings.ToLower(strings.TrimSuffix(host, "."))
+	if lower == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(lower); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func sameRedirectHost(from, to string) bool {
+	normalize := func(host string) string {
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
+		return strings.TrimPrefix(host, "www.")
+	}
+	return normalize(from) != "" && normalize(from) == normalize(to)
+}
+
+func normalizeDeepSeekBaseURL(raw string) string {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	if raw == "" {
+		return defaultDeepSeekBaseURL
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && !(parsed.Scheme == "http" && isLoopbackHostname(parsed.Hostname()))) {
+		log.Printf("news: invalid DEEPSEEK_BASE_URL, fallback to %s", defaultDeepSeekBaseURL)
+		return defaultDeepSeekBaseURL
+	}
+	return raw
+}
+
+var (
+	bearerPattern = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]+`)
+	apiKeyPattern = regexp.MustCompile(`sk-[A-Za-z0-9_-]{8,}`)
+)
+
+func (s *service) redact(text string) string {
+	if text == "" {
+		return ""
+	}
+	for _, secret := range []string{s.cfg.DeepSeekAPIKey, s.cfg.RefreshToken} {
+		secret = strings.TrimSpace(secret)
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, "[REDACTED]")
+		}
+	}
+	text = bearerPattern.ReplaceAllString(text, "Bearer [REDACTED]")
+	text = apiKeyPattern.ReplaceAllString(text, "[REDACTED]")
+	return text
 }
 
 func (s *service) authorizedRefresh(r *http.Request) bool {
 	if s.cfg.RefreshToken == "" {
-		return true
+		return s.cfg.AllowUnauthenticatedRefresh
 	}
 	token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 	if token == "" {
@@ -446,7 +623,9 @@ func (s *service) authorizedRefresh(r *http.Request) bool {
 	if token == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.RefreshToken)) == 1
+	provided := sha256.Sum256([]byte(token))
+	expected := sha256.Sum256([]byte(s.cfg.RefreshToken))
+	return subtle.ConstantTimeCompare(provided[:], expected[:]) == 1
 }
 
 func validCategory(category string) bool {

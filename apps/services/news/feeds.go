@@ -449,7 +449,7 @@ func cleanText(value string, maxRunes int) string {
 	var b strings.Builder
 	pendingSpace := false
 	for _, r := range value {
-		if unicode.IsSpace(r) || r == 0x200b || r == 0xfeff {
+		if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || r == 0x200b || r == 0xfeff {
 			pendingSpace = b.Len() > 0
 			continue
 		}

@@ -1,2 +1,2 @@
-export type { NewsCategory, NewsFeed, NewsItem } from './news'
-export { NEWS_CATEGORIES, normalizeNewsFeed, emptyNewsFeed, isNewsCategory } from './news'
+export type { NewsCategory, NewsFeed, NewsItem, NewsLocale } from './news'
+export { NEWS_CATEGORIES, emptyNewsFeed, isNewsCategory, normalizeNewsFeed } from './news'

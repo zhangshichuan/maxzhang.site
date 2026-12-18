@@ -236,6 +236,14 @@ function startNews() {
   }
   const fileEnv = envFromFiles(['apps/services/news/.env'])
   const env = mergeEnv(process.env, fileEnv)
+  // 本地开发默认复用 chat 服务的 DeepSeek 配置，避免重复粘贴 key。
+  const chatEnv = envFromFiles(['apps/services/chat/.env'])
+  for (const key of ['DEEPSEEK_API_KEY', 'DEEPSEEK_MODEL', 'DEEPSEEK_BASE_URL']) {
+    if (!env[key] && chatEnv[key]) env[key] = chatEnv[key]
+  }
+  if (!env.DEEPSEEK_API_KEY) {
+    log('dev', '未检测到 DEEPSEEK_API_KEY，资讯标题与摘要将保持原文（可在 apps/services/news/.env 或 chat/.env 配置）')
+  }
   if (!env.NEWS_DATA_FILE) env.NEWS_DATA_FILE = path.join(root, 'tmp', 'news-dev.json')
   const newsDir = path.join(root, 'apps/services/news')
   log('news', '正在启动（go run . :9002）…')
