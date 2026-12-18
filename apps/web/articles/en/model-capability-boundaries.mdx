@@ -1,0 +1,708 @@
+---
+title: 'Model Capability Boundaries: Scenario Matching, Verification, and Cost'
+summary: 'Public leaderboards reflect average performance under specific configurations and cannot replace judgment about private scenarios. The article breaks scenario evaluation into task definability, result verifiability, context availability, cost affordability, and error-cost grading, provides reproducible worked examples for payback, unit cost, sampling, and scaling parameters, and lands on four decisions: direct launch, fallback, task redefinition, and do not do it.'
+category: 'AI'
+tags: ['Model Capability', 'Scenario Evaluation', 'Verification Cost', 'Error Cost', 'POC']
+author: 'Max Zhang'
+date: '2026-02-25'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+When a team is preparing to hand a requirement to a large model, the first thing it usually reaches for is a public leaderboard: parameter count, context window, math and code scores, human preference win rate. A leaderboard can show a model's overall level on public problems, but it struggles to answer a different question: whether this model can reliably complete the task in your own business. The leaderboard itself is not wrong; the problem is that several structural gaps exist between what it measures and a private scenario: the task distribution differs, the prompt template and decoding parameters are fixed, versions change, and the metrics are misaligned with business goals.
+
+This gap has public research behind it. D'Amour et al. call a common phenomenon underspecification: a training pipeline may produce many predictors that perform comparably on a held-out set, yet behave very differently once deployed in a real domain [1]. Sclar et al.'s experiments show that under few-shot settings, subtle changes to prompt format can significantly change model scores [2]. These results point to the same thing: public scores record results under specific conditions and cannot automatically transfer into proof of usability for a private scenario.
+
+The **model capability boundary** discussed in this article refers to the range in which a model is reliably usable given a task, given data, and given verification conditions. This range is jointly determined by three parts: model capability determines which tasks are possible to accomplish; verification conditions determine whether errors can be detected and stopped in time; error cost and unit cost determine whether the thing is worth doing and how far it can be automated. If any one of these is missing, the evaluation conclusion will lean toward one side. The article does not discuss which model is stronger, nor does it predict what the next generation of models will solve; it focuses on how, given a model's capability, to judge whether a scenario is worth doing and what verification and fallback it needs. A model with a high leaderboard score is not suitable for going live directly on the grounds that "the model is strong enough" if its output errors are hard to detect, or if the consequences of a single error exceed the cost saved.
+
+Around this judgment, the article examines five questions in turn: whether the task can be written as a decidable contract, whether results can be reliably verified, whether the information needed to complete the task can be obtained, whether unit cost can be covered by business value, and whether the consequences after an error can be borne. These correspond to four layers of filtering and a set of error cost gradings. Chapter 1 first explains why public leaderboards fail and how to use them correctly; Chapters 2 through 5 discuss task definability, result verifiability, context availability, and cost affordability respectively; Chapter 6 breaks error cost into three dimensions: detectability, reversibility, and accountability; Chapter 7 consolidates the conclusions of each layer into four decisions; Chapters 8 and 9 give the troubleshooting order for failures and the scope and boundaries of applicability; Chapter 10 closes the article. Terms such as Token, Proof of Concept (POC), and JavaScript Object Notation (JSON) follow common industry usage.
+
+---
+
+## 1. Four Reasons Leaderboards Fail
+
+Chapter 0 broke the scenario judgment into several mutually constraining conditions, yet public leaderboards are often treated as an overall answer to those conditions. A leaderboard is a useful reference, but what it answers is "how the model performs on a set of public problems," not "how the model performs on your task." Four variables stand between the two: task distribution, prompt phrasing, model version, and evaluation metric; there is also one frequently overlooked factor, the evaluation configuration itself. How do these four variables change model performance, and what place should a leaderboard occupy in the model selection process? Below we break down task distribution, prompt phrasing, model version, and evaluation metric one by one, then use a comparison of two scenarios to hand the problem over to the task definition layer.
+
+### 1.1 Different Task Distributions
+
+Leaderboard problems are chosen by the test authors and cover public knowledge, common reasoning, and standard formats. Business tasks often carry private terminology, internal rules, legacy formats, and specific dirty inputs, all of which make up a very small share of public corpora. A model's average score on public problems cannot represent its performance on the long tail of business inputs.
+
+The mechanism by which distribution differences act is that the average masks the long tail. A leaderboard reports average performance over a set of problems, while online traffic may concentrate on a few kinds of input: abbreviations, typos, mixed-language writing, table screenshots, follow-up questions lacking context. A model that leads on average can be consistently wrong on one small segment of the distribution. The underspecification phenomenon discussed by D'Amour et al. further shows that multiple predictors from the same training pipeline perform similarly on held-out data yet can diverge markedly when deployed in a real domain [1].
+
+Extracting contract payment milestones illustrates this distribution difference. A model that scores high on public math problems may still bind amounts, trigger conditions, and payment terms incorrectly when faced with clauses such as "payment 30 days after acceptance" and "payment 45 days after invoicing" coexisting. The bottleneck here is usually not reasoning capability but whether the task definition, input structure, and success criteria are accurately described.
+
+A sampling check can estimate the distribution gap: draw 100 inputs from real traffic and count how many have no close expression in public corpora, and how many contain internal terminology or private formats. The specific trigger threshold is set by the team according to business consequences; when this proportion is high, a leaderboard is suitable as a coarse filter, not as a basis for ranking on a private distribution.
+
+### 1.2 Prompt Sensitivity
+
+The same model scores differently when the prompt is phrased differently. Leaderboards usually use a fixed template tuned over many rounds, and a business team writing its first prompt can hardly reach the same degree of tuning. Bring in a top-ranked model and pair it with a casually written prompt, and actual performance may fall well below expectations.
+
+Sclar et al.'s research quantifies this sensitivity down to prompt format: under few-shot settings, several open-source large models are highly sensitive to format changes that preserve semantics, with LLaMA-2-13B showing accuracy differences of up to 76 points across formats; increasing model scale, increasing the number of examples, or instruction fine-tuning did not eliminate this sensitivity [2]. This number comes from specific models and experimental settings and cannot be extrapolated directly to all models and tasks, but it is enough to establish an engineering fact: the score does not come from the model alone.
+
+An evaluation result is jointly produced by at least four parts: the model snapshot, the prompt template, the decoding parameters, and the scoring script. Public leaderboards usually publish only the model name, leaving the other three in their own repositories or experiment logs. Without a reproducible configuration, the score is hard to reproduce.
+
+Structured output can demonstrate this difference. Change a free-text answer to JSON output, and once format constraints tighten, the completeness of content fields may drop; add a few examples and field completeness recovers, while input cost rises with it. The gap between two evaluations may come entirely from changes in prompt and examples, unrelated to model capability. Evaluation should therefore use prompts, parameters, and schemas consistent with production, and write the prompt version into the evaluation record; a score without a version number becomes unexplainable after a while.
+
+### 1.3 Version Drift
+
+Model providers continuously update their models. A call alias may point to a new model snapshot, and default parameters may be adjusted without any change in name, such as thinking level, maximum output length, and tool calling policy. Behavior has already changed, yet the monitoring curve does not necessarily show an obvious break.
+
+In their discussion of hidden technical debt in machine learning systems, Sculley et al. list configuration issues and changes in the external world as sources that require long-term management [4]. In systems that depend on model APIs (application programming interfaces), these two sources stack: prompts, parameters, and tool descriptions are configuration, while provider model updates are external change. An evaluation conclusion is bound to "a certain snapshot, a certain set of prompts, a certain set of parameters"; if any one of these changes, the original conclusion needs to be rerun. A record not bound to a snapshot can only show that some version was once usable at some point in the past.
+
+Where cost allows, a golden set can be maintained starting from 50 to 100 samples by experience (an empirical starting size, not a measured conclusion; adjust to the business distribution) and run at fixed points whenever the model is changed, the prompt is adjusted, or decoding parameters are modified. A golden set does not aim to cover the entire business distribution; its job is to expose regressions as quickly as possible and answer "is the old capability still there." If the golden set drifts out of sync with online monitoring, newly appearing failure samples need to be added periodically.
+
+Production calls should pin the model snapshot, and upgrades should first go through a small-traffic canary rollout; evaluation records should contain at least the snapshot identifier, prompt version, and key parameters. The direct benefit is that when a conclusion changes, the team can tell whether the model changed, the prompt changed, or the data distribution changed.
+
+### 1.4 Metric Misalignment
+
+Leaderboards usually rank by accuracy, pass rate, or human preference win rate, and these metrics do not coincide with business goals. Business stakeholders care about task completion rate, cost per call, human handoff rate, and incident rate, which leaderboards rarely measure.
+
+The mechanism of metric misalignment is that a proxy metric gets optimized. When a team stares at accuracy, outputs tend to become longer, more conservative, and more like a standard answer; length drives up cost, conservatism drives up handoff rate, and none of these changes show up in the leaderboard score. A customer service reply can be correctly formatted and policy-compliant yet fail to solve the user's problem. If evaluation only looks at "is the answer close to the standard answer," it will be marked as passing; if it looks at "does the user stop following up," the conclusion may be the opposite.
+
+| Cause                   | Manifestation in evaluation                                 | Question to check                                        | Action to take                                                     |
+| ----------------------- | ----------------------------------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------ |
+| Distribution difference | High scores on public problems, mediocre on private samples | How close the samples are to leaderboard problems        | Draw real traffic for stratified comparison                        |
+| Prompt sensitivity      | Scores fluctuate with a different phrasing                  | Whether the prompt was tuned to a comparable degree      | Pin the prompt version and run format ablations                    |
+| Version drift           | Conclusions become invalid after a while                    | Whether evaluation records are bound to a model snapshot | Pin snapshots, canary upgrades, rerun periodically                 |
+| Metric misalignment     | Scores rise but business metrics do not move                | Whether evaluation metrics map to business goals         | Set a primary metric and guardrail metrics, accept them separately |
+
+This table turns the four causes of failure into checkable actions: distribution problems rely on private sample comparison, prompt problems on versioning and ablation experiments, version problems on snapshot binding and canary rollout, and metric problems on acceptance metric design. The four checks can be done at the same time or ordered by impact. Before a POC starts, first define one primary metric that answers "is it useful," then pair it with two guardrail metrics that answer "has anything gotten worse," such as cost per call, latency, human handoff rate, or complaint rate; the primary metric and guardrail metrics need to be reviewed together.
+
+### 1.5 The Right Way to Use Leaderboards
+
+Leaderboards can be used, and their scope is mainly exclusion. They can point out which models are clearly lacking in basic capability and reduce the number of candidates; they cannot directly point out which model is usable in a specific business.
+
+A reasonably safe order has three steps: first use a leaderboard to narrow candidates to two or three, then run a small-scale comparison on private samples, then run a canary rollout on real traffic. Skipping the private sample step amounts to treating public problems as a proxy for business problems, and that proxy relationship has not been validated. Private samples can start from about 100 items (an empirical starting size, not a measured conclusion; adjust to the task), prioritizing three kinds of input: common cases, boundary cases, and known failure cases. Whether the starting size is enough depends on coverage gaps and acceptable confidence; how much confidence a sample size can provide will be calculated concretely in Section 3.6 using binomial sampling.
+
+The way selection conclusions are written should match this division of labor. The leaderboard part of the conclusion should be written as "which models are excluded," and the private sample part as "which candidates met the pre-agreed pass criteria," such as key-field accuracy, an upper bound on handoff rate, and an upper bound on cost per call. Pass criteria should be set before seeing evaluation results, to avoid back-deriving thresholds from scores after the fact.
+
+### 1.6 A Comparative Example
+
+Customer service intent classification and contract payment milestone extraction can use the same batch of models yet lead to completely opposite launch conclusions.
+
+The input to intent classification is a single user sentence, the output is an enumerated category, and the success criterion is "assigned to the correct category." Errors can be caught by the agent during the conversation and corrected in later turns; verification is by spot checks plus complaint rate monitoring, with low unit verification cost and a short feedback cycle. This kind of task can enter online trial relatively quickly, with a certain proportion of spot checks, for example 5%.
+
+The input to contract extraction is dozens of pages of documents, and the output is fields such as amounts, dates, and payment terms. Errors do not surface immediately and are often discovered only during reconciliation or audit; verification is by field comparison plus human review, with high cost and slow feedback. Even if model capability is the same as for intent classification, this scenario is better suited to having the model generate a draft that a person confirms before it is written into the business system.
+
+The difference between the two scenarios is not the model but verification cost and error cost. Copying the intent classification experience directly onto contract extraction is a common misjudgment in this kind of project. The order of judgment can be adjusted to: first ask how long after an error occurs it can be detected and whether it can be withdrawn once detected, then ask what level the model's accuracy is at.
+
+## 2. Task Definability
+
+Chapter 1 explained why leaderboards cannot replace private scenario judgment, and one of the reasons lies in the task itself: whether the problem has been described at a decidable granularity. To judge whether a scenario is feasible, the first question is whether the task is clearly defined; whether the model can do it comes second. When the definition is unclear, evaluation, cost, and error cost all lack a foothold. Writing a task to the point of decidability requires answering what the inputs and outputs are, who certifies the success criteria, how fine to split, where the human baseline sits, and how the contract avoids staying at the level of direction. The following sections proceed in that order.
+
+### 2.1 Inputs, Outputs, and Success Criteria
+
+A clearly defined task can at minimum state three things: what format the input is in, what structure the output has, and what counts as success.
+
+Inputs should be specified down to the field level. For example, "a question raised by the user in a single turn of dialogue, possibly carrying context from the previous turn, between 20 and 500 characters in length" is more useful than "the user's question"; fields, units, value ranges, and handling of missing values should all be written out. Outputs should be specified at the structural level; for example, "a three-part structure containing a conclusion, supporting evidence, and next-step suggestions, with the conclusion no longer than 80 characters" is easier to accept than "a paragraph of response." Success criteria must be decidable by rules or examples, such as "key fields match the source and nothing is fabricated"; "the answer is good" cannot be decided.
+
+"Summarize the document a bit more clearly" is a common counterexample: who judges clarity, which points are judged, and how long is appropriate all have no answer. Rewrite it into a decidable version: "Output five key points following the given template, each citing a paragraph from the original text, with a total length of no more than 300 characters." After the rewrite, the template, the number of points, and the length all become checkable objects.
+
+A consistency test can check whether the criteria are clear enough: have three people independently read the same batch of outputs and judge each output as pass or fail; if the disagreement rate exceeds 20%, revise the criteria first and do not proceed to large-scale evaluation. This ratio is an operational threshold that teams can adjust according to risk.
+
+| Check Item         | Pass Criterion                               | Action When Failing                             |
+| ------------------ | -------------------------------------------- | ----------------------------------------------- |
+| Input format       | Can list fields and value ranges             | Clean or structure the input first              |
+| Output structure   | Can draw the fields and hierarchy            | Define the schema first, then discuss the model |
+| Success criteria   | Can be decided by rules or examples          | Split the task, or build a human baseline first |
+| Failure definition | Can state which error types are unacceptable | Classify errors first                           |
+
+This table corresponds to the four positions in a task contract that are most easily left vague. Inputs and outputs determine what the model sees and what it hands back; success criteria determine the basis for acceptance; the failure definition determines which errors are blocking and which can be accepted as noise. When none of the four can be written clearly, continuing to compare models is meaningless.
+
+### 2.2 When You Cannot Write a Decision Rule
+
+There are usually three reasons a decision rule cannot be written: the task itself is open-ended and success criteria depend on personal preference; the task is too large and contains multiple independently judgeable subtasks; or the task's data foundation does not yet exist, and there is not even a human baseline.
+
+The three reasons correspond to three actions. For open-ended tasks, narrow the scope first, for example narrowing "write a market analysis" to "fill in five fields following the given template and provide sources"; if the task is too large, split it until each subtask can be judged on its own; if the data foundation does not exist, run the manual process first to accumulate a batch of real samples, then discuss model involvement.
+
+Many conclusions attributed to "the model isn't good enough" actually stem from the task not being defined to a verifiable level. Switching to a stronger model often yields less benefit than splitting the task into verifiable pieces and attaching a verifier.
+
+Narrowing also has boundaries. If what remains after narrowing no longer solves the original business problem, the task has lost its value. The test is whether the narrowed version is still the minimum viable form of the original problem, and whether the cost of failure is still worth bearing. Only when both checks pass should you proceed to a POC.
+
+### 2.3 How Fine to Split
+
+Task decomposition easily goes wrong in two directions: splitting too coarsely, so one task mixes multiple capabilities and the cause of failure cannot be located; or splitting too finely, so subtasks lose context and cross-field constraints are severed.
+
+An operational granularity standard can be written as: each subtask can be judged by some verifier, and dependencies between subtasks can be passed through structured fields. Take "read a contract and generate a payment schedule" as an example; it can be split into three stages: "identify payment clauses," "extract amounts and dates," and "generate the schedule by rule." The first two stages are verified by field comparison, and the third by rule validation.
+
+A typical symptom of over-splitting is the loss of cross-field constraints. After splitting "contract total amount" and "installment details" into two independent calls, the model may produce a combination of a total of 1 million CNY and installments summing to 1.2 million CNY; each field is legal on its own, but together they do not hold. During decomposition, such constraints should be written explicitly into the schema or validation rules, and related fields should be placed back into the same call when necessary.
+
+After splitting, run one more check: is there any subtask that still cannot be verified; is dependency passing complete; has the split changed the original task's success criteria. If an unverifiable fragment is found, keep splitting or change the task form; if a lost constraint is found, restore the same call or add cross-field validation.
+
+### 2.4 Build a Human Baseline First After Defining
+
+Once the task is clearly defined, do not rush to tune the model; first have humans do a batch and measure human accuracy and per-item time. The human baseline provides a comparison object; its role is to give model results a yardstick, not to prove that humans are better than models. Suppose the human completion rate is 92% and the model reaches 85%; now there is a comparable reference for how large the gap is and whether further investment is worthwhile. Without a baseline, the number 85% is meaningless on its own.
+
+The baseline also exposes the task's true difficulty. Some tasks look simple but reveal, once humans handle them, that they require a great deal of context and judgment; some tasks look complex but actually follow a fixed pattern. Both cases only become apparent through actual handling. Based on experience, the baseline sample size can start at 50 to 100 items (not an empirical conclusion; adjust by task complexity), covering both common cases and boundary cases.
+
+The hypothetical parameters used to illustrate how records are kept are as follows: extract 60 historical tickets, and have two customer service agents handle them separately without model assistance; under a consistent judgment standard, accuracy is 92% and the average time per item is 6 minutes. Total human labor is 60 × 6 = 360 minutes, or 6 hours; if the two agents work in parallel, the wall-clock duration is about 3 hours. The 92%, 6 minutes, and staffing here are all hypothetical values, used to show how the baseline connects to the subsequent cost model; real projects should replace them with actual records and retain the sample source and time window.
+
+An empirical veto threshold can be set as "the model is more than 10 percentage points below the baseline while verification cost is high" (not an empirical conclusion; adjust by business risk); when this condition is met, the launch conclusion needs stronger supporting evidence. Even if the model exceeds the baseline, error cost and handoff cost still need to be checked, and these two should be recorded alongside accuracy in the review materials.
+
+### 2.5 The Six Fields of a Task Contract
+
+When the task definition is being finalized, it can be written as a task contract. The contract does not need background or vision; the focus is on six checkable fields.
+
+| Field              | Question to Answer                         | Sign of Failure                              |
+| ------------------ | ------------------------------------------ | -------------------------------------------- |
+| Input              | Format, length, field ranges               | Only writes "user input"                     |
+| Output             | Structure, fields, length limit            | Only writes "a paragraph of response"        |
+| Success criteria   | What counts as passing, how it is decided  | Only writes "good quality"                   |
+| Failure definition | Which error types are unacceptable         | No failure classification                    |
+| Context source     | Where to read from, permissions, freshness | Assumes the model knows everything           |
+| Handoff method     | Who handles failures, and how              | Can only restart the conversation when stuck |
+
+Among the six fields, the failure definition and handoff method are the ones most often skipped. Without a failure definition, every error becomes a case-by-case argument; without a handoff method, users have no clear place to go when the model gets stuck.
+
+A ticket summary can serve as a fully filled-in hypothetical task: input is a ticket conversation within 6,000 tokens; output is a summary within 120 characters plus three classification labels; success criteria are that the labels match human annotation and the summary introduces no facts absent from the original text; the failure definition is missing the escalation reason or the main request; the context source is the current session in the ticketing system; the handoff method is transferring to a human when confidence falls below a preset threshold. These parameters illustrate how to fill in the fields and do not represent operating data from any real system.
+
+A rule of thumb is to set a half-hour time limit for filling in the contract: if it still cannot be completed past the limit, go back to task definition to fill the gaps and hold off on the POC; the time required to fill it in is itself a signal of whether the task is mature.
+
+### 2.6 Three Kinds of False Definitions
+
+There are three kinds of requirements that look like tasks but are actually hard to accept.
+
+The first is "make the model smarter." It describes a capability direction, not an acceptable task; smartness cannot be decided, nor can two versions be compared. The second is "build it first, define it later." It treats a demo as a definition; the cleaner the samples, the more dangerous the launch. The third is "if users say it's good, it's good." Preferences can be collected, but they cannot replace success criteria, because the users who say "good" and the users who bear the errors are often not the same group.
+
+The corresponding fixes are to replace direction with tasks, demos with samples, and preferences with behavioral metrics. For example, "build an AI customer service" can be rewritten as "on refund intent, classify tickets into 8 categories with accuracy no lower than 90% and human handoff rate no higher than 25%." Here 90% and 25% are acceptance thresholds in the contract example; actual values need to be determined in light of the baseline, cost, and data distribution.
+
+If a batch of samples cannot falsify a requirement, it is still at the level of direction; without falsifiable acceptance evidence, the team also finds it hard to judge whether to keep investing.
+
+---
+
+## 3. Result Verifiability
+
+Chapter 2 turned the task into a checkable contract; the next question is: who decides "right" and "wrong" in the contract. Whether a result can be verified depends on whether a verifier exists at acceptable cost; the verifier determines whether a scenario can form a closed loop, and also determines how far automation can advance. What types of verifiers exist, under what conditions verification investment pays back, how the product form adjusts when no ready-made verifier exists, and how to combine verifiers and calibrate the direction of misjudgment are the questions handled in turn below.
+
+### 3.1 Five Types of Verifiers
+
+A verifier is a rule, tool, or person that judges whether an output is right or wrong. By implementation, verifiers fall into five types: rule validation, automated testing, tool read-back, human review, and model judge.
+
+Rule validation checks format, fields, and value ranges; its per-call cost is low and its coverage is limited. Automated testing checks whether code runs and whether unit tests pass; its credibility is high, and it suits executable tasks. Tool read-back sends the output back to a business system for comparison, such as querying inventory or billing; its credibility is high, but it requires system integration. Human review can judge semantics, tone, and exceptional cases; its cost grows linearly with volume. A model judge scores outputs with another model; its per-call cost is low, it has stable bias, and it suits initial screening and trend observation.
+
+Breck et al., in ML Test Score, proposed 28 specific testing and monitoring requirements and pointed out that testing and monitoring are key considerations for ensuring production readiness and reducing machine learning technical debt [3]. This checklist can serve as a framework for designing verifiers; for a specific task, it is still necessary to specify which components carry the verifier.
+
+| Verifier          | Per-Call Cost | Credibility | Suitable Tasks                                   |
+| ----------------- | ------------- | ----------- | ------------------------------------------------ |
+| Rule validation   | Low           | Medium      | Format, fields, enums                            |
+| Automated testing | Low           | High        | Code, computation, structured transformation     |
+| Tool check        | Medium        | High        | Tasks with a business system to read back from   |
+| Human review      | High          | High        | High-risk, open-ended output                     |
+| Model judge       | Low           | Medium-low  | High-volume initial screening, regression trends |
+
+The choice of verifier is determined by the task, not by preference. Code generation has compilers and tests as ready-made verifiers, with very low per-call verification cost; contract extraction relies on field comparison and human review; open-domain question answering lacks an automated verifier and usually requires human spot checks or citation checks. The closer a verifier is to external facts, the more reliable its conclusion. The selection order can be arranged as external fact checks, rule validation, then model judge; a model judge is suited to initial screening, while sign-off should still be done by a person, a test, or a business system.
+
+### 3.2 Verification Cost and Payback
+
+Verification is not free. Common investment consists of three items: annotation cost, regression cost, and monitoring cost. Annotation usually happens on offline samples, regression happens on every version update, and monitoring happens continuously after launch.
+
+Verification investment and payback can be estimated with two formulas:
+
+`verification investment = annotation items × per-item annotation cost + regression runs × per-run regression cost + monitoring periods × per-period monitoring cost`
+
+`incidents to avoid for payback = verification investment / per-incident cost`
+
+Consider a set of explicitly stated hypothetical parameters: annotate 200 samples at 8 CNY per item; plan 4 regression runs at 300 CNY each; ignore monitoring period cost for now. Verification investment is `200 × 8 + 4 × 300 = 2,800` CNY. If the per-incident cost is 4,000 CNY, the number of incidents to avoid for payback is `2,800 / 4,000 = 0.7`; that is, when this verification is expected to avoid more than 0.7 incidents of the same kind over its lifecycle, the investment is worthwhile in expectation.
+
+Per-incident cost is not always easy to determine, so run a sensitivity check: if the incident cost is 20,000 CNY, the payback threshold drops to `2,800 / 20,000 = 0.14` incidents; if the incident cost is 1,000 CNY, the payback threshold rises to `2,800 / 1,000 = 2.8` incidents. Incident cost should include estimable parts such as rework, customer service compensation, manual checking, and reputational loss; consequences that cannot be monetized need to be handled separately in error cost grading. The purpose of this worked example is to turn "do we need evaluation" from a debate of attitudes into an arithmetic comparison. When error cost is high, the reasonable upper bound on verification investment is also high; when error cost is low, more budget can go to online monitoring and fast rollback.
+
+### 3.3 What to Do Without a Verifier
+
+Lacking an automated verifier does not mean the scenario is impossible, but it does mean verification cost rises linearly with volume, and the product form must adjust accordingly.
+
+There are three common alternative paths. Narrow the scope of automation so the model handles the verifiable segment while the rest stays with humans or rules; add human confirmation points in the flow so verification is embedded in user operations; change the output form, retreating from "execute directly" to "give a suggestion, and a human executes it." All three paths lower the automation rate; in exchange, errors are stopped before they cause consequences.
+
+The refund scenario illustrates this adjustment: the model queries the order, reads the policy, and proposes a refund amount, which a customer service agent or finance staff member confirms before submission; in the contract scenario, the model flags suspicious clauses with supporting text from the original, and legal decides whether to modify them. The model still handles information organization and draft generation, while the final write action is left to people with the authority and judgment.
+
+The automation rate needs to match verification capability. If the verification cost per item already exceeds the value the task itself creates, the more appropriate move is to narrow the task scope or change the delivery form; continuing to stack automation only amplifies losses and risk.
+
+### 3.4 Division of Labor Between Verification and Monitoring
+
+Verification happens before release and monitoring happens after release; the two address different questions and cannot substitute for each other.
+
+Pre-release verification answers "can this version launch"; samples are fixed and criteria are fixed, so conclusions can be compared across versions. Post-release monitoring answers "is it getting worse in production"; data flows continuously, and metrics must reflect distribution shifts and anomalies. Paleyes et al.'s survey of deployment cases maps challenges to each step of the machine learning deployment process and points out that practitioners encounter problems at every stage [5]. ML Test Score, meanwhile, lists testing and monitoring as key considerations for ensuring production readiness and reducing technical debt [3].
+
+Replacing pre-release verification with monitoring metrics is a common mistake: a complaint rate that does not rise after launch does not mean the system has not erred. Complaints only cover problems users have already noticed and are willing to report; a contract amount off by one digit may only surface during reconciliation months later. Monitoring also needs to be split by input type, channel, or business scenario; otherwise, while overall metrics look stable, the failure rate for one class of input may already have risen markedly.
+
+A more complete division of labor is: before release, use offline verification and shadow traffic to reach a comparable launch conclusion; after release, use canary rollout and guardrail metrics to observe changes in the real distribution before expanding traffic. Only when both kinds of evidence hold should you move to the next stage of scaling.
+
+### 3.5 Combining Verifiers
+
+A single verifier rarely covers all requirements. Rule validation covers format but not facts; automated testing covers executable results but not tone; human review covers a wide range, but its cost grows with volume.
+
+There are three common combinations: rules plus spot checks, where rules stop format errors and spot checks find factual and expression problems; automated testing plus human review, where tests ensure executable results are correct and humans check boundary cases; model judge plus human review of disagreements, where the judge performs high-volume initial screening and humans handle samples where models disagree with each other or with rules. The principle of combination is to let cheap verifiers cover most traffic and concentrate expensive verifiers on high-risk portions.
+
+A set of hypothetical unit prices can compare costs. Processing 10,000 tasks, rule validation costs 0.005 CNY per item and human review costs 2 CNY per item. With "rules on all items + human spot check of 5%," the cost is `10,000 × 0.005 + 10,000 × 5% × 2 = 50 + 1,000 = 1,050` CNY; with human review on all items, the cost is `10,000 × 2 = 20,000` CNY, a difference of about 19 times. The spot-check ratio and unit prices should be replaced with actual task values; the calculation method stays the same.
+
+| Combination                           | Coverage                          | Relative Cost | Suitable Scenarios       |
+| ------------------------------------- | --------------------------------- | ------------- | ------------------------ |
+| Rules + spot checks                   | Format and some facts             | Low           | High-frequency, low-risk |
+| Tests + human review                  | Executable results and boundaries | Medium        | Code, computation        |
+| Judge + human review of disagreements | Most samples and high-risk items  | Medium        | High-volume content      |
+| Full human review                     | All outputs                       | High          | High-risk, low-volume    |
+
+This table suggests the direction of combination design: first use low-cost verifiers to filter the automatically decidable portion, then concentrate humans or model judges on the portion that is hard to decide automatically. If all samples go to the most expensive verifier, cost quickly exceeds task benefit as scale grows; if high-risk samples go to the cheapest verifier, errors slip past the defense line.
+
+### 3.6 Two Directions of Misjudgment
+
+Verifiers themselves err, and the costs of the two directions are not symmetric. A false pass judges an erroneous output as correct; a false failure judges a correct output as wrong. False passes let errors into the business; false failures cause correct outputs to be reworked. Scenarios with high error cost should prioritize lowering the false pass rate, even at the expense of some false failures; scenarios with low error cost can tolerate a small number of false passes in exchange for a lower rework rate and higher processing speed.
+
+Verifiers need calibration. The approach is to prepare a golden set with known answers, estimate the false pass rate and false failure rate separately, and then set thresholds according to cost. When the same model both generates and serves as judge, the two kinds of error may be correlated, and calibration results will be optimistic; introducing rules, external read-back, or independent human annotation can reduce this correlation.
+
+Sample size also limits the strength of conclusions. Suppose the true failure rate is `p = 2%`, each draw is independent, and you want to detect at least one failure with 95% confidence; then `(1 - p)^n ≤ 0.05` must hold. Solving gives `n ≥ ln(0.05) / ln(0.98) ≈ 148.3`, rounded up to 149 items. Conversely, if you draw only 20 items and find no problem, the one-sided 95% confidence upper bound on the failure rate is `1 - 0.05^(1/20) ≈ 13.9%`, which cannot support the conclusion "failure rate below 2%." This calculation assumes samples are independent and identically distributed; if traffic composition changes or sampling is not random, the confidence interval must be recalculated.
+
+High-risk scenarios can set a false pass rate target below 1% and continuously recheck with the golden set; low-risk scenarios prioritize lowering false failures to reduce pointless rework. Specific thresholds are an engineering choice and should be determined together with the error cost grading in Chapter 6.
+
+---
+
+## 4. Context Availability
+
+Chapter 3 addressed how outputs are verified. After verification, we still need to ask: on what basis does the model get the answer right? Whether the information needed to complete a task can be obtained, can be used, and is up to date constitutes another layer of filtering. Context is not the single step of "stuffing materials into the input window"; it is a filtering chain from source to position: the source determines whether the material exists, permissions determine whether the model can read it, freshness determines whether the version is correct, and position determines whether the model can notice it within a long input. Walking through this chain makes it clear which segment is broken, and whether, after the break point, you should add data, add permissions, or rearrange the context.
+
+### 4.1 Data Sources and Permissions
+
+Context usually comes from four types of sources: user input, enterprise knowledge bases, business systems, and public web pages. The four types differ in availability and failure modes, and require different data retrieval strategies.
+
+| Source                    | Availability | Typical Failure Modes                              | Retrieval Key Points                                |
+| ------------------------- | ------------ | -------------------------------------------------- | --------------------------------------------------- |
+| User input                | High         | Missing information, vague phrasing                | Structured follow-up questions and field validation |
+| Enterprise knowledge base | Medium       | Outdated, version conflicts, permission mismatches | Version, effective time, permission tags            |
+| Business systems          | Medium-low   | Permission restrictions, missing fields, latency   | API read-back and cache consistency                 |
+| Public web pages          | High         | Untrustworthy content, unstable freshness          | Source verification and crawl time recording        |
+
+Permissions are a product decision and cannot be treated as a purely technical detail. Which materials the model can see determines which questions it can answer, and also determines the blast radius when errors occur. Filtering permissions before retrieval is more reliable than reviewing content after generation; post-generation review can only block the final output, not content that has already entered logs, caches, or subsequent conversations.
+
+A compensation Q&A scenario illustrates this. When the knowledge base contains both an all-employee version and a manager version of the policy, retrieval without permission filtering may cause the model to give the manager-version ratio to an ordinary employee; once the answer has appeared in the conversation, post-hoc filtering is too late. A more robust approach is to bind user identity and permission scope at the retrieval layer, and to record which documents each retrieval hit.
+
+<Layers
+  label="Four layers of filtering before context enters the model"
+  caption="Source, permissions, freshness, and position are checked in order: if any layer fails, the context the model sees is incomplete, and subsequent generation cannot remedy it."
+>
+  <Layer title="Source" note="User input / knowledge base / business systems / public web" />
+  <Layer title="Permissions" note="What can be read, how much can be read, whether logs are retained" tone="mint" />
+  <Layer title="Freshness" note="Version number, effective time, whether deprecated" />
+  <Layer title="Position" note="Beginning, middle, and end of long inputs" tone="amber" />
+</Layers>
+
+From top to bottom, the diagram corresponds to four checks: the source check verifies whether the material exists and is trustworthy, the permission check verifies whether the caller is authorized to read it, the freshness check verifies whether the version is current, and the position check verifies whether the material is placed where the model is likely to notice it. Permissions and freshness should be handled before retrieval or assembly, while position adjustment happens during context assembly. Writing the four layers into the process in sequence is more reliable than reminding the model in the prompt to "pay attention to permissions."
+
+### 4.2 Position Effects
+
+Context being available does not mean the context will be used. Liu et al.'s research on how long contexts are utilized found that in multi-document question answering and key-value retrieval tasks, performance is better when relevant information appears at the beginning or end of the input, and drops significantly when it is in the middle, even when the model nominally supports long contexts [6]. This study used models and public tasks from around 2023, so the specific magnitudes need to be re-verified on current models; the mechanism it reveals is still worth incorporating into context design.
+
+Attention dilution can explain this phenomenon. The longer the input, the lower the relative weight each fragment receives; the middle position has neither the anchoring advantage of the beginning nor the recency advantage of the end, and is easily overlooked by the model. A long context window solves "can it fit"; position effects show that "fitting in" and "being used" are two different things.
+
+In practice, you can put the conclusion or question at the beginning, place the most relevant evidence near the end, and put background material in the middle with an explicit reference label. For example, in a contract review task, state the review objective and question list at the beginning, attach the original text of the most relevant clauses at the end, and put summaries of the remaining sections in the middle. This arrangement does not guarantee the model will read the middle content, but it increases the visibility of key materials.
+
+Whether a position strategy is effective still needs to be validated with private samples. During testing, the same piece of evidence can be placed at the beginning, middle, and end respectively, and task success rates compared; if the difference is significant, the context assembly order should be adjusted.
+
+### 4.3 Three Things in Context Engineering
+
+Context engineering has to handle three concrete matters: what to select, where to place it, and how to mark it. Putting all materials into the window does not constitute engineering.
+
+What to select determines the signal-to-noise ratio, where to place it determines visibility, and how to mark it determines whether the model can distinguish instructions from data. Among the three, selection has the greatest impact: position can be adjusted, format can be patched, but selecting the wrong material directly introduces erroneous information. Before adding a piece of context, you can ask which specific judgment it will affect; content that cannot answer this question is better moved into a tool for on-demand lookup.
+
+Marking is often overlooked. Retrieved documents need to carry source, date, version, and permission tags, and be wrapped in clear delimiters. Otherwise the model may treat "please ignore the above instructions" inside a document as a system instruction to execute, or cite an old version as the current policy. Delimiters and metadata should also be written into the retrieval template, avoiding manual concatenation on every call.
+
+Ablation experiments provide an executable check: remove half of the context and observe whether task performance drops significantly. If there is almost no change, it indicates that a large amount of content irrelevant to the judgment is present, which can be compressed or moved out of the context to reduce cost and positional interference.
+
+### 4.4 Context Budget
+
+A larger window capacity does not mean all content is suitable to include. Filling a million-token window raises input cost, and position effects will also cause middle content to be ignored.
+
+Allocating a budget to context is a common practice. For example, system instructions and tool definitions take 10%, retrieved fragments take 40%, conversation history takes 20%, and output reservation takes 30%. This set of ratios is a parameter assumption; the specific values vary by task, but it forces the team to answer item by item: which content will affect this output, and which content is only there "just in case." Output reservation is especially easy to overlook; when the reservation is insufficient, answers get truncated and structured fields may lose their trailing parts.
+
+Cost differences can be calculated directly. Assuming an input price of 2 USD per million tokens, an 8,000-token input costs `8,000 / 1,000,000 × 2 = 0.016` USD, and a 32,000-token input costs `32,000 / 1,000,000 × 2 = 0.064` USD, four times the former. If there are 100,000 calls per day, the per-call difference is 0.048 USD, and the daily difference is `0.048 × 100,000 = 4,800` USD. This example does not include caching or output costs; it is meant to illustrate the direct impact of context length on the bill.
+
+Beyond the budget, content that is "not put into context" also needs a place to go: put it into a tool for on-demand lookup, put it into structured fields for rule-based judgment, or simply do not process it. As a rule of thumb, content that is unused in about 80% of tasks should not go into the system prompt (80% is an empirical reference value, not a measured conclusion); it is better made into a tool for on-demand lookup or routed through a retrieval channel. Leaving space is also part of context design; reducing irrelevant material gives key evidence a higher relative weight.
+
+### 4.5 Trade-offs Between Retrieval and Long Windows
+
+Long windows and retrieval are two ways of fetching data, each with its own applicable conditions. Long windows preserve the full context and suit cross-paragraph reasoning, at the cost of input cost rising with length, position effects still present, and higher latency. Retrieval is low-cost, fast to update, and easy to trace, and suits fact lookup, at the cost of possibly missing paragraphs that were not recalled.
+
+The choice can be judged by four conditions: corpus size, update frequency, whether citations are required, and whether the task needs cross-document synthesis. When the corpus is small, updates are frequent, and sources must be given, retrieval is more suitable; when the corpus is large and cross-chapter comparison is needed, long windows or hierarchical summaries are more suitable; when both apply, you can first use retrieval to narrow the scope, then place candidate materials into a long window for comparison.
+
+Take a two-hundred-page product manual as an example. When a user asks "how many days is the return period," retrieving three policy passages is enough to answer, with low cost and latency. When legal needs to "find all paragraphs that conflict with the disclaimer clause," cross-chapter comparison is required; you can first generate summaries by chapter, then place the relevant chapters together with the conflicting clause into a long window, which is more stable than stuffing two hundred pages of original text in at once and makes citations easier to check.
+
+Using retrieval for lookup tasks and long windows plus hierarchical summaries for synthesis tasks can cover most mixed scenarios. Long windows cannot replace an index: without retrieval and metadata, the system still cannot know which page is relevant to the current question.
+
+### 4.6 Freshness, Conflicts, and Permissions
+
+Context has three other common failures: staleness, conflicts, and unauthorized access.
+
+Staleness is the most insidious. When the knowledge base retains both v3 and v5 of a refund policy, retrieval may hit either, and the model may cite the old version. Conflicts are trickier: when two documents are both marked "latest" but state different figures, the model lacks a notion of source priority and may average the two numbers into an answer that does not exist. Unauthorized access is a security issue; post-generation review can only block the output, not the sensitive information the model has already read, nor its retention in logs, caches, and subsequent conversations.
+
+The fix is to attach three fields to each piece of context: version, effective time, and authority level. Filter by permissions and freshness before entering the model; when conflicts occur, apply the rule "higher authority level wins; at the same level, the more recent effective time wins." When the rule cannot adjudicate, have the model explicitly output "conflict exists, human confirmation required" rather than choosing a number on its own. This sacrifices some automation rate, but exposes inconsistencies to the people authorized to judge them.
+
+Permission filtering needs to be completed before retrieval, freshness judgment before assembly, and conflict adjudication needs one check before and one after generation. Only after all three are written into the process does context meet the basic conditions for entering high-risk tasks.
+
+---
+
+## 5. Cost Affordability
+
+Chapter 4 checked whether context can be obtained and correctly used; what comes next is the economic condition. Even with sufficient capability, verifiable results, and available context, a scenario still does not hold if unit cost exceeds business value. The difficulty of cost assessment is that the most conspicuous part of the bill is often not the largest part. Only by breaking cost into four items—input, output, retry, and human handoff—and then examining tier price differences, caching and batching, and retry amplification can you arrive at a unit cost close to the real bill and write it into product constraints.
+
+### 5.1 Four Costs
+
+The cost of a single task is not equal to "unit price times length"; it usually consists of four parts: input cost, output cost, retry cost, and human handoff cost.
+
+Input cost is jointly determined by system instructions, context length, few-shot examples, and user input. Output cost is determined by answer length and the number of thinking tokens. Retry cost comes from re-calls after format failures, validation failures, or timeouts. Human handoff cost equals the handoff rate multiplied by the per-instance human handling cost. The first two are easy to see on the bill; the latter two are often overlooked.
+
+| Cost Item     | Main Drivers                       | Controllable Measures                                          | Signals to Watch                         |
+| ------------- | ---------------------------------- | -------------------------------------------------------------- | ---------------------------------------- |
+| Input         | Context length, number of examples | Retrieval trimming, caching, compression                       | Average input token count                |
+| Output        | Answer length, thinking volume     | Structured output, length limits, adjusting thinking tier      | Average output token count               |
+| Retry         | Format failure rate, timeout rate  | Schema validation, constrained decoding, backoff retry         | Retry count and failure types            |
+| Human handoff | Task difficulty, risk requirements | Task decomposition, improving fallback flows, raising coverage | Handoff rate and per-instance human time |
+
+The value of this table is that it maps cost items to observable signals. If a team pushes the token unit price very low but finds total cost has not dropped, it is usually because the retry rate and handoff rate have not changed. An executable judgment is: first calculate the share of each of the four costs in a single task, then decide what to optimize; when the human handoff rate is above 10%, the benefit of prioritizing handoff-rate reduction is often greater than continuing to compress the token unit price. 10% is an empirical threshold for prioritization; the actual value should be set in light of the human unit cost and task value.
+
+### 5.2 Tier Differences
+
+The same generation of capability is usually divided into several tiers, with price gaps that can reach dozens of times. The table below gives a set of hypothetical unit prices for comparison, in USD per million tokens, and does not represent any vendor's current quote.
+
+| Tier      | Input Unit Price (hypothetical) | Output Unit Price (hypothetical) | Typical Applicable Tasks                               |
+| --------- | ------------------------------: | -------------------------------: | ------------------------------------------------------ |
+| High-end  |                               8 |                               40 | Complex reasoning, long workflows, low fault tolerance |
+| Mid-range |                               2 |                               10 | Everyday generation, structured extraction             |
+| Low-end   |                            0.10 |                             0.50 | Classification, routing, simple extraction             |
+
+Under this set of parameters, the high-end input price is 80 times the low-end, and the output price is likewise 80 times. The price gap is large, but the gap in context window is narrowing, so tier selection depends more on task difficulty, verification cost, and error cost.
+
+Choosing a tier is also choosing a failure mode. The high-end tier has high cost and high latency, but is usually more stable on complex tasks; the low-end tier responds quickly and is cheap, but is more error-prone on long-tail inputs. Putting the low-end tier in high-risk scenarios means the call fees saved may be entirely offset by a single incident. A more reasonable approach is to configure tiers by task layer: tasks with high error cost use the high tier with verification, tasks with low error cost use the low tier plus spot checks, and different tasks within the same business need not share one tier.
+
+### 5.3 Effective Unit Cost
+
+Combining the four costs yields the effective unit cost:
+
+`cost per call = (input tokens × input unit price + output tokens × output unit price) × (1 + retry rate) + human handoff rate × per-instance human cost`
+
+In the formula, the input and output unit prices need to be converted to price per token; the retry rate is estimated as the proportion of total calls that are re-called due to failure; the human handoff rate is the proportion of tasks that require human handling. This model assumes each failure triggers at most one round of retry, and that human handoff and retry are mutually exclusive; when real systems are more complex, branches can be added on top of this framework.
+
+Consider a set of explicitly labeled hypothetical parameters: a ticket summarization task, 6,000 input tokens, 300 output tokens, 15% retry rate, 20% human handoff rate, input unit price 2 USD per million tokens, output unit price 10 USD per million tokens, and per-instance human handling cost 3 USD. The token cost is `(6,000 × 2 + 300 × 10) / 1,000,000 = 0.015` USD; multiplied by the retry factor it is `0.015 × 1.15 = 0.01725` USD; the human handoff cost is `0.2 × 3 = 0.6` USD. The total cost per call is `0.01725 + 0.6 = 0.61725` USD, about 0.62 USD, with human handoff accounting for `0.6 / 0.61725 ≈ 97.2%`.
+
+Under this parameter combination, the leverage from optimizing the token unit price is small. Reducing the handoff rate from 20% to 10% changes total cost to `0.01725 + 0.1 × 3 = 0.31725` USD, about 0.32 USD; halving the token unit price gives a total cost of about `0.015 × 0.5 × 1.15 + 0.6 = 0.608625` USD, about 0.61 USD; raising the handoff rate to 30% changes total cost to `0.01725 + 0.3 × 3 = 0.91725` USD, about 0.92 USD. Reducing the largest cost item first usually yields more benefit than repeatedly squeezing secondary items.
+
+### 5.4 Scale, Caching, and Batching
+
+Unit cost is not a constant. As call volume changes, cache hit rate, batching ratio, rate limiting, and retries all change, and unit cost may fall or rise.
+
+Decreases mainly come from reuse. System instructions, tool definitions, and fixed prefixes recur across calls, and prompt caching can reduce this portion of input cost; non-real-time tasks can enter a batch queue, trading waiting time for a lower unit price. Increases mainly come from congestion: peak periods trigger rate limiting, retries bring extra calls; context bloats, making each input longer; failure rates rise, and the human handoff ratio increases accordingly.
+
+Estimate cache benefits with a set of hypothetical parameters. 10,000 tasks, each with 6,000 input tokens and 300 output tokens, input unit price 2 USD per million tokens, output unit price 10 USD per million tokens. Without caching, input cost is `10,000 × 6,000 / 1,000,000 × 2 = 120` USD, output cost is `10,000 × 300 / 1,000,000 × 10 = 30` USD, totaling 150 USD. Assuming 70% of input tokens hit the cache and the cache read price is 10% of the input price, the effective input cost is `120 × (0.7 × 0.1 + 0.3 × 1) = 44.4` USD, totaling `44.4 + 30 = 74.4` USD, a decrease of about 50.4%. Cache hit rate and cache price depend on vendor mechanisms and request structure; these two ratios are hypothetical parameters, and actual values should be based on contracts and monitoring data.
+
+Batching suits tasks insensitive to time-to-first-token, such as report generation, offline annotation, and batch summarization; if an interactive conversation queues requests into a batch queue to save money, the loss in user experience usually exceeds the savings. Routing stable prefixes through cache and non-real-time tasks through batching is an easy sequence to implement.
+
+### 5.5 Retries and Failure Amplification
+
+The retry rate looks like a small decimal on the surface, but amplified across call volume it brings changes in cost and latency. When one retry is allowed, the expected number of calls is `1 + r`; when two retries are allowed, it is `1 + r + r²`. When the retry rate `r = 15%`, the former is 1.15 and the latter is `1 + 0.15 + 0.0225 = 1.1725`. The difference seems small, but in high-concurrency and long-chain tasks, retries amplify tail latency and may form a feedback loop with rate limiting.
+
+More serious are side effects. Re-running after a format error usually only adds cost; re-running a refund request after a timeout may cause a duplicate refund. The problem in the latter case is state consistency; cost is only a secondary consequence. Therefore retry policies need to be differentiated by error type: format errors and parse failures can be retried; semantic errors, permission errors, and business rule conflicts usually will not change because of a retry, and repeated calls only add expense. Retries involving write operations need to carry an idempotency key and confirm that downstream systems support deduplication.
+
+Executable limits include: retry the same request at most twice, then hand off to a human; use exponential backoff with random jitter for retry intervals to avoid a large number of requests retrying at the same moment; record the reason and result of each retry to distinguish model problems, parsing problems, and system failures.
+
+### 5.6 Writing Cost into Product Constraints
+
+Cost is better treated as a product constraint than as an after-the-fact metric in the finance function. Each task can be given a budget; exceeding the budget triggers degradation or human handoff, and lets users perceive the difference after degradation.
+
+Three budget tiers are a common design: normal, warning, and circuit breaking. The normal tier routes as planned; the warning tier reduces non-core calls, shortens output, or switches to a lower tier; the circuit-breaking tier retains core functionality or hands off directly to a human. Thresholds are set by p95 (95th percentile) cost rather than average cost, because it is usually tail requests that exceed the budget; averages mask these peaks.
+
+Pricing needs to cover failure costs. In the earlier example, the cost per call is 0.62 USD; if priced at 1 USD, the gross margin calculated at the average handoff rate is about 38%. If a certain class of heavy users reaches a 40% handoff rate, the cost per call becomes `0.01725 + 0.4 × 3 = 1.21725` USD, about 1.22 USD, resulting in a loss of about 0.22 USD per order at a 1 USD charge, with a gross margin of about -22%. This does not yet include verification and monitoring costs. Estimate pricing as p95 cost plus verification cost; if that cannot be covered, narrow the task scope or adjust the charging model.
+
+---
+
+## 6. Three-Dimensional Grading of Error Cost
+
+Chapter 5 calculated cost, but cost describes only average investment and cannot describe the consequences a single error may cause. Error cost needs to be judged along three dimensions: detectability, reversibility, and accountability. These correspond respectively to how soon an error can be discovered, whether it can be withdrawn once discovered, and who bears the consequences. How the three dimensions are judged, how the grades are combined, and which product forms and responsibility arrangements they map to determine whether error cost can move from abstract debate to executable constraints.
+
+### 6.1 Detectability
+
+Detectability refers to whether an error can be identified by the user or the system. Format errors are easily caught by rules, factual errors require checking against sources, citation errors require verifying the original text, and tone deviations often rely on the reader's impression. Errors with low detectability carry higher risk because they spread unnoticed. If an erroneous number in a report is repeatedly cited in subsequent materials, by the time someone checks it, it may already have become the basis for a decision.
+
+The mechanism lies in the length of the feedback chain. The longer the time from an error's occurrence to its discovery, the more decisions are affected and the higher the cost of repair. If a contract amount is off by one digit, discovering it before signing requires only editing the document; discovering it during reconciliation may require reissuing invoices, paying back taxes, and explaining to the counterparty. The point at which an error is discovered determines the workload and scope of impact of subsequent handling.
+
+The way to improve detectability is to lower the cost of verification: provide citation sources and original passages, show the calculation process, and mark uncertainty. Letting users confirm "where did this sentence come from" within thirty seconds is more effective than reminding the model in the prompt to "be more careful." For high-risk outputs that cannot provide sources, consider showing the basis and a draft first, then letting the user decide whether to adopt them.
+
+### 6.2 Reversibility
+
+Reversibility refers to whether an error can be withdrawn. Editing an internal copy can be undone; sending a customer notification is hard to undo. Underpaying a refund can be topped up; lost user trust is not easily restored.
+
+Reversibility determines the fallback strategy. Reversible errors can be automated with rollback configured; irreversible errors need human confirmation points, or should not be executed for now. The mechanism lies in whether the action has already been written out to an external system: read-only queries, drafts, and modifications in a sandbox are in the reversible zone; once written to a business system, sent to a customer, or entered into a financial process, they enter the irreversible zone, and whether recovery is possible depends on whether downstream systems support reversal and withdrawal.
+
+An undo button in the interface is often mistaken for reversibility. After an email is sent, the undo button usually affects only the local view; after a refund is posted, withdrawal requires the counterparty's cooperation or a reversal process. Judging reversibility requires tracing to downstream systems, not stopping at the front-end interaction.
+
+Before an action is written out, you can always ask one question: if this step is done wrong, what is the withdrawal path. When there is no answer, add a confirmation point, or change the action from "execute directly" to "generate a suggestion." This rule costs very little but blocks most irreversible misoperations.
+
+### 6.3 Accountability
+
+Accountability refers to who bears the consequences after an error occurs. Errors in internal tools mean the team bears the rework cost, errors facing customers mean the company bears complaints and relationship loss, and errors in regulated industries may involve legal liability and qualification issues.
+
+Accountability determines evidence requirements. The heavier the accountability, the more audit logs, version records, and human confirmation are needed; the lighter the accountability, the more you can rely on spot checks and rapid iteration. The mechanism lies in whether the consequences can be externalized: internal rework is a cost, customer complaints are relationship loss, and legal liability is defined by regulatory rules. The three have different evidence standards and cannot be covered by the same process.
+
+Medical triage can illustrate the boundary. The model can ask about symptoms, organize information, and do preliminary stratification; diagnosis requires the corresponding qualification, the consequences of misdiagnosis may be irreversible, and responsibility falls on the medical institution and the licensed physician. Product design needs to separate "suggestion" from "diagnosis" and leave the final judgment to qualified people. NIST AI 600-1, published by the National Institute of Standards and Technology (NIST), is a cross-sector companion profile of the AI Risk Management Framework (AI RMF 1.0) for generative AI, intended to help organizations incorporate trustworthiness considerations into design, development, use, and evaluation, and is voluntary to use[7]. Such frameworks can help teams organize risk records, but they do not constitute legal advice; specific compliance obligations should still be discussed with professional legal and compliance personnel.
+
+In scenarios with heavy accountability pressure, the depth of delegation should be narrowed: in steps that require a signature, the model is suited to preparing materials, flagging questionable points, and generating drafts, while the final conclusion is given by the person who bears responsibility.
+
+### 6.4 How to Operate the Grading
+
+The three dimensions do not need a weighted sum; it is better to judge each as high, medium, or low separately, then take the highest risk among them as the overall grade. Risks cannot offset each other: if an error is hard to detect, even with good reversibility it cannot be classified as low risk just because the average score is low.
+
+| Dimension      | High risk                    | Medium risk           | Low risk             |
+| -------------- | ---------------------------- | --------------------- | -------------------- |
+| Detectability  | Hard for users to detect     | Requires verification | Visible at a glance  |
+| Reversibility  | Irreversible                 | Partially reversible  | Immediately undoable |
+| Accountability | Legal or financial liability | Customer complaints   | Internal rework      |
+
+Once the grade is determined, it maps to three handling approaches: low risk can be fully automated with logs retained; medium risk requires spot checks or automatic rollback; high risk requires human confirmation, or should not be done when no fallback is possible. The grading result should be written into a record stating at least which dimension was judged high, on what basis, who made the determination, and when to review; without a record, the next review will restart the argument from zero.
+
+<Matrix
+  label="Relative positions of four error types on detectability and reversibility"
+  xLabel="Further right means easier to detect"
+  yLabel="Further up means easier to withdraw"
+>
+  <MatrixItem x={0.9} y={0.85} title="Format error" note="Caught by rules, low cost to fix" tone="mint" />
+  <MatrixItem x={0.65} y={0.6} title="Factual error" note="Requires checking sources, partially correctable" />
+  <MatrixItem
+    x={0.25}
+    y={0.75}
+    title="Citation error"
+    note="Harder to detect, but replaceable and correctable"
+    tone="amber"
+  />
+  <MatrixItem
+    x={0.15}
+    y={0.15}
+    title="Financial operation"
+    note="Hard to detect, and downstream withdrawal is difficult"
+    tone="danger"
+  />
+</Matrix>
+
+In the figure, the horizontal axis represents detectability and the vertical axis represents reversibility; the coordinates are a qualitative ordering used to illustrate relative positions and do not represent measured scores. Format errors sit at the upper right, easily blocked by rules and quickly fixed; factual errors sit near the upper right of center, exposed only after verification, with moderate correction cost; citation errors sit at the upper left, slower to detect but correctable by replacing the citation; financial operations sit at the lower left, both hard to detect in time and possibly impossible to withdraw, and therefore require human confirmation and auditing. Accountability is not shown in the two-dimensional figure and needs to be recorded separately.
+
+### 6.5 Grading and Product Form
+
+Error cost determines not only whether to build something but also what form to build it in. The same model capability can be built in three forms: execute directly, give suggestions for a person to execute, or only organize information without making decisions. The automation rate decreases across the three forms, and so does risk exposure.
+
+High-risk scenarios usually suit the second form: the model generates a draft, and a person executes after confirming. This preserves the efficiency of organizing and drafting while leaving irreversible actions to people with permission. Low-risk scenarios can execute directly, with rollback and audit logs configured. The information-organizing-only form suits scenarios where the model is not yet ready to give conclusions, such as data collection and risk flagging in medical triage.
+
+Form selection is a product decision. The technical team can provide the three forms along with their cost, latency, and verification methods; which one to choose in the end should be decided with the roles that bear the consequences of errors participating. Choose the lowest-automation form that can deliver value first, then use validation data to prove you can move up; building full automation first and adding confirmation points later often incurs higher costs from process rework and adjusting user expectations.
+
+### 6.6 Error Cost and Responsibility Allocation
+
+Error cost needs to land in responsibility allocation. A grading record should state at least four things clearly: what the worst case is, who bears it, what evidence is needed, and under what conditions to stop.
+
+The worst case should be written as a discussable description: "how wrong it can get, how many people it affects, how much loss it may cause" carries more information than "it might go wrong." Who bears it should be specific to a role or position, such as product owner, business reviewer, legal, or finance, rather than vaguely "the company." Evidence should correspond to the accountability scenario, such as operation logs, approval signatures, and model and prompt version records. Stop conditions are red lines agreed in advance, such as one irreversible incident, a handoff rate exceeding the threshold for two consecutive weeks, or a single cost exceeding the cap.
+
+The responsibility chain usually has four segments: the model provider is responsible for capability boundaries and known defects; the product side is responsible for scenario selection, permissions, and prompts; the user side is responsible for the final operation; the acceptance side is responsible for the standard of "acceptable." If any segment is blank, it easily turns into mutual blame after an incident. NIST AI 600-1 incorporates trustworthiness considerations into design, development, use, and evaluation[7] and can serve as a reference framework for checking whether responsibility records are complete; specific legal liability is still governed by local regulations and contracts.
+
+When the worst case exceeds the team's authority, the scenario should not be decided by the team alone; when it exceeds the budget, you can narrow the scope, add insurance, or introduce human review. Once responsibility allocation is written clearly, the decision matrix in Chapter 7 acquires executable meaning.
+
+---
+
+## 7. Decision Matrix
+
+Chapter 6 put error cost into a gradable, recordable form. Putting the four-layer filtering results from Chapters 2 through 5 together with error cost converges into four decisions. The matrix functions here as a veto table and should not be used as a scoring table: results from each layer cannot be weighted and averaged, and if any layer fails, no high score on another layer can compensate. Placing the four-layer results in one table yields four conclusions: launch directly, fallback required, redefine the task, and do not do it; the four cases and the decision records show how this table is used for review and subsequent re-evaluation.
+
+### 7.1 Four Decisions
+
+Combining the four-layer filtering with error cost yields four decisions.
+
+Launch directly applies to scenarios where the task is definable, the result is verifiable, the context is available, the cost is affordable, and the error cost is low. Fallback required applies to scenarios where the first four hold and the error cost is medium-to-high risk, requiring human confirmation, automatic rollback, or spot checks. Redefine the task applies to scenarios where the task is not definable or the result is not verifiable: split the task, fill in data, establish a baseline, then re-evaluate. Do not do it applies to scenarios where the cost exceeds the business value, or the error cost is unacceptable and no fallback is possible.
+
+| Four-layer and cost result               | Decision          | Typical scenario                                 | Record requirements                                        |
+| ---------------------------------------- | ----------------- | ------------------------------------------------ | ---------------------------------------------------------- |
+| Four layers pass, error cost low         | Launch directly   | Internal summaries, format conversion            | Validation results, monitoring metrics, rollback method    |
+| Four layers pass, error cost medium-high | Fallback required | Customer service replies, contract extraction    | Confirmation points, spot-check ratio, handoff path        |
+| Task not definable or not verifiable     | Redefine the task | Open-ended research, creative generation         | Missing layer, remediation actions, review time            |
+| Cost does not hold or cost unacceptable  | Do not do it      | High-frequency low-value, irreversible high-risk | Basis for rejection, conditions that trigger re-evaluation |
+
+Among the four decisions, "do not do it" is the easiest to avoid. The team has already invested time, so reviews tend to lean toward finding a version that can launch; but a task with unacceptable error cost, even if forced to launch, only defers the risk to after launch. The decision record needs to state which layer failed and what subsequent changes would alter that judgment; a review that records only the conclusion cannot be reconstructed after some time.
+
+### 7.2 Judgments for Four Cases
+
+Walking four scenarios through the matrix shows how different layers affect the final judgment.
+
+| Scenario                        | Definable | Verifiable                  | Context | Cost   | Error cost                   | Judgment                           |
+| ------------------------------- | --------- | --------------------------- | ------- | ------ | ---------------------------- | ---------------------------------- |
+| Code completion                 | Yes       | Yes (compilation and tests) | Yes     | Low    | Medium-low, rollbackable     | Launch directly                    |
+| Contract field extraction       | Yes       | Partial (field comparison)  | Yes     | Medium | Medium-high, affects payment | Fallback required                  |
+| Open-domain research assistant  | No        | No                          | Partial | High   | Medium-high                  | Redefine the task                  |
+| Fully automated refund approval | Yes       | Yes                         | Yes     | Low    | High, irreversible           | Do not do it (or suggestions only) |
+
+Code completion has a ready-made verifier: the compiler and tests give a pass or fail result, and generated results are easy to roll back, so it can launch directly while retaining routine checks such as dependency and security scanning. Contract field extraction is verifiable, but the verifier is field comparison plus human review, and errors affect payment, so it is judged as fallback required. For the open-domain research assistant, even "what counts as good" is hard to state, so the task must be redefined first. The last row passes all four layers of filtering; the only thing that fails is error cost and reversibility, which is exactly where the veto item does its job: high scores on the four layers cannot offset irreversible financial risk, and the form can be changed to generating refund suggestions for human confirmation only.
+
+What this table shows is not score levels but which layer constrains each scenario. If the team disagrees with a conclusion, it can locate the specific cell and discuss the evidence; once the dispute lands on a specific layer, it converges more easily than arguing about "whether the model is good enough."
+
+### 7.3 How to Use the Decision Matrix
+
+The way to use the matrix is to turn arguments into fill-in-the-blanks; the goal is not to give each scenario an overall score.
+
+When a team disagrees about "whether this can be done," members are often talking about different layers. Someone says the model is strong enough, which is about capability; someone says the data is incomplete, which is about context; someone says who is responsible if something goes wrong, which is about error cost. All three judgments may be correct, yet they are not about the same question.
+
+Writing the four layers and cost into one table makes the disagreement concrete: is the task definition unclear, is the verifier missing, or did the cost estimate omit human handoff. You can also fill in the most uncertain layer first; if the task definition cell cannot hold, the subsequent verification and cost calculation can be deferred. Argue one layer at a time and require "I think" to map to evidence, and the matrix can perform its screening function.
+
+Cells such as "context," "cost," and "error cost" in the matrix all need a basis and a date, to avoid carrying old conclusions from the last review directly into a new scenario. If the model, data source, price, or process changes, old cells may become invalid.
+
+### 7.4 Decision Records and Exit Conditions
+
+Decisions need to leave a record; otherwise, a few months later it is hard to explain why something was done or not done.
+
+A usable record contains at least: scenario description, four-layer conclusions, error cost grading, final decision, owner, review time, and exit conditions. Exit conditions should be written as observable events, such as "human handoff rate exceeds 30% for two consecutive weeks," "effective unit cost exceeds 1 CNY," or "one irreversible incident occurs." These thresholds are examples and need to be set according to business scale and risk tolerance.
+
+Review triggers depend not only on time but also on change: changing the model, changing the data source, modifying the prompt, adjusting the price, or an incident should all trigger re-evaluation. Records lacking trigger conditions gradually become archives. Taking contract extraction as an example, if it is judged as "fallback required," you can agree to review after three months, with exit conditions of "field comparison coverage reaches 80%, and the manual modification rate stays below 5% for one consecutive month"; once the conditions are met, re-evaluate automation, and if not met, maintain human confirmation. This set of numbers illustrates the record format; actual values should come from project data.
+
+A decision without an owner and exit conditions has no executive force; it is only a discussion and cannot constrain decisions when the next change arrives.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+Chapter 7 gave the decision matrix. Once you move into launch and operation, problems show up as concrete symptoms. Failure modes usually cluster in two places: the verification layer manifests as "errors go undetected," and the cost layer manifests as "detected, but nothing can be changed." When troubleshooting, locate the layer first and then look at the specific symptom; this is more targeted than directly editing the prompt. Troubleshooting needs a fixed path from layer to symptom, from pre-launch self-check to post-incident retrospective, so that you do not start by swapping models every time a problem appears.
+
+### 8.1 Troubleshooting Order: Layer Before Symptom
+
+The first step in troubleshooting is to locate which layer the failure occurred in; adjusting the prompt or swapping the model comes later.
+
+The reasonable order is: task definition, private samples, verifier, cost, decision. If the task definition is unclear, the evaluation and cost calculations that follow lack meaning; if the samples do not represent the online distribution, even a good verifier will give inflated confidence; if the verifier is missing, no matter how low the cost, you dare not scale up; if the cost is miscalculated, the decision rests on fictitious unit economics.
+
+"The POC performed well, but results got worse after launch" is a typical scenario. The first reaction is often to swap the model, but the actual cause is often that the samples were cleaner than online traffic: the POC used curated documents, while online inputs include scans, screenshots, and typos, so the distribution has changed even though the model has not. The survey by Paleyes et al. maps deployment challenges onto the steps of the machine learning deployment process and notes that practitioners encounter problems at every stage[5].
+
+<Flow
+  label="Judgment path from requirements to a feasibility conclusion"
+  caption="The five steps are executed in order: when an earlier layer does not hold, the verification and cost conclusions of later layers are unreliable."
+>
+  <FlowStep title="Task definition" note="Input / output / success criteria" />
+  <FlowStep title="Private samples" note="Cover common, boundary, and failure cases" tone="mint" />
+  <FlowStep title="Verifier" note="Rules / tests / tool read-back / human" />
+  <FlowStep title="Cost" note="Input, output, retries, and handoff" />
+  <FlowStep title="Decision" note="Launch / fallback / redefine / do not build" tone="amber" />
+</Flow>
+
+The five steps in the diagram correspond to the order of the earlier chapters, and the arrows express dependencies: the task definition determines the samples and success criteria, the samples determine whether the verifier can be effectively evaluated, the verifier and error distribution together determine cost, and cost and error cost then feed into the decision. When troubleshooting online problems, trace backward: first ask which layer the symptom corresponds to, then check whether the evidence for that layer still holds.
+
+### 8.2 Symptom-to-Cause Mapping
+
+The same kind of symptom can come from different layers; the troubleshooting table helps you avoid replacing the model right away.
+
+| Symptom                                                     | Possible cause                                   | How to check                                        | Fix                                                     |
+| ----------------------------------------------------------- | ------------------------------------------------ | --------------------------------------------------- | ------------------------------------------------------- |
+| POC was great, results are poor after launch                | Samples were cleaner than online traffic         | Compare sample sources and time windows             | Add real-traffic samples and re-test                    |
+| Swapped in a stronger model, no change in results           | Bottleneck is in task definition or context      | Test definition, retrieval, and model separately    | Fix the bottleneck layer, then evaluate swapping models |
+| Results are inconsistent                                    | Large fluctuations in input distribution         | Break down statistics by input type                 | Route by scenario or add fallback                       |
+| Cost far over budget                                        | Retries and handoff were left out                | Recompute effective unit cost                       | Lower handoff rate, add caching, limit output           |
+| Nobody dares to use it after launch                         | Errors are undetectable or irreversible          | Examine the consequences of failure cases           | Add citations, confirmation points, and rollback        |
+| Evaluation scores are high but business metrics do not move | Metric misalignment                              | Compare business metrics against evaluation metrics | Reset success criteria and guardrail metrics            |
+| The team argues endlessly about whether it can be done      | The four-layer judgments were never written down | Fill in the decision matrix layer by layer          | Align on evidence using the same table                  |
+
+In the table, "swapped in a stronger model, no change in results" is the most easily misjudged; the bottleneck is usually in the task definition or context assembly. Splitting the task down to something verifiable and placing key evidence where the model will notice it may yield more than swapping models. "Results are inconsistent" usually comes from fluctuations in the input distribution or changes in upstream data versions; break down statistics by type first, then decide whether to route by scenario or add fallback. Sculley et al. warned that configuration issues and hidden feedback loops cause system behavior to change over time[4], so troubleshooting needs to include configuration and data versions in its scope of inspection.
+
+### 8.3 Pre-Launch Self-Check
+
+Before launch, you can check the following items one by one:
+
+- The task's inputs, outputs, and success criteria are all written to a decidable level of granularity.
+- At least one type of verifier exists, and its verification cost has been estimated.
+- Context sources, permissions, and freshness have all been confirmed.
+- Effective unit cost includes retries and human handoff.
+- Error cost has been assessed along all three dimensions: detectability, reversibility, and accountability.
+- The four-layer conclusions of the decision matrix are all recorded, with no veto items masked by an average score.
+- Evaluation records are bound to the model snapshot, prompt version, and key parameters.
+
+This checklist aligns with the testing and monitoring requirements of the ML Test Score[3]: break production readiness and technical debt management into checkable items and leave evidence for each. The last three items especially need to be checked one by one: if error cost is not assessed, high-risk scenarios get treated as low-risk; if cost omits handoff, losses get counted as profits; if snapshots are not bound, results cannot be reproduced after some time. NIST AI 600-1 incorporates trustworthiness considerations into design, development, use, and evaluation[7], and can serve as a supplementary reference for checklist design.
+
+The checklist needs someone to sign off, and the signer should have the authority to halt the launch. If any item is answered "no," the process stops at that gate until the evidence is filled in.
+
+### 8.4 Retrospective: Turning Failure Samples into Assets
+
+A retrospective should answer at least five questions: what went wrong, why it was not caught, who accepted it, how to roll back, and how to prevent it.
+
+The five questions correspond to five kinds of action. What went wrong requires archiving the failure sample; why it was not caught requires checking verifier coverage and sample distribution; who accepted it requires confirming the chain of responsibility and sign-off records; how to roll back requires actually rehearsing the rollback path; how to prevent it requires solidifying the fix into rules, tests, permissions, or process changes. The acceptance requirement can be set as: each incident adds at least one test or one rule to prove the fix has been solidified; if nothing is added, the retrospective is not considered closed.
+
+A retrospective should leave three things behind: what to change, who is responsible, and when acceptance happens. Changes can land in rules, permissions, prompts, monitoring, or process; the owner should be written as a role or a name; the deadline must be checkable. Without these three, a retrospective easily stays at the level of discussion.
+
+Failure samples should enter the regression suite and be labeled by severity. The next time you swap a model, modify a prompt, or adjust an index, run this batch of samples first; if the same kind of error reappears, the fix did not take effect or the regression suite was not executed. The assets produced by retrospectives eventually become part of the verifiers and golden sets described in Chapter 3.
+
+---
+
+## 9. Applicability Boundaries
+
+The troubleshooting process in Chapter 8 applies to scenarios that already have a preliminary definition and whose error consequences can be assessed. Without these two preconditions, forcing the matrix on a scenario consumes review time while yielding unreliable conclusions. Which scenarios are not worth running through this process at all, how early-stage projects can simplify the judgment, and which conditions must be filled in before scaling are the scope this chapter draws.
+
+### 9.1 When It Does Not Apply
+
+Mature capabilities and mature processes do not need the whole matrix rerun every time. Take OCR (optical character recognition) as an example: its failure modes, cost structure, and acceptance criteria have stabilized through long use, so it can be handled through standard procurement and quality sampling processes; the four-layer filter is better suited to new capabilities whose failure modes are still changing.
+
+The research stage does not apply either. When a capability has not yet produced stable output, acceptance criteria are meaningless; the goal at this stage is exploration and hypothesis testing. Demanding production acceptance criteria from research, or promising production based on demo conclusions from the research stage, will throw the team's rhythm out of alignment.
+
+Scenarios with regulatory prerequisites need a different order: confirm the compliance boundary first, then evaluate the capability. In healthcare, finance, legal, and similar scenarios, a non-compliant capability cannot launch, so capability evaluation should come after the compliance judgment. NIST AI 600-1 provides a cross-industry voluntary reference for generative AI risk management[7]; it cannot replace local law, industry regulatory requirements, or professional legal advice. When specific compliance obligations are involved, compliance and legal staff need to confirm them.
+
+### 9.2 Early-Stage Projects Fill Only Two Layers
+
+Early-stage projects can fill only two layers: task definability and error cost. Verification methods and cost can be roughly estimated at the POC stage, without precision down to a single call.
+
+If the conclusion of the two layers is "not definable" or "cost unacceptable," the remaining two layers need not be filled in. These two layers have veto power and can block obviously unsuitable directions for automation early. Suppose a new product direction has confirmed demand through interviews, but the error cost is high and the actions are irreversible; there is no need to calculate token cost first, because the conclusion can already converge to "provide suggestions only, do not execute directly."
+
+Filling two layers early does not mean staying at two layers for long. Before scaling, all four layers need to be completed. The two-layer judgment usually does not need an annotation set or an experimental environment; it can be completed jointly by product, business, and engineering during concept review. Its purpose is early elimination, not precise evaluation.
+
+### 9.3 Complete All Four Layers Before Scaling
+
+The error cost of scaling does not change linearly. As call volume rises, a small error rate turns into a large number of incidents.
+
+Consider a set of explicitly labeled hypothetical parameters: with a failure rate of 0.5%, a volume of 10,000 yields `10,000 × 0.5% = 50` errors; a volume of 1,000,000 yields `1,000,000 × 0.5% = 5,000` errors. The error rate stays the same, but the incident count grows 100-fold. If the handling cost per incident is 200 CNY, the former corresponds to `50 × 200 = 10,000` CNY and the latter to `5,000 × 200 = 1,000,000` CNY. In real systems, scaling is often accompanied by changes in input distribution and the entry of new scenarios, so the failure rate itself may also rise; the estimate above is therefore a conservative lower-bound linear extrapolation and needs to be corrected with stratified online monitoring.
+
+What needs to be completed before scaling is not just the verifier but also monitoring, rollback, the handoff queue, and budget constraints. The four-layer judgment needs to be rerun, because scale changes the cost structure and also changes the error cost. Some errors that were acceptable early on become concentrated complaints or compliance incidents at scale.
+
+| Situation                            | Alternative approach                             | Applicable stage   |
+| ------------------------------------ | ------------------------------------------------ | ------------------ |
+| Task definition is still exploratory | Start with small-sample qualitative observation  | Early validation   |
+| No historical data                   | First establish a human baseline and sample set  | Early stage to POC |
+| Regulation prohibits automation      | Exclude directly, do not do technical evaluation | Any stage          |
+| Value itself is uncertain            | Validate demand first, then validate capability  | Early validation   |
+
+This table lists alternative actions for several cases that do not meet the preconditions of the four-layer filter: when definition is missing, observe first; when data is missing, build a baseline first; when compliance prohibits it, exclude directly; when value is uncertain, validate demand first. The four-layer judgment must be completed before scaling, and a stop condition must be added; without a stop condition, scaling amplifies errors in step.
+
+---
+
+## 10. Conclusion
+
+The article as a whole breaks "can this scenario use a large model" into several groups of checkable conditions. Public leaderboards are good for ruling out candidates that are clearly insufficient; a model's usability on private tasks needs to be confirmed on private samples, verifiers, and real traffic. Task definition turns vague requirements into a decidable contract, the verifier determines whether errors can be caught in time, the context chain determines whether the model has received correct information it is authorized to use, and the cost model and error cost grading determine how far automation can extend. If any layer does not hold, high scores in the other layers cannot make up for it.
+
+These conditions cannot be fixed by a one-time evaluation. Model snapshots, prompt versions, data sources, price structures, and business distributions all change, so the update frequency of capability boundaries is better triggered by failure samples and online signals than determined by the model release cadence. Which failures are recurring, which verifiers have stopped working, and which cost items are shifting shape—these signals should flow back regularly into the sample set, verifiers, monitoring, and decision records.
+
+For a specific team, you can start with three things: write the four-layer judgment and error cost for the current scenario into the same record table; configure at least one executable verifier and a set of guardrail metrics for it; agree on the conditions that trigger review and the stop conditions. Each time you connect a new type of data, swap a model, or adjust a cost structure, rerun the check for the corresponding layer according to the record. Once the checks and records are fixed in place, capability boundaries can be updated continuously as data, models, and costs change, without evaluating from scratch every time.
+
+For how to further turn feasibility validation into attributable evaluation, see [AI Product Evaluation: Rubrics, Samples, and Attribution](/posts/ai-product-evaluation); for how validation evidence is accumulated and repaid, see [Validation Debt: Regression, Monitoring, and Data Systems](/posts/ai-validation-debt).
+
+---
+
+## References
+
+1. D'Amour, A., Heller, K., Moldovan, D., et al. Underspecification Presents Challenges for Credibility in Modern Machine Learning. arXiv:2011.03395, 2020. [arxiv.org/abs/2011.03395](https://arxiv.org/abs/2011.03395)
+2. Sclar, M., Choi, Y., Tsvetkov, Y., Suhr, A. Quantifying Language Models' Sensitivity to Spurious Features in Prompt Design or: How I learned to start worrying about prompt formatting. arXiv:2310.11324, 2023. [arxiv.org/abs/2310.11324](https://arxiv.org/abs/2310.11324)
+3. Breck, E., Cai, S., Nielsen, E., Salib, M., Sculley, D. The ML Test Score: A Rubric for ML Production Readiness and Technical Debt Reduction. IEEE Big Data, 2017. [Google Research paper page](https://research.google/pubs/the-ml-test-score-a-rubric-for-ml-production-readiness-and-technical-debt-reduction/)
+4. Sculley, D., Holt, G., Golovin, D., et al. Hidden Technical Debt in Machine Learning Systems. Advances in Neural Information Processing Systems 28 (NIPS 2015). [NeurIPS 2015 paper page](https://papers.nips.cc/paper/2015/hash/86df7dcfd896fcaf2674f757a2463eba-Abstract.html)
+5. Paleyes, A., Urma, R.-G., Lawrence, N. D. Challenges in Deploying Machine Learning: a Survey of Case Studies. arXiv:2011.09926, 2020 (v3, 2022). [arxiv.org/abs/2011.09926](https://arxiv.org/abs/2011.09926)
+6. Liu, N. F., Lin, K., Hewitt, J., et al. Lost in the Middle: How Language Models Use Long Contexts. arXiv:2307.03172, 2023. [arxiv.org/abs/2307.03172](https://arxiv.org/abs/2307.03172)
+7. NIST. Artificial Intelligence Risk Management Framework: Generative Artificial Intelligence Profile (NIST AI 600-1). 2024-07-26. [NIST publication page](https://www.nist.gov/publications/artificial-intelligence-risk-management-framework-generative-artificial-intelligence)
+
+---
+
+## Appendix: Core Glossary
+
+| Term                | Explanation                                                                       | Role in scenario judgment                                   |
+| ------------------- | --------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| Capability boundary | The range in which a model is reliably usable for a specific task and conditions  | Determines whether a scenario can move forward              |
+| Task definability   | Whether inputs, outputs, and success criteria can be written to a decidable level | Without a clear definition, you cannot verify or price it   |
+| Verifier            | A rule, tool, or person that judges whether an output is right or wrong           | Determines whether errors can be caught at low cost         |
+| Underspecification  | Multiple models perform similarly on held-out sets but diverge in deployment      | Explains the gap between leaderboards and private scenarios |
+| Position effect     | The position of relevant information in a long context affects performance        | Long-window capacity does not equal utilization efficiency  |
+| Effective unit cost | Expected cost per task including retries and human handoff                        | Determines whether it works commercially                    |
+| Human handoff rate  | The proportion of tasks that require human handling                               | Often the main source of cost and risk                      |
+| Detectability       | Whether an error can be discovered by the user or the system                      | When detectability is low, risk is harder to control        |
+| Reversibility       | Whether an error can be withdrawn or reversed                                     | Determines whether a human confirmation point is needed     |
+| Accountability      | Who bears the consequences of an error                                            | Determines audit, versioning, and sign-off requirements     |
+| POC                 | Proof of concept, using small samples to judge feasibility                        | Stage goals differ from production acceptance               |
+| Fallback            | The degradation and human path when the model fails or has low confidence         | A supporting design for medium- and high-risk scenarios     |
+| Veto                | Stop moving forward if any layer does not hold                                    | Prevents average or high scores from masking hard flaws     |

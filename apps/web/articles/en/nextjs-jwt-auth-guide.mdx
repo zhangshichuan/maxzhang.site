@@ -1,0 +1,910 @@
+---
+title: 'Login and Tokens: Password Storage, JWT Issuance, and Refresh Rotation'
+summary: 'Starting from the authentication chain and threat model, this article explains password hashing parameters, JWT claims and signature verification, rotation and reuse detection for access and refresh tokens, revocation and logout, common attack surfaces, and a Next.js Route Handler implementation, and provides capacity examples with stated assumptions, failure troubleshooting, monitoring metrics, and public sources.'
+category: 'Backend'
+tags: ['Authentication', 'JWT', 'Argon2', 'Refresh Token', 'Session']
+author: 'Max Zhang'
+date: '2021-08-14'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+A working login endpoint usually has just two steps: verify the email and password, and return a credential. Once the system runs in a real environment, problems spread outward from those two actions: after a database backup leaks, how long does it take an attacker to recover passwords from the hashes; after an access token is carried off by a script or a log, for how long can it still be used to impersonate an identity; after a user logs out, changes their password, or is banned, will tokens that have not yet expired still be accepted by the server. These three classes of problems correspond to password storage cost, token validity window, and revocation mechanisms, and they form the main thread of this article.
+
+JWT (JSON Web Token) is a compact token format that encodes claims as JSON and protects them with a signature or encryption[1]; an access token is used to access protected resources and has a short lifetime; a refresh token is used to exchange for a new access token from the authentication service, has a long lifetime, and requires server-side state; a slow hash raises the cost of each guess by consuming memory or computation; a salt is a per-user random value that participates in hashing together with the password; a pepper is a global secret kept separately from the database. Only after the responsibility boundaries of these concepts are clear can the later discussion of parameters and protocol trade-offs have a basis.
+
+The examples use Next.js App Router Route Handlers as the implementation environment, because they involve HTTP request parsing, Cookie writing, database transactions, and password hashing within the same codebase, making them suitable for demonstrating a complete state machine. The official Next.js documentation divides sessions into stateless (the token is stored in a Cookie and verified on every request) and database sessions (the browser holds only a session ID, with data stored on the server), and recommends that real projects prefer maintained authentication or session management libraries (the page gives iron-session and Jose as examples)[7]. The implementation in this article is meant to dissect the protocol and failure boundaries; production projects may also choose a mature identity service, and this recommendation is the author's judgment.
+
+The article proceeds along the following route: Chapter 1 maps the login, access, refresh, and revocation chain along with the threat model; Chapter 2 determines the password hashing algorithm and parameters; Chapter 3 covers JWT claims, signing algorithms, key rotation, and verification order; Chapter 4 designs refresh token rotation, reuse detection, concurrency grace, and storage location; Chapter 5 explains the three revocation granularities and logout cleanup; Chapter 6 examines XSS, CSRF, brute force, and leakage paths by attack position; Chapter 7 turns the above mechanisms into a Next.js example and calculates capacity; Chapters 8 and 9 organize troubleshooting, acceptance, and monitoring respectively; Chapter 10 closes with scope and boundaries. The numbers appearing in the text fall into three categories: public recommendations, worked examples with explicitly labeled assumptions, and configurable parameter starting points; sources and recomputation steps are in the References at the end.
+
+---
+
+## 1. Authentication Chain and Threat Model
+
+Chapter 0 limited the discussion to three classes of risk. Before designing specific parameters, we need to clearly map the components involved in a login, the boundaries a request crosses, and where an attacker can stand; the same phrase "login failed" may come from password verification, Cookie attributes, token expiration, or host clocks, and each has a different way of locating it and a different place to fix it. This chapter first walks through the complete chain, then lists threats and state ownership, and finally determines the time parameters.
+
+### 1.1 Which Components a Login Passes Through
+
+The browser submits the email and password to the login route. After parsing the request, the server first performs input length validation and rate-limit counting, then looks up the user record by email and verifies the password with a slow hash[4]. Once verification passes, the server creates a session: it issues a short-lived access token, generates a long-lived refresh token, writes the refresh token's hash and session family to the database, and then writes both tokens into httpOnly Cookies via response headers. The access token carries the user identifier, audience, issued-at time, expiration time, unique ID, and token version number; the refresh token is an opaque random string whose contents the client cannot parse.
+
+Subsequent requests carry the access token into protected endpoints or server-rendered entry points. The verifier fixes an algorithm allowlist, selects the key by `kid`, verifies the signature and time claims, checks the audience and issuer, and then compares the user's token version number; only after all these steps pass is the user identity handed to business logic. The refresh token does not participate in ordinary resource requests; it appears only at the refresh endpoint: the server looks it up by hash, checks whether it has been invalidated, rotates out a pair of tokens, and delivers them to the browser via Cookie.
+
+Five components on the chain can fail independently: the database stores users, hashes, and session families; the hashing algorithm determines the cost of each password verification; the signing key determines token authenticity and rotation boundaries; the Cookie policy determines which requests the browser attaches credentials to; the system clock determines whether `exp`, `nbf`, and cache expiration are judged correctly. When troubleshooting, verifying these five components separately gives more direction than repeatedly checking the password logic. When clock skew between hosts exceeds the allowed leeway, a freshly issued access token may be judged as not yet valid or already expired; after a container is rebuilt without time synchronization, such problems appear intermittently.
+
+<Flow
+  label="Login, access, refresh, and revocation chain for a session"
+  caption="Access tokens are short-lived and self-contained; refresh tokens are stateful and rotate on every refresh. Any inconsistency in one segment shows up on the user side as an 'abnormal login state'."
+>
+  <FlowStep title="Login" note="Rate limiting / slow-hash verification" />
+  <FlowStep title="Issue" note="Access JWT + refresh token hash stored in DB" tone="mint" />
+  <FlowStep title="Access" note="Signature verification / claim and version checks" />
+  <FlowStep title="Refresh" note="Rotation / reuse detection / grace window" tone="amber" />
+  <FlowStep title="Revoke" note="Revoke session family / increment version number" />
+</Flow>
+
+The five segments in the diagram cover the full lifecycle of a session, and each corresponds to an independent failure boundary: a failure in the Login segment shows up as a login error or abnormal latency; a failure in the Issue segment commonly comes from the Cookie not being written or attributes not matching; a failure in the Access segment comes from signature verification, audience, or clock judgment; a failure in the Refresh segment concentrates on concurrent refresh conflicts or false positives in reuse detection; a failure in the Revoke segment shows up as old tokens still being accepted after logout, password change, or ban. The following chapters unfold along these five positions.
+
+### 1.2 Threat List and Trust Boundaries
+
+Threat modeling starts with assets and trust boundaries. Assets to protect include plaintext passwords and hashes, access tokens, refresh tokens, signing private keys, and the pepper; trust boundaries include the TLS termination point between the browser and the CDN, browser Cookie storage, application instance memory, caches and databases, and the key management service. What an attacker can do differs greatly depending on where they stand: an attacker on the public internet can credential-stuff, replay, and brute-force; a third-party script running in the page can read non-httpOnly storage and issue same-origin requests; a shared device or malicious extension can access browser storage; someone who obtains a database backup can run a dictionary offline.
+
+Table 1-1 lists common threats by attacker position along with countermeasures at the corresponding position. The countermeasures in the table fall into protocol layer (algorithms, Cookie attributes, claim verification), application layer (rate limiting, rotation, version numbers), and runtime layer (key custody, log redaction, dependency auditing), which later chapters expand on separately.
+
+| Threat                              | Attacker position and preconditions                           | Impact                                             | Main countermeasures                                                          |
+| ----------------------------------- | ------------------------------------------------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Credential stuffing and brute force | Public internet; user has leaked the password elsewhere       | Account takeover                                   | Two-dimensional rate limiting, constant response, multi-factor authentication |
+| XSS token theft                     | Injection point in the page or malicious third-party script   | Session hijacking or requests on the user's behalf | Output escaping, CSP, httpOnly Cookie                                         |
+| CSRF                                | Browser automatically attaches Cookie; cross-site request     | Write operations performed as the user             | Explicit SameSite, Origin validation, CSRF token                              |
+| Refresh token replay                | Token copied; both attacker and legitimate client may refresh | Long-term impersonation                            | Rotation, reuse detection, session family revocation, grace window            |
+| Database dump offline cracking      | Database or backup leak                                       | Recovering plaintext passwords                     | Argon2id, unique salt, pepper, rehashing at login                             |
+| Token forgery                       | Key leak, algorithm not fixed, or missing verification        | Any user identity                                  | Algorithm allowlist, strong keys, key isolation, aud and iss checks           |
+| Session fixation                    | Reusing the same session identifier before and after login    | Attacker's preset session is carried over          | Issue brand-new tokens and session family on successful login                 |
+| Tokens in logs or URLs              | Client or proxy records the full request                      | Credentials leak into readable media               | Never put tokens in URLs, log redaction, short lifetimes                      |
+
+The table lists design check items; specific trade-offs depend on the deployment shape. For example, same-site frontend/backend and cross-site frontend/backend have different requirements for SameSite and CSRF, which Sections 4.4 and 6.2 discuss separately. Protocol-layer items usually do not require changing the data model and have low implementation cost, so they are suitable for early in a project; rotation, version numbers, and revocation caches require new tables and cache paths, so they are suitable for designing together when the data model is settled, avoiding destructive migrations after launch.
+
+Session fixation deserves a separate note: an attacker presets a session identifier before the user logs in, and if the application reuses the original identifier after login, the attacker can enter the user's session using the preset value. The OWASP Session Management Cheat Sheet requires updating or regenerating the session ID after any change in privilege level (especially login)[5]; for a JWT scheme, this means creating a brand-new refresh token and session family after successful login, without reusing any token or Cookie value from before login.
+
+### 1.3 State on the Server or in the Token
+
+The first architectural choice in a token system is where state lives. A server-side session stores a row in storage, and the browser holds only a random session ID; each request looks up the user state by ID, and revocation takes effect immediately by deleting the record, at the cost of one storage read per request and the need to go back to the origin or replicate state for cross-region and edge-node verification.
+
+A self-contained token writes the user identifier, audience, expiration time, and even the version number into the token, so the verifier can reach a conclusion by verifying the signature locally without querying storage. This design reduces dependencies on the request path but defers the revocation problem: the token remains valid until `exp` unless the verifier additionally queries a blacklist, version number, or revocation cache. The signature proves that the token was produced by a legitimate issuer and that its contents have not been modified; whether the requester is the legitimate holder of the token cannot be proven by the signature itself and depends on other constraints such as transport protection and how the token is held. This distinction is a judgment at the mechanism level.
+
+Table 1-2 compares the two state ownership models in terms of verification, revocation, and deployment. The purpose of the comparison is to see where the trade-off occurs and to avoid treating the two schemes as mutually exclusive beliefs.
+
+| Dimension              | Server-side session                                           | Self-contained access token                            |
+| ---------------------- | ------------------------------------------------------------- | ------------------------------------------------------ |
+| State storage          | One session record in server-side storage                     | Claims inside the token, carried by the client         |
+| Verification cost      | Storage lookup per request, cacheable                         | Local signature and claim verification, no DB lookup   |
+| Revocation             | Delete or invalidate the record, immediate                    | Relies on short lifetime, version number, or blacklist |
+| Multi-service and edge | Requires shared storage or origin verification                | Public or shared keys enable distributed verification  |
+| Main risks             | Storage becomes a bottleneck or single point; session ID leak | Revocation delay; key management and token leakage     |
+
+Real systems mostly use a hybrid structure: the access token is a short-lived JWT verified locally by the verifier; the refresh token is an opaque random string recorded on the server, storing its hash, session family, expiration, and usage state. The access token moves the verification burden of common requests away from the database, while the refresh token retains immediate revocation and reuse detection. The official Next.js documentation also lists stateless sessions and database sessions as two modes and recommends that production projects prefer maintained authentication or session management libraries[7]; the hybrid structure adopted below is meant to show the boundaries of both mechanisms completely.
+
+### 1.4 Three Time Parameters
+
+The session lifecycle is determined by three time parameters: the access token lifetime, the refresh token lifetime (including the idle cap and the family absolute cap), and the clock skew leeway allowed by the verifier. The access token lifetime determines how long a stolen access token can still be accepted; the refresh token lifetime determines how long a user can be inactive before needing to log in again; leeway absorbs clock skew between issuer and verifier. The RFC 7519 description of `exp` and `nbf` allows a small amount of leeway, usually no more than a few minutes[1]; in engineering practice it often starts at 30 to 60 seconds, with the specific value depending on host time synchronization quality and the number of verifiers.
+
+Shortening the access token lifetime compresses the usable window after theft while increasing refresh frequency. With a 15-minute lifetime, a client active for 24 hours refreshes at most 24×60/15 = 96 times per day; a client active for 2 hours per day is issued about 120/15 = 8 access tokens per day. Setting the refresh token to a 7-day idle lifetime and a 30-day family absolute cap means the user needs to log in again only after 7 consecutive days of inactivity, while continuous renewal does not indefinitely extend the lifetime of the same session family. These values are configuration starting points, not industry standards; highly sensitive back offices, internal tools, and cross-region services each have different trade-offs.
+
+There is a proportional relationship between leeway and lifetime: a 15-minute lifetime with 60 seconds of leeway widens the expiration boundary to about 6.7% of the lifetime (60/900), which absorbs common time jitter without noticeably extending the window for a stolen token. If leeway is configured to the same order of magnitude as the access token lifetime, expiration checks essentially lose their meaning.
+
+Table 1-3 gives several adjustable starting configurations, tuned by "loss after token leakage" and "experience cost from refresh frequency."
+
+| Scenario                     | Access token | Refresh token (idle/absolute) | leeway     | Trade-off                                                        |
+| ---------------------------- | ------------ | ----------------------------- | ---------- | ---------------------------------------------------------------- |
+| Highly sensitive back office | 5 minutes    | 1 day / 7 days                | 30 seconds | Shorter leakage window, more frequent refresh and auditing       |
+| Ordinary web app             | 15 minutes   | 7 days / 30 days              | 60 seconds | Common starting point for experience and revocation delay        |
+| Internal tools               | 1 hour       | 30 days / 90 days             | 60 seconds | Fewer refreshes, accepting a longer access window                |
+| Service-to-service calls     | 5–15 minutes | Not applicable                | 60 seconds | No user session; short-lived tokens with public-key verification |
+
+Parameters should be centralized in configuration and linked to monitoring metrics: a change in access token lifetime changes refresh traffic and the 401 rate, and a change in leeway affects the success rate of requests near expiration. If these parameters are scattered across the code, it is hard to assess the scope of impact of later adjustments. The next chapter moves to the password storage component on the chain and discusses how to determine the hashing algorithm and cost parameters.
+
+---
+
+## 2. Password Storage and Verification
+
+Chapter 1 listed the hashing algorithm as a separate component and noted that offline cracking after a database dump is a worst-case risk. The problem password storage solves is concrete: once a database backup falls into an attacker's hands, make every password guess cost a meaningful amount of resources, while keeping normal logins within acceptable latency. This chapter starts with salt, pepper, and the parameters of Argon2id and bcrypt, then explains how algorithm upgrades are completed on the login path.
+
+### 2.1 Why Slow Hashing Must Use Salt
+
+Hash functions are deterministic: the same input produces the same output. If the database stores only the bare hash of a password, an attacker can precompute hash tables for common passwords (rainbow tables) and, after a database dump, look up entries to recover passwords in bulk; even if every password is salted, a fixed or predictable salt still lets the attacker recompute a dictionary against that salt. The OWASP Password Storage Cheat Sheet states that each password should use a unique, randomly generated salt, so the attacker must crack entries one by one, the time cost grows linearly with the number of hashes, and rainbow tables or precomputed libraries cannot hit[4].
+
+The salt does not need to be secret and can be stored in the same record as the hash; it is usually generated and managed automatically by libraries such as Argon2id, bcrypt, and scrypt[4]. When generating a salt by hand, use a cryptographic random source, for example Node.js's `crypto.randomBytes(16)`[9]; 16 bytes is a 128-bit random value, enough to avoid collisions, and the exact length should follow the library and encoding requirements. Building a salt from a user ID, timestamp, or email makes the input predictable, letting an attacker precompute for a single user; salt reuse and no salt at all differ little against bulk cracking.
+
+Slow hashing (more accurately called a password hashing function or key derivation function) solves the problem that "a single guess is too cheap." Ordinary hashes such as SHA-256 are designed to be fast, and an attacker can use GPUs to compute large numbers of candidates in parallel; algorithms like Argon2id consume both memory and time, and memory usage limits parallelism, raising the hardware bar for offline cracking[4]. Choosing cost parameters must be considered together with server capacity; Sections 2.2 and 2.4 give the calculation method.
+
+A pepper is an additional layer beyond salt. Unlike a per-user salt, a pepper is a single key shared by all users; it must not be public and must not be stored in the same database as the hashes, and it usually lives in a KMS, an environment variable, or a separate key service[4]. If the database or a backup leaks on its own, the attacker cannot verify a dictionary offline without the pepper, because computing the final hash requires that key. The cost of a pepper is operational complexity: losing the key makes all passwords unverifiable, and rotation requires version markers and a rehashing window, so it is an optional enhancement, and key custody capability should be assessed before adopting it.
+
+The choice between hashing and encryption is often confused. Passwords should be stored with a one-way hash that has a work factor, not in reversible encrypted form; once the encryption key leaks along with the application or database, plaintext passwords are exposed directly. The OWASP guide sets the baseline for password storage as using modern adaptive hashing algorithms[4].
+
+### 2.2 Parameters of Argon2id
+
+Argon2 was the winning algorithm of the 2015 Password Hashing Competition, and OWASP recommends the Argon2id variant because it balances resistance to side-channel and GPU attacks[4]. Argon2id has three main cost parameters: memory m (in KiB), iteration count t, and parallelism p. Parallelism controls the number of lanes into which memory is divided; increasing p does not increase total memory proportionally, nor is it equivalent to more iterations. Parameter tuning should be benchmarked on the target server, and simply raising p does not guarantee slower guessing[4].
+
+OWASP's minimum configuration is a set of equivalent options arranged by the memory-versus-CPU trade-off: m=47104 (46 MiB), t=1, p=1; m=19456 (19 MiB), t=2, p=1; m=12288 (12 MiB), t=3, p=1; m=9216 (9 MiB), t=4, p=1; m=7168 (7 MiB), t=5, p=1[4]. The example in this article uses the first set: 46 MiB of memory, 1 round, single parallelism. OWASP also recommends keeping a single hash computation under 1 second, with the specific parameters confirmed by benchmarking[4].
+
+The memory parameter directly determines how many concurrent verifications a single machine can sustain. At m=47104 KiB, one verification occupies 46 MiB; 8 concurrent verifications need 368 MiB, and 32 concurrent verifications need 1472 MiB, or 1.4375 GiB; this does not yet include the Node.js runtime, database connections, and other processes. If m is raised to 256 MiB while keeping 32 concurrent verifications, hashing alone needs 256×32 = 8192 MiB, that is, 8 GiB. The concurrency limit of the login endpoint must be calculated against the memory budget and paired with queues and rate limiting; otherwise a login peak will trigger OOM first, or slow the whole machine enough to affect other endpoints.
+
+Table 2-1 summarizes the four algorithm categories OWASP recommends, their parameters, and when they apply. The memory costs and parameters in the table come from the public guide[4]; actual timings on a specific server still need to be measured.
+
+| Algorithm          | Recommended parameters (OWASP)                  | Characteristics and use cases                                                    |
+| ------------------ | ----------------------------------------------- | -------------------------------------------------------------------------------- |
+| Argon2id           | m=47104 KiB, t=1, p=1 (or an equivalent tier)   | Memory-hard, resists GPU and side channels; preferred for new systems            |
+| scrypt             | N=2^17 (128 MiB), r=8, p=1 (or N=2^16, p=2)     | Alternative when Argon2id is unavailable; also memory-consuming                  |
+| bcrypt             | cost ≥ 10, as high as server performance allows | Only for legacy systems; most implementations cap input at 72 bytes              |
+| PBKDF2-HMAC-SHA256 | 600,000 rounds                                  | Use in FIPS-140 compliant environments or where an existing standard requires it |
+
+The parameters in the table are a minimum baseline, and higher is not always better. Raising m or t increases both the latency of a correct login and the per-concurrency memory footprint; how much the attacker's cost rises depends on their hardware and attack method, while the application's latency and capacity losses happen immediately. Parameter adjustments should first be load-tested on the target instance, recording P95 latency, RSS, and queue length, before deciding whether to raise them. Compared with raising parameters further, limiting concurrency and failure counts per IP or account usually protects availability more directly.
+
+### 2.3 bcrypt cost and 72 Bytes
+
+bcrypt uses a logarithmic work factor, cost, with work of roughly 2^cost iterations: cost=12 corresponds to 4096 rounds, and each increment of cost doubles the computation[4]. OWASP recommends using bcrypt only for legacy systems that cannot use Argon2 or scrypt, with a work factor of at least 10 and as high as server performance allows[4]. Starting new systems with Argon2id avoids maintaining two algorithms later for migration; where an existing system must keep using bcrypt, choose a cost within the latency budget, for example benchmarking from 10 upward, with 12 as a starting point on some servers and the exact value determined by measurement.
+
+bcrypt has a limitation related to input encoding: most implementations process at most 72 bytes of input, and anything beyond is truncated[4]. This means two passwords with the same first 72 bytes may be judged identical. The limit must be checked at the byte level: in UTF-8, a common Chinese character takes 3 bytes, so 24 Chinese characters reach exactly 72 bytes, and emoji usually take 4 bytes; limiting by character count to 24 characters would wrongly admit longer multibyte passwords. OWASP recommends enforcing a maximum password length of 72 bytes or the maximum the implementation supports[4].
+
+Regarding bcrypt pre-hashing, a common practice needs correcting. Hashing the password once with SHA-256 before handing it to bcrypt looks like a way around the length limit, but OWASP explicitly states this is risky: the original bcrypt treats the password as a NUL-terminated string, so a zero byte appearing in the hash result causes truncation; pre-hashing also introduces attack surfaces such as password shucking[4]. If the business genuinely needs pre-hashing, use a printable encoding, for example HMAC-SHA-256 with a server-side key first, then encode the result as a base64 string for bcrypt, and fix the encoding and key management approach; a simpler option is to enforce the maximum byte count directly and migrate to Argon2id first[4].
+
+Migrating from bcrypt to Argon2id can be done smoothly. After reading the user record, distinguish algorithms by hash prefix: those starting with `$2` are bcrypt, and those starting with `$argon2id$` are Argon2id. When the user logs in, verify with the stored algorithm first, and on success recompute with Argon2id using the current parameters and overwrite the original hash; old formats disappear gradually as users log in, with no one-time downtime. For old hashes that are no longer secure, such as MD5 and SHA-1, OWASP also recommends having users reset their passwords during the upgrade so the old hashes do not remain valid[4].
+
+### 2.4 Parameter Upgrades and Rehashing at Login
+
+Hardware performance changes, and recommended hash parameters are adjusted as security assessments evolve; password hashes cannot be recomputed in bulk without knowing the plaintext, so parameter upgrades usually depend on the plaintext supplied when a user logs in. The OWASP guide describes this path: the user enters the password at login, and after verification succeeds, the password is rehashed with the new algorithm or parameters and saved[4]. The process is invisible to the user, and parameters gradually catch up with the new standard over users' active cycles.
+
+An example implementation can parse the PHC string to decide whether rehashing is needed. An Argon2 hash string contains the algorithm identifier, version, and parameters, for example `$argon2id$v=19$m=47104,t=1,p=1$...`; compare the current configuration with the `m`, `t`, `p`, and algorithm name in the stored hash, and if any item is below the current target, recompute and overwrite after verification succeeds. Production implementations should parse the parameters rather than comparing only string prefixes, to avoid misjudging when a library upgrade changes the encoding order; the example code in Section 7.2 gives a readable simplified version.
+
+Rehashing makes a single login perform two expensive computations: one to verify the old hash and one to generate the new hash. Assuming 60 milliseconds per hash, CPU usage at peak login load doubles; the capacity example in Section 7.5 gives concrete numbers. Moving rehashing off the login request path is one option: return the response after login succeeds, then put the heavy task on a queue for asynchronous execution; this requires handling failed retries, concurrent duplicate updates, and the overwrite order of "verify with the old hash first, then write the new hash." Synchronous rehashing has the advantage of completing the upgrade immediately, at the cost of peak-hour latency; asynchronous rehashing reduces latency spikes but needs a reliable queue and idempotent writes.
+
+Concurrency across multiple instances amplifies duplicate work. Two requests that simultaneously find a user's parameters outdated will each compute a new hash and write it; both results are valid, but one computation is wasted. A conditional update (overwrite only if the database still holds the old hash) prevents a later write from overwriting an earlier one and makes it easier to track upgrade progress in logs. For high-concurrency sites, scheduling parameter upgrades during off-peak hours or triggering them gradually by percentage is more controllable than a one-time full load test.
+
+The goal of password storage can be reduced to two checkable conclusions: behavior is correct when verification succeeds, and stored parameters are no lower than the current standard. The next chapter discusses the JWT issued after password verification succeeds: how to choose claims, how to trade off algorithms, how to rotate keys, and which verification steps cannot be skipped.
+
+---
+
+## 3. JWT Claims and Signatures
+
+Password verification only completes the first step of identity confirmation. The next question is how to pass "who is accessing which audience, when, and in what capacity" to other services. JWT does this with compact JSON claims and a signature, but the signature only guarantees integrity and origin; whether the holder is legitimate must be guaranteed by the transport layer, Cookie policy, and token binding. This chapter first defines the claim set, then compares the trade-offs between HS256 and RS256, then addresses key rotation, and the final section gives a verification checklist in a fixed order.
+
+### 3.1 Claim Set
+
+RFC 7519 defines seven registered claim names: `iss` (issuer), `sub` (subject), `aud` (audience), `exp` (expiration time), `nbf` (not before), `iat` (issued at), and `jti` (JWT ID) [1]. All of these claims are optional; the protocol only specifies their semantics and verification methods, and the concrete set is determined by the application profile. For this design, the minimum set for an access token is `iss`, `sub`, `aud`, `exp`, `iat`, `jti`, plus a custom `ver` representing the user token version number.
+
+Each claim carries a different responsibility: `iss` identifies the issuer and `aud` identifies the intended audience, and the two are used to reject misdirected tokens when multiple applications share an issuance service [1][2]; `sub` holds the user ID; `exp` and `nbf` are judged by the verifier against the current time; `jti` is used for log correlation and per-token revocation; `iat` is for auditing and determining token age, and does not participate in expiration checks; `ver` is compared against `token_version` in the user record, so that password changes and bans take effect at the next verification. RFC 8725 points out that if tokens issued by the same issuer are intended for multiple relying parties, `aud` must be included and verifiable [2].
+
+Token contents cannot be modified during their validity period, so do not stuff frequently changing data into claims. Once information such as email, phone number, or role lists is written in, changes only take effect after the token expires; such information is also personal data and will enter logs, proxies, and error reporting with every request. When permission checks are needed, you can put a small number of permissions or roles in the token and accept a delay of one access token period, or you can read real-time permissions from a cache after verification; if you choose the latter, the cache key and version number must be designed together with the revocation mechanism in Section 5.2.
+
+Claim size must also be counted against the request header budget. Recompute with a concrete example: the header `{"alg":"RS256","kid":"2026-01","typ":"at+jwt"}` is 46 bytes, and the payload `{"iss":"urn:example:issuer","sub":"usr_8f3c2a91","aud":"web","exp":1780000900,"iat":1780000000,"jti":"5b1f3c2a-7d4e-4a91-9f00-2c6b8e1d7a44","ver":3}` is 148 bytes; after Base64URL encoding they are 62 and 198 characters respectively. Assuming RS256 uses an RSA-2048 key (256-byte signature), its Base64URL encoding is 342 characters, and the total token length is 62+198+342+2 = 604 characters; if HS256 is used instead, the 32-byte signature encodes to 43 characters, and the total length is 62+198+43+2 = 305 characters. If the signing key is changed to RSA-3072 or RSA-4096, the signature length becomes 384 or 512 bytes respectively, and the total token length grows accordingly. The signing algorithm and payload fields directly affect the Cookie size carried by every request; trimming claims while meeting business needs can reduce request header overhead.
+
+The `typ` header parameter explicitly marks the token type. RFC 7519 defines `typ` [1]; RFC 8725 recommends explicit typing when there is a risk of type confusion, and checking the type in the verification rules [2]. For example, using `at+jwt` for access tokens and `JWT` for identity tokens, with the verifier accepting only the expected type, reduces the risk of using an ID Token as an access token. The verification checklist later includes this step.
+
+### 3.2 HS256 and RS256
+
+HS256 uses the same symmetric key for signing and verification, with the algorithm HMAC-SHA-256; RS256 signs with a private key and verifies with a public key, with the algorithm RSASSA-PKCS1-v1_5 with SHA-256. In a single-service deployment, the key never leaves the process, HS256 has low key distribution cost, and signing and verification are computationally cheap; the only verifier is the issuer itself, so there is no public key distribution problem.
+
+Multi-service or third-party verification scenarios care more about privilege isolation. Using HS256 means every verifier holds the signing key, and any single leak lets an attacker forge tokens for any user; as the number of services grows, the key exposure surface grows with it. RS256 allows verifiers to hold only the public key; a public key leak does not create forgery risk, and the private key can be placed in a KMS or a dedicated signing service, restricting which instances are allowed to issue tokens.
+
+Table 3-1 compares the two algorithms in terms of distribution, rotation, and applicable conditions. Performance overhead is calculated with explicit assumptions in Section 7.5; no unmeasured absolute timings are given here.
+
+| Dimension                  | HS256                                                                       | RS256                                                                                     |
+| -------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Key material               | Symmetric key, shared by signing and verification                           | Private key signs, public key verifies                                                    |
+| Multi-service verification | Every verifier holds the key; a leak enables forgery                        | Only the public key is needed; the private key is centrally hosted                        |
+| Rotation                   | All verifiers must switch at the same time, or old tokens fail verification | Distribute the new public key first, then sign with the new private key, selecting by kid |
+| Applicable scenarios       | Monolithic applications, short internal chains, controllable verifiers      | Multiple services, third-party integration, need to separate signing authority            |
+
+ES256 (ECDSA P-256) is also an asymmetric option. Its signature length is usually shorter than RSA's, and its signing and verification overhead differs; it suits scenarios sensitive to token size or with high signing throughput. Whether it is usable depends on the verifier's library and runtime support for the curve, so before choosing, confirm that every component in the chain can verify the chosen algorithm. Regardless of which algorithm is chosen, the verifier accepts only algorithm and key combinations pre-registered in a whitelist, and must not decide the verification method on the fly from the `alg` in the token header [2].
+
+In a system with a hybrid structure, access tokens use RS256 while refresh tokens remain opaque random strings; refresh tokens do not participate in signature verification and are therefore unaffected by signing key rotation. This division confines JWT key management to access tokens, aligns the rotation window with the access token lifetime, and reduces operational complexity.
+
+### 3.3 Key Rotation and kid
+
+Signing keys need to be replaced periodically, and ad hoc rotation is also triggered by key leaks, personnel changes, or compliance checks. A system that supports only one key invalidates all issued tokens at once during rotation, forcing users to log in again at the same moment; a smoother approach is to put `kid` (key ID) in the JWT header and have the server maintain a set of keys, with each `kid` mapping to a public key or key. New tokens are signed with the new key, verifiers look up the key by `kid`, and old keys are removed after all old tokens have expired.
+
+The rotation process needs an overlap window. Assuming an access token lifetime of 15 minutes and a leeway of 60 seconds, after the new key goes live the verifier must recognize both the old `kid` and the new `kid` for at least 16 minutes (15-minute lifetime + 60-second leeway = 960 seconds); if multiple services share verification, you also need to add time for configuration rollout and JWKS cache refresh (for example, the cache TTL delay). An implementation that publishes the new public key and immediately retires the old one will invalidate all old tokens at the moment of the switch.
+
+`kid` itself is also input and must be treated as untrusted data. RFC 8725 points out that `kid` is used to look up keys, and applications must prevent it from causing SQL or LDAP injection; likewise, you must not blindly trust `jku` (JWK Set URL) or `x5u` (X.509 URL) in the token header, or you may be directed to an arbitrary URL and suffer server-side request forgery [2]. In implementation, treat `kid` as a bounded key value looked up in a local table or trusted key cache, and reject it if not found; never concatenate `kid` into file paths, database queries, or remote URLs.
+
+Private keys should be placed in a KMS, HSM, or dedicated signing service, with instances calling the signing interface under restricted permissions, rather than scattering private key files across application hosts. This yields two benefits: if a host is compromised, the private key does not leak with it; and signing operations leave an audit trail and can be permission-restricted by instance or environment. The rotation process can be automated: generate a new key, publish the new public key to the trusted set, switch signing to the new `kid`, retain the old public key to cover the maximum access token lifetime plus leeway, and finally delete the old private and public keys. There is no universal standard for the rotation period; it can be set to, for example, 90 days based on key exposure risk and audit requirements, with an emergency rotation channel kept available.
+
+### 3.4 Verification Checklist
+
+The order of JWT verification steps affects which attacks can be blocked. A recommended fixed order is: parse the compact serialization format and header; check that `alg` is in the allowlist and matches the algorithm permitted for the selected key; if `typ` is used, check that the type is the expected value; retrieve the key from the trusted key set by `kid`; verify the signature; check `exp` and `nbf` against the current server time (with a bounded leeway); check `iss`, `aud`, and required custom claims; finally check user-level revocation state (such as `ver`). Any failed step rejects the request, and the specific reason is recorded in server logs.
+
+The algorithm allowlist cannot be omitted. RFC 8725 requires libraries to let callers specify the supported algorithm set, the header `alg` must match the algorithm actually executed, and each key must be used for only one algorithm [2]. RFC 7519 defines unsigned JWTs (Unsecured JWT) with `alg` set to `none` [1]; except in a very small number of internal test scenarios, verifiers must not treat unsigned tokens as valid credentials. Historical algorithm confusion attacks mostly came from "read `alg` first, then decide how to verify," or from using an RSA public key as an HMAC key; binding the algorithm to the key cuts off such paths.
+
+Time and audience claims must be checked item by item. RFC 7519 specifies that tokens must not be accepted after `exp` or before `nbf`, with a small leeway allowed to absorb clock skew [1]; verification is based on the server's current time, and `iat` is only for display or auditing. When `aud` is present, the processor must confirm that it is in the audience, or reject; RFC 8725 further requires multi-audience issuers to include and verify `aud` [1][2]. `iss` likewise needs to match the expected issuer exactly, and across environments (test, staging, production) you should especially avoid sharing audiences and key sets.
+
+Verification failures return a uniform message externally, such as "authentication failed," while detailed reasons such as "expired," "signature mismatch," and "wrong audience" are kept in controlled logs. Detailed information does not help the caller but gives attackers a probing signal; for internal troubleshooting, the reason code can be written into structured logs and correlated with a request ID, with specific fields in Section 8.3. At this point, how an access token is issued and verified is clear; the next chapter discusses how refresh tokens securely renew access after the access token expires.
+
+---
+
+## 4. Refresh Tokens and Rotation
+
+Chapter 3 limits access tokens to the 15-minute range, but users cannot be expected to re-enter their password every quarter hour, so the renewal task falls to refresh tokens. A refresh token can be exchanged for a new access token, and once leaked it is equivalent to a long-lived credential. Its design goal can be summarized as: usable in normal operation, detectable once copied, and able to invalidate the entire session family once detected. This chapter discusses the division of labor between the two token types, rotation and reuse detection, the grace window under concurrent multi-tab refreshes, and the storage location for different clients.
+
+### 4.1 Division of Labor Between the Two Tokens
+
+Access tokens face the resource verifier and must be fast to verify and avoid database lookups where possible, so they use short-lived JWTs; refresh tokens face the authentication service and must be revocable, auditable, and able to detect reuse, so they use long-lived random strings with server-side state. A refresh token is generated by drawing 32 bytes (that is, 256 bits of entropy) from a cryptographic random source, for example Node.js's `crypto.randomBytes(32)`[9], which encodes to 43 characters in Base64URL. The database stores only its SHA-256 hash (32 bytes, 64 hex characters): if the database leaks, an attacker who obtains the hash cannot invert it to recover the high-entropy random token and therefore cannot replay it directly[9].
+
+Refresh tokens do not need slow hashing, for a reason that differs from passwords. Passwords come from a limited space of human choices and may be hit by a dictionary, so they need salted slow hashing; refresh tokens are generated from 256 bits of uniform randomness, and the space for offline enumeration is far larger than any feasible computation, so salted slow hashing would only slow down every refresh request. If you worry that an attacker could use a known token to verify against the database after a leak, you can add a layer of server-side key HMAC before SHA-256, making the hash depend on a key that is not in the database; this is an optional defense in depth whose cost is key management, similar to the trade-offs of a password pepper.
+
+Refresh tokens are associated with a session family; device and IP information serves only as a risk signal, not as a hard binding condition. Each login creates a new session family ID (UUID), and all refresh tokens in the same family share that ID; recording a User-Agent digest and IP range at creation can serve as auxiliary signals: mobile networks and home broadband change their egress addresses, and forcing a logout whenever the IP changes would disrupt normal use. The OWASP session management guidance recommends requiring re-authentication when high-risk events are detected (for example, logins from a new or suspicious IP address or device)[5]; converting sudden device or network changes into a risk score threshold is an engineering recommendation offered by this article, and the threshold must balance false rejections against bypass risk.
+
+Refresh tokens also need two kinds of time limits. The idle limit determines how long a user can go without activity before the token expires, which this article sets to 7 days; the family absolute limit determines how long the same login can be renewed at most, which this article sets to 30 days. Each refresh issues a new refresh token and restarts the idle timer, but the new token's expiration cannot exceed the family's absolute expiration time. RFC 9700 recommends that refresh tokens expire after a period of client inactivity and allows revocation on password change or logout[3]; the combination of idle and absolute limits brings both "unused for a long time" and "stolen for a long time" risks under control.
+
+### 4.2 Rotation and Reuse Detection
+
+The rules for refresh token rotation can be written in three sentences: every refresh invalidates the old token and issues a new one; the server retains the relationship between the old token and the new token; if the old token is used again, it is judged as reuse and the entire session family is revoked. RFC 9700 gives two paths for refresh token protection for public clients, and refresh token rotation is one of them; it states that each refresh issues a new refresh token and invalidates the old one, the server retains the relationship between the two, and once a stolen old token and the legitimate client use it one after the other, one of them must submit an already-invalidated token, from which the server learns of the leak and revokes the currently valid refresh token[3].
+
+The capabilities and boundaries of reuse detection need to be stated clearly. If an attacker uses a stolen refresh token before the legitimate client does, they obtain a new token pair and the original token is immediately invalidated; when the legitimate client next refreshes and submits the old token, the server detects reuse and revokes the currently valid token, so the attacker's new token becomes invalid as well, at the cost of the legitimate user having to log in again. Conversely, if the legitimate client refreshes first and the attacker then uses the old token, the server immediately detects reuse and revokes the current family. The server cannot distinguish which party is the attacker, so the revocation action affects both sides[3]; this cost is the price of interrupting the attack and cannot be avoided by "keeping the current token valid," because then detection would lose its meaning.
+
+Table 4-1 organizes several refresh request inputs and their handling results into a state table, for reference during implementation and testing.
+
+| Input state                | Condition                                                                                                                       | Handling result                                                                                |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| First use                  | Token hash exists, family not revoked, `used_at` is empty, family has not exceeded the absolute deadline                        | Lock the record within a transaction, mark it used, issue a new token and write a child record |
+| Replay within grace window | `used_at` is set and no more than the grace window has elapsed since first use, and the cache holds the corresponding new token | Return the same cached new token, issue no additional record, do not trigger reuse revocation  |
+| Reuse beyond grace window  | `used_at` is set and the grace window has elapsed                                                                               | Revoke the entire session family and clear the Cookie, requiring a new login                   |
+| Unknown or revoked         | Hash does not exist, family is revoked, family has exceeded the absolute deadline, or user is disabled                          | Return unauthenticated, clear the Cookie, keep the message the client sees uniform             |
+
+This table reveals an implementation detail: if the database stores only the refresh token's hash, the server cannot return "the same new token" within the grace window, because it does not hold the plaintext. For the grace window to work, the new token must be temporarily placed in a short-TTL cache when rotation succeeds (stored encrypted, with a TTL slightly longer than the grace window), so that when the old token is replayed within the window it can be retrieved from the cache and reissued; once the cache expires, replay of the old token is handled as reuse. The transaction order in Section 7.4 spells out this step. If you do not accept caching the new token briefly, the alternative is to drop "return the same token" and, within the grace window, return "please retry" for the old token while keeping the family alive, but the client may still be unable to recover when a response is lost, so user experience and security must be weighed together.
+
+### 4.3 Concurrent Refresh and Grace Window
+
+Multiple browser tabs may discover at almost the same moment that the access token has expired, each calling the refresh endpoint with the same refresh token. With row locks and a unique index on the server, the first request completes rotation, and the second request, when it acquires the lock, sees an old token that is already "used." Without a grace mechanism, the second request would be judged as reuse, the entire family would be revoked, and the user would experience being suddenly kicked offline after opening a few tabs.
+
+There are two levels at which to resolve concurrent conflicts. On the client side you can use single-flight: all 401 requests within the same page share one refresh Promise, and after the refresh succeeds the queued requests are replayed; across tabs you can use `BroadcastChannel` or a coordination mechanism based on a lock with an expiration time to reduce duplicate refresh requests. The difficulty with client-side locks is recovery from exceptions: a tab crash, page refresh, or browser suspension can leave an unreleased lock, so you need a short lease and must allow preemption, otherwise one exception makes subsequent refreshes wait forever.
+
+The server-side grace window covers concurrency and network retries that the client cannot avoid. The window is counted from the old token's `used_at`; 30 seconds is a convenient starting point for illustration, and the specific value is adjusted according to the client's concurrency pattern, mobile network retry characteristics, and security tolerance. When the old token is replayed within the window, the server returns the same new token from the cache without triggering family revocation; when the old token is replayed beyond the window, the family is revoked according to the reuse rules in Section 4.2. A wider window improves fault tolerance in concurrent scenarios while giving attackers a longer replay window, and this trade-off must be explicitly recorded in the threat model.
+
+A burst of 401s amplifies the problem. If a page fires 12 API requests concurrently and the access token happens to expire, and each request triggers its own refresh, there will be 12 refresh calls; even with a 30-second grace window, the server has to handle 12 lookups and cache reads, and the client receives 12 sets of `Set-Cookie` responses. The more robust client behavior is: on the first 401, pause subsequent pending requests, enter single-flight refresh, and after the refresh succeeds replay the paused requests with the new token; if the refresh fails, redirect to login uniformly. Only when the server-side grace window and client-side single-flight work together can both lost responses and concurrent retries be covered.
+
+### 4.4 Storage Location
+
+The browser's refresh token should be placed in an httpOnly Cookie, with `Secure`, `SameSite`, and `Path` set explicitly. httpOnly prevents page scripts from reading the token via `document.cookie`, but it cannot prevent XSS from making requests as the user[5]; `Secure` restricts sending to HTTPS connections; `SameSite=Lax` prevents cross-site write requests from automatically carrying the refresh token while keeping basic usability for ordinary top-level navigation; `Path=/api/auth` makes the refresh token be sent only with authentication endpoint requests, reducing the chance of it appearing in other endpoints' logs or proxies[5].
+
+There is a conflict between attributes that must be made explicit: the `__Host-` prefix requires the Cookie to carry `Secure`, omit `Domain`, and use `Path=/`, which prevents subdomains from overriding a Cookie of the same name, and OWASP recommends it for session IDs[5]. Once the refresh token is restricted to `Path=/api/auth`, the `__Host-` prefix can no longer be used at the same time. Which one to choose depends on the threat model: if you worry about a compromised subdomain overriding the Cookie, you can switch to `__Host-refresh_token` and widen the path to `/`, while ensuring the server and gateway redact the Cookie header on all requests; if you care more that the refresh token appears only at the authentication endpoint, keep the narrow path and accept that the prefix cannot be used. Either way, `Domain` should not be set to a parent domain, otherwise every subdomain will receive this Cookie[6].
+
+The access token can be placed in an httpOnly Cookie for same-site pages and APIs to use, or kept only in memory and sent via the `Authorization` header. The former has the advantage that server-side rendering can read the Cookie directly to complete first-screen authentication, at the cost of every request carrying the Cookie and needing CSRF protection; the latter has the advantage that cross-site requests do not carry it automatically, at the cost of needing to reacquire the access token after a page refresh. The example in this article puts both tokens in httpOnly Cookies with separate paths and lifetimes, so browser logic is uniform and the refresh flow is simple; the example implements `Origin`/`Referer` origin validation on write requests but does not implement a CSRF token, and production needs to add the CSRF token and log redaction per Section 6.2.
+
+Refresh tokens should not be placed in `localStorage` or `sessionStorage`. Any XSS can read these two stores, and once read the token can be replayed offline; an httpOnly Cookie at least keeps the step of "reading the token text" out of reach of scripts, and although XSS can still perform actions through same-origin requests, the attacker cannot easily carry the long-lived credential out of the browser. Native mobile apps should use system secure storage (iOS Keychain, Android Keystore) and avoid writing to ordinary preference storage; WebView scenarios follow the host app's Cookie policy, and third-party Cookie restrictions, mixed content policies, and cross-site settings may all prevent a `SameSite=None` Cookie from being sent back as expected, so this must be verified in practice on the target WebView version.
+
+Cross-site frontends and backends need separate handling. When the frontend page and the API are not on the same site, the authentication Cookie needs `SameSite=None` and `Secure` for the browser to carry it on cross-site requests; at that point CSRF protection must be layered on, for example a server-issued and verified CSRF token (synchronizer token or signed double-submit Cookie), along with `Origin` header validation[6]. OWASP also emphasizes that SameSite is defense in depth and in most deployments cannot replace a CSRF token[6].
+
+<Tree
+  root="Where to store the refresh token"
+  label="Choose the refresh token storage location by client type, deployment relationship, and threat model"
+  caption="Same-site frontend and backend prefer httpOnly + Lax + narrow Path; only cross-site uses SameSite=None plus CSRF; mobile uses system secure storage."
+>
+  <TreeNode title="Browser" tone="mint">
+    <TreeNode
+      title="Same-site frontend and backend"
+      note="httpOnly + Secure + SameSite=Lax; choose either narrow Path or __Host-"
+    />
+    <TreeNode
+      title="Cross-site frontend and backend"
+      note="SameSite=None + Secure + CSRF validation + Origin validation"
+    />
+  </TreeNode>
+  <TreeNode title="Mobile" tone="amber">
+    <TreeNode title="Native app" note="Keychain / Keystore" />
+    <TreeNode title="WebView" note="Follow the host Cookie policy and test round-trip delivery" />
+  </TreeNode>
+</Tree>
+
+The decision tree in the figure first splits by client type into browser and mobile, then splits the browser branch by deployment relationship into same-site and cross-site. The same-site branch lists "choose either narrow Path or `__Host-`" because the two cannot be satisfied at the same time: a narrow Path reduces the chance of the token appearing at unrelated endpoints, while `__Host-` requires `Path=/` in exchange for browser-enforced subdomain isolation. The extra CSRF validation and Origin validation in the cross-site branch come from the premise that browsers automatically carry cross-site Cookies[6]. The mobile branch shares the same token lifecycle as the browser; the difference is that credentials are managed by system secure storage, and WebView support for Cookie attributes needs to be tested in practice.
+
+---
+
+## 5. Session Revocation and Logout
+
+Chapter 4 relies on refresh token rotation and family revocation to compress the long-term risk after a leak into a detectable window; access tokens that have already been issued are still self-contained and valid by default until they expire. This chapter addresses the problem of "invalidating early": what scenarios each of the three revocation granularities solves, how version numbers and blacklists work without slowing down every request, and exactly which state logout must clear.
+
+### 5.1 Three Revocation Granularities
+
+Single-session revocation corresponds to "log out of this device." When the user clicks logout, or removes a session from the device list, the server invalidates the session family to which that refresh token belongs and clears the browser's cookie. The access token does not query the database and may still be used for the remainder of its validity; if the business requires rejecting that access token immediately after logout, you can also write its `jti` to a short-TTL blacklist, or increment the user version number (the latter logs out all devices). Write the scope of impact of all three clearly, so that the product copy does not turn "log out of the current device" into "log out of all devices."
+
+All-device revocation corresponds to "change password," "suspected leak," or "take all devices offline after unbinding." The implementation is to increment the user-level token version number: when issuing an access token, write the current `token_version` into the `ver` claim; during verification, compare the token's `ver` with the user's current version and reject on mismatch; at the same time, revoke all of that user's refresh token families. After a password change, old access tokens are rejected on the next request, and old refresh tokens cannot be exchanged for new tokens, with the scope of impact covering all devices. RFC 9700 lists password changes and logout as security events that can automatically revoke refresh tokens[3]; the OWASP Session Management Cheat Sheet also requires regenerating the session identifier after any change in privilege level[5].
+
+Global banning corresponds to risk control, policy violations, or an administrator disabling an account. The `disabled` state on the user record must be persisted to the database, and login, refresh, and access verification must all check it; you cannot keep the state only in the cache, because after cache invalidation or eviction there will be a window in which "the database says banned, but requests still get through." Banning and all-device revocation can be used together: first write `disabled=true`, then increment the version number, and when the user is restored, decide whether to keep the old sessions (usually invalidating all of them is clearer).
+
+Table 5-1 summarizes the trigger scenarios, implementation, and effective latency of the three granularities. The latencies in the table are given for the normal cache path; abnormal paths are discussed in Section 5.2.
+
+| Granularity    | Trigger scenario                                       | Implementation                                                                                              | Effective latency                                                                                  |
+| -------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| Single session | Log out of the current device, remove a single session | Revoke that refresh token family and clear the cookie; optionally add the access token jti to the blacklist | Refresh invalidated immediately; access token valid at most until exp (immediate with a blacklist) |
+| All devices    | Change password, suspected leak, unbind all devices    | Increment the user's token_version and revoke all refresh token families                                    | Next access verification; at most one cache TTL if an old cache entry is hit                       |
+| Global ban     | Risk control, policy violation, account deactivation   | Persist the user's disabled flag and increment token_version                                                | Next access verification and refresh; depends on the cache invalidation path                       |
+
+All three granularities need to exist at the same time. A system with only single-session revocation cannot take other devices offline after a password change; a system with only global banning cannot support common needs like "log out of just my phone"; mistaking all-device revocation for single-session logout will unexpectedly kick the user out on other devices. In the API design, split "log out of the current session," "log out of all sessions," and "administrator ban" into different endpoints with different permissions, and record them separately in the event log, so that later audits and customer support investigations have a basis.
+
+### 5.2 Version Numbers and Blacklists
+
+The version number approach adds a `token_version` column to the user table, writes it into the access token's `ver` at issuance, and compares it with the current value during verification. The version number can live in the database or in a cache such as Redis; querying the database on every access turns authentication into a database hotspot, so a common practice is cache-aside combined with a short-TTL version cache: access verification checks the cache first, reads the database and backfills on a miss; on password change and banning, update the database and delete the cache key first, or write the new value directly, but under concurrency you must prevent an old value from overwriting a new one. If cache deletion or writing fails, the new version will be read from the database again once the TTL expires, so the cache TTL determines the worst-case revocation latency on the abnormal path.
+
+The choice of cache TTL needs to align with the revocation goal. Set the TTL to 30 seconds: under normal conditions, version changes take effect immediately through active invalidation, and under abnormal conditions the old version may still be allowed through for at most about 30 seconds; set the TTL to 5 minutes, and the worst-case latency expands to 5 minutes. The TTL cannot be tuned solely by hit rate; the revocation latency target should be written into the threat model. When the cache is unavailable, a common strategy is to fall back to the database; when the database is also unavailable, whether to reject protected requests (fail closed) or let them through needs to be decided according to business availability requirements, but it must be made explicit in the design document to avoid changing the security boundary on the fly during an incident.
+
+The blacklist approach records revoked access tokens by `jti`, with each entry's expiration set to the token's remaining validity (`exp` minus the current time plus leeway), so entries are cleaned up automatically on expiry. It is suitable for precisely revoking a single token, for example when an access token is found to have been copied and needs to be invalidated immediately while keeping the user's other device sessions; the storage cost is proportional to "the number of tokens revoked within their validity period," so high-traffic systems need to estimate the peak and set a cap. The blacklist is not suitable for all-device revocation, because it would require enumerating all of the user's active `jti` values, whereas a single `ver` comparison covers it.
+
+The two approaches can be combined: the version number handles user-level revocation, deciding "whether this user is still eligible"; the blacklist handles token-level revocation, deciding "whether this particular token has been individually invalidated." The verification order places them after signature, time, and audience validation and before business processing. Most systems only need to enable the version number to meet password change and banning requirements; the blacklist is a precise control for high-risk operations, and enabling it presupposes that cache query latency and memory budget are controllable.
+
+Read-heavy, write-light is the norm for authentication state, and the cache design also has to handle concurrent updates. After the password change transaction commits, deleting the cache key is more reliable than "updating the cache": after deletion, the next read goes back to the source and gets the new version; if you update the database first and then write the cache, two concurrent requests may overwrite the new value with the old one. Either way, monitor the version mismatch rate and the cache miss rate, so that when they rise abnormally you can quickly tell whether it is an attack attempt, a release error, or a cache invalidation failure.
+
+### 5.3 What Logout Must Clear
+
+Logout can be broken down into four categories of cleanup: the refresh token cookie in the browser, the access token cookie in the browser, the server-side session state, and optionally the CSRF cookie and the client-side in-memory token (the CSRF cookie only needs clearing when the double-submit CSRF scheme is enabled, which the minimal example in Chapter 7 does not enable). The refresh token cookie must be cleared with exactly the same `Path`, `Domain`, `Secure`, and `SameSite` as when it was written, because browsers match cookies by name and scope; if it was written with `Path=/api/auth` and cleared with `Path=/` or without `Path`, the old cookie will remain. Next.js's `cookies()` supports setting `maxAge` to 0 to expire a cookie immediately[8]; the example in Section 7.4 wraps the set and clear functions together to avoid inconsistent attributes between the two places.
+
+Server-side state is deleted by token hash or session family, not by user, otherwise logging out on one device would kick all other devices offline. The delete operation must be idempotent: when the user clicks logout repeatedly or the request is retried, the second call finding no record should still return success (for example 204) and clear the cookie as usual. If the refresh token carried by the request has already expired or been revoked, the server does not need to report an error and can simply clear the cookie; using POST for the endpoint and validating Origin prevents an attacker from triggering a cross-site logout from a third-party page.
+
+"Log out of all devices" needs a separate endpoint and a second confirmation. When executed, it increments `token_version`, revokes all of that user's refresh token families, clears the current cookie, and can send the user a notification recording the time and a device summary; the purpose of the notification is to let the account holder discover abnormal operations, and the specific channel and frequency are up to product capability. The semantic boundary of single-session logout must be stated clearly in the UI and documentation: after logging out of the current device, a stolen old access token still has a theoretical window of usability for the remainder of its validity, and shortening the access token lifetime or enabling a `jti` blacklist for high-risk accounts can compress that window further.
+
+---
+
+## 6. Common Attack Surfaces
+
+Chapter 5 dealt with how the server revokes credentials, but tokens and cookies travel between the browser, the gateway, and third-party scripts, and attack surfaces often appear at the boundaries between protocol and implementation. This chapter arranges four common problem classes by attack location: the boundaries of XSS and httpOnly, CSRF and SameSite, brute force and rate limiting, and other paths of token leakage, and gives actionable checks for each class.
+
+### 6.1 XSS and the Boundaries of httpOnly
+
+The scope of httpOnly needs to be understood precisely. It prevents page scripts from reading cookie text through `document.cookie`, but it does not prevent scripts from making same-origin requests; once a page has XSS, the attacker can call in-site APIs directly, and the browser will attach the cookie automatically. The OWASP Session Management Cheat Sheet lists HttpOnly as a mandatory attribute for preventing session IDs from being stolen via XSS, while noting that when XSS is combined with CSRF, requests still carry the session cookie[5]. So httpOnly reduces the risk of a token being taken away and replayed, but it cannot replace XSS protection itself.
+
+XSS protection has to land in three places: output encoding, Content Security Policy, and supply chain control. Both server-side rendering and client-side rendering should use the escaping mechanisms provided by the framework, avoiding concatenating user input into HTML, attribute, or script contexts; a Content Security Policy (CSP) that allows necessary bootstrap scripts via nonce or hash and disables `script-src 'unsafe-inline'` can significantly narrow the paths by which an injection point is exploited. Third-party analytics, customer service, and A/B testing scripts execute same-origin with the main site, so contamination of any one supply chain link can read page content and make requests; integrity checks, restricted loading scope, or sandboxed iframes for these scripts are work that requires ongoing maintenance.
+
+Putting tokens in `localStorage` lets XSS obtain long-lived credentials directly; Section 4.4 already discussed storage location. Another easily overlooked point is browser extensions and shared devices. Extensions have permissions beyond page scripts, and user profiles on shared devices may retain storage; high-risk scenarios should shorten session lifetimes, require re-authentication, and avoid showing a persistent login option on shared devices. These measures reduce exposure; they cannot fix an injection point that already exists.
+
+### 6.2 CSRF and SameSite
+
+The root cause of CSRF is that the browser attaches credentials automatically: an attacker places a form on a third-party page, submits a POST to an in-site API, the browser carries the cookie, and the server treats it as an authenticated request. `SameSite=Lax` prevents cookies from being carried on cross-site unsafe methods, blocking most cross-site form submissions; it still allows top-level navigation GET requests to carry cookies, so state-changing APIs should use POST, PUT, DELETE, and other methods, and should not accept GET to trigger writes. The OWASP Session Management Cheat Sheet recommends explicitly setting session cookies to `SameSite=Strict` (preferred) or `Lax`, requiring `Secure` when using `SameSite=None`, and not relying on defaults that vary by browser and version[5].
+
+SameSite is only one layer of defense in depth. The OWASP CSRF Prevention Cheat Sheet notes that in most deployments SameSite cannot replace a CSRF token; stateful applications can use the synchronizer token pattern, and stateless APIs can use the signed double-submit cookie pattern[6]. Only under all the narrow conditions listed by OWASP (not sharing a registrable domain with uncontrolled hosts or subdomains, no state-changing GET or other safe methods, all state changes using POST/PUT/PATCH/DELETE, session cookies using `SameSite=Strict` or `SameSite=Lax` with the `__Host-` prefix and strict auditing of all GET handling, Origin/Referer validation in place, and accepting the residual risk of browsers that do not enforce SameSite) can you evaluate relying on SameSite alone; if any one condition is unmet, it should be combined with a CSRF token or the double-submit pattern. The refresh token cookie in this article's example uses `Path=/api/auth`, which does not satisfy the `Path=/` required by `__Host-`, so it does not meet the narrow conditions for relying on SameSite alone. The Chapter 7 example implements only `SameSite=Lax` and `Origin`/`Referer` origin validation, and does not issue or verify a CSRF token; a production deployment should add a CSRF token bound to the current session (synchronizer token or signed double-submit cookie) on top of the example, and the same applies when a cross-site frontend and backend needs `SameSite=None; Secure`. The basic structure of a signed double-submit cookie is: the server generates a random CSRF token and computes an HMAC with a server-side key, where the HMAC covers the token and the identifier or session-specific data of the currently authenticated session, explicitly binding the token to that session rather than signing only the token itself[6]. The token is placed in a client-readable cookie, and the client sends that value back in a write request header; the server verifies that the header and cookie values match, that the HMAC signature is valid, and that the binding to the current authenticated session matches, while also confirming that the authentication cookie is still httpOnly[6]. Implementations lacking session binding or binding verification face the risk of cookie injection and token reuse across sessions.
+
+Origin validation needs attention to edge cases. When the `Origin` header is present, the server should confirm it exactly matches an allowed site origin; when the header is absent, it can fall back to checking the hostname of `Referer`; when neither is present or `Origin` is `null`, the request must not be treated as same-origin, and write requests carrying cookies should be rejected unless another configured CSRF defense (for example, a valid CSRF token) passes verification[6]. The minimal example in Chapter 7 does not implement a CSRF token, so write requests with a missing `Origin`/`Referer` or an `Origin` of `null` all return 403; if a production environment wants to use that exception, it needs to add session-bound CSRF token verification first. Checking only that "the request comes over HTTPS" or "contains an in-site string" is not enough; a full origin comparison and allowlist are needed. Cookie prefixes provide another layer of protection: `__Host-` requires `Secure`, no `Domain`, and `Path=/`, while `__Secure-` requires only `Secure`[5]; prefixes are enforced by the browser, so if the server misconfigures the attributes the cookie is discarded by the browser, and this failure mode is usually safer than silently accepting it. Section 4.4 already explained the trade-off between a narrow path and a prefix for the refresh token.
+
+Login and logout endpoints also need cross-site protection. Login CSRF logs the victim's browser into an account controlled by the attacker, after which the victim's actions happen under the attacker's account; logout CSRF forces the user to sign out. For these two endpoints, at minimum validate `Origin`/`Referer`, and add a CSRF token when the narrow SameSite conditions are unmet or the deployment is cross-site; the cost is very low, and handling all cross-site write requests under the same set of rules reduces omissions.
+
+### 6.3 Brute Force and Rate Limiting
+
+The login endpoint should be rate limited along at least two dimensions: IP and account. IP-based limits block high-frequency attempts from a single point, but attackers can switch proxies; account-based limits protect an individual user, but attackers can sweep a large number of accounts for password spraying. Only by stacking both dimensions, together with device or IP reputation signals, can common credential-stuffing patterns be covered. In multi-instance deployments, counters must live in shared storage (for example, Redis atomic increments with expiration, or a Lua script to make the count and expiration setting atomic); if each instance counts separately, an attacker rotating across instances can inflate the effective threshold to a multiple of the instance count.
+
+Failure responses must stay consistent. A nonexistent user, a wrong password, and a disabled account should return the same status code and message externally, to prevent attackers from enumerating email addresses; timing side channels also need handling: when the user does not exist, run the same Argon2id verification against a precomputed placeholder hash so that the two paths take similar time. The placeholder hash should use the same algorithm and parameters as real users and be generated at process startup or on first use, avoiding a hardcoded hash string in code whose parameters go stale. The rate limit check should come before hash verification, with over-limit requests returning 429 directly, so attackers cannot exhaust hash memory with a flood of invalid requests.
+
+Thresholds should be written as configuration and adjusted to the attack situation. The following are starting points for discussion, not standard values: temporarily lock an account for 15 minutes or enter exponential backoff after 10 failures within 5 minutes, and allow 20 login attempts per IP per minute; the specific numbers need calibration against business distribution, shared egress IPs (schools, corporate NAT), and customer service cost. Lockout policies have side effects: an attacker can deliberately trigger failures with someone else's email address to cause denial of service; common mitigations are weighting by the IP-and-account combination, continuing constant-time verification for locked accounts, and using CAPTCHA or a second factor instead of a long hard lockout.
+
+Multi-factor authentication can reduce the risk of takeover after a password leak, but it is part of product and security policy, and the user base and recovery flow need to be assessed before adopting it. For the JWT system in this article, whether a second factor is required after password verification only affects whether a session is issued at the login stage; once issued, the token lifecycle, rotation, and revocation mechanisms remain unchanged.
+
+### 6.4 Other Paths of Token Leakage
+
+Once a token leaves the server, it may appear in access logs, error reporting, URLs, screenshots, proxy caches, and client storage. Table 6-1 lists common causes, detection signals, and remediation by leakage location, for pre-launch log and gateway checks.
+
+| Leakage Location                 | Typical Cause                                            | Detection Signal                                         | Remediation                                                                 |
+| -------------------------------- | -------------------------------------------------------- | -------------------------------------------------------- | --------------------------------------------------------------------------- |
+| URL query parameters             | Shared links, redirect callbacks, frontend concatenation | Token fragments or JWT structure appear in access logs   | Move to request headers or cookies; purge historical logs; shorten lifetime |
+| Error reporting                  | Reporting SDK captures request headers or cookies        | Cookies or Authorization appear on third-party platforms | Redact uniformly before reporting; disable full request capture             |
+| Customer service and screenshots | Developer tools panels, debug pages in frame             | Screenshots or ticket attachments contain credentials    | Training and masking; avoid using production tokens in debug environments   |
+| Proxies and CDNs                 | Cached authentication responses with Set-Cookie          | Responses served from shared cache or replayed           | Forbid caching of authentication responses; check gateway cache rules       |
+| Client storage                   | Tokens written to localStorage or logs                   | Code scanning and debug inspection                       | Switch to httpOnly cookies; clean up leftover storage                       |
+| Cross-site and third parties     | Tokens leaked via Referer or scripts                     | Tokens appear in requests to external domains            | Do not put tokens in URLs; restrict third-party scripts; tighten CSP        |
+
+What every row in the table has in common is this: once a token leaves the controlled environment, the only remedy the server has is to invalidate it as quickly as possible. The shorter the access token's lifetime, the smaller the usable window after leakage; refresh tokens rely on rotation and reuse detection to surface anomalies; redaction rules for logs and gateways must be configured alongside the application layer, rather than protecting only on the browser side. A gateway caching an authentication response does not merely "possibly leak a token"; it may also return one user's response to another user, so authentication endpoints need to explicitly disable shared caching, and CDN cache key rules need to be checked.
+
+When investigating a leak, you need to be able to answer "where did the token come from." Record the `jti`, `family_id`, IP range, User-Agent digest, and request ID at issuance, so that anomalous use can be correlated to login events, refresh events, and devices; avoid writing full tokens into logs for the sake of easier investigation. The next chapter puts these mechanisms into a runnable Next.js Route Handler example.
+
+---
+
+## 7. Complete Example
+
+The previous chapters established password parameters, token claims, signature verification, refresh rotation, and revocation rules separately; this chapter puts them into a minimal Next.js App Router implementation covering the data model, login, refresh, logout, cookie output, and capacity examples. The example uses the Node.js runtime to load the native argon2 module, and assumes a deployment in a single region with two 4-core application instances, PostgreSQL, and Redis; all performance numbers are worked examples with labeled assumptions and must be measured in the target environment. "Complete" here means the main path is fully present: the core routes and state machine are given as runnable logic, while service-layer helper functions are presented as excerpts or contracts. The goal of the example is to show the state machine and boundary conditions; in production, follow the Next.js documentation's recommendation to prefer a maintained authentication or session management library[7].
+
+### 7.1 Inputs and Constraints
+
+The input is an existing user table with fields `id`, `email`, `password_hash`, `token_version`, and `disabled`; the family table and refresh token table are maintained by the application. The example's constraints are as follows:
+
+- Access tokens are valid for 15 minutes, signed with RS256, with `iss` fixed to `urn:example:issuer` and `aud` fixed to `web`, carrying `sub`, `jti`, and `ver`.
+- Refresh tokens are 32-byte random values (43 characters after Base64URL encoding), and the database stores only their SHA-256 hashes; the idle lifetime is 7 days, and the session family's absolute limit is 30 days.
+- The refresh token cookie is httpOnly, Secure, SameSite=Lax, Path=/api/auth; the access token cookie is httpOnly, Secure, SameSite=Lax, Path=/; neither sets a Domain.
+- The refresh endpoint supports a 30-second grace window; replay of an old token within the window returns the same new token from the cache, and beyond the window it is treated as reuse and the entire family is revoked.
+- Logout revokes the family that owns the current refresh token and clears both cookies; password changes and bans increment the user version number and revoke all families.
+- Token version numbers are cached in Redis with a 30-second TTL; on a cache miss the database is queried; the cache is deleted when the version changes.
+- The minimal example uses only `SameSite=Lax` plus `Origin`/`Referer` origin checks, and does not issue or verify a CSRF token; for cross-site deployments or when the narrow SameSite conditions of Section 6.2 are not met, a CSRF token bound to the current session and its corresponding cookie must be added to the example.
+
+The two constraints most easily skipped are "the database stores only refresh token hashes" and "the grace window requires temporarily storing the new token." The former means the refresh endpoint must hash before querying the table every time, so an attacker who leaks the database cannot obtain directly replayable credentials; the latter means the server must store the newly issued token in a short-TTL cache, or it cannot return the same token across concurrent requests. The example code is built around these two constraints; switching to plaintext refresh token storage or removing the grace window requires corresponding changes to the table structure and endpoint semantics.
+
+### 7.2 Data Model and Hashing
+
+The data model lists only authentication-related fields. The `users` table stores the password hash and version number; the `refresh_families` table records, per login, the family, its owning user, the issued token version, and the absolute expiry time; the `refresh_tokens` table stores each refresh token's hash, parent hash, idle expiry time, and first-use time. The reason for a separate family table is that reuse detection needs to revoke all tokens by family, and the absolute limit also needs to be recorded once at the family level to avoid repeating it on every row.
+
+```sql
+create table users (
+  id            bigserial primary key,
+  email         text not null unique,
+  password_hash text not null,
+  token_version integer not null default 1,
+  disabled      boolean not null default false
+);
+
+create table refresh_families (
+  id                  uuid primary key,
+  user_id             bigint not null references users(id),
+  token_version       integer not null,
+  absolute_expires_at timestamptz not null,
+  revoked_at          timestamptz,
+  created_at          timestamptz not null default now()
+);
+
+create table refresh_tokens (
+  id          bigserial primary key,
+  family_id   uuid not null references refresh_families(id),
+  token_hash  bytea not null unique,
+  parent_hash bytea,
+  expires_at  timestamptz not null,
+  used_at     timestamptz,
+  created_at  timestamptz not null default now()
+);
+
+create index refresh_tokens_family_idx on refresh_tokens (family_id);
+create index refresh_families_user_idx on refresh_families (user_id);
+```
+
+The unique index on `token_hash` makes a concurrent insert of the same token fail outright, which together with row locks prevents double writes; `parent_hash` records the rotation chain for auditing. The cleanup job deletes `refresh_families` and their `refresh_tokens` by the family's absolute expiry time (via foreign key cascade or batched deletes); it should not delete old token rows early based on a single token's `expires_at`: if an old token row is removed while the family is still valid, the server finds no record when an attacker replays the old token, so it cannot revoke the family and can only return a generic unauthenticated response. Keeping old tokens until the family's absolute expiry ensures that reuse outside the window still triggers family revocation.
+
+Password hashing is encapsulated in a separate module that centralizes parameters and decides whether rehashing is needed:
+
+```ts
+// server/password.ts
+import argon2 from 'argon2'
+
+export const HASH_OPTIONS = {
+  type: argon2.argon2id,
+  memoryCost: 47104,
+  timeCost: 1,
+  parallelism: 1,
+} as const
+
+const CURRENT_PREFIX = '$argon2id$v=19$m=47104,t=1,p=1$'
+
+export function needsRehash(hash: string): boolean {
+  return !hash.startsWith(CURRENT_PREFIX)
+}
+
+export async function hashPassword(password: string): Promise<string> {
+  return argon2.hash(password, HASH_OPTIONS)
+}
+
+export async function verifyPassword(hash: string, password: string): Promise<boolean> {
+  return argon2.verify(hash, password)
+}
+```
+
+The example uses a prefix comparison to check whether parameters match, for readability; a production implementation should parse the algorithm, version, and `m`, `t`, `p` values from the PHC string and compare them with the configuration, to avoid misjudging if the library changes encoding details. Node.js provides `crypto.createHash` for refresh token hashing[9] and `crypto.randomBytes` for token generation[9]; the argon2 library provides `hash` and `verify`, defaulting to Argon2id[10]. These helper functions stay in the service layer; Route Handlers only handle requests and responses.
+
+### 7.3 Login Route
+
+The login route corresponds to `app/api/auth/login/route.ts` and exports only POST. Login, refresh, and logout are all write requests that change session state, so they share an origin-check helper first: if `Origin` is present it must hit the allowlist; if absent, fall back to checking the `Referer` origin; if neither is present or `Origin` is `null`, return 403. The minimal example performs only origin checks and does not implement a CSRF token; in production, for cross-site deployments or when the narrow SameSite conditions of Section 6.2 are not met, CSRF token verification bound to the current session must be added on top of this.
+
+```ts
+// server/http.ts
+const ALLOWED_ORIGINS = new Set(
+  (process.env.ALLOWED_ORIGINS ?? '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean),
+)
+
+export function rejectCrossSiteWrite(request: Request): Response | null {
+  const origin = request.headers.get('origin')
+  if (origin !== null) {
+    return ALLOWED_ORIGINS.has(origin) ? null : Response.json({ error: 'forbidden' }, { status: 403 })
+  }
+  const referer = request.headers.get('referer')
+  if (referer) {
+    try {
+      return ALLOWED_ORIGINS.has(new URL(referer).origin)
+        ? null
+        : Response.json({ error: 'forbidden' }, { status: 403 })
+    } catch {
+      return Response.json({ error: 'forbidden' }, { status: 403 })
+    }
+  }
+  return Response.json({ error: 'forbidden' }, { status: 403 })
+}
+```
+
+Once a request enters the login route, it first parses and validates the input, then applies rate limiting, looks up the user, performs the argon2 verification (running the same computation against a placeholder hash when the user does not exist), rehashes if needed after success, and finally issues the session and writes the cookies.
+
+```ts
+// app/api/auth/login/route.ts
+import { randomBytes } from 'node:crypto'
+import { isIP } from 'node:net'
+import { cookies } from 'next/headers'
+import argon2 from 'argon2'
+import { hashPassword, HASH_OPTIONS, needsRehash } from '@/server/password'
+import { allowLoginAttempt, findUserByEmail, issueSession, setAuthCookies, updatePasswordHash } from '@/server/auth'
+import { rejectCrossSiteWrite } from '@/server/http'
+
+const MAX_PASSWORD_BYTES = 1024
+let dummyHashPromise: Promise<string> | undefined
+
+function getDummyHash(): Promise<string> {
+  dummyHashPromise ??= argon2.hash(randomBytes(32).toString('hex'), HASH_OPTIONS)
+  return dummyHashPromise
+}
+
+function getTrustedClientIp(request: Request): string | null {
+  // Enable only when a trusted reverse proxy overwrites this header; return null on direct public access, missing header, or invalid value
+  if (process.env.TRUST_PROXY !== 'true') return null
+  const raw = request.headers.get('x-real-ip')?.trim()
+  return raw && isIP(raw) !== 0 ? raw : null
+}
+
+export async function POST(request: Request) {
+  const forbidden = rejectCrossSiteWrite(request)
+  if (forbidden) return forbidden
+
+  let body: unknown
+  try {
+    body = await request.json()
+  } catch {
+    return Response.json({ error: 'invalid_request' }, { status: 400 })
+  }
+
+  const email = typeof body === 'object' && body !== null && 'email' in body ? body.email : null
+  const password = typeof body === 'object' && body !== null && 'password' in body ? body.password : null
+  if (typeof email !== 'string' || typeof password !== 'string') {
+    return Response.json({ error: 'invalid_request' }, { status: 400 })
+  }
+  if (Buffer.byteLength(password, 'utf8') > MAX_PASSWORD_BYTES) {
+    return Response.json({ error: 'invalid_request' }, { status: 400 })
+  }
+
+  const clientIp = getTrustedClientIp(request)
+  if (!(await allowLoginAttempt(email, clientIp))) {
+    return Response.json({ error: 'too_many_attempts' }, { status: 429 })
+  }
+
+  const user = await findUserByEmail(email)
+  const storedHash = user?.password_hash ?? (await getDummyHash())
+  const valid = await argon2.verify(storedHash, password)
+  if (!user || !valid || user.disabled) {
+    return Response.json({ error: 'invalid_credentials' }, { status: 401 })
+  }
+
+  if (needsRehash(user.password_hash)) {
+    const upgraded = await hashPassword(password)
+    await updatePasswordHash(user.id, user.password_hash, upgraded)
+  }
+
+  const session = await issueSession(user.id, user.token_version)
+  const cookieStore = await cookies()
+  setAuthCookies(cookieStore, session.accessToken, session.refreshToken)
+  return Response.json({ user: { id: user.id, email: user.email } })
+}
+```
+
+This code deliberately merges several failures into the same branch: when the email does not exist it still runs one `argon2.verify` (using a placeholder hash generated by the real algorithm), and a wrong password, a disabled account, and a nonexistent user all return 401 with the same message externally; this keeps both response content and timing differences small. `allowLoginAttempt` should use atomic Redis counters to check both the account and the trusted client IP, and run before hashing; over-limit requests return 429 directly, preventing invalid requests from exhausting hash memory. The client IP must not be taken directly from the leftmost value of the client-forgeable `X-Forwarded-For`: the example reads this header only when the request is behind a trusted reverse proxy that overwrites `X-Real-IP`, and validates it as a legal IP; when the trusted header is missing or the value is invalid it returns `null`, in which case account-level rate limiting still applies and the request is not lumped into a shared `'unknown'` bucket; RFC 9700, when discussing TLS-terminating reverse proxies, also requires the proxy to sanitize inbound headers that affect security decisions[3]. `issueSession` does three things in the service layer: create the `refresh_families` record (writing the current `token_version` and absolute expiry time), generate the refresh token and write it to `refresh_tokens`, and issue the access token. `setAuthCookies` sets both cookies uniformly, with attributes matching the constraints in Section 7.1; `updatePasswordHash` uses a conditional update that overwrites only when the old hash in the database still equals the value seen during verification, preventing concurrent duplicate rehashes from overwriting each other. `MAX_PASSWORD_BYTES` is only a parameter to prevent overly long input from abusing memory and can be adjusted by policy; Argon2id does not have bcrypt's 72-byte truncation problem, but setting an input limit still helps control resource consumption from abnormal requests.
+
+### 7.4 Refresh Route and Reuse Detection
+
+The refresh route corresponds to `app/api/auth/refresh/route.ts`. It reads the refresh token from the cookie, calls the service-layer `rotateRefreshToken`, and sets new cookies or clears cookies based on the result; the transaction and reuse detection logic are concentrated in the service layer, keeping the route thin.
+
+```ts
+// app/api/auth/refresh/route.ts
+import { cookies } from 'next/headers'
+import { clearAuthCookies, recordAuthFailure, rotateRefreshToken, setAuthCookies } from '@/server/auth'
+import { rejectCrossSiteWrite } from '@/server/http'
+
+export async function POST(request: Request) {
+  const forbidden = rejectCrossSiteWrite(request)
+  if (forbidden) return forbidden
+
+  const cookieStore = await cookies()
+  const raw = cookieStore.get('refresh_token')?.value
+  if (!raw) {
+    return Response.json({ error: 'unauthorized' }, { status: 401 })
+  }
+
+  const result = await rotateRefreshToken(raw)
+  if (!result.ok) {
+    if (result.reason === 'retry') {
+      return Response.json({ error: 'refresh_retry' }, { status: 409 })
+    }
+    await recordAuthFailure(result.reason)
+    clearAuthCookies(cookieStore)
+    // The detailed reasons for reuse and invalid are written only to server logs; externally both return unauthorized
+    return Response.json({ error: 'unauthorized' }, { status: 401 })
+  }
+
+  setAuthCookies(cookieStore, result.accessToken, result.refreshToken)
+  return Response.json({ expiresIn: 900 })
+}
+```
+
+An excerpt of the service-layer rotation function follows. Inside the transaction, a row lock serializes concurrent requests for the same token; on reuse it does not throw but returns a result object, ensuring the family revocation write commits together with the transaction. The grace cache stores the encrypted new token, so no plaintext credential appears in Redis.
+
+```ts
+// server/auth.ts (excerpt: rotation and reuse detection)
+import { createHash, randomBytes } from 'node:crypto'
+import { db } from '@/server/db'
+import { encryptSecret, decryptSecret } from '@/server/secret-box'
+import { redis } from '@/server/redis'
+import { signAccessToken } from '@/server/tokens'
+
+const GRACE_MS = 30_000
+const GRACE_CACHE_TTL_SECONDS = 60
+const REFRESH_IDLE_MS = 7 * 24 * 60 * 60 * 1000
+
+export function hashRefreshToken(raw: string): Buffer {
+  return createHash('sha256').update(raw).digest()
+}
+
+type RefreshFailure = { ok: false; reason: 'invalid' | 'reuse' | 'retry' }
+type RefreshSuccess = { ok: true; accessToken: string; refreshToken: string }
+
+export async function rotateRefreshToken(raw: string): Promise<RefreshSuccess | RefreshFailure> {
+  const now = Date.now()
+  const tokenHash = hashRefreshToken(raw)
+  const cacheKey = 'auth:grace:' + tokenHash.toString('hex')
+
+  return db.transaction(async (tx) => {
+    // SELECT * FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE
+    const row = await tx.lockRefreshToken(tokenHash)
+    if (!row) return { ok: false, reason: 'invalid' }
+
+    // Read refresh_families and users within the same transaction, and check disabled / token_version
+    const context = await tx.getSessionContext(row.family_id)
+    const expired = context.family.absolute_expires_at.getTime() <= now
+    const versionChanged = context.family.token_version !== context.user.token_version
+    if (context.family.revoked_at || context.user.disabled || expired || versionChanged) {
+      return { ok: false, reason: 'invalid' }
+    }
+
+    // The first-use path checks the idle limit; already-used old tokens continue into the grace/reuse decision
+    if (!row.used_at && row.expires_at.getTime() <= now) {
+      return { ok: false, reason: 'invalid' }
+    }
+
+    if (row.used_at) {
+      const withinGrace = now - row.used_at.getTime() <= GRACE_MS
+      if (!withinGrace) {
+        await tx.revokeFamily(row.family_id)
+        return { ok: false, reason: 'reuse' }
+      }
+      const cached = await redis.get(cacheKey)
+      if (!cached) return { ok: false, reason: 'retry' }
+      const accessToken = await signAccessToken(context.user)
+      return { ok: true, accessToken, refreshToken: decryptSecret(cached) }
+    }
+
+    const nextRaw = randomBytes(32).toString('base64url')
+    const expiresAt = new Date(Math.min(now + REFRESH_IDLE_MS, context.family.absolute_expires_at.getTime()))
+    await tx.markTokenUsed(row.id, new Date(now))
+    await tx.insertRefreshToken({
+      family_id: row.family_id,
+      token_hash: hashRefreshToken(nextRaw),
+      parent_hash: tokenHash,
+      expires_at: expiresAt,
+    })
+    // Write the cache before commit: when the second concurrent request acquires the row lock, both used_at and the cache are ready
+    await redis.set(cacheKey, encryptSecret(nextRaw), 'EX', GRACE_CACHE_TTL_SECONDS)
+    const accessToken = await signAccessToken(context.user)
+    return { ok: true, accessToken, refreshToken: nextRaw }
+  })
+}
+```
+
+Three ordering points in this code are worth checking against Sections 4.2 and 4.3. `lockRefreshToken` corresponds to `SELECT ... FOR UPDATE`: when two concurrent requests carry the same old token, the second waits for the first transaction to commit, then sees `used_at` already set and enters the grace branch to read the cache; the grace cache TTL is set to 60 seconds, 30 seconds more than the 30-second grace window, to avoid a misjudgment at the boundary if the cache expires first. The cache write is inside the transaction and completes before commit, so the cache is readable when the row lock is released; if the transaction rolls back, `used_at` remains unset, the next request proceeds through the normal first rotation and overwrites the cache key, and the leftover entry is never queried. Signing the new access token happens after the cache write; if the signing service fails and the transaction rolls back, the old token is still unused and the client can simply retry. Regarding idle expiry, the first-use path (`!row.used_at`) checks `row.expires_at` and returns invalid once the 7-day idle limit is exceeded; already-used old tokens are not short-circuited by `expires_at` and, as long as the family has not exceeded its absolute limit, continue into the grace or reuse branch, ensuring that replay of an old token outside the window still triggers family revocation. The refresh route returns 401 `{ error: 'unauthorized' }` and clears cookies uniformly for `reuse` and `invalid`, writing the detailed reasons only to server logs; 409 `refresh_retry` is merely an internal retry signal indicating the grace cache is not yet ready, and does not disclose credential state.
+
+Cookie setting and clearing are encapsulated in the service layer; login, refresh, and logout all call the same pair of functions, with attributes matching the constraints in Section 7.1:
+
+```ts
+// server/auth.ts (excerpt: cookie helpers)
+type CookieStore = {
+  set: (
+    name: string,
+    value: string,
+    options: { httpOnly: boolean; secure: boolean; sameSite: 'lax'; path: string; maxAge: number },
+  ) => unknown
+}
+
+export function setAuthCookies(store: CookieStore, accessToken: string, refreshToken: string): void {
+  store.set('access_token', accessToken, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'lax',
+    path: '/',
+    maxAge: 900,
+  })
+  store.set('refresh_token', refreshToken, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'lax',
+    path: '/api/auth',
+    maxAge: 604800,
+  })
+}
+
+export function clearAuthCookies(store: CookieStore): void {
+  const options = { httpOnly: true, secure: true, sameSite: 'lax' as const, maxAge: 0 }
+  store.set('access_token', '', { ...options, path: '/' })
+  store.set('refresh_token', '', { ...options, path: '/api/auth' })
+}
+```
+
+Service-layer functions such as `issueSession`, `updatePasswordHash`, `signAccessToken`, `allowLoginAttempt`, `revokeRefreshFamily`, and `recordAuthFailure` are given responsibilities and call contracts in the text rather than expanded line by line; `setAuthCookies` and `clearAuthCookies` are defined as above, and the login, refresh, and logout routes all reuse them to avoid inconsistent attributes between setting and clearing.
+
+The logout route pairs with the services above:
+
+```ts
+// app/api/auth/logout/route.ts
+import { cookies } from 'next/headers'
+import { clearAuthCookies, revokeRefreshFamily } from '@/server/auth'
+import { rejectCrossSiteWrite } from '@/server/http'
+
+export async function POST(request: Request) {
+  const forbidden = rejectCrossSiteWrite(request)
+  if (forbidden) return forbidden
+
+  const cookieStore = await cookies()
+  const raw = cookieStore.get('refresh_token')?.value
+  if (raw) {
+    await revokeRefreshFamily(raw)
+  }
+  clearAuthCookies(cookieStore)
+  return new Response(null, { status: 204 })
+}
+```
+
+`revokeRefreshFamily` looks up the session family by token hash and writes `revoked_at`; it does not delete by `user_id`, so the same user's other devices are unaffected; repeated calls or an already-invalid token still clear cookies and return 204, preserving idempotency; the logout route, like the other write routes, performs the origin check first, so a cross-site POST returns 403 before any cookie is read. On the access verification side, verify the RS256 signature and claims in the order of Section 3.4, then read `auth:ver:<user_id>` from Redis (on a miss, query `users.token_version` and backfill for 30 seconds), compare it with the token's `ver`, and check `users.disabled`; `signAccessToken` signs with a private key in KMS or a controlled signing service, and the header includes `alg: RS256`, `kid`, and `typ: at+jwt`.
+
+### 7.5 Output and Capacity Example
+
+On successful login and refresh, the response writes both tokens via `Set-Cookie`: the access token cookie has path `/` and Max-Age 900 seconds; the refresh token cookie has path `/api/auth` and Max-Age 604800 seconds. The response body returns only `expiresIn: 900` and the necessary user fields, and does not put tokens into JSON, reducing the chance of tokens entering frontend logs or error reporting. On successful refresh both cookies are updated together; on logout they are cleared separately by the path they were written with, and Next.js's `cookies()` expires them immediately with `maxAge` set to 0[8]. The cookie's Max-Age is only a browser-side hint; the server still relies on `expires_at`, the family's absolute limit, and the version number in the database.
+
+Both capacity examples below are based on explicit assumptions and are meant to show the calculation method; before actual deployment, parameters should be re-measured against the target hardware and real traffic. Assumptions: a single application instance with 4 cores; a single Argon2id verification takes 60 milliseconds (an assumed value, not a measured claim for any hardware); 50% compute headroom is reserved for bursts; login peak is 15 requests/second; 1 million daily active users, 2 hours of activity per person per day, 15-minute access token lifetime, peak factor 6; RS256 signing is assumed to take 1 millisecond per signature.
+
+- Example 1 (password verification capacity): a single instance's raw capacity is 4 cores / 0.06 seconds = 66.67 verifications/second; after reserving 50% headroom, planned capacity is 66.67×0.5 = 33.33 per second. A login peak of 15 per second uses 15/33.33 = 45% of planned capacity. If every login synchronously triggers a parameter-upgrade rehash, that is equivalent to two hashes per login, so the peak becomes 30 per second equivalent, using 30/33.33 = 90% of planned capacity; the remaining headroom is small, and queuing and tail latency will rise noticeably. The remedies are to move rehashing off the request path, add instances, or lower per-instance concurrency; if parameter upgrades trigger on only a small fraction of logins, the equivalent load can be scaled proportionally.
+- Example 2 (access token issuance volume): at 120 active minutes per person per day and one token per 15 minutes, each person signs 120/15 = 8 access tokens per day; 1 million daily active users correspond to 1000000×8 = 8,000,000 tokens/day, averaging 8,000,000/86400 = 92.59 per second; multiplied by the 6× peak factor, the peak is about 555.6 per second. Assuming 1 millisecond per RS256 signature, 555.6×0.001 = 0.556 cores. If signing takes 2 milliseconds, the required cores scale proportionally to 1.112 cores. Clearly, in the login scenario the memory and CPU cost of password hashing is far higher than token issuance; access token issuance grows linearly with request volume, so when scaling, prioritize configuring memory, concurrency limits, and queues for password hashing, and scale the signing service by actual peak and core count.
+
+The boundaries of both examples should also be stated: Example 1 does not include database queries, network round trips, or garbage collection, so actual planned capacity should leave more headroom; Example 2 assumes all active users are evenly distributed across the day and then applies a 6× peak factor, whereas real peaks may be higher and need calibration from production observations. Refresh endpoint call volume correlates with access token issuance (each expired access token usually corresponds to one refresh), but each refresh involves a database row lock and an insert, so load testing should separately observe refresh P95 and lock waits. Recording assumptions, formulas, and observations together lets capacity conclusions be recomputed when parameters change, and keeps them from resting on a one-off guess.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+The example in Chapter 7 puts the mechanisms into code, but production symptoms are often several layers removed from the root cause: what the user sees is "it keeps spinning" or "I get logged out right after logging in," while the cause may be Cookie attributes, cache expiration, clock skew, or concurrent refresh. This chapter organizes failure modes by symptom, then fixes the troubleshooting order as a chain from response headers to server-side state, and finally lists the fields that authentication logs should record.
+
+### 8.1 Failure Mode Table
+
+Table 8-1 places common symptoms, possible causes, inspection methods, and remediation actions side by side. Use it by locating the most likely layer from the symptom, then verifying in the order given in the next section, so that you avoid changing multiple variables at once.
+
+| Symptom                                              | Possible Cause                                                                                       | Inspection Method                                                                                  | Remediation                                                                                                  |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Logged out immediately after successful login        | Cookie not written or attributes mismatch (Path, Secure, Domain, expiration)                         | Inspect the Set-Cookie in the login response and the browser Application panel                     | Set and clear Cookie attributes consistently; confirm Secure takes effect under HTTPS                        |
+| Refresh endpoint 401 loop                            | Old refresh token already rotated but client not updated, or grace cache unavailable                 | Inspect the refresh request sequence, status codes, and Set-Cookie                                 | Single-flight refresh on the client; check grace cache, TTL, and write order                                 |
+| Multiple tabs log each other out                     | Concurrent refresh triggers reuse detection; grace window missing or cache miss                      | Reproduce two tabs refreshing simultaneously and inspect family records                            | Enable the grace window on the server and ensure the cache is written before commit                          |
+| Mobile WebView cannot log in                         | SameSite policy, third-party Cookie restrictions, or WebView not returning Cookies                   | Capture traffic to inspect Set-Cookie and the Cookie header on subsequent requests                 | Adjust the deployment shape or switch to system secure storage; test on the target WebView                   |
+| Still able to access after ban or password change    | Only refresh tokens revoked, version cache not invalidated, or access token not yet expired          | Request a protected endpoint with the old access token; compare database and Redis version numbers | Increment the version number; proactively delete the cache; enable the jti blacklist if necessary            |
+| Login latency rises or process OOM                   | Hash concurrency exceeds memory or CPU; no queue or rate limiting                                    | Observe RSS, P95 latency, hash queue length, and OOM logs                                          | Limit concurrency and queueing; adjust parameters; move rehashing off the request path                       |
+| Token accepted but user or audience wrong            | aud, iss, typ not validated, or key set shared across environments                                   | Request with another app's token; decode header and payload to check claims                        | Fix the algorithm allowlist per Section 3.4 and validate iss, aud, typ                                       |
+| All tokens invalid after key rotation                | Old public key not retained, JWKS returns only one public key, or kid cannot be resolved             | Check the token header kid against the verifier's key set                                          | Publish old and new public keys together during the overlap period; include cache refresh time in the window |
+| Correct password but login fails                     | bcrypt 72-byte truncation, character count vs. byte count confusion, or parameter prefix misjudgment | Reproduce with long passwords and multibyte passwords; inspect the stored hash prefix              | Limit length by UTF-8 bytes; standardize the pre-hash scheme; parse PHC parameters                           |
+| Refresh succeeds but new Cookie does not take effect | Set-Cookie attributes or clear path inconsistent with the write                                      | Compare response headers across login, refresh, and logout                                         | Extract unified Cookie set and clear functions and test them                                                 |
+
+The first few rows of the table center on the browser and Cookie boundary, the middle rows involve session state and caching, and the last rows fall on authentication logic and deployment parameters. When inspecting, record the time the symptom appeared, the device type, and the request ID, and collect evidence layer by layer; if you change hash parameters, Cookie policy, and cache TTL at the same time, you will not be able to tell afterward which one solved the problem.
+
+### 8.2 Troubleshooting Order
+
+Troubleshooting starts with response headers. Whether the login endpoint's response contains the expected Set-Cookie, whether HttpOnly and Secure are present, whether SameSite and Path match the calling path, and whether Max-Age or Expires is reasonable—this information explains most cases of "logged out immediately after login." Also check whether the response is cached by a CDN or reverse proxy; once an authentication response is shared-cached, the problem escalates from an individual login failure to cross-user leakage.
+
+Next, check the token itself. Base64URL-decode the access token's header and payload (do this only in a test environment or with controlled tooling, to avoid pasting full tokens into external websites or public logs), and confirm that alg is in the allowlist, kid can be found in the trusted key set, iss and aud match expectations, exp and nbf are reasonable relative to the current server time, and ver matches the user's current version. Refresh tokens are opaque and cannot be decoded by the client; during troubleshooting, correlate using family_id and jti in server logs, and avoid printing full tokens.
+
+If the header and token claims are both normal, check server-side state: whether the refresh token record still exists, whether used_at and the family's revoked_at match expectations, whether the user's disabled and token_version have been updated, and whether the version number cache in Redis falls back to the source or fails to invalidate. Cache inconsistency causes "revoked in the database but the request still goes through"; comparing version numbers in the database and cache and checking cache deletion logs can locate it. The remaining check is the clock: the time synchronization state of hosts and containers, the database's current time, and the JWT verification library's leeway configuration—a deviation beyond the allowed value in any of the three causes intermittent failures.
+
+Troubleshooting must be reproducible. Collect the user's device type, login time, request ID, the kid in the token header, and the family_id in the logs, and replay in a test environment with the same configuration and the same code version; "intermittent problems" that cannot be reproduced are usually related to caching, clocks, or concurrent refresh, and changing configuration by guesswork easily masks the problem. After fixing, turn the reproduction scenario into an acceptance case for Section 9.1 to prevent the same class of problem from regressing.
+
+### 8.3 Log Fields
+
+Authentication logs should record at least the following fields: timestamp, request ID, event type (login success, login failure, refresh success, reuse detection, refresh retry, logout, version number change, ban), user ID (which may be masked per internal rules or use an irreversible mapping), failure reason code, IP address, User-Agent summary, access token jti and session family family_id, and latency in milliseconds. Write fields as structured JSON, and filter and aggregate by field when querying, rather than writing a single free-text sentence and parsing it with regular expressions.
+
+Sensitive data must not enter the logs. Passwords, full access tokens, full refresh tokens, raw Cookie and Set-Cookie values, and the Authorization header must never be recorded; when correlation is needed, use jti, family_id, or request ID, which by themselves are insufficient to reconstruct credentials. Failure reason codes must distinguish on the server between user not found, wrong password, account disabled, token expired, signature failure, audience mismatch, and refresh token reuse, while external responses use uniformly vague wording. Once field names go live, keep them stable; renaming invalidates historical logs and alerting rules. Adding fields should update the logging specification, masking rules, and alert queries in sync.
+
+Recording token provenance is also the log's responsibility. Login and refresh events record the IP range, device summary, and session family; when reuse detection fires, record how long ago the old token's used_at was, whether the grace cache was hit, and the revoked family ID, so that when an anomaly is found you can tell whether it is a concurrent false positive from the same device or a replay from another location. The log collection pipeline and third-party reporting SDKs must enforce the same masking rules; see Section 6.4 for specific leakage paths and handling. Access permissions, retention time, and masking verification for log storage should be part of launch acceptance. The next chapter turns these observation signals into pre-launch acceptance items and post-launch monitoring metrics.
+
+---
+
+## 9. Acceptance and Monitoring
+
+Chapter 8 is for after-the-fact localization, but the cost of authentication failures is often incurred before the problem is discovered. Pre-launch acceptance must answer "are all known bypasses blocked," and post-launch monitoring must answer "can anomalies be detected before their impact spreads." This chapter provides an acceptance checklist that can be turned into integration tests and manual checks, a set of monitoring metrics split by endpoint and event, and an explanation of which scenarios are not suited to building this token system in-house.
+
+### 9.1 Acceptance Checklist
+
+Acceptance cases cover five categories: passwords, tokens, Cookies, session state, and logs. The checklist below can be split directly into integration tests or pre-launch manual checks:
+
+- Log in with a wrong password 10 times and confirm rate limiting takes effect by account and trusted IP; request with a nonexistent account, a wrong password, and a disabled account respectively, and confirm a uniform 401 with the same wording and similar latency; exceeding the limit returns 429. Assert 200, the required user fields, and two Set-Cookie headers separately on the success path.
+- Let a refresh token sit idle for more than 7 days while the family is under 30 days, and confirm the first refresh is rejected and the Cookie is cleared; replay a used old token after more than 7 days and confirm the family is still revoked as reuse.
+- With forged or missing `X-Forwarded-For` and `X-Real-IP`, confirm that no shared rate-limit bucket forms and that account-dimension rate limiting is not bypassed; enable the IP dimension only when a trusted proxy overwrites the headers.
+- Send login, refresh, and logout POST requests with a cross-site `Origin`, a missing `Origin` and `Referer`, and `Origin: null`, and confirm the minimal example returns 403 in all cases; the example contains no CSRF token, and if production enables a CSRF token bound to the current session, additionally verify issuance, echoing it in a write-request header, session-binding validation, rejection of cross-session replay, and CSRF Cookie cleanup on logout.
+- Access a protected endpoint with another app's token and confirm aud or iss validation rejects it; manually change alg to none and confirm the server rejects it.
+- Send one request before and after exp and before and after nbf, and confirm the leeway boundary matches configuration and expired tokens cannot access.
+- Inspect the Set-Cookie in login, refresh, and logout responses and confirm httpOnly, Secure, SameSite, and Path all meet the constraints.
+- Refresh simultaneously from two tabs and confirm the same new token is returned within the grace window and the family is not revoked; replay the old token beyond the grace window and confirm the family is revoked.
+- Immediately request with the old refresh token after logout and confirm it is rejected; confirm the old access token's behavior before exp and after enabling the jti blacklist matches expectations.
+- After a password change and an administrator ban, confirm all refresh tokens on other devices are invalidated, the old access token is rejected on its next validation, and the version cache is updated correctly.
+- Test the bcrypt legacy path and the rehash path with UTF-8 passwords longer than 72 bytes and with multibyte passwords, and confirm the length limit applies by bytes and login works normally after the upgrade.
+- Rotate the signing key and confirm new tokens use the new kid, old tokens still verify within the overlap window, and JWKS returns both old and new public keys.
+- Inspect application logs, gateway logs, and error reporting, and confirm there are no passwords, full tokens, raw Cookies, or Authorization headers.
+- Under a multi-instance deployment, fail repeatedly with the same account and confirm the shared counter takes effect and the threshold is not inflated by the number of instances.
+
+The algorithm allowlist, audience and type validation, Cookie attributes, log masking, and reuse revocation in the checklist are all suited to CI integration tests that run automatically whenever authentication-related code changes; cross-tab concurrency, WebView Cookie return, key rotation, and real clock skew are better suited to quarterly or pre-release manual re-verification. Acceptance records should store the test environment version, configuration parameters, and results, and affected items should be re-run after parameter changes. The OWASP Password Storage Cheat Sheet requires benchmarking hash parameters on the target server[4], and this should also be part of pre-release checks: record single-hash latency, concurrent memory, and P95 login latency, and confirm they meet the budget in Section 2.2.
+
+### 9.2 Monitoring Metrics
+
+Authentication monitoring selects metrics along three lines: quality, security, and capacity. Table 9-1 gives the statistical definition, alert threshold, and first action for six metrics; the thresholds in the table are starting points to be adjusted for the business and should be calibrated against historical baselines to avoid a flood of false positives from copying them verbatim.
+
+| Metric                | Definition                                     | Alert Threshold (Example)                 | First Action                                                                   |
+| --------------------- | ---------------------------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------ |
+| Login success rate    | Successful logins / login attempts             | Below 95% in a 5-minute window            | Check the hash queue, database connections, and dependent services             |
+| Refresh success rate  | Successful refreshes / refresh requests        | Below 98% in a 5-minute window            | Check the grace cache, row lock waits, and Cookie attributes                   |
+| Reuse detection count | Session family revocations triggered per hour  | Sudden rise versus the 7-day baseline     | Distinguish token leakage, concurrent false positives, and grace cache failure |
+| 401 rate              | Grouped by endpoint and status code            | A single endpoint doubles versus baseline | Check that endpoint's token validation, audience, and clock                    |
+| Login P95             | Login endpoint latency (ms)                    | Above 800 ms                              | Check hash concurrency, memory pressure, and rehash ratio                      |
+| Hash queue length     | Number of verification requests waiting to run | Persistently above 50                     | Rate limit, scale out instances, or move rehashing off the request path        |
+
+Ratio metrics should be read together with latency and logs: a drop in login success rate accompanied by a rise in P95 points to resource saturation or database latency; a drop in success rate with normal latency is more likely a configuration error, a Cookie attribute change, or a key problem. Refresh success rate should be read together with the 401 rate and reuse detection: a grace cache failure shows up as a falling refresh success rate with more refresh retries; a sudden rise in reuse detection needs to be broken down by source, since it may be an attacker replaying old tokens or a false positive caused by concurrent client refresh or cache loss. The 401 rate is grouped by endpoint: an overall rise may just be an access token lifetime adjustment, while a rise on a single endpoint points to a code or routing problem.
+
+Alerts must carry context: endpoint, version, region, error reason code, and sample request IDs, so that on-call staff can localize within minutes. Metrics cover only quantifiable signals; logs and audit events supplement specific identity and device information. Putting the monitoring dashboard, log queries, and acceptance checklist into the same runbook is what closes the loop on adjustments to the authentication system.
+
+### 9.3 Boundaries
+
+JWT and in-house login are not the default answer for every scenario. For applications deployed in a single region with modest session volume and a need for immediate bans, server-side sessions are easier to audit: deleting the record revokes the session, with no need to maintain a version cache, key rotation, or reuse detection. For teams that already have a mature identity provider (an OIDC or OAuth 2.0 provider, or an enterprise identity service), an in-house build should retain only the necessary session mapping and business authorization, with login, refresh, revocation, multi-factor authentication, and auditing handled by the provider, reducing the workload of key management, vulnerability response, and compliance maintenance.
+
+Self-contained tokens have advantages under the following conditions: identity must be verified locally at edge nodes, a CDN, or multiple cross-origin services, without being able to query the session at the origin on every request; a revocation delay of up to one access token period is acceptable, or a version number cache can compress the delay to an acceptable range; and the team has the capability for key custody, rotation, monitoring, and incident response. The costs must also be written into the design document: a signing key leak affects all tokens, revocation depends on extra state, and clock skew can cause intermittent verification failures.
+
+Hybrid approaches are common in engineering. User-facing browser sessions can use server-side sessions or a combination of "stateless access token, stateful refresh token"; service-to-service calls use short-lived tokens with public-key signature verification; high-risk operations separately require re-authentication or a second verification. The Next.js documentation recommends preferring a maintained authentication or session management library[7]; the implementation in this article is better suited to understanding the protocol and troubleshooting failures. Where compliance requirements such as FIPS-140 are involved, algorithm selection should follow the corresponding specification—for example, OWASP notes that when FIPS-140 compliance is required, prefer PBKDF2-HMAC-SHA256 with 600,000 iterations or more[4]; specific compliance determinations need review by security and compliance personnel, and this article does not constitute a compliance opinion.
+
+---
+
+## 10. Conclusion
+
+The complexity of a login and token system is spread across a long chain: password storage determines the cost of cracking after a database dump, JWT claims and signature verification determine whether a token can be trusted correctly, refresh token rotation and reuse detection give long-lived credentials a chance to be discovered after being copied, and version numbers, logout, and caching strategy compress revocation delay into a controllable range. The signing algorithm is only one link in this chain; with the right algorithm but a missing lifecycle design, the system will still be forced to add state the first time a ban or password change is needed.
+
+Three design criteria can serve as a check line for reviewing the whole article: access tokens short enough that the leakage window is tolerable, refresh tokens stateful enough to be rotated and revoked, and a revocation mechanism fine-grained enough to affect a single device while also covering all devices. When all three hold at once, the system has a skeleton for evolution; the remaining work falls on operations: benchmark and upgrade hash parameters against the target hardware, monitor refresh success rate and reuse detection, verify that revocation and signature verification actually take effect on password changes, bans, and key rotation, and periodically review log masking and the acceptance checklist.
+
+Parameters change with the business: access token lifetime, refresh window, grace window, cache TTL, and rate-limit thresholds should all be read from configuration, with corresponding recalculation and acceptance records. Only by writing these parameters and mechanism boundaries down clearly can an authentication system move from "it seems to work" to being maintainable over the long term. For the boundaries of input validation, dependencies, and runtime protection, continue reading [Node.js Application Security: Input, Dependencies, and Runtime Protection](/posts/nodejs-security-guide).
+
+---
+
+## References
+
+1. IETF. RFC 7519: JSON Web Token (JWT). 2015-05. [RFC Editor](https://www.rfc-editor.org/rfc/rfc7519.html)
+2. IETF. RFC 8725: JSON Web Token Best Current Practices (BCP 225). 2020-02. [RFC Editor](https://www.rfc-editor.org/rfc/rfc8725.html)
+3. IETF. RFC 9700: Best Current Practice for OAuth 2.0 Security. [RFC Editor](https://www.rfc-editor.org/rfc/rfc9700.html)
+4. OWASP. Password Storage Cheat Sheet. [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)
+5. OWASP. Session Management Cheat Sheet. [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)
+6. OWASP. Cross-Site Request Forgery Prevention Cheat Sheet. [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
+7. Vercel. How to implement authentication in Next.js. Next.js Docs. [How to implement authentication in Next.js](https://nextjs.org/docs/app/guides/authentication)
+8. Vercel. cookies. Next.js Docs. [cookies API Reference](https://nextjs.org/docs/app/api-reference/functions/cookies)
+9. OpenJS Foundation. Crypto. Node.js v26.15.0 Documentation. [Node.js Crypto](https://nodejs.org/api/crypto.html)
+10. ranisalt. node-argon2: Node.js bindings for Argon2 hashing algorithm. [GitHub](https://github.com/ranisalt/node-argon2)
+
+---
+
+## Appendix: Core Glossary
+
+| Term                 | Explanation                                                                        | Role in This Article                                                      |
+| -------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Slow hashing         | A password hashing function that deliberately consumes memory and time             | Determines the offline cracking cost after a database dump                |
+| Argon2id             | A memory-hard password hashing algorithm that resists side-channel and GPU attacks | The preferred choice for new systems; see Chapter 2 for parameters        |
+| Salt                 | A per-user random value that participates in hashing together with the password    | Defends against rainbow tables and precomputation                         |
+| pepper               | A shared secret stored separately from the database                                | An additional line of defense when the database alone leaks               |
+| JWT                  | A signed, self-contained JSON token format                                         | Carries access token claims; trusted locally after signature verification |
+| Access token         | A short-lived, self-contained authorization credential                             | Determines the valid window after a credential leak                       |
+| Refresh token        | A long-lived, stateful, revocable renewal credential                               | Determines session lifetime and reuse detection                           |
+| Rotation             | Replacing the refresh token and invalidating the old value on every refresh        | Makes token copying detectable                                            |
+| Reuse detection      | Detecting that a revoked refresh token has been used again and revoking the family | The primary means of discovering token leaks                              |
+| Session family       | The full set of refresh tokens produced by a single login                          | The scope of revocation and absolute expiry                               |
+| Token version number | A user-level revocation counter written into the JWT's ver claim                   | The means of making password changes and bans take effect immediately     |
+| CSRF                 | Using the browser's automatic credential attachment to issue cross-site requests   | Determines the Cookie strategy and CSRF token design                      |
+| Clock skew (leeway)  | The time deviation a verifier allows                                               | A common cause of intermittent login failures                             |

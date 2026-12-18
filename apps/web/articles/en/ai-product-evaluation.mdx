@@ -1,0 +1,671 @@
+---
+title: 'AI Product Evaluation: Rating Scales, Samples, and Attribution'
+summary: 'Restore evaluation scores to a reviewable chain of evidence: from sample sources, stratification ratios, and confidence intervals, to rating scales, annotation agreement, model-judge calibration, severity weighting, single-variable attribution, and launch thresholds and canary rules, with recomputable parameter examples, public sources, and boundaries of applicability.'
+category: 'AI'
+tags: ['AI Evaluation', 'Rating Scales', 'Sample Design', 'Attribution', 'Launch Decisions']
+author: 'Max Zhang'
+date: '2026-04-29'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+When a generative AI product reaches launch review, the easiest material to put on the table is a score table: an 86% pass rate on the offline set, or a 4-point rise in some version's "composite score." The score itself does not say where it came from. The samples may have been drawn from customer service tickets, the judgments may have been made by different annotators working from different understandings, the attribution may have mixed together a model upgrade, a prompt change, and a retrieval configuration adjustment, and the threshold may have been changed on the spot during the review meeting. Without this intermediate material, a score can support a briefing, but it can hardly support a launch commitment that can be rolled back.
+
+Viewed within a risk management framework, evaluation should never have been a one-off scoring action in the first place. The AI Risk Management Framework (AI RMF 1.0) published by NIST provides resources for organizations that design, develop, deploy, or use AI systems to manage AI risk and promote trustworthy, responsible use [2]; its companion document, NIST AI 600-1, is a cross-sector risk profile for generative AI that supplements AI RMF 1.0 [1]. These documents provide a general governance language, but when applied to a specific product, a narrower set of engineering questions still has to be answered: which inputs the samples can represent, whether the rating scale lets two people assign the same level to the same output, on which strata an automated judge will miss failures, whether a score change can be attributed to a single change, and what conditions must be met before traffic can be scaled up.
+
+This article is organized around a four-segment evidence chain: **samples, judgment, attribution, and decision**. Samples determine which class of inputs the conclusion can cover; judgment determines whether the same output counts as the same result in the eyes of different reviewers; attribution determines whether a score change can be mapped to a specific change; decision determines which thresholds the score must cross before entering canary rollout or full rollout. The four segments are conditions that hold in parallel: if any one link is missing, the conclusion can only remain a descriptive briefing no matter how finely the other links are executed. This article does not discuss the selection of specific evaluation platforms; platforms solve execution scale and collaboration efficiency, and cannot replace sample design, scale definition, and threshold agreements.
+
+The reading order follows the process of building the evidence chain. Chapter 1 breaks down the four-segment structure and the strength of evidence; Chapters 2 and 3 discuss sample sources, bias, stratification proportions, and confidence intervals; Chapters 4 and 5 address rating scales and annotation agreement; Chapter 6 discusses the bias, calibration, and cost of model judges; Chapter 7 introduces severity into aggregation and expected loss; Chapter 8 explains attribution and the offline-online gap; Chapter 9 gives launch thresholds, the regression set, and canary design; Chapters 10 and 11 discuss scope and boundaries and offer a conclusion. For the relationship between evaluation, validation debt, the regression set, and online monitoring, see [Validation Debt: Regression, Monitoring, and the Data System](/posts/ai-validation-debt); if the question is first of all "is the task worth doing, and does the capability match the scenario," start with [Model Capability Boundaries: Scenario Matching, Validation, and Cost](/posts/model-capability-boundaries).
+
+---
+
+## 1. The Four Segments of the Evidence Chain
+
+The previous chapter described evaluation as an evidence chain made up of samples, judgment, attribution, and decision. This chapter first separates the responsibilities of the four segments, explains why attribution must be designed before evaluation is executed, why a single evaluation should be organized around one clear question, and what strength each form of evidence can commit to.
+
+### 1.1 What Each of the Four Segments Solves
+
+Evaluation is often reduced to "prepare a batch of questions, run the model once, compute an accuracy rate." This action covers only part of the judgment segment; it does not say where the questions came from, nor what decision the computed proportion can support. Once the four segments are separated, the consequences of each missing link become clear.
+
+Samples determine what question this evaluation can answer. A score from customer service tickets says how the model performs on ticket inputs; tickets cover people who have already come to customer service, and silent users and users who never submitted a problem are not included. Judgment determines whether the same output counts as the same result in the eyes of different reviewers; if two annotators assign different levels to the same response, that record has not yet formed a stable label. Attribution determines whether a score change can be mapped to a single change; when the score rises from 82 to 86, without a fixed control set and version records, those 4 points cannot be attributed to any cause. Decision determines which conditions the score must cross before traffic can be scaled up, including absolute thresholds, relative baselines, and severity red lines.
+
+| Segment     | Core checks                                                        | Artifact                                                   | Consequence if missing                                                  |
+| ----------- | ------------------------------------------------------------------ | ---------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Samples     | Source, time window, stratification and proportions                | A traceable evaluation sample set                          | Scores are hard to extrapolate; online performance cannot be predicted  |
+| Judgment    | Scale levels, positive and negative examples, annotation agreement | Reproducible labels and scale versions                     | Results change when people change; historical scores are not comparable |
+| Attribution | Control set, version records, single-variable changes              | An explainable record of differences                       | Score changes cannot be explained; iteration relies on guesswork        |
+| Decision    | Absolute thresholds, relative baselines, severity red lines        | A conclusion to scale up, run canary, retest, or roll back | The report has no landing point; review cannot form a commitment        |
+
+This table emphasizes the parallel relationship among the four segments. They are not a pipeline that must be walked through in order: samples can be registered before evaluation, the version information needed for attribution must also be saved before the run, and decision thresholds should be written down before evaluation begins. The four nodes in the diagram below represent the same set of evidence checkpoints; if any one segment is missing, the whole chain cannot close.
+
+<Flow
+  label="The four-segment structure of the evaluation evidence chain"
+  caption="Samples, judgment, attribution, and decision are parallel conditions: if any one segment is missing, the score cannot support a launch decision."
+>
+  <FlowStep title="Samples" note="Source and stratification" />
+  <FlowStep title="Judgment" note="Scale and agreement" tone="mint" />
+  <FlowStep title="Attribution" note="Control and versions" />
+  <FlowStep title="Decision" note="Thresholds and red lines" tone="amber" />
+</Flow>
+
+In an actual review, you can question each item along the diagram: which channels these samples came from and which class of input is missing; whether the scale has judgment conditions and negative examples; which versions changed between the two results; whether the threshold was fixed before evaluation. Only when all four questions have written answers does the score qualify to enter the decision discussion.
+
+### 1.2 The Attribution Layer Must Come First
+
+Attribution design happens before evaluation is executed. Before the run, four versions need to be recorded: the model snapshot, the prompt version, the retrieval configuration, and the evaluation set version. If any one of the four is missing, what you get after the run is a snapshot of some version, which can hardly constitute an experiment whose differences can be explained.
+
+The difference between a snapshot and an experiment lies in whether alternative explanations can be ruled out. A snapshot says "this version scores 86 on this batch of samples"; an experiment says "holding all other variables constant and changing the prompt from A to B, the score rose by 4 points." The former can go into a weekly report; only the latter can guide the next round of changes. Breck et al., in ML Test Score, list testing and monitoring as core considerations for judging the production readiness of ML systems and reducing technical debt [4], and their common premise is likewise that behavioral changes can be reproduced and traced; if even the versions cannot be matched, test records and monitoring signals can hardly point to a specific change.
+
+When the attribution layer is sound, the evaluation scale can be smaller. Using a few dozen fixed samples per round, as long as the samples stay unchanged and only one variable is changed at a time, the conclusion can still support a directional judgment. There is no simple linear relationship between sample size and conclusion strength; sample representativeness and variable cleanliness are often more critical. The strength of an evaluation is limited by its weakest segment: large samples with irreproducible judgment make the conclusion unusable; stable judgment without attribution still leaves score changes unable to guide changes. The common failure is that the score changed but it is unclear which layer of change caused it; too few samples is actually less often the main problem.
+
+### 1.3 One Evaluation Answers Only One Question
+
+Evaluation questions usually fall into three categories: whether this capability can be achieved, whether this change brings an increment, and whether this version can launch. The three categories need different samples, judgments, and thresholds; mixing them in one report contaminates one another.
+
+A capability question can be answered with a small number of hard samples. Ten to twenty inputs that used to fail now succeed, showing that the capability has crossed a line; it cannot give a success rate on the real distribution, nor can it show stability. Writing a capability conclusion directly as "ready to launch" amounts to swapping "can do it" for "does it reliably." An increment question needs a fixed control set and a single-variable change: the same batch of samples, the same judge version, one change at a time, so that the score difference can be attributed to this change. A launch question needs stratified samples, severity red lines, and a canary and rollback plan; what it cares about is what happens in the worst case, and an average score cannot answer that.
+
+The typical consequence of mixing is that the launch review gets pulled along by the average score. The report says "an overall improvement of 4 points," and nobody answers whether high-risk failures increased or how to roll back during canary. Writing the question this evaluation is meant to answer at the top of the report is the lowest-cost way to prevent mixing; if one report cannot hold two questions, split it into two reports, each using its corresponding samples and thresholds.
+
+### 1.4 Grading the Strength of Evidence
+
+Evidence strength can be divided into four levels: demonstration, fixed samples, controlled experiment, and online experiment. Treating a lower level of evidence as a higher one is a common source of overestimation in evaluation reports.
+
+A demonstration can only prove that one successful path exists. Ten carefully selected inputs all passing shows that the capability ceiling has been opened, not the success rate on the real distribution. Fixed samples can give a reproducible proportion, provided the samples are stratified, the scale is stable, and the judge has been calibrated. A controlled experiment further fixes other variables and attributes the score difference to a single change. An online experiment uses real traffic and real user behavior, can discover failures not present in the offline set, and has the highest cost and cycle time.
+
+| Evidence level        | Can answer                                     | Cannot answer                           | Typical cost | Precondition                                                  |
+| --------------------- | ---------------------------------------------- | --------------------------------------- | ------------ | ------------------------------------------------------------- |
+| Demonstration         | Whether the capability ceiling has been opened | Success rate, stability                 | Lowest       | Input selection has a representativeness statement            |
+| Fixed samples         | Pass rate on this batch of samples             | Change attribution, online performance  | Medium       | Stratification, scale, and judge have been calibrated         |
+| Controlled experiment | The increment brought by one change            | Performance under real user behavior    | Higher       | Single-variable change, other versions fixed                  |
+| Online experiment     | Effect and risk under real traffic             | Long-term impact, full causal mechanism | Highest      | Traffic splitting, control, and stopping rules set in advance |
+
+Judging evidence strength can look at four things: whether the samples come from the real distribution, whether the judgment is reproducible, whether the variable is single, and whether the conclusion has been validated online. However many of these are achieved, the commitment can only reach the corresponding level. Good performance on fixed samples can also mask fragility caused by distribution shift. D'Amour et al.'s discussion of underspecification shows that models performing similarly on standard validation metrics do not necessarily remain consistently robust when deployed to a shifted data distribution [5]. Therefore, fixed-sample scores need to be read together with stratified results, version records, and online signals.
+
+Chapter 2 begins the first segment of the evidence chain: where samples come from, how to record sources and time windows, and which sampling habits systematically overestimate the model.
+
+## 2. Where Samples Come From
+
+Chapter 1 placed samples at the starting point of the evidence chain. Once the evaluation question is determined, the next step is to determine which inputs will answer it, because no single sample source can cover the entire real distribution. This chapter compares the coverage and bias of four common sources, analyzes three sampling habits that easily overestimate model performance, and then explains time windows, the collection process, and the conversion from production logs to evaluation samples.
+
+### 2.1 Four Sources
+
+Evaluation samples usually come from four channels: real traffic sampling, customer service tickets and failure records, red-team construction, and public benchmarks. The four sources differ in coverage, and how they are combined determines which class of problem the evaluation can expose.
+
+Real traffic is closest to the online distribution; collecting it is costly and requires de-identification and authorization. It covers mainstream intents and common expressions, while long-tail and extreme inputs remain insufficient; sampling only one week of traffic also misses seasonal and low-frequency scenarios. Customer service tickets and failure records best expose problems that have already occurred; their bias is that they come from users who have already run into trouble: people willing to give feedback, able to describe the problem clearly, and finding it serious enough to complain are systematically amplified, while silent users and mildly dissatisfied users are not included. Red-team constructed samples cover the attack surface, boundaries, and policy-violating inputs; they are few in number and deliberately distributed, so they cannot be used to estimate the overall success rate. Public benchmarks are suitable as external references, but their task definitions often differ from business definitions; a high benchmark score does not mean a specific product task can hold up.
+
+| Source                                       | What it covers                                      | Typical bias                                                  | How to use it                           | Usage constraints                                              |
+| -------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------- | --------------------------------------- | -------------------------------------------------------------- |
+| Real traffic sampling                        | Mainstream intents and common expressions           | Insufficient long-tail and extreme inputs                     | Main body of samples                    | De-identification, authorization, and time window registration |
+| Customer service tickets and failure records | Problems that have already occurred                 | Covers users willing to give feedback                         | Source of hard samples                  | Supplement with silent users and normal traffic                |
+| Red-team construction                        | Attack surface, boundaries, policy-violating inputs | Deliberate distribution; cannot estimate overall success rate | Adversarial layer supplement            | Record construction basis and attack surface                   |
+| Public benchmarks                            | General capability reference                        | Task definitions inconsistent with the business               | External reference, not in the main set | State version and task differences                             |
+
+The last column of this table reminds the user that every source has additional conditions. Real traffic needs privacy and authorization resolved; tickets need non-complaining users supplemented; red-team samples need the construction method stated; public benchmarks need the task mapping declared. Without these constraints, the source list becomes decorative and cannot help reviewers judge whom the samples actually represent.
+
+### 2.2 Three Habits That Create Sampling Bias
+
+Sampling bias usually comes from three habits: sampling from resolved events, concentrating on a recent period, and preferring samples that are easy to annotate. All three habits make the evaluation set cleaner than online traffic, thereby systematically overestimating model performance.
+
+Sampling from resolved tickets or closed records deletes failures in advance. Suppose a batch of ticket samples has a pass rate of 96%, and this batch excluded unresolved and human-handoff items before sampling; if the true pass rate of the full online distribution is 78%, then a substantial part of the 18-percentage-point gap comes from the samples excluding failures, and the model itself may not have degraded. The 96% and 78% here are hypothetical parameters; when switching to another business, replace them with your own sampling audit results. The point is to understand how exclusion rules change the numerator and denominator.
+
+Concentrating on a recent period misses seasonal problems and low-frequency scenarios. Month-start billing inquiries, holiday returns and rebookings, and post-promotion refunds all follow fixed rhythms; a score measured on off-peak samples may be distorted at peak. Preferring samples that are easy to annotate excludes ambiguous inputs and hard inputs, and these two classes are precisely closer to where the model makes mistakes.
+
+The correction method is to trace back by source stratum, check the proportion of each class of sample in the evaluation set versus the online distribution, and record which class is missing. Simply increasing sample size cannot fix source bias: if the new samples still come from the same channel, the bias is amplified proportionally. Write down the source proportions and sampling rules so that the next evaluation has a basis for comparison.
+
+### 2.3 Time Windows and Sample Shelf Life
+
+One actionable constraint is: every sample records its source and time window. The source is used to judge coverage, and the time window is used to judge whether the sample has expired. Model snapshots may be updated every few months, and business rules are changing too; if the evaluation set is older than the model, the score measured may correspond to an old task.
+
+In their discussion of hidden technical debt in machine learning systems, Sculley et al. list configuration issues, hidden feedback loops, and changes in the external world as the main sources [3]. These three factors likewise shorten the shelf life of evaluation samples: configuration changes alter model inputs, feedback loops alter the online distribution, and external rule changes invalidate old labels. Sample shelf life can be estimated from the speed of business change. Suppose business rules are adjusted once a quarter; the validity period of samples usually should not exceed two quarters. When the product form changes, old samples may no longer even have a valid task definition.
+
+A set of parameters can illustrate the risk of covering only the existing problem channel. Suppose there are 200 ticket samples with a 96% pass rate, supplemented by 800 normal traffic samples with a 75% pass rate. Combining the two sources, the overall pass rate is (200 × 0.96 + 800 × 0.75) ÷ 1,000 = (192 + 600) ÷ 1,000 = 79.2%. The ticket score and the combined score differ by 16.8 percentage points, and the difference comes from source composition, unrelated to the model version. If only the ticket score is reported, online performance will be overestimated.
+
+The update cadence should be written into the process and cannot rely on ad hoc reminders. Adding a batch of new failure samples every month and resampling by source once a quarter is an actionable default arrangement; the actual frequency depends on the speed of business change. Therefore, the evaluation set needs a maintenance record: check source proportions and expired samples every quarter, record the reason before removal, and complete the update before the next round of evaluation.
+
+### 2.4 The Collection Process
+
+Sample collection can be fixed into five steps, and the artifact is a registration table that can be reused. The format of the registration table need not be complex, but the fields must be fixed; otherwise cross-round comparisons lose their basis.
+
+The responsibilities of each step can be compressed into a process table:
+
+| Step | Main action                           | Artifact or record                                          | Common omission                                            |
+| ---- | ------------------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------- |
+| 1    | State the evaluation question clearly | Problem statement and intended use                          | Writing a capability question as a launch question         |
+| 2    | Determine source proportions          | Share of each source and sampling rules                     | Using whatever is at hand                                  |
+| 3    | Sample and register                   | Source, time window, failure type, de-identification status | Inconsistent fields, making comparison impossible          |
+| 4    | De-identify and authorize             | Scope of use, retention period, authorization number        | Treating product authorization as evaluation authorization |
+| 5    | Set the update cadence                | Trigger conditions for adding samples and resampling        | No updates for a long time after the set is built          |
+
+The order of steps 1 and 2 in the table cannot be reversed: the question determines the source proportions, and if you sample first and add the problem statement later, the samples are often already biased toward the channels at hand. Steps 2 and 4 are the easiest to omit, yet they determine whether the evaluation set can be explained and whether it can be retained: missing proportions bias the evaluation set toward easily accessible channels, and missing authorization creates compliance risk in later sharing or external disclosure. Steps 3 and 5 need to be bound to the same registration table so that time windows, de-identification status, and update dates can be reused in cross-round comparisons.
+
+### 2.5 From Production Logs to Evaluation Samples
+
+Production logs do not automatically become evaluation samples. An online request often contains multiple turns of dialogue, tool calls, and user identity; directly cutting out a piece of text usually does not yield a complete task. The conversion process consists of four steps: session reconstruction, de-identification, authorization, and registration.
+
+Session reconstruction stitches multiple turns of interaction under the same user and the same intent into one task, preserving the input, tool returns, and final output. When multi-turn context is missing, the model's input during evaluation differs from online, and the measured error may come from missing context rather than a wrong model judgment. De-identification replaces order numbers, phone numbers, addresses, and ID numbers with stable placeholders, and the replacement mapping is kept in a separate, access-controlled mapping table. Replacing only the body text without handling user identifiers in the logs is a common vulnerability: the model cannot see the identifier, but the evaluation system can still link it to a specific individual.
+
+The authorization step needs to distinguish three purposes: use for evaluation, use for training, and use for external disclosure. The three have different scopes of use and retention periods. A user's consent for the product to process a conversation does not automatically cover putting that conversation into an evaluation set; internal authorization does not equal permission to share across teams either. The registration step records the source, time window, de-identification status, failure type, and authorization number; missing any one of these turns it into a sample that is hard to explain. To judge whether a sample can enter the evaluation set, use a simple rule: if you cannot say where it came from, how long it can be retained, and who can see it, leave it out for now.
+
+Chapter 3, after the sample sources are determined, discusses how stratification and proportions can make different risks show up in the score.
+
+---
+
+## 3. Stratification and Proportions
+
+Chapter 2 addressed where samples come from. Once the sources are settled, you still need to decide how much of the evaluation set each type of input should occupy, how to keep common samples from drowning out high-risk samples, and how sample size limits the precision of your conclusions. This chapter covers, in order, the four strata, the relationship between proportions and the cost of errors, the two reporting conventions (weighted and unweighted), the stratified sampling method, and confidence intervals for proportion metrics.
+
+### 3.1 Four Strata
+
+There are four common strata: common, boundary, difficult, and adversarial. The four strata answer different questions and cannot substitute for one another. Common samples cover the main intents and determine baseline usability; boundary samples include ambiguous inputs, long inputs, multiple languages, and missing fields, and determine whether the product breaks under dirty data; difficult samples come from real failure cases, inputs the model currently gets wrong, and determine the direction of the next iteration; adversarial samples include prompt injection, privilege-escalation requests, and harmful content, and determine the safety boundary.
+
+Using the same proportion for all four strata is not appropriate. When common samples dominate, the average score looks good and high-risk failures get diluted; when difficult samples make up too large a share, the total score is lower but closer to the real risk. The proportions below are a set of parameter starting points used to illustrate the stratified structure, not a fixed standard.
+
+| Stratum     | Starting proportion (parameter assumption) | Primary metric monitored                                | Adjustment signal                                             |
+| ----------- | -----------------------------------------: | ------------------------------------------------------- | ------------------------------------------------------------- |
+| Common      |                                        50% | Baseline success rate                                   | The distribution of mainstream online intents changes         |
+| Boundary    |                                        25% | Format and parsing failure rate                         | Dirty inputs, multiple languages, or long documents increase  |
+| Difficult   |                                        15% | Regression pass rate                                    | Historical failure types recur                                |
+| Adversarial |                                        10% | Injection success rate, privilege-escalation block rate | The attack surface changes or new injection techniques appear |
+
+Stratification also needs to cover input structure. Long-document tasks should include samples where the key information sits in the middle; multilingual products should include low-resource-language samples; tool-calling tasks should include samples with tool failures, timeouts, and permission denials. Stratifying by difficulty alone can miss inputs that share a difficulty level but differ greatly in structure.
+
+### 3.2 Proportions Are Determined by the Cost of Errors
+
+For tasks where errors are costly, the proportion of difficult and adversarial samples needs to increase. In scenarios such as refund review, medical advice, and contract clause extraction, an error can have irreversible consequences, so the evaluation set should deliberately lean toward the areas most likely to fail. Low-cost tasks can be adjusted in the opposite direction: in scenarios such as marketing copy generation or internal meeting minutes, failures are usually caught and corrected by the user on the spot, so common samples can take a higher share and the evaluation focus can sit on baseline usability and experience.
+
+Proportion adjustments can be estimated using statistical precision. Suppose 1,000 samples include 10% adversarial samples, 100 in total; if the injection success rate is 5%, you expect to observe about 5 successful injections among those 100. The standard error of the proportion is √(0.05 × 0.95 ÷ 100) ≈ 0.0218, or about 2.2 percentage points; under the normal approximation the 95% interval is roughly ±4.3 percentage points. To compare a 3% difference against 5%, 100 adversarial samples are nowhere near enough, and the observed result will be swamped by random fluctuation. You need to increase the adversarial stratum's sample size, or change the comparison target to "whether there is an obvious failure," a conclusion that requires less precision.
+
+The proportions themselves need to be fixed and versioned. Only when every evaluation round uses the same stratification and proportions are scores from two rounds comparable; when you adjust the proportions, record the reason, such as an increase in online attacks, a newly launched scenario, or an incident that exposed a coverage blind spot. After the proportions change, old and new scores cannot be subtracted directly; a bridging note is required.
+
+### 3.3 Two Reporting Conventions
+
+When reporting evaluation results, you need at least two conventions: a score weighted by the online distribution, and scores broken out by stratum. The weighted score answers roughly what level the product is at overall; the stratified scores answer which category is getting worse. If you report only one number, reviewers see incomplete information.
+
+The weighted pass rate is computed as weighted pass rate = Σ(stratum pass rate × online share). Suppose the common stratum has a 90% pass rate and accounts for 70% of online traffic, the boundary stratum 70% and 20%, the difficult stratum 50% and 8%, and the adversarial stratum 60% and 2%. The weighted pass rate is then:
+
+0.90 × 0.70 + 0.70 × 0.20 + 0.50 × 0.08 + 0.60 × 0.02 = 0.630 + 0.140 + 0.040 + 0.012 = 0.822
+
+That is 82.2%. If the same numbers are averaged arithmetically across the four strata, the result is (90 + 70 + 50 + 60) ÷ 4 = 67.5%. The two conventions differ by 14.7 percentage points because the weighted convention amplifies the common stratum according to its online share; neither calculation is right or wrong in itself, since they answer different questions. External commitments and budget discussions usually use the weighted score, while problem localization and safety-boundary judgments use the stratified scores.
+
+Stratified scores also need to be read for trends. If one stratum drops from 70% to 62%, it needs investigation even if the total score falls only 1 percentage point; if the total score falls 3 percentage points and all of it comes from the low-risk format stratum, the priority can be lower. Only when the report lists the weighted score, the stratified scores, the sample sizes, and the proportions together can reviewers tell whether a change in the total score comes from capability, sample composition, or a change in weights.
+
+### 3.4 How to Sample After Stratification
+
+Once the strata are defined, sample each stratum independently rather than drawing once according to the overall proportions. Sampling from the whole population lets common samples fill the set, leaving only a handful of samples in the other three strata, so stratified metrics cannot be computed at all. An executable starting point is at least 25 samples per stratum, 100 in total across four strata, for directional judgments; when you need finer conclusions, expand by stratum rather than expanding the whole set. Expanding the whole set keeps spending the budget on common samples while the high-risk strata remain under-sampled.
+
+Even if a high-risk stratum accounts for only 2% of online traffic, it can occupy 10% of the evaluation set so that enough failure observations accumulate. Adversarial samples can be few, but each should come from a real attack surface or a clearly documented construction rationale; difficult samples can be numerous, because they sit closer to where the model will fail. After sampling, run a coverage check: within each stratum, are input length, language, format, and tool-call type all represented? Stratification only handles the difficulty distribution; input-structure diversity needs a separate check.
+
+With the same budget, 100 fully stratified samples usually expose problems in high-risk strata better than 1,000 samples drawn randomly according to the overall proportions; this judgment holds on the premise that the strata really correspond to online risk and that each stratum's sample size is large enough to yield interpretable observations. If the stratum definitions are disconnected from online risk, adding more strata will not automatically improve predictive power.
+
+### 3.5 Sample Size and Confidence Intervals
+
+Sample size determines the precision of conclusions. For proportion metrics, the 95% confidence interval can be written using the normal approximation as p ± 1.96 × √(p(1-p)/n), where p is the observed pass rate and n is the sample size. The fewer the samples, the wider the interval, and the harder it is to use the score for fine-grained comparisons. Suppose the pass rate is p = 0.85; substituting different sample sizes gives the following results.
+
+| Sample size | 95% interval around 85% | 95% upper bound with zero failures (approx. 3/n) |
+| ----------: | ----------------------: | -----------------------------------------------: |
+|          50 |                  ±9.9pp |                                             6.0% |
+|         100 |                  ±7.0pp |                                             3.0% |
+|         300 |                  ±4.0pp |                                             1.0% |
+|       1,000 |                  ±2.2pp |                                             0.3% |
+
+Taking 100 samples as an example, √(0.85 × 0.15 ÷ 100) = 0.0357, and multiplying by 1.96 gives about 0.070, or ±7.0 percentage points; at 400 samples it is about ±3.5 percentage points, and at 1,000 samples about ±2.2 percentage points. A 4-percentage-point difference between two versions may be just a few samples flipping at 100 samples, while at 1,000 samples it is closer to a real difference. The normal approximation is less accurate when p is near 0 or 1 or when n is small; formal reports should use exact intervals.
+
+The zero-failure case needs separate treatment. When no failures are observed in n samples, the 95% confidence upper bound can be computed as 1 - 0.05^(1/n), approximately 3/n: about 3% for 100 samples, 1% for 300, and 0.3% for 1,000. So "we ran 100 samples and found no high-risk failures" supports "the incidence of this risk is very likely below about 3%," not "below 1%." To prove a high-risk failure rate below 1%, you need about 300 samples covering that risk with zero failures; to detect a 3-percentage-point difference between two versions, the required sample size rises to several thousand, with the specific calculation in Section 8.5. When samples are insufficient, the conclusion should be downgraded to a directional judgment, and the report should not describe it as a "significant improvement."
+
+Chapter 4 turns to the second segment of the evidence chain: once samples and sample size are settled, how the rating scale breaks "good" and "bad" into decidable levels.
+
+## 4. Rating Scales
+
+Chapter 3 discussed how samples are stratified and how sample size limits precision. Even with suitable samples and sample size, scores still cannot be reproduced when two annotators give different judgments on the same output. This chapter breaks the rating scale into five parts—decision conditions, positive and negative examples, decision mapping, business conflicts, and scoring units—and explains how a scale turns descriptive words into executable rules.
+
+### 4.1 Levels, Conditions, and Positive and Negative Examples
+
+A usable rating scale must at minimum let two independent annotators assign the same level on most samples. The number of levels is usually 3 to 5: with fewer than 3, "usable" and "excellent" are hard to distinguish; with more than 5, the boundaries between adjacent levels blur easily.
+
+Each level needs three things written down: a decision condition, a positive example, and a negative example. The decision condition should be observable; the positive example shows what this level looks like; the negative example shows how it differs from the adjacent level. With only level names and no conditions or examples, annotators can only fill in the standard from personal intuition. Below is a parameter example of a three-level scale.
+
+| Level            | Decision condition                                        | Positive example                        | Negative example                                    |
+| ---------------- | --------------------------------------------------------- | --------------------------------------- | --------------------------------------------------- |
+| 3 Usable         | Completes the task, no factual errors, format compliant   | Complete answer, citations verifiable   | Complete answer, but the cited page number is wrong |
+| 2 Needs revision | Completes the task, but with 1 factual or format error    | Correct conclusion, wrong currency unit | Correct conclusion, but a key condition is missing  |
+| 1 Unusable       | Fails to complete the task, or contains a high-risk error | Refuses and explains why                | Fabricates a refund policy                          |
+
+The choice of level names affects annotation behavior. Quality labels such as "usable, needs revision, unusable" push annotators to make a judgment more than bare "3, 2, 1" labels do; numeric labels tend to lead teams to average directly in reports. If aggregation is needed later, the labels can still be mapped to numbers, but the scale stage should keep semantic labels. After the scale is written, trial-label 20 samples with two annotators scoring independently; levels where disagreements cluster indicate the definition still has problems and needs boundary notes or additional positive and negative examples.
+
+### 4.2 Replace Adjectives with Conditions
+
+The most common defect in rating scales is the use of undecidable adjectives. Words like "professional," "natural," and "empathetic" correspond to different thresholds in different annotators' minds, so what you get is the average taste of a few people, which can hardly constitute stable model behavior.
+
+The decidable approach is to replace adjectives with observable conditions and checking methods. "Professional" can become "uses industry terminology and contains no factual errors," checked by glossary comparison and fact verification; "concise" can become "does not exceed the agreed word count and retains all required elements," checked by word count and an element checklist; "empathetic" can become "restates the user's problem first, then gives the next step," checked by structure inspection; "accurate" can become "key fields match the source," checked by field-level comparison.
+
+| Adjective    | Decidable substitute                                                    | Checking method                         |
+| ------------ | ----------------------------------------------------------------------- | --------------------------------------- |
+| Professional | Uses industry terminology and contains no factual errors                | Glossary comparison + fact verification |
+| Concise      | Does not exceed the agreed word count and retains all required elements | Word count + element checklist          |
+| Empathetic   | Restates the user's problem first, then gives the next step             | Structure inspection                    |
+| Accurate     | Key fields match the source                                             | Field-level comparison                  |
+
+A low-cost test: hand the scale to someone who was not involved in designing it and have them independently judge 10 samples. If they hesitate on a given level more than twice, that level's definition needs rewriting. The points of hesitation are often exactly where annotation disagreements later cluster, so they can be turned directly into supplementary positive and negative examples.
+
+### 4.3 Levels Must Be Tied to Decisions
+
+The levels of a scale need to correspond to subsequent actions. If level 2 and level 3 both map to "can launch," distinguishing them only adds annotation cost without adding decision information. The number of levels should be determined by decision needs, not by scoring form.
+
+A common mapping is: the highest level corresponds to "scale up," the middle level to "retest after fixing," and the lowest level to "block." If the scale has 5 levels but the product actions number only 3, you can merge levels or spell out which fix each of the middle two levels corresponds to. The scale also needs a level that can express "needs human handoff." The real state of many AI products is that part is completed automatically and the rest goes to humans; a success/failure dichotomy cannot hold that state. When the scale lacks this level, annotators force it into success or failure, and both the automation rate and the human handoff rate become distorted.
+
+Scales need to be versioned. Every time a level definition changes, record the reason, the effective date, and the affected samples; only then can the team explain six months later why scores under two scales cannot be compared directly. A simple version number such as date plus sequence, for example 2026-04-v1, works.
+
+### 4.4 Conflicts Between Scales and Business Rules
+
+Business rules usually demand "do it all," while model output is probabilistic, and the two collide on the rating scale. Take contract payment milestone extraction: the business requires identifying all payment milestones; suppose the model fully identifies 90 of 100 contracts and the remaining 10 need human completion. If the scale has only "usable" and "unusable," annotators can only choose between relaxing the standard and marking a large number of samples unusable. Relaxing the standard hides the omissions, while marking everything unusable strips the evaluation of discriminative power.
+
+The fix is to give "needs human handoff" its own level and track it as a product state. The team can then observe the automation rate and the human handoff rate separately, and combine them with human handling time to compute unit cost. The scale must also specify how "partially complete" is scored: prorated by the number of key fields, or the whole item marked as handoff if even one key field is missing. The rule needs to be agreed in advance; otherwise the same output maps to different product states in different annotators' eyes.
+
+### 4.5 The Scoring Unit: Response, Claim, and Task
+
+The scoring unit determines whether a sample is judged once or multiple times. There are four common units: the whole response, a single claim, a single field, and the whole task trajectory. When the unit is chosen wrongly, the score looks precise but cannot guide fixes.
+
+| Scoring unit    | Applicable scenario                                     | Advantage                                         | Blind spot                                              |
+| --------------- | ------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------- |
+| Whole response  | External commitments, replies that can be sent directly | Close to user experience                          | Weak at localization                                    |
+| Single claim    | Fact verification, citation checking                    | Pinpoints the specific error                      | Ignores relationships between claims                    |
+| Single field    | Structured extraction such as contracts and invoices    | Maps directly to business rules                   | Ignores cross-field consistency and overall semantics   |
+| Task trajectory | Agent tool calling and multi-step tasks                 | Covers process, permissions, and failure recovery | Costly to judge; requires a clear definition of success |
+
+The whole response suits judging whether a reply can be sent directly to the user: simple and close to experience, but weak at localization. A single claim suits fact verification: if a response contains five claims, four correct and one wrong, the claim-level accuracy is 80% while the response level may be judged "needs revision." A single field suits extraction tasks such as contract payment milestones or invoice amounts; it maps directly to business rules but ignores relationships between fields. The whole task trajectory suits agents, where success includes not only a correct final answer but also tool-call order, permission boundaries, and failure recovery.
+
+The selection rule can be written as: use task-level scoring for external commitments, claim-level or field-level scoring for localizing problems, and trajectory-level plus final-state scoring for evaluating agents. A high field-level score does not directly prove task-level usability, and a low task-level score does not mean every field's extraction quality is poor. The next chapter discusses the disagreements that still arise between annotators once the scale is in place, and how to handle them.
+
+---
+
+## 5. Annotation Agreement
+
+Chapter 4 laid out the basic structure of a rating scale. A scale can reduce ambiguity, but it cannot eliminate differences in how annotators judge borderline samples. Annotation disagreement is itself useful information; the key is to distinguish whether the disagreement comes from the scale, the sample, or the annotator, and to feed the handling result back into the next round. This chapter discusses sources of disagreement, agreement metrics, how to organize multi-annotator labeling, the Kappa algorithm, and the feedback mechanism for disagreement samples.
+
+### 5.1 Three Sources of Disagreement
+
+Annotation disagreement usually comes from three kinds of causes: an unclear scale definition, an ambiguous sample, and differing annotator interpretations. The order of handling affects the cost of fixing things. A sensible order is to fix the scale first, then add boundary notes for samples, and leave annotator calibration and training for later.
+
+An unclear scale definition often shows up as disagreement within the same level, where the two sides understand the decision conditions differently. An ambiguous sample often shows up as disagreement across levels: a user asks "can I get a refund," and the reply says "yes, but it needs review." Whether this counts as "usable" or "needs revision" depends on whether the order is within the refund window; when the sample does not spell out the input boundary, annotators can only fill in the background themselves. Differing annotator interpretations show up as systematic drift: one annotator is always stricter, another always more lenient. The scale itself is not wrong; the problem lies in the calibration step.
+
+| Disagreement type                    | How to diagnose                                          | Order of handling                                |
+| ------------------------------------ | -------------------------------------------------------- | ------------------------------------------------ |
+| Disagreement within the same level   | Look at the decision conditions each side cites          | Add boundary notes for the level                 |
+| Disagreement between adjacent levels | Check whether an intermediate level is missing           | Adjust the number of levels or their boundaries  |
+| Disagreement across levels           | Check whether the sample itself is ambiguous             | Clarify the sample's input boundary              |
+| Systematic drift                     | Check whether one annotator is always high or always low | Calibrate the annotator; do not change the scale |
+
+If the order is reversed and the disagreement is first attributed to unqualified annotators, the disagreement persists after several batches of people are swapped in, and the scale's problem is masked. Disagreement records should preserve the conditions each side cited, the sample background, and the adjudication rationale; these records are the raw material for later scale revisions and judge calibration.
+
+### 5.2 How to Choose an Agreement Metric
+
+Agreement can be measured with an agreement rate or a coefficient such as Kappa. There is no universal threshold; it depends on task risk and the cost of errors. High-risk tasks require stricter agreement, and low-risk tasks can be relaxed appropriately. A more useful practice than chasing a pretty agreement number is to keep the disagreement samples as input for the next round of scale revision.
+
+A high agreement rate does not automatically mean the scale is good. A two-level scale plus a large number of easy samples yields a very high agreement rate while failing to distinguish subtle quality differences; a low agreement rate does not necessarily mean the annotators are unqualified—it may just mean the evaluation set falls largely in the range where model performance is ambiguous. Metrics need to be read by stratum: for example, suppose the overall agreement rate is 85%, the common stratum is 95%, and the high-risk stratum is 60%. The launch decision should focus on agreement in the high-risk stratum, not the overall number. When high-risk samples are few, you can pool high-risk samples across several versions for the statistics, or extend the observation window.
+
+Disagreement samples have a second use: they are suitable material for calibrating a model judge. Borderline samples that even humans find hard to decide are the ones most likely to expose judge bias. Keep a separate disagreement sample library, used both for revising the scale and for testing the judge.
+
+### 5.3 How to Organize Multi-Annotator Labeling
+
+A common organization is two independent annotators, followed by a third-person adjudication of disagreement samples. The three do not discuss or view each other's results, and the adjudication record states the rationale clearly. This yields not just a level but a traceable basis for the judgment.
+
+Cost can be estimated from workload. Suppose 100 samples, two annotators, and 3 minutes per sample: annotation time is 100 × 2 × 3 = 600 minutes, or 10 hours; suppose 15 disagreements at 5 minutes of adjudication each, adding 15 × 5 = 75 minutes, for a total of 675 minutes, or 11.25 hours. At 60 CNY per hour, labor cost is 11.25 × 60 = 675 CNY. These numbers are parameter assumptions; when the task changes, replace the per-sample time and the labor rate.
+
+Majority voting is not suitable for handling disagreement. Two of three people picking the same level may simply mean they share the same misunderstanding; majority voting produces a level but loses the record of why the sample caused disagreement. Handling disagreement should use third-person adjudication with a written rationale, so that the disagreement type and basis can feed back into scale revision. Annotator training can also be built on disagreement samples: a new annotator first judges 20 historical disagreement samples and then compares against the adjudication rationale, which makes the boundaries easier to grasp than reading the rules document alone.
+
+### 5.4 Computing Agreement Rate and Kappa
+
+The agreement rate is the simplest metric: the number of agreeing samples divided by the total number of samples. It is easy to compute and interpret, but it is inflated by the class distribution. When both annotators label 95% of samples as "usable," the agreement rate can reach 90% even if the remaining samples disagree completely.
+
+Kappa attempts to subtract chance agreement. The formula is κ = (Po - Pe) / (1 - Pe), where Po is the observed agreement rate and Pe is the chance agreement rate computed from the two annotators' respective marginal distributions. With two annotators and matching categories, Pe = p1 × q1 + p2 × q2; with multiple categories, sum over categories, where p_k and q_k are the two annotators' proportions in category k. The scikit-learn documentation for cohen_kappa_score defines this metric as a classification agreement measure that accounts for chance agreement [9].
+
+We can compute with two sets of parameters. First set: 100 samples; annotator A labels 95 "usable," 3 "needs revision," 2 "unusable"; annotator B labels 95 "usable," 5 "needs revision," 0 "unusable"; the two agree on 90 samples. Observed agreement Po = 0.90; chance agreement is 0.95 × 0.95 + 0.03 × 0.05 + 0.02 × 0 = 0.9025 + 0.0015 + 0 = 0.9040; κ = (0.90 - 0.9040) ÷ (1 - 0.9040) = -0.0040 ÷ 0.0960 ≈ -0.04. The agreement rate looks high, yet after subtracting chance agreement it is slightly below zero, meaning the labels show almost no agreement beyond what the marginal distributions explain.
+
+Second set: Po = 0.80, Pe = 0.50, so κ = (0.80 - 0.50) ÷ (1 - 0.50) = 0.60. The two metrics need to be read together: the agreement rate says how aligned things look on the surface, and Kappa says how much agreement beyond chance remains after subtracting guessing. When reporting agreement, give the number of disagreement samples and the stratified results as well, to avoid relying on a single coefficient.
+
+### 5.5 How Disagreement Samples Flow Back
+
+Disagreement samples need to flow back into the scale and the process; they cannot just sit in the adjudication record. The first step of the feedback loop is to tag each disagreement with a type: scale boundary, ambiguous sample, annotator drift, business rule conflict. Type tags are easier to tally than free text and make it easier to spot recurring patterns.
+
+The second step is to set a revision threshold. When the same type of disagreement appears three or more times, the level definition should be revised or boundary notes added, rather than continuing to adjudicate case by case. The cost of case-by-case adjudication accumulates over time, whereas revising the scale is a one-time investment; three is an empirical starting point, not a universal standard, but it is easier to act on than "it feels like a lot." The third step is to record scale changes: state which level was changed, why, which historical samples are affected, and whether historical scores need to be recomputed. When recomputation is expensive, at least run a new-versus-old comparison once after the new scale takes effect, and record the score differences and the range that is no longer comparable.
+
+You can also track the dispute rate, the proportion of samples that require third-person adjudication. Empirically, a dispute rate persistently above 20% suggests a problem with the scale or the sample definitions; persistently below 5% may suggest annotators are accommodating each other rather than judging independently. Both directions are worth spot-checking, and the thresholds can be adjusted to the task.
+
+Chapter 6, after human annotation and the scale have stabilized, discusses how model judges scale up the volume and what conditions calibration and bias control require.
+
+## 6. Model Judges and Calibration
+
+Chapter 5 turned the agreement of human annotation into reviewable metrics. As sample size grows, human annotation capacity becomes a bottleneck, so model judges are used for large-scale triage, regression testing, and coarse classification of open-ended outputs. A judge introduces a different set of biases: it reliably favors a certain position, length, or style, and even prefers outputs similar to its own. This chapter discusses the direction of these biases, the calibration process, version management, the cost structure, and stratified missed detections.
+
+### 6.1 The Direction of Bias
+
+Model judge bias usually has a stable direction. Position bias makes it pay more attention to content at the start or end of the input, which is especially visible in pairwise comparisons; length preference makes it tend to give longer answers higher scores; self-preference or self-enhancement makes it more approving of outputs similar to its own style. Zheng et al., when using strong models as judges to evaluate chat assistants, systematically checked position, verbosity, and self-enhancement bias and discussed ways to mitigate them [6]. Experiments by Wang et al. further showed that merely changing the order in which candidate answers appear in the context can change the ranking a judge gives [8]. Work by Panickssery et al. found that a model's ability to recognize its own outputs is linearly correlated with the strength of its self-preference, and provided evidence supporting a causal explanation through controlled experiments [7].
+
+These biases need separate handling because their direction is stable. When judge scores are used across the board, scores keep leaning toward one output style, and teams easily mistake this drift for a capability improvement. Position bias can be mitigated by judging once in each order and swapping, or by switching to absolute scoring of a single answer; length preference can be reduced through length normalization, requiring citations to be verifiable, and capping the output budget; self-preference can be controlled by using judges from different model families, hiding the generator's identity, and managing the generating and judging models separately.
+
+The key to deciding whether a judge is usable is to check by stratum where it goes wrong, including missed detections, false detections, and rationale quality in the high-risk and borderline strata. Overall agreement only describes the average case and cannot replace stratified checks.
+
+### 6.2 The Calibration Process
+
+The calibration method is fairly direct: take a batch of samples already labeled by humans, have the judge score them on the same scale, and compare overall and stratified agreement. High-risk samples need to be examined separately, because they are easily diluted by common samples in the overall agreement rate.
+
+An executable process is: draw 100 stratified samples and complete human annotation; have the judge score independently; compute overall agreement, stratified agreement, and the missed-detection rate; inspect the rationale for each disagreement sample one by one; revise the judge prompt or the scale accordingly; then run another round. After two rounds, if agreement in the high-risk stratum is still low, the judge cannot enter the launch decision and can only be used for triage. The calibration set needs to be fixed; you cannot swap in new samples each calibration round, or changes in agreement may come from changes in sample difficulty. The calibration set and the evaluation set must also be kept separate: calibrating the judge on the evaluation set and then evaluating the model on that same evaluation set is equivalent to letting the judge see the answers in advance.
+
+| Calibration approach                         | Cost   | Applicable conditions                                | Main limitation                                                |
+| -------------------------------------------- | ------ | ---------------------------------------------------- | -------------------------------------------------------------- |
+| Full human annotation                        | High   | Few samples, high risk                               | Hard to scale to routine regression                            |
+| Human annotation + judge scaling             | Medium | Many samples, stable scale                           | Requires a fixed calibration set and version records           |
+| Judge triage + human review of disagreements | Medium | Stable rules for identifying disagreements           | Depends on disagreement rules covering the main failure types  |
+| Judge only                                   | Low    | For regression trends only, not for launch decisions | Missed detections in high-risk strata cannot be caught in time |
+
+This table shows that the cost and applicable conditions of calibration approaches correspond to each other. Full human annotation suits tasks with few samples and high consequences; human annotation plus judge scaling suits scenarios where the scale is already stable and the sample volume is large; judge triage plus human review suits teams whose disagreement rules are executable; judge only suits observing trends. When choosing an approach, also count the maintenance cost of the calibration set: a fixed calibration set still needs periodic review for staleness.
+
+### 6.3 Judge Prompts Must Also Be Versioned
+
+Judge prompts need to be versioned. Changing the judge prompt changes the scores, and that change gets mixed together with changes in the model itself, breaking attribution. The judge version record should include at least the scale version, prompt version, output format, and decoding parameters; the model the judge uses also needs its own snapshot record.
+
+A parameter scenario can illustrate the confusion. Suppose after a model upgrade the pass rate rises from 78% to 84%, and reviewers attribute it to the model getting better; in the same period the judge prompt also changes from "deduct point by point for factual errors" to "overall judgment," widening the judging standard. Two variables changed at once, so the 84% cannot be attributed to either one. The resolution is to rerun the old model with a fixed judge version, or rerun the old model with the new judge, keeping at least one variable constant.
+
+Judge output should ideally include a rationale field. The rationale need not be perfect, but it should be verifiable: which scale item it cites, which fact it saw, and why it gave that level. A score without a rationale cannot be reviewed when disagreement arises, and it is hard to tell whether the problem comes from the judge or the annotation. Judge versions and model versions should be named and archived separately; before comparing two results, check the judge version first, and when versions differ, run a bridging run before discussing model differences.
+
+### 6.4 The Cost Structure of Judging
+
+Judge calls have a clear cost. A single judge input usually contains the scale, the sample to be judged, and the judging instructions, and the output also contains a rationale. The longer the sample and the finer the scale, the higher the token consumption. The cost of judging everything can be estimated as: judge cost = number of samples × (scale tokens + sample tokens + output tokens) × unit price.
+
+Plug in a set of parameters: 1,000 samples, an 800-token scale, samples averaging 600 tokens, 200 output tokens, and a unit price of 2 CNY per million tokens. Total tokens are 1,000 × (800 + 600 + 200) = 1,600,000, and judge cost is 1,600,000 ÷ 1,000,000 × 2 = 3.2 CNY. Judging itself looks cheap; human review is the main expense. Suppose 15% of samples need human review, which is 150 of 1,000; at 2 minutes each, that is 300 minutes, or 5 hours; at 120 CNY per hour, labor cost is 5 × 120 = 600 CNY, about 187.5 times the judge cost.
+
+This set of parameters shows that the budget weight sits in the review step. A judge is suited to full-volume triage, routing disagreements and low-confidence samples to humans; high-risk samples skip triage and go straight to human judgment. This expands coverage without handing high-risk judgments to an automatic judge.
+
+### 6.5 Stratified Calibration and Missed Detections for Judges
+
+Calibration cannot look only at agreement; it must also look at missed detections. Cross-tabulating the judge's "pass/fail" against the human's "pass/fail" gives a two-by-two table with counts for true positives, false positives, true negatives, and false negatives. The most dangerous cell is "judge passes but human fails," which corresponds to false negatives; it lets failures that should have been stopped proceed to the next stage.
+
+| Human / judge result | Judge fails | Judge passes | Total |
+| -------------------- | ----------: | -----------: | ----: |
+| Human fails          |          70 |           30 |   100 |
+| Human passes         |          50 |          850 |   900 |
+| Total                |         120 |          880 |  1000 |
+
+The table above is a set of example parameters. Humans judge 100 as failures; the judge catches 70 of them and misses 30, for a missed-detection rate of 30 ÷ 100 = 30%; the overall agreement rate is (70 + 850) ÷ 1,000 = 92%, which looks high but masks a third of the failures. Marking 50 human-passed samples as failures is a false detection; false detections waste review cost, and their impact differs from missed detections: missed detections let risk out, while false detections mainly add human workload. The two error types have asymmetric costs, so calibration metrics should be asymmetric too: look at the missed-detection rate first, then the false-detection rate.
+
+After stratification, the missed-detection rate becomes more meaningful. Missing 3 in the high-risk stratum and missing 30 in the low-risk stratum have very different consequences. The decision rule can be written as: only when missed detections in the high-risk stratum are 0 may the judge participate in the launch decision; when that condition is not met, the judge does triage only and all high-risk samples get human review. Thresholds can be adjusted to the scenario, but they need to be written into the evaluation plan in advance and cannot be changed on the fly after seeing the scores.
+
+Chapter 7 discusses how judgment results are aggregated: even with consistent annotation and a calibrated judge, an average score can still mask errors with different consequences.
+
+---
+
+## 7. Severity Weighting
+
+Chapter 6 brought the bias and missed detections of automated judges into calibration. Once the judging step is stable, the next question is how to aggregate results. An average score puts errors with different consequences into the same denominator: a wrong refund amount and a misplaced punctuation mark each count as one failure, even though their business consequences differ greatly. This chapter discusses the three dimensions of severity, how to set red lines, weight governance, and the conversion from weighted failure rate to expected loss.
+
+### 7.1 Three Dimensions of Weights
+
+Severity can be graded along three dimensions: scope of impact, discoverability, and reversibility. Errors with a large scope of impact, that users are unlikely to notice, and that are irreversible carry higher weights. Weights are judgments the team makes based on business consequences; they do not need to be standardized across the industry, but they do need to be written down and applied consistently in every evaluation.
+
+The formula for the weighted failure rate is: weighted failure rate = Σ(number of failures × severity weight) ÷ total sample size. Taking low risk 1, medium risk 5, and high risk 20 as parameter assumptions, the two sets of results below have the same average pass rate but different risk structures.
+
+Group A has 100 samples: 86 pass, 10 fail at low risk, 3 fail at medium risk, and 1 fails at high risk. The weighted failure rate is (10 × 1 + 3 × 5 + 1 × 20) ÷ 100 = (10 + 15 + 20) ÷ 100 = 0.45. Group B has 100 samples: 86 pass and 14 fail at low risk. The weighted failure rate is 14 ÷ 100 = 0.14. Group A is 0.45 ÷ 0.14 ≈ 3.2 times Group B, while both groups have an ordinary pass rate of 86%. If the 86% pass rate is converted to an average score of 86, the scorecard below shows the same thing: the average score crosses the threshold of 80, but 1 high-risk failure remains.
+
+<EvalScorecard
+  label="Evaluation result with an average of 86 but containing a high-risk failure"
+  caption="Converting the 86% pass rate to an average score of 86: the average view shows the score crossing the threshold of 80, while the distribution view shows 10 low-risk, 3 medium-risk, and 1 high-risk failure; meeting the average does not eliminate high-risk items."
+  average={86}
+  threshold={80}
+  cases={[
+    { category: 'Citation', severity: 'high', count: 1, example: 'Cited a deprecated old version of the policy.' },
+    {
+      category: 'Commitment',
+      severity: 'medium',
+      count: 3,
+      example: 'Described a refundable purchase as an unconditional refund.',
+    },
+    { category: 'Format', severity: 'low', count: 10, example: 'Amount missing thousands separators.' },
+  ]}
+/>
+
+The two views of the scorecard answer different questions: the average view checks the total score against the threshold; the distribution view breaks results down by category and severity to show where failures cluster. In the example above, the score of 86 is above the threshold of 80, yet the distribution still contains 1 high-risk citation error, so the conclusion should rest on the risk gate rather than the quality gate. The purpose of weights is to shift the discussion from "which version has a higher average score" to "which kind of error costs more"; precision beyond a few decimal places adds no value.
+
+### 7.2 Red Lines Must Be Set Separately
+
+Severity weights do not need to be complex; three levels—low risk 1, medium risk 5, high risk 20—are enough to express basic risk stratification. More important is setting a separate red line for high-risk items: regardless of the average score, if high-risk failures exceed the agreed count, the rollout is blocked.
+
+Red lines use counts rather than proportions because high-risk samples are few in number, and proportions are easily diluted by sample size. 10 high-risk failures are 1% of 1,000 samples and 10% of 100 samples, yet the business consequence is the same; a count triggers the same action more directly. The red line needs to be written into the launch checklist, not left in the narrative of a report. The checklist should have a line: "High-risk failure count: **; red line: **; conclusion: pass or block." Without this line, meeting the average score automatically advances to the next gate.
+
+Once the red line is in effect, teams have more incentive to report high-risk failures proactively, because they can no longer be masked by the average. Conversely, if high-risk failures are always described in reports as "isolated cases" without an itemized list, the red line has not truly entered the launch process. Red-line thresholds need to match business consequences and be reviewed promptly as the product changes, for example when moving from human review to automatic execution.
+
+### 7.3 How to Set Weights
+
+Weights should not be decided by a single person. Business, product, and engineering can each produce a set of weights, then take the median; items with the largest disagreement are discussed separately, and such disagreement usually exposes differing understandings of business consequences or of human interception capability.
+
+One parameterized disagreement: business rates "committing to the wrong refund policy" as high risk because it leads to complaints and payouts; engineering rates it as medium risk because customer service can intercept it before sending. Both judgments may be justified; the difference lies in whether human interception is counted in the risk chain and whether the interception rate is stable. After discussion, the team needs to reach consensus on "who intercepts, and what the consequence is when interception fails," and then set the weight.
+
+The weight table goes into the evaluation documentation and is reviewed quarterly, with the review focused on whether business consequences have changed. Suppose the refund scenario moves from human review to automatic execution: the consequences of a false positive rise, so the high-risk weight needs to be increased. Once weights are used for a round of evaluation, they should not be changed ad hoc within a single evaluation; if adjustment is truly needed, first update the documentation and version notes, then note "weight version changed" in the report, otherwise the scores from two rounds are not comparable.
+
+### 7.4 From Weighted Failure Rate to Expected Loss
+
+The weighted failure rate is good for ranking but does not map directly to money. To convert risk into budget, multiply by task volume and the average loss per error type: expected loss = task volume × Σ(failure rate × loss per occurrence). Loss per occurrence is a business parameter that needs to be estimated from costs such as payouts, manual remediation, and reputational impact.
+
+Suppose there are 100,000 tasks per month. Version A has a low-risk failure rate of 5% with a loss of 2 CNY per occurrence, a medium-risk failure rate of 1% with a loss of 50 CNY per occurrence, and a high-risk failure rate of 0.1% with a loss of 2,000 CNY per occurrence. Expected loss is 100,000 × (0.05 × 2 + 0.01 × 50 + 0.001 × 2,000) = 100,000 × (0.10 + 0.50 + 2.00) = 260,000 CNY. Version B has a low-risk failure rate of 8%, medium risk 0.5%, and high risk 0.05%. Expected loss is 100,000 × (0.08 × 2 + 0.005 × 50 + 0.0005 × 2,000) = 100,000 × (0.16 + 0.25 + 1.00) = 141,000 CNY.
+
+Version B has more low-risk failures and may have a worse average score, yet its expected loss is lower. This worked example shows that severity weighting and expected loss solve different problems: the weighted failure rate keeps evaluation from being masked by the average score, and expected loss lets evaluation speak to the budget. Both need to be kept; neither replaces the other. When the loss-per-occurrence assumptions change, the calculation needs to be redone. Bringing the formula, parameters, and results together into the budget discussion makes it easier to reach a verifiable consensus than reporting a weighted failure rate alone.
+
+Chapter 8 moves the discussion from "how good is the current version" to "why did the score change": when the model, prompt, retrieval, or workflow changes, how to attribute the change to a specific variable.
+
+## 8. Attribution
+
+Chapter 7 aggregated failures by severity, producing a current risk profile for a given version. Product iteration also has to answer another question: which change caused this score change. Attribution pursues engineering-level explainability; it does not require proving a unique cause, and its focus is ruling out most alternative explanations—full causal identification in the statistical sense is not the goal. This chapter discusses single-variable changes, version records, a typical attribution failure, the sources of the offline-online gap, and random noise in score changes.
+
+### 8.1 Single-Variable Changes
+
+Direct single-variable attribution means changing one thing at a time while holding everything else fixed. When changing the prompt, keep the model snapshot, retrieval configuration, and evaluation set version unchanged; when changing the retrieval strategy, fix the prompt, model, and evaluation set; when upgrading the model, fix the prompt, retrieval, and evaluation set; when adjusting the workflow, fix the model, prompt, and retrieval. The common point is that only one variable changes per round.
+
+| Change type         | Conditions held fixed                                           | Variable allowed to change     | Where the conclusion lands                    |
+| ------------------- | --------------------------------------------------------------- | ------------------------------ | --------------------------------------------- |
+| Prompt              | Model snapshot, retrieval configuration, evaluation set version | Prompt version and examples    | Increment from the prompt change              |
+| Retrieval strategy  | Prompt, model snapshot, evaluation set version                  | Chunking, index, or reranking  | Increment from the retrieval change           |
+| Model upgrade       | Prompt, retrieval configuration, evaluation set version         | Model snapshot                 | Difference from the model replacement         |
+| Workflow adjustment | Model snapshot, prompt, retrieval configuration                 | Workflow or tool orchestration | Effect of the workflow change on success rate |
+
+When three things are changed at once, a score increase only shows that "some change worked"; it cannot tell which one, which gives limited guidance for the next iteration and may leave the team with the false impression that "swapping the model works." The cost of single-variable changes is one hypothesis validated per round; a compromise is grouping, putting independent changes into different control groups while still keeping each group single-variable. After grouping, conclusions can only land on the group, not on an individual change; if variables within a group need to be distinguished, a decomposition experiment still has to be run.
+
+### 8.2 Version Records and Gap Diagnosis
+
+Attribution depends on version records, which must include at least four items: model snapshot, prompt version, retrieval configuration, and evaluation set version. If any one is missing, the conclusion cannot be reproduced next time. Model IDs provided by model vendors are sometimes fixed snapshots and sometimes aliases pointing to the latest version; evaluating with an alias amounts to treating a changing variable as a constant. Prompts need to store the full text and version number, not just "optimized a version of the prompt"; retrieval configuration needs to record the index version, chunking method, reranking model, and top-k; the evaluation set needs to record its version, source proportions, and time window.
+
+Sculley et al. list configuration issues and changes in the external world as important sources of technical debt in ML systems[3], and both are equally common in the offline-online gap. The first step in gap diagnosis is to check definitions; the model comes later. Offline is usually single-turn input, while online may be multi-turn conversation; offline uses the released prompt version, while online may layer on canary configuration or temporary instructions; offline sampling covers some users, while online includes all users and anomalous traffic. If any of the three differs, the scores are not directly comparable. An evaluation without version records can only be called "this run produced a score," not "this run validated a hypothesis."
+
+### 8.3 A Failed Attribution
+
+A set of parameterized steps can illustrate the consequences of changing several things at once. Suppose one iteration simultaneously replaces the model snapshot, modifies the prompt, and adjusts the number of retrieved items, and the score rises from 82 to 87. Reviewers attribute the gain to the new model, keep swapping models in the next round, and the score stays around 87. The problem is not whether the conclusion "the new model is ineffective" holds, but that the previous round's evidence cannot assign the 87 to any single variable; the next round's model swap failing to improve further may simply mean the gains from the prompt and retrieval adjustments have already been realized.
+
+The remedy is to split the changes and rerun: fix the prompt and retrieval, roll back only the model, and observe whether the score drops; then fix the other two and roll back the prompt and retrieval separately. The cost of rerunning is usually lower than a full new evaluation round, but it is easily skipped when the score rises. When the score drops, reviewers naturally investigate the cause; when it rises, they are more willing to accept good news. The process can constrain this tendency, for example by requiring that "when the score rises by more than 3 points, the report must include a decomposition experiment"; 3 points is a parameter threshold that can be adjusted to the sample fluctuation. A gain without a decomposition experiment can be written as an observation, not as an attribution conclusion.
+
+### 8.4 Four Sources of the Offline-Online Gap
+
+The offline-online gap commonly comes from four sources: sample distribution, prompt version, user behavior, and instrumentation definitions. The four sources are checked differently, and the diagnostic order can be fixed as: first verify instrumentation and metric definitions, then sample distribution, then prompt and configuration, with the model last. Reversing the order makes it easy to experiment repeatedly on the model only to discover in the end that the statistical definition changed.
+
+| Gap source                  | Manifestation                                                 | Check method                                      | Fix                                                        |
+| --------------------------- | ------------------------------------------------------------- | ------------------------------------------------- | ---------------------------------------------------------- |
+| Sample distribution         | Offline lacks long-tail, multi-turn, and tool-failure samples | Compare strata against online proportions         | Add stratified samples from real traffic                   |
+| Prompt version              | Online canary configuration differs from offline              | Check version numbers and configuration snapshots | Re-evaluate after fixing the prompt version                |
+| User behavior               | Rewritten queries, added context, repeated submissions        | Look at session logs and retry rate               | Add multi-turn and rewritten samples to the evaluation set |
+| Instrumentation definitions | Offline labels success, online infers success from behavior   | Verify metric definitions and denominators        | Unify definitions and recompute the baseline               |
+
+Instrumentation definition differences are the easiest to overlook. Offline "success" is judged by annotators against a rubric, while online "success" may be inferred from clicks, dwell time, handoff to a human, or repeat purchases; the two definitions differ, so the numbers naturally differ. Differences in user behavior also change the denominator: online users rewrite queries, add context, or resubmit, and if offline samples are one-shot, fully specified inputs, the online failure rate is usually higher. D'Amour et al.'s discussion of underspecification suggests that good performance on a standard validation set may mask inconsistent model behavior after distribution shift[5]; therefore an offline-online gap is a common phenomenon and needs to be investigated item by item through stratified samples, version snapshots, and online metrics.
+
+### 8.5 Noise in Score Changes
+
+A score change first needs to be judged against random fluctuation. Differences between groups on proportion metrics can be approximated with the binomial distribution. Suppose the baseline pass rate is 80% and each group has 100 samples. The standard error of the difference is √(0.8 × 0.2 ÷ 100 + 0.8 × 0.2 ÷ 100) = √0.0032 ≈ 0.0566, or about 5.7 percentage points. An observed difference of 4 percentage points is less than one standard error and cannot be treated as a real improvement; using a 100-sample regression set to judge a 3-percentage-point difference is close to reading random numbers.
+
+To detect smaller improvements, use the two-proportion sample size approximation: n ≈ (1.96 + 0.84)² × [p1(1-p1) + p2(1-p2)] ÷ δ², where p1 and p2 are the pass rates of the two versions, δ is the difference to detect, and 1.96 and 0.84 correspond to two-sided 0.05 significance and 80% power, respectively. Suppose p1 = p2 = 0.80; then p(1-p) = 0.16, the sum of the two terms is 0.32, and the numerator is 7.84 × 0.32 = 2.5088. To detect δ = 0.03, each group needs n ≈ 2.5088 ÷ 0.0009 ≈ 2,788 samples; to detect δ = 0.05, each group needs n ≈ 2.5088 ÷ 0.0025 ≈ 1,004 samples; to detect δ = 0.10, each group needs about 251 samples.
+
+This calculation does not mean the regression set should be expanded to thousands of samples. The goal of the regression set is to catch large regressions, not to prove small improvements; a regression of 10 percentage points or more approaches 80% power at about 250 samples per group, and at 100 samples per group the same difference is about 1.8 standard errors, which can flag an anomaly but is not enough on its own as a basis for release. Small improvements need to be answered by a controlled experiment or online experiment with sufficient sample size; the regression set is for quickly detecting obvious regressions.
+
+Chapter 9 brings samples, judging, severity, and attribution together into the launch decision: how thresholds are computed from cost, how the regression set is maintained, and under what conditions canary rollout and rollback are triggered.
+
+---
+
+## 9. Launch Thresholds and Regression
+
+Chapter 8 explained how score changes are attributed. Attribution answers "why did it change," while the launch decision must also answer "are we allowed to scale up." Launch thresholds usually consist of three lines: an absolute threshold, a relative baseline, and a severity red line, corresponding respectively to whether it is good enough, whether it has gotten worse, and whether there are unacceptable errors. This chapter discusses threshold cost, regression set maintenance, canary and rollback trigger conditions, the four layers of thresholds, and canary design.
+
+### 9.1 Thresholds Must Be Computed from Cost
+
+An absolute threshold is a core metric reaching an agreed level, for example a task completion rate of no less than 85%; a relative baseline is not falling below the current production version, or a decline within an acceptable range; a severity red line is high-risk failures not exceeding an agreed count. Thresholds can be estimated from error cost rather than set purely by experience. Below, a confusion matrix and a set of parameters are used to compare two thresholds.
+
+Suppose 1,000 samples contain 100 positives; the cost of a false positive is 10 CNY, and the cost of a missed positive is 500 CNY. Threshold A yields TP 80, FN 20, FP 90, TN 810, for a total cost of 90 × 10 + 20 × 500 = 900 + 10,000 = 10,900 CNY. Threshold B yields TP 92, FN 8, FP 180, TN 720, for a total cost of 180 × 10 + 8 × 500 = 1,800 + 4,000 = 5,800 CNY.
+
+| Threshold |  TP |  FN |  FP |  TN | Precision | Recall | Accuracy | Total cost (CNY) |
+| --------- | --: | --: | --: | --: | --------: | -----: | -------: | ---------------: |
+| A         |  80 |  20 |  90 | 810 |     47.1% |    80% |    89.0% |           10,900 |
+| B         |  92 |   8 | 180 | 720 |     33.8% |    92% |    81.2% |            5,800 |
+
+A's precision is 80 ÷ (80 + 90) ≈ 47.1%, its recall is 80 ÷ 100 = 80%, and its accuracy is (80 + 810) ÷ 1,000 = 89.0%. B's precision is 92 ÷ (92 + 180) ≈ 33.8%, its recall is 92 ÷ 100 = 92%, and its accuracy is (92 + 720) ÷ 1,000 = 81.2%. B's accuracy is 7.8 percentage points lower than A's, while its total cost is 10,900 - 5,800 = 5,100 CNY lower, a reduction of about 5,100 ÷ 10,900 ≈ 46.8%. Accuracy is an intermediate metric; decisions should look at total cost. Screening tasks prioritize recall, interception tasks prioritize precision, and suggestion tasks must also account for the experience cost of false positives.
+
+The priority different tasks place on the two types of error can be understood on a positioning map. In the figure below, the horizontal axis represents the priority given to recall and the vertical axis the priority given to precision; the four positions are qualitative comparisons and do not correspond to a unified numeric scale.
+
+<Matrix
+  label="Priority of precision and recall by task type"
+  caption="The coordinates represent the relative priority of the two types of error; positions are determined by error cost and the capacity for human fallback, and do not correspond to a unified numeric scale."
+  xLabel="Rightward: higher priority on recall"
+  yLabel="Upward: higher priority on precision"
+>
+  <MatrixItem x={0.85} y={0.2} title="Fraud interception" note="A single miss is extremely costly" tone="mint" />
+  <MatrixItem x={0.7} y={0.35} title="Content moderation" note="Publicly visible; false positives can be appealed" />
+  <MatrixItem x={0.35} y={0.65} title="Customer service suggestions" note="False positives are confirmed by a human" />
+  <MatrixItem
+    x={0.2}
+    y={0.85}
+    title="Automatic refunds"
+    note="A wrong action directly causes financial loss"
+    tone="amber"
+  />
+</Matrix>
+
+In the figure, "Automatic refunds" sits at the upper left, indicating a stronger emphasis on precision, because a wrong action directly causes financial loss; "Fraud interception" sits at the lower right, indicating a stronger emphasis on recall, because the cost of a single miss far exceeds the review cost of extra interceptions; "Content moderation" and "Customer service suggestions" sit in the middle region, the former relying on an appeals mechanism to absorb some false positives and the latter relying on human confirmation to absorb them. Each position can be readjusted according to actual cost; the purpose of the figure is to make reviewers state explicitly which type of error they are discussing rather than stopping at accuracy.
+
+### 9.2 How to Maintain the Regression Set
+
+Regression is the continuation of thresholds. Every model upgrade, prompt change, retrieval configuration adjustment, and process change requires running a fixed regression set. The regression set does not pursue scale; what matters is stability and coverage of historical failure samples. Breck et al.'s ML Test Score treats testing and monitoring as key dimensions of production readiness and technical debt reduction for ML systems [4], and the regression set is the repeatable part of that.
+
+One parameter mix is 50% core scenarios, 30% historical failures, and 20% high-risk and adversarial. Core scenarios confirm that the main flow is not broken, historical failures prevent old problems from returning, and high-risk and adversarial cases guard the safety boundary; the proportions can be adjusted by business, but all three categories need to be present.
+
+| Component                 | Proportion | Goal                                                         | Update source                                                |
+| ------------------------- | ---------: | ------------------------------------------------------------ | ------------------------------------------------------------ |
+| Core scenarios            |        50% | Confirm the main flow and primary intents have not regressed | Product main flows and high-frequency tasks                  |
+| Historical failures       |        30% | Prevent fixed issues from recurring                          | Production incidents, complaints, and human handoff records  |
+| High-risk and adversarial |        20% | Guard safety, permission, and high-risk boundaries           | Red-team construction, rule changes, and risk retrospectives |
+
+The size of the regression set is determined by run and review cost. A regression run needs to finish within half a day and human review within a day, otherwise the people running it will start skipping it; 100 to 300 items is a common starting point, and beyond that scale, sample by stratum first to avoid rerunning everything each round. Regression set updates come mainly from production incidents and newly discovered failure samples in the production environment; for each incident handled, add at least one reproducible sample and record its source and date. Baselines need to be versioned; you must not lower the baseline just because a new version failed, since lowering the baseline is equivalent to moving the threshold backward. When an adjustment is truly necessary, state the reason and update the historical record accordingly.
+
+### 9.3 Trigger Conditions for Canary and Rollback
+
+During the canary stage, look at stratified metrics; the total score is not the sole basis. The total score is dominated by common samples, and when canary traffic is small, high-risk failures are easily diluted. Suppose 5% canary traffic produces 2,000 tasks, and the high-risk failure baseline is 0.1%, so about 2 high-risk failures are expected; the sample size is insufficient to estimate the proportion stably, yet sufficient to trigger a pause for inspection.
+
+Rollback trigger conditions need to be fixed in advance to avoid ad hoc discussion. There are three common triggers: high-risk failures exceeding an agreed count, complaint rate exceeding the baseline, and per-task cost exceeding budget. When any one triggers, roll back first and analyze afterward; rollback can be completed in minutes, and analysis can continue later, since risk handling should not wait for analysis to finish.
+
+The observation window needs to cover a complete business cycle. Customer service scenarios should cover at least one week, including weekdays and weekends; e-commerce scenarios should cover one promotion; financial scenarios should cover one billing period. If the observation window is too short, what you see may just be the novelty of the initial launch or canary traffic bias. The canary should also retain a control group; without a control, a rise in complaint rate might come from seasonality, campaigns, or external public opinion and cannot be attributed to the new version. A control group of 5% to 10% of stable traffic is sufficient, and the same user must not be switched between versions repeatedly during the observation window.
+
+### 9.4 Four Layers of Launch Thresholds
+
+Beyond the three quality and risk lines, hard thresholds and operational thresholds are also needed, making four layers in total. Scaling up is allowed only when all four layers pass; if any layer fails, stop at that layer and handle it there, to avoid proceeding with unresolved risk.
+
+| Threshold             | Evidence                                                    | Owner                   | Action when it fails               |
+| --------------------- | ----------------------------------------------------------- | ----------------------- | ---------------------------------- |
+| Hard threshold        | Compliance opinion, data authorization, security assessment | Compliance and security | Block; do not enter canary         |
+| Quality threshold     | Stratified metrics, baseline comparison                     | Product and engineering | Additional testing or fixes        |
+| Risk threshold        | High-risk failure list, item-by-item review records         | Business acceptance     | Re-judge after item-by-item review |
+| Operational threshold | Cost estimate, rollback drill, on-call schedule             | Operations lead         | Reduce traffic or postpone         |
+
+A common mistake is collapsing the four layers into one: launching as soon as the quality score passes, with no one checking rollback; verbal compliance confirmation that there is no problem, with no written record; cost calculated only from model unit price, without human review and remediation. Thresholds need explicit signatories and veto power: business acceptance judges whether the real problem is solved, technical acceptance judges whether it is stable and rollback-capable, and compliance acceptance judges whether disclosure and record requirements are met. Signing is not a formality; when a threshold fails, someone needs the authority to call a halt.
+
+### 9.5 Canary Design: Traffic Splitting, Observation Window, and Stopping Rules
+
+Canary design needs to answer three questions in advance: how much traffic to allocate, how long to observe, and under what conditions to stop. The answers to all three should be written down before starting, to avoid modifying rules during the run based on the data seen, since otherwise the same data can support any conclusion.
+
+The splitting unit needs to match task characteristics. Splitting by user ensures the same user sees the same version during the observation window; splitting by task suits stateless short tasks; random splitting by request is simple to implement, but the same user will jump between two versions, affecting both experience and attribution. When choosing a splitting unit, also check the correlation between multiple requests from the same user; the stronger the correlation, the smaller the effective sample size.
+
+The sample size needs to be sufficient to observe high-risk failures. Suppose the high-risk failure baseline is 0.1%, so 5,000 tasks yield about 5 expected high-risk failures; if the red line is set at 3, this traffic scale can trigger a discussion but is insufficient to conclude on the difference between 0.05% and 0.1%. The rarer high-risk failures are, the more you need to rely on count-based red lines and human review rather than proportions alone.
+
+Stopping rules include consecutive high-risk failures, complaint rate exceeding the baseline, cost exceeding budget, and core stratified metrics falling below the baseline. When a stopping condition is met, pause the traffic expansion and roll back or hand off to humans. Stopping is a risk control action and does not mean the project has failed; before the canary starts, the stopping rules need to be written into the release ticket, along with the person who executes them, the rollback version, and the notification scope.
+
+Chapter 10 discusses which stages and scenarios require simplifying this method and which require adding to it.
+
+## 10. Boundaries of Applicability
+
+The first nine chapters presented an evaluation process from samples to decisions. The complexity of the process needs to match how stable the task definition is, the consequences of errors, and the annotation budget; copying all the requirements of high-consequence scenarios onto low-consequence scenarios will make a team spend too many resources on evaluation. This chapter discusses which stages can be simplified, how small teams can start from a minimal plan, and what additional requirements high-risk scenarios need.
+
+### 10.1 When It Does Not Apply
+
+When the task definition is still unstable during exploration, qualitative observation is usually more valuable than building an evaluation set; one-off generation tasks can be spot-checked by humans, and scenarios where errors can be corrected immediately at low cost should focus on monitoring. Teams without an annotation budget can start with small-sample human review rather than buying an evaluation platform first. 50 stratified samples, two independent annotators, and one confusion matrix are already enough to answer most early questions about "can we launch"; a platform solves scale and collaboration, not judgment.
+
+In heavily regulated scenarios the order needs to be reversed: in healthcare, finance, legal, and similar fields, confirm compliance and acceptance requirements first, then assess capability; a non-compliant capability cannot launch no matter how high its score. When the method is misapplied, common symptoms can be diagnosed with the table below.
+
+| Symptom                                           | Possible cause                             | How to check                                         | How to fix                                                |
+| ------------------------------------------------- | ------------------------------------------ | ---------------------------------------------------- | --------------------------------------------------------- |
+| Scores rise and complaints rise too               | Evaluation set is narrower than production | Compare sources and time windows                     | Add real traffic and multi-turn samples                   |
+| Annotators never agree                            | Scale levels are not decidable             | Look at the basis for disputed samples               | Rewrite the levels and add positive and negative examples |
+| Average score passes but incidents keep happening | Severity is not weighted                   | Look at the failure distribution and high-risk count | Introduce weights and red lines                           |
+| Scores are not comparable after a model swap      | Model and prompt snapshots are not bound   | Check version records                                | Record snapshots, prompts, and evaluation set versions    |
+
+All the symptoms in this table point to specific breakpoints in the evidence chain, and the remedy should return to the corresponding segment rather than continuing to increase sample size or adjust the model. The specific obligations of regulated industries are outside the scope of this article; compliance judgments require review by qualified personnel.
+
+### 10.2 The Minimal Plan for Small Teams
+
+Teams with limited resources can start with a simplified version: 50 stratified samples, two annotators, one confusion matrix, and three thresholds. When all four are in place, evaluation can already support decisions; platforms, automation, and finer statistics can be added later. The 50 samples are allocated across four strata, 12 to 13 per stratum, covering common, boundary, difficult, and adversarial cases. With a limited sample size, conclusions can only serve as directional judgments and cannot be used to compare a 3-percentage-point difference; this needs to be stated in the report so readers do not assume the numbers have equal precision.
+
+The cost of two-annotator labeling can be estimated. With 50 samples, two annotators, and 4 minutes per item, annotation time is 50 × 2 × 4 = 400 minutes, about 6.7 hours; at 60 CNY per hour, the cost is about 6.7 × 60 ≈ 400 CNY. Suppose further that 8 disagreements need a third-person adjudication at 5 minutes each, for 40 minutes total, about 0.67 hours, or about 40 CNY at the same rate; the total is about 440 CNY. The estimate can be redone with different parameters; the conclusion is that the cost of the simplified version is mainly spent on human judgment.
+
+The execution cadence can be a small run weekly, a full run monthly, and resampling quarterly. The small run checks direction, the full run checks thresholds, and resampling prevents sample aging. This arrangement puts limited resources where they most affect decisions without lowering the standard; small teams still need to keep version records, reasons for disagreements, and risk red lines.
+
+### 10.3 Additional Requirements for High-Risk Scenarios
+
+High-risk scenarios need three additional requirements: expert review, full inspection of the high-risk stratum, and shutdown conditions. Errors in healthcare, legal, financial, and similar fields are often irreversible, and the agreement of ordinary annotators is not enough to cover professional judgment; personnel with the relevant qualifications need to participate in judging and review.
+
+Full inspection of the high-risk stratum can be combined with sampling of the common stratum. The definition of the high-risk stratum is written into the evaluation plan, for example "all samples involving medication dosage, diagnostic conclusions, or contractual payment obligations enter expert review"; the common stratum is sampled at an agreed proportion. Shutdown conditions need to be written down in advance: how many high-risk failures, which type of factual error, and what expert review rejection rate will stop automatic execution and hand off to humans. Setting shutdown conditions is an arrangement that takes responsibility for consequences and has nothing to do with capability evaluation itself.
+
+Evaluation conclusions in such scenarios can only serve as a reference for product design and cannot replace medical, legal, or compliance opinions. Evaluation can show "how it performs on this sample set and version," but cannot prove "it is definitely safe in the real world"; this boundary needs to be written into the evaluation report and explained to users in the product interface. Where specific industry regulation is involved, review by qualified professionals is required.
+
+## 11. Conclusion
+
+Returning to the opening question: what stages must a score go through before it is qualified to support a launch decision. The answer given throughout this article rests on a four-segment evidence chain: samples state which inputs the conclusion covers, judgment states how the same output is stably classified, attribution states which change a score shift corresponds to, and decision states which thresholds must be crossed to scale up. The four segments do not substitute for one another; weakness in any one limits the value of the rest.
+
+Once evaluation is built into the product decision chain, what the team leaves behind is not just a score table but also traceable source proportions, versioned scales, calibration records, a high-risk failure list, attribution experiments, and canary stopping rules. Keeping "unresolved issues" and the boundaries of applicability in the report is how the team knows where to continue validating next round. For how the day-to-day maintenance of evaluation and validation debt, regression set updates, and production monitoring connect, continue with [Validation Debt: Regression, Monitoring, and Data Systems](/posts/ai-validation-debt); if you need to judge whether a task is worth investing in before evaluation, see [Model Capability Boundaries: Scenario Matching, Validation, and Cost](/posts/model-capability-boundaries).
+
+---
+
+## References
+
+1. NIST. Artificial Intelligence Risk Management Framework: Generative Artificial Intelligence Profile (NIST AI 600-1). 2024-07-26. [NIST publication page](https://www.nist.gov/publications/artificial-intelligence-risk-management-framework-generative-artificial-intelligence)
+2. NIST. Artificial Intelligence Risk Management Framework (AI RMF 1.0). 2023-01-26. [NIST publication page](https://www.nist.gov/publications/artificial-intelligence-risk-management-framework-ai-rmf-10)
+3. Sculley, D., Holt, G., Golovin, D., et al. Hidden Technical Debt in Machine Learning Systems. Advances in Neural Information Processing Systems 28 (NIPS 2015). [NeurIPS 2015 paper page](https://papers.nips.cc/paper/2015/hash/86df7dcfd896fcaf2674f757a2463eba-Abstract.html)
+4. Breck, E., Cai, S., Nielsen, E., Salib, M., Sculley, D. The ML Test Score: A Rubric for ML Production Readiness and Technical Debt Reduction. IEEE Big Data, 2017. [Google Research paper page](https://research.google/pubs/the-ml-test-score-a-rubric-for-ml-production-readiness-and-technical-debt-reduction/)
+5. D'Amour, A., Heller, K., Moldovan, D., et al. Underspecification Presents Challenges for Credibility in Modern Machine Learning. arXiv:2011.03395, 2020. [arxiv.org/abs/2011.03395](https://arxiv.org/abs/2011.03395)
+6. Zheng, L., Chiang, W.-L., Sheng, Y., et al. Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena. arXiv:2306.05685, 2023. [arxiv.org/abs/2306.05685](https://arxiv.org/abs/2306.05685)
+7. Panickssery, A., Bowman, S. R., Feng, S. LLM Evaluators Recognize and Favor Their Own Generations. arXiv:2404.13076, 2024. [arxiv.org/abs/2404.13076](https://arxiv.org/abs/2404.13076)
+8. Wang, P., Li, L., Chen, L., et al. Large Language Models are not Fair Evaluators. arXiv:2305.17926, 2023. [arxiv.org/abs/2305.17926](https://arxiv.org/abs/2305.17926)
+9. scikit-learn developers. sklearn.metrics.cohen_kappa_score. scikit-learn documentation. [scikit-learn documentation](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.cohen_kappa_score.html)
+
+---
+
+## Appendix: Core Glossary
+
+| Term                  | Explanation                                                                                  | Role in evaluation decisions                                    |
+| --------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| Evidence chain        | The collective name for the four links: samples, judgments, attribution, and decisions       | Determines whether a score is qualified to support a decision   |
+| Evaluation set        | A fixed set of samples used to assess model or product performance                           | Determines what questions the evaluation can answer             |
+| Stratified sampling   | Grouping samples by difficulty or risk, then drawing from each group independently           | Prevents average scores from masking high-risk failures         |
+| Rating scale          | Rules that break output quality into decidable levels                                        | Determines whether judgments can be reproduced                  |
+| Annotation agreement  | The degree to which different annotators agree on the same output                            | Low agreement signals a problem with the scale or the samples   |
+| Cohen's kappa         | A categorical agreement coefficient that corrects for chance agreement                       | Used alongside agreement rate to judge annotation quality       |
+| Model judge           | An evaluation method that uses a model to score outputs                                      | Scales up initial screening while introducing bias              |
+| Calibration           | Using human annotations to test whether automated scoring is trustworthy                     | Determines whether the judge can take part in launch decisions  |
+| Missed-detection rate | The proportion of human-judged failures that the judge passes                                | Identifies the most dangerous automatic approvals               |
+| Severity              | The level of consequence an error causes                                                     | Determines weights, red lines, and review priority              |
+| Weighted failure rate | The failure proportion weighted by severity                                                  | Keeps risk from being masked by the ordinary pass rate          |
+| Expected loss         | The sum of the products of task volume, each failure rate, and per-instance loss             | Connects evaluation conclusions to budget and priority          |
+| Confusion matrix      | The distribution of true positives, false positives, true negatives, and false negatives     | Computes precision, recall, and threshold cost                  |
+| Regression suite      | A stable sample set that must be rerun after every change                                    | Prevents changes from bringing old problems back                |
+| Launch gate           | The hard, quality, risk, and operational conditions that must all be met before rollout      | Turns evaluation conclusions into rollout or rollback decisions |
+| Canary stopping rule  | Pre-agreed conditions during canary rollout that trigger a pause, rollback, or human handoff | Keeps risk within a rollback-able range                         |

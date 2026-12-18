@@ -1,0 +1,776 @@
+---
+title: 'A2A Engineering: Agent Card, Remote Tasks, and Multi-Service Management'
+summary: 'Expands on the differences between A2A v1.0 and 0.3 to cover Agent Card fields, discovery, caching, and signing; the task state machine and invocation paths; configuration and cleanup of the multi-service manager; cross-organization identity and token exchange; timeouts, retries, and idempotency; and methods for wrapping remote Agents as tools; with reproducible parameter examples, contract tests, a failure mode table, and a go-live checklist.'
+category: 'AI'
+tags: ['A2A', 'Agent Card', 'Remote Agent', 'Task Protocol', 'Multi-Agent']
+author: 'Max Zhang'
+date: '2027-01-01'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+Once a multi-agent system crosses a process or organizational boundary, the caller can no longer see the other side's plans, tools, or memory. When Google released the Agent2Agent (A2A) protocol in April 2025, it listed as core design principles that the protocol be built on existing standards such as HTTP, SSE, and JSON-RPC, support long-running tasks and multimodal interaction, and target enterprise-grade authentication and authorization [11]. The A2A v1.0 specification released in 2026 turns these principles into a verifiable object model, method set, and transport bindings [1]. The part that actually consumes engineering time is usually not message construction but four things: whether the capability declarations in the Agent Card are trustworthy, whether task state is sufficient for recovery, whether credentials are isolated by audience, and whether, after a failure, you can tell if side effects have already occurred.
+
+This article focuses on A2A v1.0.0, while giving the 0.3.0 form where field and method names differ. The specification site keeps both 0.3.0 and 0.2.6 documentation, and existing services will not all migrate in the short term, so the integration layer needs to recognize versions [1][2][3]. v1.0 uses camelCase for JSON fields and SCREAMING_SNAKE_CASE for state and role enums; 0.3 uses slash-style JSON-RPC method names such as `message/send` and `tasks/get`, and writes state values as lowercase strings such as `completed` [2][5]. Protocol versions are compared as Major.Minor; the client declares its version through the `A2A-Version` header or a request parameter, the server treats an empty value as 0.3, and returns VersionNotSupportedError when it does not support the version [1].
+
+A2A messages ride on transport bindings. The v1.0 specification defines three core bindings: JSON-RPC 2.0, gRPC, and HTTP+JSON, with the JSON-RPC binding following JSON-RPC 2.0's rules for requests, responses, notifications, and `id` correlation [1][6]. A remote agent declares the URLs, binding types, and protocol versions it supports in the Agent Card's `supportedInterfaces`, and the client uses that to choose an interface and negotiate a version [1]. This design keeps protocol messages relatively simple and moves complexity into discovery, identity, task state, and cross-service operations.
+
+The relationship with MCP also needs to be laid out up front. The MCP specification connects a model host, clients, and servers with JSON-RPC 2.0, and the server provides tools, resources, and prompts to the client [7]; A2A connects two independent, mutually opaque agents, where one side sees only task state and artifacts and cannot see the other side's internal tools or memory [1][4]. The two kinds of protocol often appear together in the same system: MCP connects tools internally, while A2A delegates tasks across teams or organizations. Chapter 1 draws this boundary first, so that a remote agent is not treated as an ordinary function and an in-process function split is not forced into a multi-agent architecture.
+
+The rest of the article follows the order of engineering integration. Chapter 1 compares the division of labor among A2A, function calling, and MCP; Chapter 2 breaks down Agent Card fields, discovery, caching, signing, and contract drift; Chapter 3 walks through a single task invocation along message sending, the state machine, querying, canceling, and subscribing, artifacts, and context; Chapter 4 discusses the multi-service manager's configuration, naming, start/stop, and connection cleanup; Chapter 5 covers the three kinds of identity, the risks of token passthrough, authentication schemes, and cross-organization auditing; Chapter 6 combines three layers of timeouts, retry classification, idempotency keys, and polling, streaming, and push; Chapter 7 explains how remote skills map to tools; Chapter 8 puts these mechanisms into a complete example with constraints; Chapter 9 gives the launch checklist, failure modes, and scope and boundaries; Chapter 10 closes the article. All numerical examples in the text state their parameter assumptions; they are meant to show the structure of the calculation and do not represent any organization's statistics.
+
+---
+
+## 1. The Boundary Between A2A and MCP
+
+Before configuring an Agent Card or writing invocation code, you need to answer an architectural question: should this capability stay in-process, be exposed as an MCP tool, or be handed to a remote agent? Chapter 1 locates A2A from four angles: connection target, protocol shape, applicable conditions, and alternatives. The engineering constraints in later chapters build on this boundary.
+
+### 1.1 Different Connection Targets
+
+MCP connects a model host to external tools and resources. According to the MCP 2026-07-28 specification, the protocol uses JSON-RPC 2.0 messages between a host, a client, and a server; the server can provide resources, prompts, and tools to the client, and the client can also provide elicitation to the server, while progress, cancellation, subscriptions, caching, and error reporting are general tool capabilities [7]. Tools and resources usually carry structured input and output definitions and behave relatively deterministically, which makes them suitable for parameter validation and static description.
+
+A2A connects two independent agents. The A2A specification lists "opaque execution" as a guiding principle: agents do not expose their internal state, memory, or tools to each other when collaborating [1]. The official A2A documentation distinguishes the two along vertical and horizontal axes: MCP is vertical, adding depth to a single agent, with each MCP service adding another set of tools or resources; A2A is horizontal, connecting to an agent on the other side of a boundary, which may belong to another team, department, or partner organization. The documentation also notes that tools and resources in the MCP world are mostly well-defined primitives that execute concrete, often stateless functions, whereas agents in the A2A world reason, plan, call multiple tools, and maintain state across longer interactions [4].
+
+This difference determines contract granularity. An MCP tool contract is schema-centric: the caller knows the parameters, return types, and most failure shapes. An A2A contract consists of skill descriptions, task state, and artifact formats together. After receiving a request, a remote agent can create a task, ask for additional input, ask for extra authorization, refuse to execute, or fail mid-run [1], so the caller cannot assume a single synchronous return the way it would with an ordinary function. Wrapping a remote agent as a function call misses these intermediate states and also distorts timeout and retry semantics.
+
+To decide which side a capability belongs on, look at whether it needs independent decision-making and an independent lifecycle. Fixed queries, file reads and writes, database access, and wrappers around existing APIs suit function calling or MCP; capabilities that need multi-step planning, human-in-the-loop confirmation, independent deployment and scaling, or maintenance by another team or organization suit A2A. For the capability layering of tool calling, MCP, and subagents, see [Agent Capability Layering: Tool Calling, Protocols, and Subagents](/posts/function-call-mcp-skills-subagent-guide); this article focuses on the engineering implementation on the A2A integration side.
+
+### 1.2 Similar Protocol Shape
+
+Both kinds of protocol often run over HTTP and both use JSON-RPC 2.0, so at first glance they look interchangeable. The JSON-RPC 2.0 specification defines itself as a lightweight, stateless, transport-agnostic remote procedure call protocol: a request object contains `jsonrpc`, `method`, optional `params`, and `id`; a response object contains either `result` or `error` and echoes the same `id`; a request without an `id` is a notification and the server returns no response. Standard error codes cover parse error (-32700), invalid request (-32600), method not found (-32601), invalid params (-32602), and internal error (-32603), with -32000 to -32099 reserved for implementation-defined server errors [6]. The JSON-RPC bindings of both MCP and A2A are built on these rules [1][7].
+
+The v1.0 A2A JSON-RPC binding defines a set of member methods: `SendMessage`, `SendStreamingMessage`, `GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask`, and push notification configuration, and the specification also gives corresponding method or endpoint mappings for gRPC and HTTP+JSON [1]. The 0.3.0 JSON-RPC methods are written as `message/send`, `message/stream`, `tasks/get`, `tasks/list`, `tasks/cancel`, `tasks/resubscribe`, and so on [2]. Method name changes are most visible when integrating services of mixed versions; Chapters 2 and 3 give the mapping.
+
+Beyond shape, there is another easily overlooked overlap. The MCP 2026-07-28 specification provides optional extensions beyond the core protocol, among them a Tasks extension that supports long-running operations, polling, mid-task input, and persistent handles [7]. So you cannot simply say "MCP only handles short calls and only A2A supports long tasks." The more practical difference is where task state lives: A2A makes Task a core object, with the server generating a `taskId`, maintaining the lifecycle in `status`, storing results in `artifacts`, and supporting ongoing querying, subscription, and cancellation [1]; MCP's core calls revolve around tools, long-task capability comes from extensions, and the caller decides whether to enable it based on the extensions the server declares [7].
+
+Sharing one HTTP client, connection pool, log fields, and trace context is reasonable; sharing one state machine and error handling is where things go wrong. The two kinds of call differ in timeout layers, idempotency keys, cancellation semantics, and audit fields, and once mixed, troubleshooting cannot tell whether a tool is slow, a remote task is hanging, or the gateway truncated the response. The diagram below divides the work surface of A2A integration into four layers; it expresses a troubleshooting perspective, not a protocol stack defined by the specification:
+
+<Layers
+  label="The Four Engineering Layers of A2A"
+  caption="Discovery determines whether a remote agent can be found and trusted, transport determines how messages are delivered, tasks determine whether work can be tracked and recovered, and auditing determines whether identity and responsibility can be reconstructed; troubleshoot layer by layer to avoid mistaking network problems for model problems."
+>
+  <Layer title="Discovery" note="Card / cache / signing" />
+  <Layer title="Transport" note="HTTP / JSON-RPC / version header" tone="mint" />
+  <Layer title="Tasks" note="state / artifacts / cancellation" />
+  <Layer title="Auditing" note="identity / quota / responsibility" tone="amber" />
+</Layers>
+
+The four layers fail in different ways. Discovery failures show up as a Card fetch failure, a field validation failure, or an untrusted signature; transport failures show up as connection timeouts, gateway errors, version mismatches, or streaming connections buffered by a proxy; task failures show up as a task stuck in one state for a long time, a rejected cancellation, missing artifacts, or duplicate task creation; auditing failures show up as 401/403, audience mismatch, a missing principal in the logs, or reconciliation fields that do not line up. Layer-by-layer troubleshooting starts by checking whether the Card is valid to judge the entry point, then inspects the HTTP and JSON-RPC messages, then checks task state and artifacts, and finally verifies identity and audit records.
+
+### 1.3 When A2A Is Needed
+
+Adopting A2A usually means seeing at least two of three conditions at once: the remote capability is maintained by an independent team or organization, and the caller cannot directly change the other side's deployment and release cadence; the task needs an independent lifecycle, able to be queried, canceled, given additional input, or left waiting for authorization; the caller is unwilling or unable to share internal tools, memory, and data access permissions. Cross-organization collaboration is the strongest adoption signal, because the other side will not expose its internal tools and databases, and both sides can only interact through tasks and artifacts, with the protocol taking on the role of describing the boundary.
+
+A2A's design goals are directly tied to long tasks. In its announcement, Google noted that the protocol targets scenarios ranging from quick tasks to ones lasting hours or days and involving humans in the loop, with feedback, notifications, and status updates along the way; the announcement also listed "not limiting agents to tools" as a design principle [11]. The specification itself writes async-first into its guiding principles: a task can enter a terminal or interrupted state and then be advanced further by the client [1]. If a business scenario only needs a single millisecond-scale computation, these state and recovery mechanisms bring no corresponding benefit.
+
+Internal systems can use A2A too, provided the service boundary is stable. Splitting two functions in the same process into two agents that call each other adds network hops, an authentication chain, a serialization boundary, and a new failure domain, and clearly raises troubleshooting cost; such a split is better suited to a protocol demo than to a production architecture. One compromise is to use A2A along team boundaries: keep function calling or MCP inside a team and collaborate across teams through the task protocol, which preserves independent deployment while avoiding wrapping every function as a remote service.
+
+### 1.4 When a Function or MCP Is Enough
+
+For capabilities in the same process that are highly deterministic and return in milliseconds, function calling is the most direct option, with no extra overhead from network and identity chains. When tools need to be reused across languages or processes, MCP is lighter than A2A: the integration cost is mainly one tool schema, one connection or session management, and permission configuration, and the server can expose tools, resources, and prompts to different hosts in a uniform way [7]. When the other side only provides a fixed API with no autonomous planning or decision-making, an HTTP client plus schema validation is enough, and adding an Agent Card layer only adds metadata to maintain.
+
+The choice can be reduced to three costs. On invocation latency, function calling is lowest, MCP adds one process or network boundary, and A2A adds task creation, state queries, and possibly polling or push; on the identity chain, function calling reuses the current process identity, MCP has the host access tools on behalf of the user, and A2A requires the caller and the remote side to authenticate separately and handle cross-organization audiences and delegation; on failure recovery, function calling has the lowest retry cost, MCP requires deciding whether the tool is idempotent, and A2A additionally requires deciding whether the task was created, whether side effects occurred, and whether cancellation took effect.
+
+If a task is shorter than a single request timeout, can be rerun in full after failure, and has no external side effects, the A2A task model brings limited benefit; wrapping the remote capability as an ordinary tool is then easier to observe, rate limit, and bill. Note that MCP's Tasks extension can already express long-running operations [7], so the criterion cannot be just "is the task long"; it must also consider whether a cross-organization boundary, independent cancellation, and a queryable task record are needed.
+
+The table below places the dimensions commonly used in integration decisions side by side for the two kinds of protocol. The "Duration" row describes the default shape of the core model; MCP can also express long tasks through the optional Tasks extension. The "Identity" row reflects the default division of authentication responsibility between the two, while the actual implementation still depends on the deployment and what the two sides agree on.
+
+| Dimension            | MCP                                                              | A2A                                                                  |
+| -------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Connection target    | Model host and tools, resources, prompts                         | Two independent, mutually opaque agents                              |
+| Unit of invocation   | One tool call or resource read                                   | One stateful, queryable task                                         |
+| State ownership      | Core model has no task state; extensions may provide it          | Remote agent holds task state and artifacts                          |
+| Discovery            | Server capability list and per-request capability negotiation    | Agent Card and interface declarations                                |
+| Typical duration     | Usually a single request; long tasks via extensions              | From seconds to hours or days                                        |
+| Identity             | Host accesses tools on behalf of the user                        | Caller and remote side authenticate separately and handle delegation |
+| Typical failures     | Tool description injection, parameter errors, unauthorized calls | Hanging tasks, credential audience mismatch, duplicate task creation |
+| Applicable scenarios | Databases, files, fixed APIs, internal tools                     | Cross-team and cross-organization task delegation and long tasks     |
+
+The last row should not be read as a fixed division of labor. A cross-organization service that only exposes fixed query interfaces is adequately served by an ordinary HTTP API plus authentication; an internal tool with multi-step planning, human confirmation, and an independent lifecycle can also sit behind a separately deployed agent and be integrated through A2A. The boundary is determined by whether the capability is autonomous, whether state needs to be recovered, and who bears responsibility; the protocol name is only an implementation choice. The next chapter begins by examining the first piece of material a remote agent presents to the outside: the Agent Card.
+
+---
+
+## 2. Agent Card
+
+Chapter 1 explained when to put capabilities behind a remote Agent. Once the boundary is settled, the first material the client encounters is the Agent Card: it is used both to discover the remote Agent and to determine how the client constructs requests, selects transport bindings and protocol versions, and obtains credentials according to which authentication scheme. Chapter 2 covers four parts: basic fields, capability and skill declarations, discovery with caching and signing, and divergence between declaration and implementation, with emphasis on the field differences between v1.0 and 0.3.0 and on executable validation methods.
+
+### 2.1 Basic Card Fields
+
+The Agent Card is a self-describing JSON manifest. The A2A v1.0 specification defines the following fields for `AgentCard`: `name`, `description`, `version`, `supportedInterfaces`, `capabilities`, `defaultInputModes`, `defaultOutputModes`, and `skills` are required; `provider`, `documentationUrl`, `iconUrl`, `securitySchemes`, `securityRequirements`, and `signatures` are optional[1]. Here `version` is the Agent's own version, while the `protocolVersion` declared in `supportedInterfaces` is the A2A protocol version; the two need to be managed separately.
+
+There are three kinds of discovery: the standard well-known URI, registries or catalogs, and a directly configured Card URL or content[1]. The v1.0 and v0.3.0 documents give the standard location as `/.well-known/agent-card.json`[1][2]; the 0.2.6 document recommends `/.well-known/agent.json`[3]. When onboarding existing services, probing both paths and recording which address actually responds is more reliable than hardcoding one path in configuration; the probe result should be written into the registration record so that during later troubleshooting you can tell directly which deployment a request went to.
+
+`supportedInterfaces` is the field that changed most in v1.0 compared with 0.3.0. It is an ordered array whose first entry represents the preferred interface; each `AgentInterface` contains `url`, `protocolBinding`, `protocolVersion`, and an optional `tenant`. `protocolBinding` is an open string whose core values are `JSONRPC`, `GRPC`, and `HTTP+JSON`; when an interface declares a `tenant`, the client must carry the same `tenant` in messages sent to that interface, and the server routes to the specific Agent or tenant based on that value[1]. 0.3.0 places this information in top-level fields: `url`, `preferredTransport`, `additionalInterfaces`, `protocolVersion`, and the top-level `supportsAuthenticatedExtendedCard`[2]. v1.0 merges address and transport into `supportedInterfaces` and moves extended Card support to `capabilities.extendedAgentCard`[1][5].
+
+| 0.3.0 field                         | v1.0 field                                     | Notes for integration                                                                   |
+| ----------------------------------- | ---------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `protocolVersion`                   | `supportedInterfaces[].protocolVersion`        | Compare values by Major.Minor; keep consistent with the `A2A-Version` header            |
+| `url`                               | `url` of the first `supportedInterfaces` entry | The first entry is the preferred interface; use an absolute HTTPS address in production |
+| `preferredTransport`                | `supportedInterfaces[].protocolBinding`        | Try and fall back in array order; do not negotiate dynamically at runtime               |
+| `additionalInterfaces`              | `supportedInterfaces[]`                        | Merge into a single ordered list; avoid duplicate entries when parsing                  |
+| `supportsAuthenticatedExtendedCard` | `capabilities.extendedAgentCard`               | When authentication is required, obtain the extended Card via `GetExtendedAgentCard`    |
+
+This table is used for version migration and field validation. When parsing a Card, the parser first checks whether `supportedInterfaces` exists: if it does, read it using the v1.0 structure; if it is missing, fall back to the 0.3 top-level fields and write the identified version into the registration record. The same Card must not be assembled from both sets of fields at once, otherwise the address and the version may come from different declarations.
+
+Below is a field skeleton of a v1.0 Card, keeping the example hostname and omitting the URL protocol prefix; in production, interface addresses should be valid absolute HTTPS URLs:
+
+```json
+{
+  "name": "research-agent",
+  "description": "Retrieve public sources and output summaries with citations",
+  "version": "2027.01",
+  "supportedInterfaces": [
+    {
+      "url": "agent.example.com/a2a/research",
+      "protocolBinding": "JSONRPC",
+      "protocolVersion": "1.0"
+    }
+  ],
+  "capabilities": {
+    "streaming": true,
+    "pushNotifications": false,
+    "extendedAgentCard": false
+  },
+  "defaultInputModes": ["text/plain", "application/json"],
+  "defaultOutputModes": ["text/markdown", "application/json"],
+  "skills": [
+    {
+      "id": "web-research",
+      "name": "Public source retrieval",
+      "description": "Retrieve public web pages by topic and return summaries with a source list",
+      "tags": ["research", "summary"],
+      "examples": ["Summarize relevant progress over the last 12 months"]
+    }
+  ],
+  "securitySchemes": {
+    "oauth": {
+      "oauth2SecurityScheme": {
+        "flows": {
+          "clientCredentials": {
+            "tokenUrl": "auth.example.com/token",
+            "scopes": { "research.read": "Read retrieval results" }
+          }
+        }
+      }
+    }
+  },
+  "securityRequirements": [{ "schemes": { "oauth": { "list": ["research.read"] } } }]
+}
+```
+
+This skeleton shows the fields callers actually use: `supportedInterfaces` determines where requests go and which binding and version to use, `capabilities` determines whether streaming and push can be used, `skills` determines how the upper layer routes, and `securitySchemes` and `securityRequirements` determine how credentials are obtained and carried. The Card describes capability declarations; it does not contain current queue length, load, or availability. That runtime state must be obtained through health checks, task interfaces, or monitoring, and cannot be inferred by parsing the Card.
+
+Before a Card enters the registry it should pass machine validation. Use JSON Schema to check required fields, enum values, and field types, then write the validation result and the Card digest into the registration record; with manual review alone, field renames or changes in nesting level are easily missed. The digest should be computed over canonicalized JSON, with the specific rules kept consistent with the signature canonicalization in Section 2.3.
+
+### 2.2 Capability and Skill Declarations
+
+`capabilities` declares the optional capabilities the Agent supports. In v1.0, `AgentCapabilities` contains four fields: `streaming`, `pushNotifications`, `extensions`, and `extendedAgentCard`[1]; 0.3.0 also includes `stateTransitionHistory`[2]. Callers should choose the invocation method according to the declaration, and when a declaration is missing, act in the most conservative way, for example using only polling and not relying on streaming or push. The specification defines explicit errors for capability mismatches: when the Agent Card does not declare `pushNotifications`, push configuration operations should return PushNotificationNotSupportedError; when `streaming` is not declared, calling `SendStreamingMessage` or `SubscribeToTask` should return UnsupportedOperationError; when `extendedAgentCard` is not declared, calling `GetExtendedAgentCard` should return UnsupportedOperationError[1]. These error codes are easier to diagnose than a generic 400, and the integration layer should preserve the original error reason.
+
+`extensions` declares extension support; extension entries carry a URI, a description, and whether the extension is required. When the server declares an extension as required in the Card and the client does not declare support for it, the server should return ExtensionSupportRequiredError[1]. This gives the platform a clear constraint: before connecting to a new service, compare both sides' extension lists, and reject at registration time when required extensions do not match, avoiding failures that only surface at call time.
+
+`skills` is an array of skills. In v1.0, `AgentSkill` contains the required `id`, `name`, `description`, and `tags`, plus the optional `examples`, `inputModes`, `outputModes`, and `securityRequirements`[1]. Skill-level `inputModes` and `outputModes` override the Agent's default MIME types; callers route and audit by skill id, and the name is used only for display. The quality of skill descriptions directly affects upper-layer routing and tool selection: writing "handles documents" does not let you judge the capability boundary, whereas writing "extracts tables from PDF and outputs CSV" lets both the model and rule engines judge whether it matches.
+
+Skill ids should remain stable. Renaming breaks the association with saved configuration, historical tasks, and audit records; when semantics need to change, add a new id, keep the old id for a period and mark it deprecated, and record aliases in a separate mapping table. In v1.0, `inputModes`/`outputModes` are arrays of MIME types, and the client should prepare attachments and parsing methods according to the declaration, for example an image generation skill declaring `image/png` and a text skill declaring `text/markdown`. When the server declares only text input and the client sends a file reference, the specification defines ContentTypeNotSupportedError; trimming the request according to the declaration before sending avoids one wasted round trip[1].
+
+### 2.3 Discovery, Caching, and Signing
+
+A client typically has three discovery sources: the well-known URI, a registry or catalog, and local direct configuration[1]. The three can be combined: local configuration provides the entry point and trust scope, the registry provides candidates and metadata, and the well-known URI returns the server's current declaration. Whichever path is used, the client needs to record the Card's source, fetch time, version, and digest, so that discrepancies can be traced.
+
+Card content changes far less often than it is called, and the specification recommends that servers and clients use standard HTTP caching mechanisms[1]. The server should set appropriate `Cache-Control` and `max-age` on the Card endpoint, provide an `ETag` generated from `version` or a content hash, and optionally provide `Last-Modified`; the client should follow RFC 9111 caching semantics, issuing conditional requests with `If-None-Match` or `If-Modified-Since` after the cache expires, and when the server provides no cache headers, an implementation-defined default cache duration may be set[1][10]. RFC 9111 defines freshness, validation, and conditional requests separately: a fresh response can be reused directly during its freshness lifetime, and once stale, validators confirm whether the stored response is still valid, with a 304 response indicating that the stored representation can continue to be used[10].
+
+The effect of these mechanisms can be estimated with a parameter example. Suppose the platform integrates 5 remote Agents, each Card fetch takes 200 ms on average, the platform handles 1,200 tasks per hour, and each task needs to read all 5 Cards during routing; ignore network jitter, concurrency queuing, and the extra savings from 304 responses. Without caching, each task needs 5 fetches, so the average per-task overhead is 5 × 200 ms = 1,000 ms, totaling 1,200 × 1 s = 1,200 s per hour. With a 10-minute TTL, there are 6 refresh rounds per hour, issuing 6 × 5 = 30 requests in total, for a cumulative 30 × 0.2 s = 6 s; amortized per task this is 6 s ÷ 1,200 = 5 ms, about 99.5% lower than the uncached 1,000 ms. This result depends on the assumption that "every task needs all 5 Cards"; if a task accesses only one of the services, or Cards change frequently enough to shorten the TTL, the benefit shrinks proportionally.
+
+Caching has a cost too: a Card update is seen at most one TTL late. For breaking changes such as authentication method changes or interface address migrations, you can force a Card refresh when a task fails, or provide an administrative active-invalidation entry point; the reason for the refresh must be written to the logs, to avoid silently switching versions and distorting capacity and routing statistics.
+
+Card signing verifies origin and integrity. The v1.0 specification allows signing the Card with JWS as defined in RFC 7515; before signing, the Card content must be canonicalized using the JSON Canonicalization Scheme (JCS) of RFC 8785, and the `signatures` field itself must be excluded from the canonicalized result to avoid circular dependency; `AgentCardSignature` contains the two required fields `protected` and `signature`, plus an optional unprotected header[1]. After verifying the signature, you still need to check whether the domain, provider, and trust root match expectations: a signature proves the Card came from a party holding the corresponding private key, not that the capability descriptions in the Card are true. An internal registry can use the organization's own trust root instead of a public signing system, but the trust root and revocation method need to be written into the integration specification.
+
+### 2.4 Card and Implementation Mismatch
+
+The Card is the server's self-declaration, and drift can occur between implementation and declaration. There are five common forms: declaring `streaming: true` while actual calls return only the final result or the stream aborts abnormally before a terminal state; declaring `pushNotifications: true` while the webhook does not receive notifications on time or rejects them outright; a skill description containing modes or input types the implementation does not support; an address in `supportedInterfaces` pointing to an old deployment or a mismatched protocol version; `extendedAgentCard` declared true while the extended Card is not configured or authentication fails.
+
+Contract testing before go-live should cover every capability bit in the Card and archive the test results together with the Card digest. The test approach can be derived directly from the declaration: for `streaming`, call `SendStreamingMessage` and check whether status or artifact update events are received and whether the connection closes when the task reaches a terminal state; for `pushNotifications`, create a task and a push configuration, and check whether the webhook receives a notification containing the task ID within the agreed timeout and whether it passes signature verification; for each skill, run a real call with an input from `examples` and check that the returned Part types match `outputModes`; for the interface list, verify each protocol binding and version one by one, and confirm version negotiation behavior with the `A2A-Version` header.
+
+| Declaration item        | Contract test focus                                                                                                          | Degradation action on failure                                | Evidence to record                                           |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------ |
+| `streaming`             | Whether status events arrive, whether the stream closes at a terminal state, whether resubscription works after a disconnect | Fall back to `GetTask` polling and record the reason         | Request ID, event sequence, terminal-state logs              |
+| `pushNotifications`     | Webhook reachability, authentication, timeout, and duplicate delivery handling                                               | Fall back to task queries and lower expected timeliness      | Webhook status code, signature verification result, timeline |
+| Skills and modes        | Whether example inputs complete and whether output Parts match the declaration                                               | Hide the skill or restrict the callable scope                | Skill ID, input/output MIME, artifact digest                 |
+| Interfaces and versions | Whether each binding is reachable and whether the version header is handled correctly                                        | Switch in interface order and mark the interface unavailable | Address, binding, protocol version, error reason             |
+| `extendedAgentCard`     | Whether the extended Card can be fetched after authentication and whether unauthenticated access is correctly rejected       | Use the public Card and disable extended skills              | Authenticated principal, response status, Card digest        |
+
+This table turns declarations into repeatable checks and also clarifies the boundaries of degradation. A streaming failure can fall back to polling, a push failure can fall back to task queries, and an unavailable interface can be followed by trying the next one in `supportedInterfaces` order; degradation actions need to record the reason and must not switch silently, otherwise latency, capacity, and billing models will diverge from expectations. For obvious declaration errors, such as declaring streaming but never sending any events, first mark the service as degraded and notify the provider, then decide whether to continue ramping up traffic.
+
+Card changes must also leave a trail. Adding skills, adjusting authentication, migrating interface addresses, and upgrading protocol versions are all changes that affect calls; the registry should retain the old version, effective time, and digest, and task records should reference the configuration version and Card digest in effect at the time. The next chapter moves to the invocation path: after the client obtains the Card, how it sends messages, reads status, cancels tasks, and retrieves artifacts.
+
+---
+
+## 3. Task Invocation
+
+The Agent Card answers whether a call is possible and where to send it; the actual work starts with sending a message. Chapter 3 follows the lifecycle of a single remote task: first the message structure and the responsibilities of each ID, then the state machine and its interrupted states, then querying, canceling, subscribing, and artifact transfer, and finally the whole path compressed into a flowchart for troubleshooting.
+
+### 3.1 Sending Messages
+
+The v1.0 JSON-RPC method name is `SendMessage`, and 0.3.0 uses `message/send`[1][2]. `SendMessageRequest` contains an optional `tenant`, a required `message`, and optional `configuration` and `metadata`[1]. The `Message` object contains a creator-generated `messageId`, optional `contextId` and `taskId`, required `role` and `parts`, and optional `metadata`, `extensions`, and `referenceTaskIds`[1]. In v1.0, the valid values of `role` are `ROLE_USER` or `ROLE_AGENT`, and the enum also includes `ROLE_UNSPECIFIED`; 0.3.0 writes them as `user` and `agent`[1][2][5].
+
+The structure of `parts` changed in a breaking way in v1.0. v0.3.0 uses TextPart, FilePart, and DataPart with a `kind` discriminator field, and file content is wrapped in a `file` object[2][5]; v1.0 switches to a unified `Part` that distinguishes content types by which member is present: exactly one of `text`, `raw`, `url`, and `data` must appear, while `mediaType`, `filename`, and `metadata` are available for all types, with `raw` serialized as a base64 string in JSON[1][5]. A parser that still branches on `part.kind` will get empty content from a v1.0 service; a cross-version adapter layer needs to explicitly convert between the two shapes.
+
+The responsibilities of the three IDs need to be kept separate. `messageId` is generated by the message creator, and the server can use it to detect duplicate messages[1]; `contextId` groups multiple tasks and messages into the same session, is usually generated by the server, and should be treated by the client as an opaque identifier, provided proactively only when the client understands how the server handles it[1]; `taskId` is the unique identifier generated by the server after a task is created, and when the client carries `taskId` in subsequent messages it must point to an existing task, otherwise the server returns TaskNotFoundError, and the client cannot use `taskId` to create a new task[1]. If the three are conflated into a single business order number, retry deduplication, session continuity, and task querying all break at once.
+
+v1.0 uses `configuration.returnImmediately` to control when sending a message returns, with a default of `false`: the call waits until the task enters a terminal state (COMPLETED, FAILED, CANCELED, REJECTED) or an interrupted state (INPUT_REQUIRED, AUTH_REQUIRED) before returning; when set to `true`, the call returns immediately after the task is created, and the caller subsequently obtains updates through `GetTask` polling, `SubscribeToTask` subscription, or push notifications. If the server returns a direct Message rather than a Task, or if a streaming method is called, this field has no effect[1]. The corresponding field in 0.3.0 is `blocking`: `true` means wait for completion, and `false` means return the task immediately[2]. When integrating long-running tasks, if the gateway or HTTP client timeout is shorter than the task duration, blocking mode will time out on the client first while the server task is still running; in that case, use non-blocking mode or a streaming call.
+
+The skeleton of a v1.0 JSON-RPC send request is as follows. `id` correlates requests and responses and is not a business field; the `metadata` in the request body is a good place for a platform trace number, and the field names and redaction rules need to be agreed on by both sides in advance[6]:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-01",
+  "method": "SendMessage",
+  "params": {
+    "tenant": "team-a",
+    "message": {
+      "messageId": "msg-20270101-001",
+      "role": "ROLE_USER",
+      "parts": [{ "text": "Compile the relevant progress from the last 12 months" }]
+    },
+    "configuration": { "returnImmediately": true },
+    "metadata": { "traceId": "trace-abc" }
+  }
+}
+```
+
+The corresponding 0.3.0 request uses `message/send`, changes `role` to `user`, writes the text part as `{ "kind": "text", "text": "..." }`, and changes the configuration to `{ "blocking": false }`[2][5]. A v1.0 client also needs to carry the `A2A-Version` header (format Major.Minor) on every request; the server treats an empty value as 0.3 and returns VersionNotSupportedError when the version is unsupported[1]. Keeping the version header consistent with the `protocolVersion` declared in the Card lets mismatches be caught early during a protocol upgrade.
+
+### 3.2 Task State Machine
+
+v1.0's `TaskState` has nine values: `TASK_STATE_UNSPECIFIED`, `TASK_STATE_SUBMITTED`, `TASK_STATE_WORKING`, `TASK_STATE_COMPLETED`, `TASK_STATE_FAILED`, `TASK_STATE_CANCELED`, `TASK_STATE_INPUT_REQUIRED`, `TASK_STATE_REJECTED`, and `TASK_STATE_AUTH_REQUIRED`[1]. Of these, COMPLETED, FAILED, CANCELED, and REJECTED are terminal states; INPUT_REQUIRED and AUTH_REQUIRED are interrupted states, and the task can continue after the client supplies input or completes authorization[1]. The JSON state values in 0.3.0 are lowercase forms, such as `submitted`, `working`, `input-required`, `auth-required`, `completed`, `failed`, `canceled`, `rejected`, and `unknown`; v1.0 standardizes on SCREAMING_SNAKE_CASE with a type prefix[2][5].
+
+State transitions are the server's responsibility; the client only reads them and decides its action based on the current state. Transitions are not guaranteed to occur in a fixed order: a task can be rejected at creation, or go directly from `working` to `failed`; an interrupted state is not a failure, and the server can use `status.message` to explain the input or authorization it needs[1]. Once a task enters a terminal state, it no longer accepts new messages, and sending a message to a terminal task yields UnsupportedOperationError[1]. `TASK_STATE_UNSPECIFIED` means the state is unknown; the client should not treat it as success or failure, and should confirm it using `status.message`, the time of the most recent query, and remote logs; if the unknown state is returned repeatedly, treat it as a task anomaly.
+
+`TaskStatus` consists of a required `state` and optional `message` and `timestamp`, where `timestamp` is an ISO 8601 time[1]; the v1.0 migration notes specify the timestamp as millisecond-precision UTC time[5]. With only a state code and no timestamp, the client cannot tell whether the task just entered `working` or has been sitting there for half an hour; the platform needs to record locally the first and most recent times it observed that state, and keep `status.message` in the logs. In v1.0, AUTH_REQUIRED also carries the delegation of in-flight authorization: while executing a task, the Agent can request additional credentials or human approval and hand the responsibility for obtaining authorization to the client through this state[1].
+
+| State                       | Meaning                  | Client action                                                 | Terminal |
+| --------------------------- | ------------------------ | ------------------------------------------------------------- | -------- |
+| `TASK_STATE_UNSPECIFIED`    | State unknown            | Confirm with message and logs, alert if necessary             | No       |
+| `TASK_STATE_SUBMITTED`      | Received, pending        | Wait, poll, or subscribe                                      | No       |
+| `TASK_STATE_WORKING`        | In progress              | Poll, read the stream, or wait for push                       | No       |
+| `TASK_STATE_INPUT_REQUIRED` | Additional input needed  | Collect input and send a message with `taskId`                | No       |
+| `TASK_STATE_AUTH_REQUIRED`  | Additional authorization | Complete authorization or exchange credentials, then continue | No       |
+| `TASK_STATE_COMPLETED`      | Completed successfully   | Read and transfer artifacts                                   | Yes      |
+| `TASK_STATE_FAILED`         | Execution failed         | Record the error cause, decide whether to retry or rerun      | Yes      |
+| `TASK_STATE_CANCELED`       | Canceled                 | Stop polling and subscription, record the cancellation result | Yes      |
+| `TASK_STATE_REJECTED`       | Execution refused        | Switch services or adjust input; do not retry as-is           | Yes      |
+
+This table maps states to client actions, and two points need attention when using it. Follow-up requests from an interrupted state must reuse the original `taskId` and the same `contextId`, otherwise the server may treat them as a new session; `GetTask` after a terminal state can safely be called repeatedly, while creating and canceling tasks need to follow the idempotency rules in Chapter 6. The state table describes only protocol semantics; retry, alerting, and compensation strategies are decided by the platform based on business consequences.
+
+### 3.3 Querying, Canceling, and Subscribing
+
+The v1.0 query method is `GetTask`, with parameters for the task `id`, optional `historyLength`, and `tenant`; the cancel method is `CancelTask`, with parameters for the task `id` and optional `metadata` and `tenant`; the subscribe method is `SubscribeToTask`, used to establish a streaming connection for an existing task; `ListTasks` is also provided to list tasks in pages by condition[1]. The corresponding methods in 0.3.0 are `tasks/get`, `tasks/list`, `tasks/cancel`, and `tasks/resubscribe`[2]. The table below summarizes the names and HTTP+JSON endpoints of common operations, to make adaptation in mixed-version environments easier:
+
+| Function       | v1.0 JSON-RPC          | v0.3.0 JSON-RPC     | v1.0 HTTP+JSON endpoint      |
+| -------------- | ---------------------- | ------------------- | ---------------------------- |
+| Send message   | `SendMessage`          | `message/send`      | `POST /message:send`         |
+| Stream message | `SendStreamingMessage` | `message/stream`    | `POST /message:stream`       |
+| Get task       | `GetTask`              | `tasks/get`         | `GET /tasks/{id}`            |
+| List tasks     | `ListTasks`            | `tasks/list`        | `GET /tasks`                 |
+| Cancel task    | `CancelTask`           | `tasks/cancel`      | `POST /tasks/{id}:cancel`    |
+| Subscribe task | `SubscribeToTask`      | `tasks/resubscribe` | `POST /tasks/{id}:subscribe` |
+
+The method names and endpoints come from the v1.0 method mapping table[1], and the 0.3.0 names come from its specification[2]; the v1.0 HTTP+JSON binding removes the 0.3 `/v1` path prefix, and the version is instead expressed by `protocolVersion` in the interface declaration or placed in the interface base URL, with the version in use declared at request time through the `A2A-Version` header or a request parameter[1][5]. The client should select the binding and version from the Agent Card's `supportedInterfaces`, avoiding code that concatenates two sets of path rules at once.
+
+`historyLength` in a query controls how many recent history messages are returned: unset means no limit, 0 means no messages are returned, and the server must not return more messages than requested but may return fewer[1]. The history of a long task may contain a large number of intermediate messages, and pulling the full history on every poll turns the query into a large-object transfer; platforms usually fetch only the most recent few for UI display and troubleshooting, with the full history going to export or audit storage. The specific value is determined by message length and interface limits and written into the integration configuration, so that different callers do not pass inconsistent values.
+
+Polling is simple to implement and works with all transport bindings, at the cost of latency and wasted requests; the specification lists it as the recommended approach for simple integrations, low-frequency updates, or clients behind firewalls[1]. The polling interval should include backoff and a deadline, and polling should stop immediately once the task enters a terminal state; on INPUT_REQUIRED or AUTH_REQUIRED, continued polling will not move the task forward, so the client should switch to the input or authorization flow and resume querying or subscribing afterward.
+
+Cancellation is a request and is not guaranteed to succeed. The specification requires `CancelTask` to attempt to cancel the task and return the updated task state, but the task may already be completed, failed, canceled, or in a non-cancelable phase, in which case TaskNotCancelableError is returned; when the task does not exist, TaskNotFoundError is returned[1]. Cancellation is semantically idempotent, and repeated cancellation produces the same effect, though after a task has been canceled and cleaned up, repeated requests may also get TaskNotFoundError[1]. When the client receives a not-cancelable error, it should record it as a normal business result and stop polling or switch to querying the result, rather than retrying cancellation continuously.
+
+`SubscribeToTask` is used to attach to the event stream after a task has been created. The specification requires that the first event of a successful subscription be a Task snapshot of the current task, followed by TaskStatusUpdateEvent and TaskArtifactUpdateEvent, with the stream closed when the task enters a terminal state; subscribing to a terminal task or when the server has not declared streaming capability returns UnsupportedOperationError[1]. Sending a snapshot before incremental events avoids an information gap between querying and subscribing, and resubscribing after an SSE connection drops also yields the latest state. The client still needs to keep a local task record, but decisions before cancellation, retry, and settlement should read the live state once, to avoid deciding based on stale cache.
+
+### 3.4 Artifacts and Context
+
+The `Task` object consists of `id`, `contextId`, `status`, `artifacts`, `history`, and `metadata`, of which `id` and `status` are required[1]. Artifacts are placed in the `artifacts` array, and each `Artifact` contains a unique `artifactId`, optional name and description, at least one `parts`, and optional `metadata` and `extensions`[1]. The caller should read results by artifact and must not assume the final message contains everything; long documents, images, and tables are usually delivered as file or structured Parts, with only a summary in the message. For simple interactions that do not need task tracking, the server may also return a Message directly instead of a Task, and the client needs to handle both response shapes[1].
+
+`contextId` is the session identifier a remote Agent uses to group multiple tasks and messages. The specification notes that it is usually generated by the server and should be treated by the client as an opaque value; when the client supplies a `contextId` itself, the server may accept and keep it or reject it, and on rejection must not generate and return a new `contextId`[1]. This means cross-service correlation cannot rely on reusing the same `contextId`: the research Agent and the chart Agent each maintain their own session, and the platform should store each call's remote `taskId` and remote `contextId` in its local task record, then use a platform-generated `runId` or `traceId` passed through `metadata` to link the whole business chain.
+
+Artifacts need to be transferred as soon as possible. A `url` Part returned remotely may carry a time-limited signature and cannot be downloaded again after it expires; when the task completes or an artifact update event arrives, the platform should download the file to its own object storage, record `mediaType`, `filename`, size, and checksum, and then write the stable reference back to the task record. Saving the remote URL directly as the long-term result makes subsequent reconciliation, replay, and auditing depend on the other party's retention policy.
+
+The flowchart below compresses a single remote task into six steps. Discovery is separated from invocation, the task is driven by the status interface after creation, and auditing runs through every step:
+
+<Flow
+  label="Invocation path of a single remote task"
+  caption="Fetching and validating the Card determines whether the entry point is trustworthy; sending the message carries messageId and trace fields; after a non-blocking return of the task, advance through polling, subscription, or push; after a terminal state, read and transfer artifacts, and write the audit record only after confirming the terminal state."
+>
+  <FlowStep title="Fetch and validate the Card" note="path / schema / version" />
+  <FlowStep title="Send message" note="messageId / identity / version header" tone="mint" />
+  <FlowStep title="Obtain task identifier" note="taskId or direct message" />
+  <FlowStep title="Poll or subscribe" note="state / backoff / interrupted states" />
+  <FlowStep title="Read and transfer artifacts" note="artifact / object storage" />
+  <FlowStep title="Confirm terminal state and audit" note="result code / responsibility fields" tone="amber" />
+</Flow>
+
+Each of these six steps has its own failure points. If the first step fails, the request has not been sent yet, and the client can fall back through the interface list; a timeout in the second step means the result is unknown, and before resending, deduplication via `messageId` or platform reconciliation is needed; if the server returns a Message directly in the third step, the flow can end here as a synchronous result; the fourth step must distinguish task failure, connection interruption, and waiting in an interrupted state; if the fifth step fails, the artifact is still remote, so keep the task ID and retry the download rather than rerunning the whole task; the sixth step determines whether the audit record captures the terminal result, the error cause, and both parties' task IDs. The identity, timeout, retry, and multi-service management topics in later chapters all fill in engineering constraints around these six steps.
+
+---
+
+## 4. Multi-Service Manager
+
+A single remote Agent can be integrated through manual configuration; when a platform connects to Agents from multiple teams and multiple environments at the same time, it needs a manager layer that stores configuration, handles naming conflicts, supports start/stop and hot updates, and cleans up connections and credentials when a service exits. Chapter 4 addresses these control-plane concerns, which determine whether the invocation paths from Chapter 3 can be reproduced reliably and whether, during troubleshooting, you can say clearly which version of the configuration a given request used.
+
+### 4.1 Configuration Model
+
+Each remote Agent corresponds to one configuration record, containing at least: a stable `id` assigned by the platform, a `name` used only for display, a Card URL or inline Card, an enable switch `enabled`, an authentication reference `auth_ref`, a per-request timeout `timeout_s`, `tags`, a visibility scope `visibility`, and a configuration version `config_version`. The configuration stores only credential references, never plaintext tokens or keys; the credentials themselves live in a secret management service, and `auth_ref` points to a specific entry.
+
+The `id` is assigned by the platform and does not directly use the `name` from the Card. Two teams may both name their service `research`; using the name as a key would cause them to overwrite each other at registration, and audit records would not be able to distinguish which service was actually called. Once assigned, the `id` stays unchanged; when you need to canary a new version, use two `id`s pointing to different Cards and then distribute by tenant or traffic ratio, avoiding a situation where the same `id` randomly switches versions between requests and makes task results irreproducible.
+
+Configuration needs a version number. Changing the Card address, authentication reference, timeout, or visibility scope all change behavior; `config_version` lets task records trace back to the configuration in effect at the time and gives rollback a basis. Configuration items must also distinguish "remote declaration" from "platform override": the Card provides remote capabilities and defaults, while platform configuration can override timeout, visibility, tool name, and local rate limiting; overrides should be explicitly marked so that during troubleshooting you can answer whether an effective value came from the Card or from platform configuration. `auth_ref` is isolated by environment, with test and production using different references, to avoid a single misconfiguration sending test traffic to a production service.
+
+| Field            | Type    | Platform default | Description                                                   |
+| ---------------- | ------- | ---------------- | ------------------------------------------------------------- |
+| `id`             | string  | none             | Assigned by the platform, stable, used as the primary key     |
+| `name`           | string  | none             | Display only, not used for routing or deduplication           |
+| `card_url`       | string  | none             | Card address or registry entry reference                      |
+| `enabled`        | boolean | true             | Disabling affects only new tasks, not in-flight tasks         |
+| `auth_ref`       | string  | none             | Points to a secret management entry, no plaintext credentials |
+| `timeout_s`      | integer | 60               | Per-request timeout, adjusted per service                     |
+| `tags`           | array   | empty            | Used for visibility filtering and operational grouping        |
+| `visibility`     | string  | private          | Tenant, role, or environment scope                            |
+| `config_version` | integer | 1                | Incremented on every change, written into task records        |
+
+The default values in the table are platform configuration conventions, not requirements of the A2A specification. When reading the table, you can divide it into three groups: `id`, `card_url`, and `enabled` determine the routing entry point; `auth_ref` and `visibility` determine the security boundary; `timeout_s`, `tags`, and `config_version` affect runtime behavior and audit granularity. Any modification should go through the configuration change process and increment the version number in sync.
+
+### 4.2 Unique Identifiers and Naming Conflicts
+
+A remote Agent's skills are mapped to tools that the upper layer can call. Tool names usually have length and character-set limits; directly concatenating "service name + skill name" easily exceeds the limit or collides with existing tools, so you need to maintain a separate mapping table and detect conflicts at registration. The default action for conflict handling is to reject registration and report both conflicting parties, preventing a later registrant from silently overwriting an earlier one; when replacement is genuinely needed, an administrator explicitly migrates the alias.
+
+The mapping table must be stable and reverse-lookupable. After a skill is renamed, the old tool name can be kept as an alias for a period, so that historical task replays or saved configurations do not fail to find the tool; an alert should fire before the alias expires rather than silently deleting it. Each tool entry needs to record the service `id`, skill `id`, Card digest, `config_version`, and effective time, so that during troubleshooting you can immediately locate the remote service and Card version from the tool name. When a tool name exceeds the length limit, you can compress it as "readable prefix + short hash suffix"; pure truncation would make two skills land on the same name and randomly hit one of them at call time.
+
+The namespace must also cover tool descriptions. When two services both describe their skill as "query data", the model cannot tell the difference; adding the service domain, input constraints, and return format to the description, for example "query the order database and return structured fields by order number", reduces misselection. Description text also consumes context budget; overly long or duplicated descriptions crowd out conversation history, so the platform can impose length limits and deduplication checks on descriptions.
+
+### 4.3 Start/Stop and Hot Updates
+
+The enabled state affects routing of new tasks, not tasks that have already been created. After a service is disabled, the platform stops sending it new requests, while existing tasks can still query status, read artifacts, and initiate cancellation; disconnecting immediately would leave in-flight tasks without results and leave reconciliation without terminal records. Leave an observation period before decommissioning: first stop new tasks, wait until the number of in-flight tasks drops to zero or export the task IDs to a read-only query channel, and then clean up connections and credentials.
+
+Hot updates require atomic replacement. The new configuration first fetches the Card, validates fields and protocol version, establishes a connection, and completes a lightweight probe; only after all of these succeed does it switch the routing pointer; if any step fails, keep the old configuration and raise an alert, avoiding a half-configured state where "the new address is written but the old connection is closed". Startup must also isolate failures: one unreachable remote Agent should not block registration of other Agents; the manager records status per service, and overall health is computed from the number of available services.
+
+Health checks must distinguish liveness from availability. A reachable port shows that the process or gateway exists, but does not prove that the A2A protocol stack is working; an availability probe can call a read-only method, for example using `GetTask` to query a nonexistent task ID and checking that the response is a protocol-structured TaskNotFoundError rather than a gateway HTML page. The probe must not create new tasks or produce business side effects, and the result along with response time is written to service status. Health check results drive per-service circuit breaking (ejection) thresholds: eject a service when probes fail consecutively or a high proportion of calls fail, and gradually ramp traffic back after recovery probes succeed, avoiding mixing a slow service, a broken protocol stack, and network jitter into the same threshold.
+
+| Operation              | New tasks              | In-flight tasks                            | Connections and credentials              | Records                               |
+| ---------------------- | ---------------------- | ------------------------------------------ | ---------------------------------------- | ------------------------------------- |
+| Enable new version     | Switch to new config   | Continue using old config                  | Old and new coexist until drained        | Version number, effective time        |
+| Temporarily disable    | Stop routing           | Keep query, cancel, and artifact reading   | Clean up after observation period        | Operator, reason, in-flight count     |
+| Hot-update config      | Atomic switch          | Continue per task-recorded version         | Switch client after success              | Validation result, diff summary       |
+| Permanent decommission | Stop routing and alert | Export task IDs or wait for terminal state | Revoke credentials and close connections | Exit checklist, reconciliation result |
+
+This table separates start/stop actions from the handling of in-flight tasks. "Continue using old config" in the table requires the manager to retain distinguishable clients or connection contexts for different configuration versions; otherwise, after a hot update you cannot explain why an old task used a different address or credential. If the implementation cannot support multiple versions coexisting, schedule hot updates in a time window with no in-flight tasks and explicitly record this limitation.
+
+### 4.4 Connection Caching and Cleanup
+
+HTTP clients, connection pools, and SDK sessions should be cached per service to avoid re-establishing TCP, TLS, or session state on every call. The cache key includes the service `id`, `config_version`, and authentication principal; when the authentication principal changes, switch to a new cache entry even if the user and address are the same, preventing a token or session obtained on behalf of user A from being used for user B's requests.
+
+The cleanup order must be fixed: first stop accepting new requests, then wait for in-flight requests to finish, and then close clients, connection pools, and task groups. If the order is reversed, the async framework may encounter cancellation scope errors or unfinished task warnings during shutdown; the logs show exceptions in the cleanup phase, while the actual impact is that some tasks never write a terminal state. The cache also needs a capacity limit and an idle eviction policy; when the number of remote services grows to dozens, one connection pool per service consumes a considerable number of file descriptors and memory, and evicting idle entries by least recent use makes resources easier to control than keeping them forever.
+
+| Phase               | Action                                                       | Verification point                                       | Typical failure symptom                       |
+| ------------------- | ------------------------------------------------------------ | -------------------------------------------------------- | --------------------------------------------- |
+| Stop ingress        | Mark the service as unroutable                               | New requests no longer enter the service                 | New tasks still created after cleanup         |
+| Drain in-flight     | Wait for requests to finish or export in-flight task handles | In-flight count reaches zero or moved to read-only query | Tasks lose terminal state, cannot be canceled |
+| Close clients       | Close connection pool, session, and task group in order      | No unfinished task exceptions during shutdown            | Async scope errors, connection leaks          |
+| Release credentials | Revoke short-lived tokens, clear local cache                 | No plaintext or unexpired tokens in cache                | Next task reuses old permissions              |
+| Exit fallback       | Rely on idle timeout and process-exit reclamation            | Half-open connections released after timeout             | Half-open connections left on the server      |
+
+These five phases complement the start/stop table in Section 4.3: the start/stop table answers when to stop, and the cleanup table answers in what order to release resources. Process exit hooks are not guaranteed to run, and graceful shutdown cannot be awaited during network failures, so idle timeouts, credential expiration, and idempotent retries remain necessary fallbacks. The next chapter moves to identity in cross-service calls: the configuration table settles which record to use to initiate a request, while the identity chain determines why the other party accepts that request and whether responsibility can be assigned afterward.
+
+---
+
+## 5. Identity and Authentication
+
+The multi-service manager solves the configuration and lifecycle of a service collection; cross-service calls still need to answer "who is calling, on whose behalf, and why the other side accepts it." A2A treats agents as standard enterprise applications and relies on established web security practices: user or client identity is not placed in the A2A message payload, but established by the transport layer and HTTP headers[1]. Chapter 5 starts from the three kinds of identity involved in a call, analyzes the risks of token passthrough, explains the declaration and negotiation of authentication schemes, and lands on cross-organization auditing and responsibility allocation.
+
+### 5.1 Three Kinds of Identity
+
+A cross-service call involves at least three kinds of identity: the end user, the calling agent, and the remote agent. The end user owns the task, the calling agent initiates the request on the user's behalf, and the remote agent executes under its own service identity and returns the result. An authorization server or security token service (STS) that hosts tokens becomes a fourth participant when short-lived credentials need to be exchanged; it decides the audience, scope, and lifetime of the new token.
+
+Audit records need to retain all of these principals. Recording only the caller leaves the question of who authorized the operation unanswerable after the fact; recording only the user makes it impossible to identify which intermediate service initiated the call; recording only the remote agent makes it impossible to distinguish a direct call from one forwarded through a platform. The server authenticates each incoming request and then authorizes it according to its own policy, which can consider the requested skill, in-task actions, data access rules, and OAuth scopes[1]. The caller can trim the request and send fewer fields, but it cannot decide permissions on behalf of the remote agent; the remote agent needs to check against its own skill, data, and quota policies.
+
+Identity also needs to distinguish humans from machines. Tasks authorized by a user can access personal data, while tasks initiated under a service identity can usually access only public data or organization-internal data; putting both in the same token blurs the permission boundary. The delegation chain should be recorded explicitly: the user authorizes the calling agent, the calling agent delegates to the remote agent, and each hop leaves behind the principal, audience, and scope. When additional authorization is needed during task execution, the remote agent can enter `TASK_STATE_AUTH_REQUIRED` and hand the responsibility for obtaining credentials or human approval back to the client[1]; this mechanism is easier to audit than silently waiting inside the task.
+
+### 5.2 Risks of Token Passthrough
+
+Putting the user token verbatim into the request header to the remote agent is the most common and most dangerous practice. The audience of a user token is usually the platform or the application the user logged into, not the remote agent; after receiving a token with a mismatched audience, the remote agent may use it to access downstream resources, causing the token to be wrongly accepted or wrongly rejected. If the remote service and the platform share the same identity provider, the token may also carry scopes for other platform interfaces, widening the impact of a leak.
+
+Passthrough also breaks auditing. The remote agent sees the user identity, and the calling agent disappears from its view; once a privilege escalation or side-effect dispute occurs, it is impossible to distinguish a direct user call from a call through the platform, or to reconstruct which layer amplified the permissions. The correct approach is to exchange for short-lived credentials per task: set the audience to the remote agent, limit the scope to the skills this task needs, set the lifetime to cover the task duration, and revoke after the task ends or is canceled. A2A itself delegates authentication to standard schemes such as OAuth 2.0, OpenID Connect, API Key, and mTLS[1]; the token exchange flow is handled by the organization's existing identity system.
+
+OAuth 2.0 Token Exchange (RFC 8693) provides a reference token exchange pattern. It defines a security token service protocol based on HTTP and JSON, in which a client requests a security token from an authorization server acting as an STS, supporting both impersonation and delegation semantics; among the request parameters, `subject_token` usually represents the party being represented, `actor_token` represents the authorized delegated actor, `audience` indicates the target service the token is intended for, and `scope` limits the permission range[9]. In delegation mode, the issued result can contain both subject and actor information, which suits the chain "user authorizes platform, platform delegates to remote agent"; impersonation mode makes the actor indistinguishable from the subject in the permission context, and unless there is a genuine business need and auditing can accept it, it should not be used for cross-organization calls. The A2A specification does not prescribe token exchange details; a platform can choose RFC 8693 or another trusted token service, but it needs to register the issuer, audience, and public key or metadata address with the remote party.
+
+Token exchange failures need to be distinguished by cause, rather than all collapsed into one authentication error. The user has not yet consented to authorization, the requested scope is insufficient, the remote service does not accept that issuer, and the token audience does not match each correspond to different handling: the first requires user interaction, and the latter two require adjusting client configuration or the trust relationship between the two parties. If all of them return the same 401, the caller can only retry repeatedly, neither advancing user authorization nor exposing configuration errors. On authentication failure, the server should provide error codes and authentication challenge information consistent with the binding[1]; the integration layer can use this to distinguish "missing or invalid credentials" from "credentials valid but policy disallows," and for the latter check the scope and remote policy directly instead of entering a retry loop.
+
+### 5.3 Declaring and Negotiating Authentication Schemes
+
+The Agent Card's `securitySchemes` is a mapping from names to security scheme objects; v1.0 defines it as a discriminated union based on OpenAPI 3.2 security scheme objects: `apiKeySecurityScheme`, `httpAuthSecurityScheme`, `oauth2SecurityScheme`, `openIdConnectSecurityScheme`, and `mtlsSecurityScheme`, and each scheme object can contain only one of them. `securityRequirements` gives, as an array, the combinations of security requirements needed to call the agent or skill[1]. A skill can also declare its own `securityRequirements` to add requirements for highly sensitive skills[1].
+
+The client selects a scheme according to the declaration rather than by guessing. On receiving an authentication failure response, first read the authentication challenge information to confirm the scheme and parameters, then check whether local credentials are missing, expired, or have a mismatched audience; on receiving an insufficient-permission response, first verify the requested skill, scope, and remote policy, and do not retry verbatim. In OAuth 2.0 flows, the authorization code flow that requires user interaction may leave a task suspended for several minutes; the caller should mark the task as awaiting authorization or use an interrupted state, release the connection and worker thread, and continue after authorization completes, rather than holding a long-lived connection idle. The v1.0 OAuth flow declaration includes `authorizationCode`, `clientCredentials`, and `deviceCode`; the authorization code flow provides a `pkceRequired` field to indicate whether PKCE is required; the specification marks `implicit` and `password` as deprecated, and the v1.0 migration document lists them as removals[1][5]. When integrating a new service, parse the actually declared flows at registration time and mark it incompatible directly if they cannot be satisfied.
+
+| Scheme                    | Applicable scenario        | Credential location and acquisition                      | Main risk                                                   |
+| ------------------------- | -------------------------- | -------------------------------------------------------- | ----------------------------------------------------------- |
+| API Key                   | Internal low-risk services | Request header, query parameter, or Cookie               | Long-lived, difficult rotation and leak management          |
+| HTTP Bearer               | Existing token systems     | `Authorization` header                                   | Audience mismatch, overly broad token scope                 |
+| OAuth2 client credentials | Service-to-service calls   | Exchanged at the token endpoint                          | Overly broad scope, client secret custody                   |
+| OAuth2 authorization code | Acting on behalf of a user | User redirect authorization, authorization code exchange | Callback state management, PKCE and replay                  |
+| OpenID Connect            | Unified identity and login | Authorization code plus ID Token                         | Lax claim validation, metadata address trust                |
+| mTLS                      | High-trust internal links  | TLS client certificate                                   | Certificate distribution, revocation, and expiry management |
+
+This table is a quick reference for engineering selection; specific fields and flows are still governed by the Agent Card declaration and the specification definitions. The stronger the scheme, the higher the operational cost: API Key suits internal low-risk services but still needs per-service allocation and periodic rotation; mTLS suits high-trust links, and certificate revocation must take effect within an acceptable time; user-facing or cross-organization calls usually need short-lived tokens from OAuth 2.0 or OpenID Connect. When one process accesses multiple remote agents, credentials are stored in isolation by service `id`, and logs record only credential fingerprints or token identifiers, never the original values.
+
+### 5.4 Cross-Organization Auditing and Accountability
+
+Cross-organization calls need alignable fields in both parties' logs: task ID, context ID, caller identifier, end-user principal, actor agent identifier, remote agent identifier, skill ID, start and end times, result code or error reason, and protocol version and configuration version. The platform's own trace ID is passed through `metadata` and propagated in both parties' logs; field names and formats need to be aligned before integration. Relying only on each side's internal request ID makes it very hard to stitch the two sides' records into one chain when a dispute arises.
+
+Audit records need to answer four questions: who initiated, on whose behalf, what was done, and what the result was. The table below maps the questions to a minimal field set and adds two frequently overlooked dimensions, protocol version and configuration version:
+
+| Audit question      | Minimal field set                                                         | Purpose                                                                 |
+| ------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Who initiated       | Caller agent ID, caller instance, authenticated principal                 | Locate the deploying service and its owner                              |
+| On whose behalf     | End-user principal, delegation chain principals, token audience and scope | Reconstruct the authorization source and permission boundary            |
+| What was done       | Remote agent ID, skill ID, task ID, context ID, version                   | Reproduce the service and capability the request targeted               |
+| What the result was | Terminal state, error code and reason, artifact ID, duration, timestamp   | Reconciliation, billing, incident review, and responsibility allocation |
+
+This table does not require writing all fields into a single log entry; it requires that different stores can be correlated through task ID and trace ID. Audit logs should not be kept solely by the audited party: at least one party keeps a read-only copy, or records are written to third-party storage agreed by both parties; with only one-sided logs, any modification or loss of records by either party leaves reconciliation at the level of speculation. Artifact manifests, cancellation records, and credential revocation records should also be correlatable with the task ID.
+
+Responsibility allocation needs to be written into contracts and runbooks: who is responsible for input validity, who is responsible for executing side effects, who is responsible for data retention and deletion, who is responsible for compensation after a failure, and what the incident notification deadline is. The protocol specifies only message formats and interaction semantics, not these commercial and legal responsibilities[1]. The NIST AI Risk Management Framework Generative AI Profile (NIST AI 600-1) is a cross-sector companion document to AI RMF 1.0, offering voluntary trustworthiness considerations for generative AI across design, development, use, and evaluation[8]; engineering teams can borrow its lifecycle governance approach to bring auditing, monitoring, change records, and responsibility allocation into one risk process, rather than adding logs only after an incident. Where specific jurisdictions' data protection, industry regulation, or contractual obligations are involved, legal and compliance staff should review; the engineering advice in this article does not constitute legal opinion.
+
+---
+
+## 6. Timeouts, Retries, and Idempotency
+
+Identity and credentials determine who can call; when the network jitters, a service slows down, or a response is lost, timeouts, retries, and idempotency determine whether a call can be safely repeated. An A2A task may last from minutes to days, and applying an ordinary RPC timeout-and-retry policy directly to a task produces duplicate tasks, erroneous cancellations, or futile retries. Chapter 6 combines three layers of timeouts, a classification of retries, idempotency keys, and three update mechanisms, and gives a recomputable comparison of request volumes.
+
+### 6.1 Three Layers of Timeouts
+
+Timeouts should be set at at least three layers. The connection timeout controls the TCP and TLS handshake, with a starting point of 3 to 5 seconds; the per-request timeout controls a single HTTP or JSON-RPC call, with a starting point of 30 to 60 seconds; the task timeout controls the lifecycle of the whole task from creation to a terminal state, with a duration determined by the business, possibly from a few minutes to several hours. These numbers are adjustable empirical starting points, not fixed values mandated by the specification; real values need to be calibrated against network quality, service level, and business deadlines.
+
+The three layers must be configured separately, or two kinds of misjudgment appear. If only the task timeout is set, a stuck connection occupies connection pool slots and worker threads for a long time; if only the per-request timeout is set, a long synchronous call is declared failed prematurely by the client. In v1.0, `SendMessage` defaults to `returnImmediately: false`, so the call waits until the task reaches a terminal or interrupted state before returning[1]; if a task may take several minutes while the HTTP client timeout is only 60 seconds, the client times out first while the server-side task keeps running. For such tasks, use non-blocking mode or streaming calls to separate waiting from execution.
+
+After a per-request timeout, the task may still be running, and the client must not simply mark the task as failed. When the `taskId` is known, first query the current state through `GetTask`; if the response is lost before the task identifier is returned, the outcome is unknown, and you should retry with the same `messageId` or reconcile through the platform's idempotency ledger and task list, rather than generating a new message identifier and resending blindly. A task timeout is a business-level signal of abandonment: the client stops waiting, records the state, and requests cancellation according to the rules in Section 3.3; timeout and cancellation mean different things, the former being local abandonment and the latter notifying the remote side to stop, and the two must be recorded separately in the audit.
+
+Timeouts must carry a budget. Taking the scenario in Chapter 8 as an example, the total budget for a single task is set to 8 minutes (480 seconds), two sequential remote calls are each allocated 3 minutes (180 seconds), the worst-case duration of the two calls is 360 seconds, and the remaining 120 seconds are used for polling, artifact dumping, and necessary cancellation. If one call adds a 180-second retry, the total duration reaches 540 seconds, exceeding the 480-second budget, so that retry cannot be issued; when the budget is exhausted, stop starting new calls and mark the task as timed out and failed or hand it over to a human. Queue time must be measured separately: after receiving a task, a remote service may queue it first, and this period is not counted toward the execution timeout but should be counted toward the task's total budget, otherwise you cannot distinguish slow service execution from queue backlog.
+
+| Layer              | Suggested starting point   | Scope                                          | Triggered action                                       | Notes                                                           |
+| ------------------ | -------------------------- | ---------------------------------------------- | ------------------------------------------------------ | --------------------------------------------------------------- |
+| Connection         | 3 to 5 seconds             | TCP and TLS handshake                          | Retry or switch node                                   | Not counted toward task execution duration                      |
+| Per-request        | 30 to 60 seconds           | One JSON-RPC or HTTP call                      | Query to confirm or mark outcome unknown               | Long tasks should use non-blocking or streaming                 |
+| Task               | Determined by the business | Full lifecycle from creation to terminal state | Record timeout, request cancellation as needed         | Covers queueing, execution, and artifact dumping                |
+| Retry              | At most 3 times            | Resend after a per-request failure             | Stop and report                                        | Constrained by the task's remaining budget                      |
+| Backoff            | Base 1 second              | Interval between retries                       | Exponential growth with jitter                         | Set an upper bound to avoid unbounded waiting                   |
+| Idempotency window | Covers the retry span      | Deduplication of duplicate messages            | Reject duplicate creation or return the original task  | Requires guarantees from both server and platform               |
+| Polling            | 1 to 5 seconds             | Interval between state queries                 | Back off gradually, stop immediately on terminal state | Interrupted state moves to supplementary input or authorization |
+| Push timeout       | 10 to 30 seconds           | Server calling the webhook                     | Retry with backoff and record failures                 | Client must return 2xx quickly                                  |
+
+Rows such as "Idempotency window" are expanded in Section 6.3, and the "Push timeout" row comes from the specification's suggested range for webhook requests[1]; the remaining values are platform-suggested starting points. The purpose of the table is to make timeouts, retries, polling, and push use the same budget basis, and when reading it you should not treat each row as an independent parameter: the task budget limits the total retry duration, the retry span determines the lower bound of the idempotency window, and the polling interval is in turn constrained by the task budget.
+
+### 6.2 Classification of Retries
+
+Not every failure is suitable for retry. Connection resets, transient DNS failures, 429 rate limiting, and 502/503/504 gateway errors can usually be retried; retrying request or authentication errors such as 400, 401, 403, 404, and 422 will not change the outcome unless the request or credentials are fixed first. Protocol-layer TaskNotFoundError, TaskNotCancelableError, UnsupportedOperationError, and ContentTypeNotSupportedError are deterministic outcomes and should be handled by business logic; a task in the terminal state FAILED is an execution result and should not be automatically resent as the same task on the basis of a transport error[1][6].
+
+Protocol-layer errors need to be judged together with the HTTP status and the JSON-RPC error body. JSON-RPC 2.0 defines standard error codes from -32700 to -32603 and a server error range from -32000 to -32099[6]; A2A v1.0 uses -32001 to -32099 for protocol-specific errors and carries detail objects with `@type` in the `error.data` array, recommending `google.rpc.ErrorInfo` to provide `reason`, `domain`, and metadata[1][5]. Looking only at the HTTP status code loses this information: the same 400 may correspond to an invalid parameter, an unsupported content type, or a task that cannot be canceled, so the retry policy must read `reason` and the message before classifying.
+
+| Error category                   | Typical manifestation                                          | Retryable          | Precondition or action                                                      |
+| -------------------------------- | -------------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------- |
+| Transient connection drop        | Connection reset, transient DNS failure, handshake timeout     | Yes                | Retry with backoff within the task budget                                   |
+| Rate limiting                    | HTTP 429 or a server-side rate limit error                     | Yes                | Read `Retry-After` and wait for the specified window                        |
+| Transient gateway error          | 502, 503, 504                                                  | Depends            | First determine whether the request reached the remote service              |
+| Authentication and authorization | 401, 403, audience or scope errors                             | No                 | Fix credentials, re-exchange the token, or adjust policy                    |
+| Request and capability errors    | Invalid parameters, unsupported content type, method not found | No                 | Fix the request or check the Card declaration                               |
+| Task result failure              | Task terminal state FAILED, REJECTED                           | No automatic retry | Record the reason; the business decides whether to rerun or switch services |
+| Cancellation unavailable         | TaskNotCancelableError, already terminal or already cleaned up | No                 | Record the current state and stop polling for cancellation                  |
+
+The hardest row to judge in the table is "Transient gateway error." A 502 may come from the remote service itself or from an intermediate proxy or gateway; if the request has already reached the remote service, resending `SendMessage` may create a second task, whereas if it has not arrived, resending merely initiates it again. Resolving this uncertainty requires two things: recording the JSON-RPC `id`, `messageId`, and returned `taskId` of every request, and a local ledger that can be queried by idempotency key. Without these two records, "retried three times" in the logs cannot tell you whether the three attempts landed on the same task.
+
+Backoff uses exponential growth plus random jitter, with an upper bound and a maximum count. Taking a base of 1 second, a multiplier of 2, and at most 3 retries as an example, ignoring jitter the three waits are 1, 2, and 4 seconds, totaling 7 seconds; jitter keeps concurrent clients from retrying at the same instant but does not change the upper bound on waiting. If the per-request timeout is 60 seconds and there are at most 3 retries, the worst-case span from the first request to the timeout of the latest retry is 4 × 60 + 7 = 247 seconds (the latest retry is issued at 187 seconds), and this number directly determines the deduplication window in Section 6.3. When a 429 response carries `Retry-After`, the window given by the server takes precedence; continuing to retry at a fixed interval only worsens the rate limiting.
+
+### 6.3 Idempotency Keys and Deduplication Windows
+
+The A2A v1.0 specification's statements on idempotency fall into three categories: query operations such as `GetTask`, `ListTasks`, and `GetExtendedAgentCard` are naturally idempotent; `SendMessage` can be idempotent, and the server can use `messageId` to detect duplicate messages; `CancelTask` is an idempotent operation, where repeated cancellation produces the same effect, but a repeated request after the task has been canceled and cleaned up may also return TaskNotFoundError[1]. Note in particular that the wording for `SendMessage` is "can," not mandatory: the client cannot assume that every remote implementation deduplicates by `messageId`, and should confirm this through contract testing at integration time, or have the platform-side ledger make up for deduplication and reconciliation.
+
+The platform-side idempotency key consists of the caller and tenant identifier, the service `id`, and a business identifier, and its scope is "caller + service," not global. Two tenants using the same business order number must not hit each other's entries; the server's mapping from idempotency key to `taskId` needs expiration cleanup, since unbounded growth of the mapping will overwhelm storage, while too short an expiration lets late retries slip through. The key itself must be readable and unique; you can use a business order number plus a random suffix or a UUID; using only a timestamp will collide among concurrent requests within the same millisecond.
+
+Idempotency only guarantees that a task is created at most once; it does not guarantee that two responses have the same content. Between the two requests the task may have advanced, and the second response returns the latest state; the client should merge results by `taskId` rather than judging from the response body whether it is the same task. If the server returns the same `taskId`, the client should merge the two responses into a single task record, keeping the `messageId` and trace number of the first request, to avoid showing two progress entries in the UI.
+
+The deduplication window can be computed from the retry span. Using the parameters from Section 6.2: a per-request timeout of 60 seconds, at most 3 retries, backoff totaling 7 seconds, the worst-case span from the first request to the latest retry is 247 seconds; reserving another 60 seconds for clock skew and queueing delay gives about 307 seconds, and a window of 600 seconds (10 minutes) covers this span with margin. If the business retry cycle is longer, the window should be enlarged accordingly, at the cost of longer storage retention; if the server keeps only a shorter window, the platform ledger must take on longer-cycle deduplication and reconciliation. All the numbers above come from the given assumptions; at actual integration, recompute them from the service's timeout and retry configuration.
+
+### 6.4 Polling, Streaming, and Push
+
+A2A provides three task update mechanisms, and which one to choose depends on whether the client can maintain a long-lived connection, whether the server declares the corresponding capability, and the task duration. Polling actively queries through `GetTask`, works with all transport bindings, and is the simplest to implement, at the cost of latency and wasted requests; it suits simple integrations, low-frequency updates, or clients behind restrictive firewalls[1]. Streaming is established through `SendStreamingMessage` or `SubscribeToTask`, and the server must declare `capabilities.streaming: true` in its Card; events carry state and artifact updates as TaskStatusUpdateEvent and TaskArtifactUpdateEvent, the stream closes when the task reaches a terminal state, and when subscribing to an existing task the first event is a task snapshot[1]. Push receives notifications through a webhook registered by the client, and the server must declare `capabilities.pushNotifications: true` in its Card; the client attaches a push configuration when sending a message, or calls `CreateTaskPushNotificationConfig` for an existing task, and the configuration includes the webhook address (the specification recommends HTTPS), an optional validation token, and optional authentication information[1].
+
+Security responsibility for push notifications is split across both sides. When calling the webhook, the server should carry the authentication credentials required by the configuration, set a reasonable timeout for the webhook request (the specification recommends 10 to 30 seconds), retry with exponential backoff on failure, and validate the webhook address to prevent server-side request forgery, rejecting private address ranges, loopback, and link-local addresses, using an allowlist where necessary[1]. The client webhook must verify the authenticity of the notification, check that the task ID in the payload corresponds to a task it created, return 2xx after successful processing, handle duplicate deliveries idempotently, and consider rate limiting and an HTTPS endpoint[1]. The notification payload uses the same StreamResponse structure as streaming responses and may contain a task, a message, a status update, or an artifact update; after receiving a notification, the client usually calls `GetTask` again to fetch the complete task and the latest artifacts[1].
+
+The difference in request volume between polling and push can be calculated. Suppose 100 tasks are running at the same time, each task lasts 5 minutes (300 seconds) on average, the polling interval is 2 seconds, polling stops immediately when a task reaches a terminal state, and the 100 tasks are uniformly active within the observation window. Each task polls 300 ÷ 2 = 150 times, so 100 tasks make 15,000 queries in total, which over the 300-second window is 15,000 ÷ 300 = 50 requests/second. If switched to push, and assuming each task receives only 1 webhook at the terminal state followed by 1 `GetTask` call to fetch the result, the total is 100 × 2 = 200 requests, averaging 200 ÷ 300 ≈ 0.67 requests/second, a reduction of (15,000 − 200) ÷ 15,000 ≈ 98.7% relative to polling. This example assumes each task has only one terminal notification; if the server also sends notifications at intermediate states, the number of pushes rises but is still far below fixed-interval polling. The cost is that the client needs a publicly reachable HTTPS endpoint, signature verification and idempotent handling, and catch-up logic for lost notifications.
+
+| Mechanism | Applicable scenarios                                           | Advantages                                                    | Costs                                                                           | Capability flag                  |
+| --------- | -------------------------------------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------- | -------------------------------- |
+| Polling   | Low-frequency updates, restricted networks, simple integration | Available on all bindings, easy to implement and troubleshoot | Latency and request volume vary with the interval                               | No extra capability flag needed  |
+| Streaming | Online progress, real-time dashboards, interactive tasks       | Low latency, continuous events                                | Requires a long-lived connection; proxies may buffer or disconnect              | `capabilities.streaming`         |
+| Push      | Long tasks, offline clients, server-to-server                  | No long-lived connection, notified on state changes           | Requires a public webhook, authentication, deduplication, and replay protection | `capabilities.pushNotifications` |
+
+This table compares only transport mechanisms and does not change the semantics of the task state machine. The three mechanisms can coexist; for example, an online interface uses streaming, background tasks use push, and a mobile client makes a catch-up `GetTask` query after returning to the foreground; the client should choose based on the Card declaration and its own network conditions, and record the reason when switching. Whichever mechanism is used, the final judgment still rests on the task's terminal state and artifacts; notifications and events merely let you learn sooner that the state has changed.
+
+---
+
+## 7. Remote Agent as a Tool
+
+Chapter 6 ensured the reliability of invocation and recovery. Many platforms do not expose the A2A client API directly to the model or to business workflows; instead, they connect the remote Agent's skills into a unified tool layer so that upper layers can invoke remote tasks the way they invoke tools. Chapter 7 discusses the mapping loss, the synchronous/asynchronous boundary, result normalization, and permission control in this wrapping. If the wrapping layer is done well, upper layers do not need to understand JSON-RPC details; if it is done poorly, the complex states of remote tasks get flattened into an ambiguous "tool call failed."
+
+### 7.1 Mapping Skills to Tools
+
+The tool layer usually maps each reviewed remote skill to one tool: the name is composed of the service namespace and the skill `id`, the description is assembled from the skill description, the input/output schemas, and the service domain, and the parameters come from the parameter template the platform maintains for that skill. A2A skill descriptions are natural language and do not define a parameter JSON Schema for each skill[1], so the parameter template is an engineering convention added by the wrapping layer; you cannot expect the model to reliably generate all parameters from the description alone.
+
+The mapping is lossy. The remote Agent's session, task state, ordering of multiple content parts, and state history do not all exist in the tool-calling model; information that needs to be preserved should go into the task handle, result metadata, or platform task records. Unreviewed or experimental skills can be left out of the tool layer, exposing only skills that have passed contract testing and permission review, which reduces the number of tools and mis-selection. The mapping table must also support reverse lookup: when a tool name conflicts, a call fails, or permissions are audited, the platform must be able to immediately find the corresponding service `id`, skill `id`, Card digest, and configuration version.
+
+| Remote concept | Tool layer concept   | Conversion rule                                                      | Lost information                              |
+| -------------- | -------------------- | -------------------------------------------------------------------- | --------------------------------------------- |
+| Agent          | Tool namespace       | Group by service `id`                                                | Remote deployment, version, and scaling       |
+| skill          | Tool                 | Add namespace to name; supplement description with domain and format | Skill internals and tool list                 |
+| Message        | Tool parameters      | Text, structured parameters, or attachment references                | Original order of multiple content parts      |
+| Task           | Task handle          | Return service, tenant, task, and expiration time                    | Intermediate state history                    |
+| Part           | Input/output content | Dispatch by `text`, `data`, `url`, `raw`                             | Some MIME types and source context            |
+| Artifact       | Tool result          | Text, JSON, or object storage reference                              | Generation process and intermediate artifacts |
+| TaskStatus     | Status or error code | Distinguish completed, interrupted, failed, and canceled             | Remote internal state and error stack         |
+| `contextId`    | Correlation metadata | Write to platform task records                                       | Remote session internals                      |
+
+This table reminds implementers that the simplicity of the tool layer comes from lossy compression; the lost information must be restored in handles and metadata, or troubleshooting will be unable to reconstruct the remote task from the tool call. When reading the table, also note the `Part` row: v1.0 distinguishes text, raw bytes, URLs, and structured data by which member is present, so the wrapping layer needs to decode `raw`, store it elsewhere, and generate a file reference, rather than stuffing a base64 string directly into the model context[1][5].
+
+### 7.2 The Boundary Between Synchronous and Asynchronous
+
+Typical tool call timeouts are on the order of 30 to 60 seconds, while remote tasks may run longer. The wrapping layer should return a task handle before the tool timeout; the handle contains the remote service `id`, tenant, `taskId`, remote `contextId`, configuration version, and expiration time. Upper layers do not need to know the JSON-RPC method names, but they do need to know which service to query, when to give up, and how to cancel. The handle can be issued by the platform with an integrity check, and queries should verify task ownership by tenant, service, and caller; arbitrary task results must not be readable from a `taskId` alone.
+
+If the business genuinely requires the final result synchronously, the wrapping layer can wait until the task reaches a terminal or interrupted state, but it must count the wait time against the tool timeout and allow upper layers to cancel; externally it should be labeled a long-running tool rather than disguised as a short call. When a remote task enters `INPUT_REQUIRED` or `AUTH_REQUIRED`, the synchronous wait should return an interrupted result of "needs input" or "needs authorization" as soon as possible and retain the task handle for later continuation, rather than treating the interrupted state as a failure to retry. When the upper layer cancels a synchronously waiting call, the wrapping layer should pass `CancelTask`; for calls that have already returned a handle, the upper layer explicitly initiates cancellation, avoiding killing a task that is still making progress in the background.
+
+### 7.3 Normalization of Results
+
+Tool results must be unified into three categories: text, structured data, and file references. When a remote Artifact's Part is text, convert it to text; when it is `data`, convert it to JSON; when it is `url` or `raw`, download or decode it, write it to object storage, and return a reference with `mediaType`, file name, size, and checksum to the model[1]. When the remote side returns a Message directly, handle it by the same rules; when a task returns multiple Artifacts, preserve their order and `artifactId`, rather than taking only the last one and concatenating it into a string.
+
+Failures must also be normalized. The remote `TASK_STATE_REJECTED`, `TASK_STATE_FAILED`, `TASK_STATE_CANCELED`, `TASK_STATE_INPUT_REQUIRED`, and `TASK_STATE_AUTH_REQUIRED` should map to distinct tool results or error codes: policy rejection and non-retryable failure, retryable remote failure, user input required, authorization required, and cancellation by the user or upstream. If all of them are merged into "tool call failed," the upper layer cannot decide whether to retry, switch services, ask the user, or complete authorization. Results must preserve provenance: service `id`, `taskId`, `artifactId`, configuration version, and Card digest, so that model output can be traced back to a specific remote task.
+
+Result size needs limits. The remote side may return very long Markdown text or large JSON, which, stuffed directly into the context, crowds out conversation history and increases cost; text and structured data exceeding the platform threshold should first be written to object storage, with only a summary and reference handed to the model. The threshold is determined by the context budget and business requirements and is a platform configuration. File references must carry MIME type, size, and checksum; without this information the model cannot judge the content type, and discovering after download that it is unparseable costs an extra wasted transfer.
+
+### 7.4 Visibility and Permissions
+
+Visibility of remote Agents is controlled by tenant, role, tag, and skill review status. The tool list is filtered on the server side before being handed to the model; services the user has no right to access should not appear in the prompt and should not be directly callable. Sending the full list to the model and then telling it "don't pick a certain tool" both exposes the existence of the service and fails to prevent a constructed call. Filtering rules should be configurable and auditable, and every change to the tool list should record the operator, reason, and scope of impact.
+
+A second check is needed at invocation time. Filter once at tool selection, then check again at execution by user, tenant, service, and skill; permissions may change between the two checks, and caching cannot replace real-time judgment. Handle queries, task cancellation, and artifact downloads must likewise verify ownership; a task ID returned by the remote side must not serve as a credential for unauthorized reads.
+
+| Checkpoint               | When it runs                         | What it checks                                                      | Failure handling                                               |
+| ------------------------ | ------------------------------------ | ------------------------------------------------------------------- | -------------------------------------------------------------- |
+| Tool list                | Before providing to the model        | Tenant, role, tag, skill review, and enabled status                 | Do not return the tool at all                                  |
+| Routing and construction | After the model selects a tool       | Service and skill visibility, parameter template, and local schema  | Reject the call and return an understandable error             |
+| Pre-execution            | Before sending to the remote service | Real-time permissions, credential scope, quota, and data boundaries | Return a permission or quota error without initiating the call |
+| Handle operations        | Query, cancel, resume                | Tenant, service, caller, and task ownership                         | Deny access and record an audit event                          |
+| Artifact access          | During download and transfer         | Object permissions, validity period, MIME, and size limits          | Deny download or return only a restricted summary              |
+
+This table spreads permission checks across five locations because no single checkpoint can cover the changes over a tool's lifecycle. List filtering addresses "what the model sees," the pre-execution check addresses "whether it is still allowed right now," and handle and artifact checks address "whether holding an identifier permits unauthorized access." Every layer's failure should leave an audit event, but error messages returned to the model should avoid leaking internal details of invisible services.
+
+---
+
+## 8. Complete Example
+
+The preceding chapters separately unpacked discovery, tasks, the manager, identity, reliability, and tool wrapping. Chapter 8 puts them back into a complete scenario: the platform receives a research request, first calls the retrieval Agent to produce a summary and structured data, then calls the charting Agent to produce a trend chart. The budgets, artifacts, and failure handling in the example all come from explicit assumptions, used to show how the mechanisms connect; they do not represent real team data or performance benchmarks.
+
+### 8.1 Scenario and Constraints
+
+The input is a research request containing a topic and a time range, requiring retrieval of public material, output of a Markdown summary with citations, and generation of a trend chart PNG. The platform connects to two remote Agents: `research` handles retrieval and summarization and declares the skill `web-research`; `chart` renders structured data into an image and declares the skill `chart-render`. All values are parameter assumptions and must be replaced according to the Card declarations when connecting to real services.
+
+The constraints are set as follows: a total budget of 8 minutes (480 seconds) per task; 3 minutes (180 seconds) allocated to each remote call; `research` accepts only text and structured input and outputs Markdown text and JSON structured data; `chart` accepts structured data and text and outputs `image/png`; artifacts must be written to platform object storage; when any remote task fails, the platform should cancel the other tasks already created in the same run. Both remote Agents support v1.0 non-blocking invocation and `GetTask`, with push not enabled; the platform sits behind a gateway, where long-lived connections may be cut by idle timeouts, so the example uses polling, with the polling interval starting at 1 second and backing off by a multiple up to a cap of 5 seconds.
+
+There are three success criteria: both remote tasks reach a terminal state; the PNG can be read from object storage with a matching checksum; and the audit record can reconstruct the complete call chain. Missing any one of these is recorded as partial completion, to distinguish "the step succeeded" from "the business result is deliverable." The example primarily uses v1.0 method names and fields; when integrating with a 0.3.0 service, replace `SendMessage` with `message/send`, `GetTask` with `tasks/get`, and `CancelTask` with `tasks/cancel`, replace `returnImmediately: true` with `blocking: false`, and change the role, state, and Part shapes to the 0.3.0 forms[2][5].
+
+### 8.2 Discovery and Registration
+
+At startup, the platform reads two service configurations, fetches the Card for each of the two Agents, and validates required fields, the protocol bindings and versions in `supportedInterfaces`, skill `id`s, default and skill-level input/output modes, and authentication schemes. A service that fails validation is marked unavailable with the reason recorded, but this does not block registration of the other service; a subsequent task that depends only on available services can continue running, while one that depends on an unavailable service fails explicitly at the routing stage.
+
+Both Cards declare `streaming: true`, yet the example still chooses non-blocking invocation plus polling. The reason comes from the runtime environment: the platform sits behind a gateway, where long-lived connections may be cut by the proxy's idle timeout, whereas polling imposes no requirement on connection persistence. Capability being available does not mean the current deployment should use it; this choice needs to be written into the integration configuration with the reason recorded, so that later maintainers do not mistakenly assume the platform does not support streaming. If a Card carries a JWS signature, the registration stage verifies the signature and trust root after JCS canonicalization[1]; a passing signature only shows the Card's origin is trustworthy, and whether the skill works as declared depends on the contract testing in Section 2.4.
+
+After successful registration, the platform writes the configuration version and Card digest; task records reference the configuration version and digest, so that even after a remote service replaces its Card, the capability declarations in effect at the time can still be reconstructed. Registration also includes a read-only connectivity probe: call `GetTask` for a nonexistent task ID and confirm that what comes back is a structured TaskNotFoundError rather than a gateway HTML page or a login redirect; the probe creates no task and produces no business side effects. When the Card digest changes, it triggers manual review and contract testing rather than automatically admitting the new version.
+
+### 8.3 Invocation and Polling
+
+The main path has four segments. The platform first sends a message to `research`, containing a platform-generated `messageId`, `role: "ROLE_USER"`, a text Part, and tracing metadata, with `returnImmediately: true` configured; after the server returns a Task, the platform saves the `taskId`, the remote `contextId`, the message ID, and the configuration version, then polls with `GetTask` until a terminal or interrupted state. Once it gets `TASK_STATE_COMPLETED`, the platform reads the Markdown summary and structured data from `artifacts`, sends the structured data as a `data` Part to `chart`, starts the second task, and continues polling; once it gets the PNG, it downloads it and transfers it to object storage before updating the platform task state.
+
+Here the `contextId` returned by `research` must not be used directly for `chart`. `contextId` is each remote Agent's own session grouping, usually generated by the server and treated as an opaque identifier[1]; the two remote services have no convention for sharing that identifier. Cross-service correlation should use a platform-generated `runId` or `traceId`, placed in each message's `metadata`, with a local task record mapping `runId` to each service's `taskId` and `contextId`. The code below shows the send-and-poll main path under v1.0, omitting credential exchange, error branches, artifact transfer, and audit writes; a production implementation needs to fill these in and check that the response may be either a Task or a direct Message[1]:
+
+```python
+import time
+
+TERMINAL = {
+    "TASK_STATE_COMPLETED",
+    "TASK_STATE_FAILED",
+    "TASK_STATE_CANCELED",
+    "TASK_STATE_REJECTED",
+}
+INTERRUPTED = {"TASK_STATE_INPUT_REQUIRED", "TASK_STATE_AUTH_REQUIRED"}
+
+
+def rpc(client, endpoint, token, method, params):
+    payload = {"jsonrpc": "2.0", "id": "req-01", "method": method, "params": params}
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "A2A-Version": "1.0",
+    }
+    response = client.post(endpoint, json=payload, headers=headers, timeout=60)
+    response.raise_for_status()
+    body = response.json()
+    if "error" in body:
+        raise RuntimeError(body["error"])
+    return body["result"]
+
+
+def send_and_wait(client, endpoint, token, text, run_id, deadline):
+    message = {
+        "messageId": f"{run_id}-research",
+        "role": "ROLE_USER",
+        "parts": [{"text": text}],
+        "metadata": {"traceId": run_id},
+    }
+    result = rpc(
+        client,
+        endpoint,
+        token,
+        "SendMessage",
+        {"message": message, "configuration": {"returnImmediately": True}},
+    )
+    if "task" not in result:
+        return result
+    task_id = result["task"]["id"]
+    delay = 1.0
+    while True:
+        current = rpc(
+            client,
+            endpoint,
+            token,
+            "GetTask",
+            {"id": task_id, "historyLength": 20},
+        )
+        state = current["status"]["state"]
+        if state in TERMINAL or state in INTERRUPTED:
+            return current
+        if time.monotonic() >= deadline:
+            rpc(client, endpoint, token, "CancelTask", {"id": task_id})
+            raise TimeoutError(task_id)
+        time.sleep(delay)
+        delay = min(delay * 2, 5.0)
+```
+
+The polling intervals in the code are 1, 2, 4, 5, and 5 seconds, holding at the cap once 5 seconds is reached; each poll controls the number of returned history messages via `historyLength: 20`[1]. Each task segment uses its own deadline: `research` has a deadline of 180 seconds after start, `chart` likewise 180 seconds, and the total deadline of 480 seconds is controlled by the upper layer; on timeout, call `CancelTask` first and then raise the timeout, and record cancellation failures too, without assuming the task stops immediately. On `TASK_STATE_INPUT_REQUIRED`, the platform should pause polling, collect supplementary information from the user, and then continue with the original `taskId`; on `TASK_STATE_AUTH_REQUIRED`, it moves into the authorization flow of Chapter 5 and continues the same task once credentials are obtained. When a polling or query request itself fails, distinguish transport errors from task results per Section 6.2: retry network errors, 429s, or transient gateway errors with backoff, while a task entering the terminal FAILED state stops polling and records the remote failure reason; handling the two error classes separately is what makes it possible to tell a local network problem from a remote execution failure.
+
+When integrating with a 0.3.0 service, the request shapes need to be converted in step: in `message/send`, `role` uses `user`, a text Part is written as `{ "kind": "text", "text": "..." }`, a structured Part as `{ "kind": "data", "data": {...} }`, and the configuration uses `blocking: false`; queries use `tasks/get`, with terminal and lowercase state values corresponding to `completed`, `failed`, `canceled`, `rejected`, and interrupted states to `input-required`, `auth-required`[2][5]. The adapter layer should unify both versions into an internal state model, so business code does not have to check version strings everywhere.
+
+### 8.4 Failure and Recovery
+
+If `research` enters FAILED, REJECTED, or CANCELED, the platform records the failure stage and remote error reason and cancels the other tasks already created in the same run; if the platform started tasks in parallel or produced sibling tasks through retries, the cancellation applies to those as well. If `chart` fails, the platform retains `research`'s Markdown summary and structured data, allowing the user to rerun only the charting without redoing retrieval. Reusable intermediate artifacts of failed tasks need an expiration time to avoid occupying storage long-term; after the retention period, they are cleaned up by TTL.
+
+Cancellation may fail. The task may already have reached a terminal state or be in a non-cancelable stage, in which case `CancelTask` returns TaskNotCancelableError or TaskNotFoundError[1]; the platform should wait for a terminal state or a timeout and then give up, writing the cancellation failure to the audit, and must not assume the task stops immediately after a cancel request is sent. Local timeout and remote cancellation are two separate events: the former means the platform stops waiting, the latter means notifying the remote side to stop, and the audit record must retain the time and result of each separately.
+
+Artifacts are uniformly written to object storage first, then the platform task result is updated; temporary files are cleaned up by TTL. The audit record stores the platform `runId`, the two remote tasks' `taskId` and `contextId`, each message's `messageId`, the configuration version and Card digest of both calls, the credential subject and audience, start and end times, and the result or error reason. After the task ends, revoke short-lived credentials and delete locally cached task handles and temporary access tokens, to prevent the next run from reusing the previous run's permissions. Recovery actions likewise record the time and operator, to support reconciliation and incident review.
+
+---
+
+## 9. Acceptance and Boundaries
+
+The example in Chapter 8 strings discovery, tasks, identity, and failure recovery into a single path. Putting this into production also requires verifying, item by item before launch, that these mechanisms have supporting evidence, and being able to quickly locate the cause from symptoms once an incident occurs. Chapter 9 gives the launch checklist, the failure mode table, the scenarios where A2A does not apply, and how to handle cross-organization exit; together they mark out the effective scope of the approach discussed in this article.
+
+### 9.1 Go-Live Checklist
+
+Before launch, verify each item in the checklist below. Every item needs an attached request ID, log link, test report, or audit record; an item with no evidence is treated as incomplete:
+
+1. The Agent Card passes schema validation, version identification is correct, the interface declarations match the actual bindings, and the signature or trust root is verifiable.
+2. Every capability flag in the Card has contract testing results, including streaming, push, extensions, extension Cards, and skill examples.
+3. Task state handling covers terminal states, interrupted states, and UNSPECIFIED; no messages are sent after a terminal state, and interrupted states have an explicit input or authorization flow.
+4. `messageId` is generated by the client, the idempotent behavior of `SendMessage` is verified, and the platform's deduplication window covers the worst-case retry span.
+5. Each remote service has its own timeout, task budget, retry classification, backoff cap, and circuit breaking (ejection) threshold, and 429 responses are handled according to `Retry-After`.
+6. Authentication exchanges short-lived credentials by audience, user tokens do not enter downstream request headers, and 401 vs. 403, audience mismatch vs. insufficient scope can be handled distinctly.
+7. The manager registers by stable `id`, conflict rejection covers all cases, disabling does not affect in-flight tasks, hot updates switch atomically, and the cleanup order has been rehearsed.
+8. The skill-to-tool mapping has aliases and reverse lookup, parameter templates have local validation, the tool list is filtered on the server side, and permissions are re-validated before execution.
+9. Cross-organization logs contain task, context, caller, user, executor, skill, version, and result fields, and a verifiable read-only copy exists.
+10. Scenarios in the failure mode table have corresponding alerting and drill records; when push is enabled, webhook authentication, replay protection, and SSRF protection are verified, and there are plans for exit and credential rotation.
+
+These ten checks cover the main commitments of the preceding chapters, but not every item requires the same depth. Exploratory integration can first complete Card validation, task states, and basic authentication, then fill in idempotency, management, and auditing; services facing external organizations and involving funds or irreversible operations need to pass all of them and rehearse the failure and exit flows. Archive the check results together with the version, and re-run the relevant items after a breaking change to the Card or configuration.
+
+### 9.2 Failure Mode Table
+
+The table below lists common symptoms, possible causes, inspection methods, and remediation directions across the layers of discovery, transport, tasks, identity, management, and tools. When using it, start from the symptom, first confirm which step of the flowchart in Section 3.4 the current call is at, and then collect evidence using the inspection methods in the table; the remediation directions are common treatments, and the specific actions still need to be decided based on business consequences and the agreement between both parties.
+
+| Symptom                                      | Possible Cause                                                                        | Inspection Method                                                               | Remediation Direction                                                        |
+| -------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Card fetch returns 404                       | Path changed, old deployment taken offline, or service not deployed                   | Probe `agent.json` and `agent-card.json`                                        | Update configuration and registry, keep a fallback path                      |
+| Call returns 401                             | Credential missing, expired, or audience or scope mismatch                            | Decode the token to check audience and scope, read the authentication challenge | Re-exchange the token, fix scope or issuer configuration                     |
+| Call returns 403                             | Credential valid but policy does not allow it                                         | Check skill-level security requirements, tenant, and remote policy              | Request authorization or adjust the request scope, do not retry for now      |
+| Task stays in working for a long time        | Remote side hung, queue backlog, or state name parsing mismatch                       | Query `GetTask` or `tasks/get`, check timestamps and remote logs                | Cancel the task and alert, fix version adaptation                            |
+| Duplicate tasks created                      | Retry carried no idempotency constraint or the server does not deduplicate by message | Compare `messageId`, task list, and platform ledger                             | Deduplicate on the platform side, add contract testing and reconciliation    |
+| completed but no artifact                    | Artifacts not read, artifact link expired, or output schema mismatch                  | Check task artifacts, object storage, and refresh logs                          | Transfer and store first before confirming completion, add output validation |
+| Streaming connection has no events           | Gateway buffering, capability declaration drift, or wrong method version              | Check response headers, proxy buffering, and Card capability declarations       | Disable buffering, fall back to polling, and fix the declaration             |
+| Push notification not received               | webhook unreachable, authentication failed, or address blocked                        | Check the ingress, server retry logs, and signature verification results        | Fix the network and signature verification, add task query as a fallback     |
+| Scope error during cleanup                   | Shutdown order reversed or in-flight requests not awaited                             | Check shutdown phase logs and in-flight counts                                  | Execute in the order: stop ingress, drain, close clients                     |
+| Cross-organization reconciliation fails      | Missing task ID, timestamp, trace ID, or clock skew                                   | Compare audit fields and time baselines on both sides                           | Unify fields, keep a read-only copy, calibrate clocks                        |
+| Tool name conflicts or frequent misselection | Namespace conflict, overly broad description, or missing permission filtering         | Check the tool mapping table, description text, and call audit                  | Reject conflicts, add domain descriptions, filter on the server side         |
+
+This table can be used both for pre-launch self-checks and for incident troubleshooting. When using it, avoid two extremes: attributing all timeouts to a slow remote service, or attributing all authentication failures to expired credentials. The state timestamps in Chapter 3, the audience and challenge information in Chapter 5, the JSON-RPC error reasons in Chapter 6, and the source fields in Chapter 7 each provide evidence at different layers; the troubleshooting record should include the actually observed states, error codes, and request identifiers, not just conclusions.
+
+### 9.3 When Not to Use A2A
+
+The following scenarios are simpler with function calling, MCP, or plain HTTP interfaces: two functions in the same process, deterministic operations that return in milliseconds; internal capabilities where a single team shares identity and database and there is no independent lifecycle or cross-organization boundary; tasks shorter than a single request timeout that can be rerun as a whole after failure with no external side effects; a counterparty that only provides a fixed API with no autonomous planning or decision-making; or simply making the architecture diagram look like multi-agent, or module responsibilities not yet clearly drawn.
+
+The fixed costs of A2A include maintaining the Agent Card and contract testing, task state storage, authentication token exchange, cross-service auditing, and a public webhook ingress when push is enabled. The benefits come from independent lifecycles and cross-organization boundaries: the remote service can keep making progress after the caller disconnects, results can be queried, canceled, and resumed, and the two sides do not need to share internal tools and data. When the boundary does not exist, these costs cannot be amortized; when the boundary exists but tasks are very short, the benefits are also limited.
+
+One question can settle the selection: will the remote service keep advancing the task without a caller connection, and does it need to be queried, canceled, given additional input, or resumed? If the answer is no, the A2A task model is an extra layer, and RPC, a plain HTTP job interface, or an MCP tool is more appropriate. If the answer is yes, you still need to check whether an independent team or organization boundary and a division of identity and responsibility hold; when all of these hold, the state machine, discovery, and cancellation semantics that A2A provides match the cost. The optional Tasks extension of MCP can also express long-running operations[7]; if collaboration happens entirely within a single trusted organization, you can compare the integration costs of the two before deciding[4].
+
+### 9.4 Cross-Organization Responsibility and Exit
+
+Exiting a remote Agent requires migrating three kinds of assets: configuration and credentials, historical tasks, and audit records. Historical tasks may still be running, and deleting the configuration outright would leave in-flight tasks unable to be queried or canceled; before decommissioning, stop new tasks, wait for in-flight tasks to reach a terminal state, or export task IDs and retain read-only query capability for a period of time. After the remote Agent is decommissioned or the vendor is changed, retaining read-only query capability lets historical results continue to be interpreted and gives billing and incident reviews something to rely on.
+
+Responsibilities need to be written into service level agreements, contracts, and runbooks: availability, task completion time, data retention and deletion deadlines, incident notification time limits, input validity, attribution of side effects, and compensation after failure. The A2A specification only defines message formats and interaction semantics and does not provide these commercial and legal commitments[1]; NIST AI 600-1 incorporates trustworthiness considerations into the design, development, use, and evaluation of generative AI and can serve as a reference for an organization's internal governance process[8], but specific data protection, industry regulation, and contractual obligations still need to be confirmed by legal and compliance staff.
+
+The exit process needs to be rehearsed. If you only write documentation without rehearsing, you will discover at actual decommissioning that revoking credentials also stops in-flight tasks, or that the audit copy was never exported and the counterparty is still sending requests. Before exit, notify the counterparty and agree on the deactivation time, how in-flight tasks will be handled, and the data deletion deadline; while deleting the configuration on your side, confirm that the counterparty has stopped routing, and shut down the monitoring alerts accordingly. Archive the exit checklist, drill results, and final audit copy so they can be reused directly the next time you change vendors or upgrade the protocol version.
+
+---
+
+## 10. Conclusion
+
+The A2A messages themselves are not complex. JSON-RPC 2.0 provides the basic structure of requests, responses, notifications, and errors[6], and the v1.0 specification defines Agent Card, Task, Message, Part, Artifact, and a set of task methods on top of it[1]. The engineering difficulty concentrates in four places: whether capability declarations are trustworthy, whether task states are complete, whether credentials are isolated by audience, and whether, after a failure, you can determine whether side effects occurred. These four things fall into the four layers of discovery, tasks, identity, and auditing, and correspond to the validation, state tables, token exchange, and idempotency constraints that recur in Chapters 2 through 6.
+
+Version migration is another long-term effort. Going from 0.3.0 to v1.0 is not just renaming the method from `message/send` to `SendMessage`: the Agent Card's address and transport are merged into `supportedInterfaces`, Part changes from a union type with `kind` to member discrimination, state and role enums gain type prefixes, the send configuration changes from `blocking` to `returnImmediately`, and the streaming subscription method becomes `SubscribeToTask`[1][2][5]. The integration layer needs to recognize the Card structure, record the protocol version, convert fields and state values by version, and retain observability of the `A2A-Version` header and error reasons, to avoid field mismatches that are hard to locate during mixed deployments.
+
+The assets that need long-term maintenance are three tables: configuration, task state, and audit. Whether the Card can be verified, whether tasks can be resumed, and whether identity can be held accountable depends on whether these three tables record the configuration version, Card digest, message and task identifiers, credential subject, and result reason. The multi-service manager, the tool wrapper layer, and the failure recovery flow are all built on these records; without them, protocol interaction can only stay at the demo stage, and the platform cannot prove its own innocence when an incident occurs.
+
+For the capability layering of A2A and MCP and the sub-agent boundary, you can continue reading [_Agent Capability Layering: Tool Calling, Protocols, and Sub-Agents_](/posts/function-call-mcp-skills-subagent-guide); for the failure classification, permissions, and auditing of tool calling, see [_Tool Calling and MCP: Failures, Permissions, and Auditing_](/posts/function-call-and-mcp). When a cross-team or cross-organization boundary genuinely exists and tasks need an independent lifecycle, fill in discovery, identity, state, and failure recovery in the order of this article, and A2A will turn from protocol integration into operable infrastructure; when the boundary does not hold, going back to function calling, MCP, or plain HTTP interfaces is the lower-cost engineering choice.
+
+---
+
+## References
+
+1. A2A Project. Agent2Agent (A2A) Protocol Specification, v1.0.0. [a2a-protocol.org specification page](https://a2a-protocol.org/latest/specification/)
+2. A2A Project. Agent2Agent (A2A) Protocol Specification, v0.3.0. [v0.3.0 specification page](https://a2a-protocol.org/v0.3.0/specification/)
+3. A2A Project. Agent2Agent (A2A) Protocol Specification, v0.2.6. [v0.2.6 specification page](https://a2a-protocol.org/v0.2.6/specification/)
+4. A2A Project. A2A and MCP: Detailed Comparison. [A2A Protocol documentation](https://a2a-protocol.org/latest/topics/a2a-and-mcp/)
+5. A2A Project. What's New in v1.0. [A2A Protocol documentation](https://a2a-protocol.org/latest/whats-new-v1/)
+6. JSON-RPC Working Group. JSON-RPC 2.0 Specification. 2013-01-04. [jsonrpc.org specification page](https://www.jsonrpc.org/specification)
+7. Model Context Protocol. Specification, 2026-07-28. [modelcontextprotocol.io specification page](https://modelcontextprotocol.io/specification/2026-07-28)
+8. NIST. Artificial Intelligence Risk Management Framework: Generative Artificial Intelligence Profile (NIST AI 600-1). 2024-07-26. [NIST publication page](https://www.nist.gov/publications/artificial-intelligence-risk-management-framework-generative-artificial-intelligence)
+9. Jones, M., Nadalin, A., Campbell, B., Bradley, J., Mortimore, C. OAuth 2.0 Token Exchange. RFC 8693, January 2020. [rfc-editor.org](https://www.rfc-editor.org/rfc/rfc8693.html)
+10. Fielding, R., Nottingham, M., Reschke, J. HTTP Caching. RFC 9111, June 2022. [rfc-editor.org](https://www.rfc-editor.org/rfc/rfc9111.html)
+11. Google Developers Blog. Announcing the Agent2Agent Protocol (A2A). 2025-04-09. [Google Developers Blog](https://developers.googleblog.com/en/a2a-a-new-era-of-agent-interoperability/)
+
+---
+
+## Appendix: Core Glossary
+
+| Term                | One-Sentence Explanation                                                     | Role in Engineering Integration                                                       |
+| ------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| A2A                 | A task collaboration protocol between independent Agents                     | Determines how cross-service boundaries are expressed and recovered                   |
+| MCP                 | A connection protocol between a model host and tools, resources, and prompts | Determines how tool capabilities are integrated                                       |
+| Agent Card          | A JSON document describing a remote Agent's capabilities and interfaces      | The starting point for discovery, routing, versioning, and authentication negotiation |
+| supportedInterfaces | The list of interfaces, bindings, and protocol versions declared in the Card | Determines the request address, transport, and version selection                      |
+| Skill               | A callable capability declared by an Agent                                   | The smallest unit mapped to a tool; the id is used for routing and auditing           |
+| Task                | A stateful, queryable unit of work                                           | The basis for resuming, canceling, and reconciling long-running tasks                 |
+| artifact            | Text, files, or structured data produced by a task                           | The carrier for result delivery and transfer-and-store                                |
+| Terminal state      | A task state that no longer changes                                          | Determines when to stop polling, read artifacts, and write audit records              |
+| Interrupted state   | A task state waiting for input or authorization                              | Needs to be advanced further and must not be treated as a failure                     |
+| Idempotency key     | An identifier that makes duplicate requests land on the same task            | Prevents duplicate execution and duplicate billing caused by retries                  |
+| Token exchange      | Exchanging short-lived credentials by audience and scope                     | Avoids user token passthrough and permission sprawl                                   |
+| Contract testing    | A check verifying that Card declarations match the implementation            | Prevents capability declaration drift and silent degradation                          |

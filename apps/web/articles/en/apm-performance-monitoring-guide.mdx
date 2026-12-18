@@ -1,0 +1,580 @@
+---
+title: 'APM and Observability: Metrics, Tracing, and Alerting Design'
+summary: 'Starting from the troubleshooting path of a single slow request, this article explains the division of labor among the three signal types of metrics, traces, and logs, metric definitions and quantile merging, cross-process context propagation, log correlation, SLOs and multi-window burn-rate alerting, and sampling and cost control, and uses a recomputable order service example to verify configuration, data volume, and budget.'
+category: 'DevOps'
+tags: ['APM', 'Observability', 'Distributed Tracing', 'Metrics', 'Alerting']
+author: 'Max Zhang'
+date: '2023-03-18'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+Production incidents usually first appear as symptoms: users report that an endpoint has slowed down, the error rate on the monitoring charts starts to climb, and the on-call engineer has to switch back and forth among a set of dashboards, traces, and logs to determine whether the problem lies in ingress queuing, application processing, a downstream call, or database waits. An observability platform consists of metrics, traces, logs, collection pipelines, storage, and alerting rules. Whether these components are worth maintaining depends on one concrete outcome: how long it takes to go from the appearance of a symptom to locating the failing service or code segment, and whether incorrect hypotheses can be ruled out at low cost along the way.
+
+APM (Application Performance Monitoring) generally refers to the collection, analysis, and alerting capabilities aimed at application performance; observability is discussed in a broader scope, covering all the signals and tools used to infer internal state from a system's external outputs. This article discusses the intersection of the two: metric definitions for online services, distributed tracing, log correlation, SLO-based alerting, and the sampling, storage, and cost control that support these capabilities. The article does not compare the feature lists of commercial APM products, nor does it use the number of connected data sources as a criterion for evaluation.
+
+The question that runs through the entire article is: when a user says "the endpoint has slowed down," can the team reach the offending piece of code within ten minutes? This goal pulls the discussion back to mechanisms—which signals answer which questions, how metrics are defined and aggregated, how context is propagated across processes, how alert thresholds are derived from SLOs, and which choices determine cost. The parameter examples in the article all state their assumptions and units, to show how the formulas change with the parameters; they do not represent the real traffic, latency, or bills of any particular team.
+
+The article proceeds in the order of troubleshooting and construction. Chapter 1 compares the division of labor among metrics, traces, and logs and the placement of instrumentation points; Chapters 2 through 4 address metric definitions, distributed tracing, and log correlation respectively, and these three chapters form the main body of the localization path; Chapters 5 and 6 discuss SLO alerting as well as sampling, storage, and cost; Chapter 7 ties the first six chapters together with a parameter example for an order service; Chapters 8 and 9 give the failure modes of the observability system itself, the troubleshooting order, an acceptance checklist, and the scope and boundaries; Chapter 10 closes the article.
+
+## 1. Three Signal Types and Their Division of Labor
+
+Chapter 0 limited the goal to shortening the path from symptom to root cause. To shorten this path, we first need to understand which outputs can be collected along the path and which hypotheses each type of output can rule out. This chapter discusses the division of labor among metrics, traces, and logs in the order a request passes through, and gives the order in which instrumentation points should be placed, as a basis for the subsequent discussion of definitions and implementation.
+
+### 1.1 The Localization Path of a Slow Request
+
+Consider a parameterized troubleshooting scenario: the P95 of the checkout endpoint rises from 180 ms to 1.4 s, with no significant change in the error rate. The on-call engineer first opens the service dashboard and sees the latency curve rising while CPU usage stays around 40%; then checks the database dashboard, finds the connection pool usage at 95%, concludes that the database is the bottleneck, and scales up the connection pool—but the latency does not drop. This reasoning skips intermediate steps: connection pool saturation may come from slow queries, from the application holding connections too long in a transaction, or from upstream queuing or connection leaks; the two metrics appearing at the same time shows they are correlated in time, and does not directly give the direction of causation.
+
+A more reliable path first narrows the scope, answering four questions in turn: are all instances slow, or only a few; are all endpoints slow, or only the checkout endpoint; does the time go to ingress queuing, application processing, downstream calls, or database waits; and how is a single slow request distributed across these segments. Comparing by instance and endpoint dimensions is suited to metrics, the call relationships across services are suited to traces, and specific parameters and exception context are suited to logs.
+
+Troubleshooting in this order is essentially ruling out hypotheses one by one using signals of different costs. An incident often requires ruling out multiple candidate causes, and for each one, you first pick the signal that can falsify it fastest. Metrics are already aggregated by dimension and time, so querying them is cheap and they are suited to narrowing the scope first; traces preserve the call tree and can narrow the scope to a particular span; logs have the largest data volume and are suited to examining context once the candidate services have converged to one or two. When the order is reversed, the troubleshooter may end up searching terabytes of logs for a cause that a single curve could have ruled out.
+
+### 1.2 The Division of Labor Among the Three Signals
+
+The three types of signals answer different questions, and their collection and storage costs also differ. OpenTelemetry treats signals as outputs that describe the activity of a system and its applications; the categories currently supported include traces, metrics, logs, and baggage, where a trace represents the path a request takes through an application, a metric is a measurement captured at runtime, and a log is a record of an event [1].
+
+<Layers
+  label="Division of labor among metrics, traces, and logs"
+  caption="The three layers answer scale and trends, the path of a single request, and the context of discrete events respectively; their data granularity and query cost differ, and the absence of any layer breaks the troubleshooting path in the middle."
+>
+  <Layer title="Metrics" note="Aggregated numbers: traffic, errors, latency, and saturation" tone="mint" />
+  <Layer title="Traces" note="The call tree of a single request: which segment is slow, who called whom" />
+  <Layer title="Logs" note="Discrete events: parameters, errors, and execution context" tone="amber" />
+</Layers>
+
+The diagram above layers the three types of signals by granularity: metrics aggregate across many requests and lose per-request information, traces preserve the call structure of a single request but are usually sampled, and logs record discrete events and preserve the richest context. The table below further lists each one's typical data, cost drivers, and common misuses.
+
+| Signal  | Question answered                                              | Typical data                                     | Main cost drivers                                             | Common misuse                                                                   |
+| ------- | -------------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| Metrics | How many, whether a threshold is crossed, what the trend is    | Counts, latency distributions, saturation        | Number of time series, collection frequency, retention period | Using averages instead of quantiles, or using high-cardinality labels           |
+| Traces  | Which segment is slow, how the call chain unfolds              | Traces, spans, attributes, events                | Number of spans, attribute size, sampling and retention       | Collecting everything without sampling or tail retention                        |
+| Logs    | What happened at the time, what the parameters and errors were | Structured events, stack traces, business fields | Write volume, indexing, retention period                      | Treating logs as an accumulating pile of text files, without correlation fields |
+
+From the perspective of storage mechanisms, metric samples are numbers with timestamps and labels, and each data point occupies relatively little space; traces must repeatedly store the name, time, and attributes for each span, so the data volume grows with call depth and the number of attributes; a single log record is relatively long, and the indexing overhead of text fields rises as the number of unique terms grows. The actual bill depends on the backend implementation and pricing model; what this table shows is which variables amplify cost.
+
+The query methods also differ. Metrics are queried by time series, labels, and functions; traces are filtered by trace_id, service name, latency, or attributes; logs are filtered by full text and structured fields. Using the wrong query method turns a single localization into repeated exports and manual comparisons, with time spent on switching tools rather than ruling out hypotheses.
+
+When discussing monitoring systems, Google SRE points out that monitoring must answer two questions: what is broken (the symptom) and why (the possible cause), and recommends putting more effort into capturing symptoms [2]. Mapped back onto the division of labor among the three signals, metrics are usually used to detect symptoms perceivable by users, traces and logs are used to narrow a symptom down to a specific cause, and resource metrics and internal counters are used to explain the cause—they cannot replace outcome metrics oriented toward users.
+
+### 1.3 The Order of Instrumentation Points
+
+Only by placing instrumentation points along the request path can metrics, traces, and logs land on the same chain. The diagram below shows a request path passing through five types of locations.
+
+<Flow
+  label="Instrumentation points a request passes through"
+  caption="Instrumentation points are placed along the request path, and each point records start time, duration, status, and a correlatable identifier; the gaps between ingress, application, downstream, and storage are the breakpoints in the call tree."
+>
+  <FlowStep title="Ingress" note="Gateway / load balancer: entry time and queuing" />
+  <FlowStep title="Application" note="Middleware / routing: processing time and status" tone="mint" />
+  <FlowStep title="Downstream" note="HTTP / gRPC client: remote latency and retries" />
+  <FlowStep title="Storage" note="Database / cache driver: statement execution and waits" tone="amber" />
+  <FlowStep title="Egress" note="Response / message queue: exit and asynchronous continuation" />
+</Flow>
+
+The ingress point records the time a request enters the gateway or load balancer, to distinguish external latency from in-service latency; application middleware records routing match, authentication, and handler time; the downstream client records serialization, network round trips, remote service latency, and retries; the storage driver records query statements, connection acquisition waits, and result processing; egress and the message queue record response writes and the starting point of asynchronous consumption. Each point stores at least the start time, duration, status, and a correlatable identifier, and failure branches must also carry the error type, retry count, and final status.
+
+If any point is missing, the call tree breaks, and troubleshooting can only rely on guesswork. The impact of missing failure paths is more insidious: if instrumentation covers only successful responses, timeout, connection-refused, and retry branches may have no spans, so the call tree looks short while the actual request waited a long time in a failure branch. Retry success and persistent failure must also be distinguished in the status and retry fields; otherwise the trace view cannot tell what the request went through.
+
+The order in which instrumentation points are built is sorted by "cost of failure times frequency of occurrence." Ingress and the database are traversed by almost every request, so they are usually done first; caches, queues, and third-party APIs are added according to business dependencies; internal admin backends can have lower priority, but paths such as payment, login, and order placement cannot be omitted. This order corresponds to the metric methodology discussed in Chapter 2: every layer a request passes through must have request metrics and resource metrics, so that a symptom can be explained step by step down to a cause.
+
+Once the responsibilities of the signals and the locations of the instrumentation points are settled, what really determines the conclusion is how the values reported at each point are defined. Metrics look the simplest, yet they have the most definitional problems: the same set of collected data, aggregated and named differently, can produce completely different conclusions.
+
+## 2. Metric Definitions
+
+Chapter 1 placed metrics at the entry point of the troubleshooting path: they first narrow the scope at relatively low cost and confirm the symptom. Collecting metrics is not complicated in itself; the difficulty lies in definitions and aggregation. The same "error rate" can differ by several percentage points when the numerator and denominator are defined differently, and the same P95 can lead to opposite conclusions when aggregated differently. This chapter first explains the four Prometheus-style metric types and what each applies to, then discusses RED, USE, quantile merging, label cardinality, and naming conventions.
+
+### 2.1 Counters, Gauges, and Histograms
+
+The Prometheus metric type documentation lists four core types: counter, gauge, histogram, and summary. Apart from exceptions such as native histograms, the type is mainly reflected in the interface layer of client libraries and the exposition protocol; the server treats ordinary samples as floating-point time series[3].
+
+A counter is a monotonically increasing cumulative value that is allowed to reset to zero on restart; examples include request counts, error counts, completed task counts, and byte counts[3]. When querying, use rate or increase to get the increment; the function recognizes resets and accumulates again. Suppose a counter goes from 10 to 15, and after a process restart it starts again from 2: rate handles the reset and produces the added increment, whereas a hand-written script taking adjacent differences would count the reset as negative growth. A gauge represents a value that can go up or down, such as concurrent requests, connection pool occupancy, queue length, and memory usage. It is suitable for reading the current value directly, and applying rate to it has no physical meaning.
+
+A histogram records observations on the server in preset buckets, storing counts and a sum at the same time; queries use `histogram_quantile()` to estimate quantiles[4]. Bucket boundaries determine resolution: if latencies mostly fall between 50 ms and 300 ms, but the buckets only have two tiers, 1 s and 5 s, then the vast majority of requests land in the bucket of at most 1 s, and there is no way to tell where P95 falls; 50 ms and 900 ms look equally stable on the chart. After adjusting the buckets to 100 ms, 250 ms, and 500 ms, the quantiles can reflect the main distribution; the number of buckets also increases time series overhead, so it needs to be traded off against query precision.
+
+A summary computes quantiles on the client over a preset window and exposes the results directly. Query cost is low, making it suitable for quickly inspecting a single instance's distribution; its problem is aggregation. The Prometheus documentation explicitly states that a summary's precomputed quantiles cannot be recalculated or merged across instances[4]. If four instances each report a P95 and you want the global P95, a weighted average gives the wrong conclusion; when cross-instance aggregation is needed, use a histogram, sum the bucket counts across instances, and then compute the quantile.
+
+### 2.2 Applicable Targets of RED and USE
+
+Request-oriented metrics and resource-oriented metrics solve problems at different levels. RED summarizes request-level observation as Rate, Errors, and Duration; USE summarizes resource-level observation as Utilization, Saturation, and Errors. In its discussion of user-facing services, Google SRE proposes four golden signals: latency, traffic, errors, and saturation, and notes that latency should distinguish the duration of successful requests from that of failed requests[2].
+
+| Method              | Observation target   | Metrics                              | Applicable scenarios               | Blind spots                               |
+| ------------------- | -------------------- | ------------------------------------ | ---------------------------------- | ----------------------------------------- |
+| RED                 | Requests             | Rate, errors, duration               | Services and endpoints             | Does not explain resource bottlenecks     |
+| USE                 | Resources            | Utilization, saturation, errors      | Hosts, databases, connection pools | Does not directly reflect user impact     |
+| Four golden signals | User-facing services | Latency, traffic, errors, saturation | Service health overview            | Requires unified definitions and layering |
+
+This table shows that the two methods are complementary rather than substitutes. At the service layer, RED can reveal that "the checkout endpoint has slowed down"; at the resource layer, USE can explain that "the database connection pool is saturated." With only RED, you know the symptom but cannot find the cause; with only USE, you see high CPU or connection counts but do not know which users and endpoints are affected. Google SRE's note on latency is also worth building into the definitions: an HTTP 500 that returns quickly because of a database connection failure has very low latency, and mixing it with normal requests in the same statistic can mask the real waiting time and error volume of failed requests[2].
+
+One configuration risk to watch for is having only resource dashboards without request outcome metrics: when resource curves look normal, this combination cannot explain the error responses users receive. Whether such a deviation exists depends on the team's dashboard history and onboarding templates, and it can be found with a simple check: open a service dashboard at random and see whether it can directly answer request success rate and latency distribution. Conversely, if you look only at request metrics, then when queuing spreads across the whole system and every individual service looks normal, you lack resource saturation to explain the bottleneck. Service-layer RED, resource-layer USE, and the user-facing four golden signals should live in the same dashboard system, corresponding respectively to symptom, cause, and overview; small teams can start with a single combined dashboard covering these three views and split it as needed.
+
+### 2.3 Merging Rules for Quantiles
+
+Quantiles cannot be averaged directly across instances. Suppose two instances each handle 100 requests in the statistics window, latencies take only a few discrete values, and the single-instance P95 is computed by the nearest-rank method. The results are shown in the table below.
+
+| Instance | Requests | Latency distribution                | Single-instance P95 |
+| -------- | -------- | ----------------------------------- | ------------------- |
+| A        | 100      | 100 ms: 95; 200 ms: 5               | 100 ms              |
+| B        | 100      | 100 ms: 85; 900 ms: 10; 1,000 ms: 5 | 900 ms              |
+
+After merging and sorting the 200 requests from both instances, the first 180 are 100 ms, the 181st through 185th are 200 ms, the 186th through 195th are 900 ms, and the last 5 are 1,000 ms. The 95th percentile corresponds to the `ceil(0.95 × 200) = 190`th sample, which falls in the 900 ms tier, so the merged P95 is 900 ms; the arithmetic mean of the two instances' P95 values is `(100 + 900) ÷ 2 = 500 ms`, which clearly underestimates the tail. This example assumes equal traffic on both instances and discrete latency values; if the traffic proportions differ or the quantile algorithm uses interpolation, the specific numbers will change, but the conclusion that "the average of quantiles is not the merged quantile" holds.
+
+The correct approach is to retain histogram buckets, merge bucket counts at query time, and then compute the quantile. Prometheus's `histogram_quantile()` operates on aggregated buckets: sum by service or route first, then estimate the quantile; Grafana heatmaps likewise rely on buckets[4]. If a system reports only precomputed P95 values, they cannot be merged accurately across instances, and the error is larger when sample sizes differ. The summary type computes quantiles on the client and falls squarely within this limitation, which is why a histogram is chosen when global quantiles are needed.
+
+Sample size also affects how readable a quantile is. Suppose an endpoint receives only 20 requests per minute; by the nearest-rank method, P99 corresponds to the `ceil(0.99 × 20) = 20`th sample, that is, the maximum. When 19 requests take 100 ms and 1 takes 1,000 ms, P99 is about 1,000 ms; the next request returns to normal, and P99 may jump back to 100 ms. Different quantile implementations produce different results at low sample sizes, but the problem of high volatility remains. Low-traffic endpoints are better observed through maximum values, error rates, and slow request counts, or by extending the statistics window to one hour; a longer window masks short spikes, so low-traffic alerting usually needs an extended statistics window, or multi-window conditions to confirm that a problem persists. The multi-window burn rate approach is covered in Section 5.3; it likewise reduces false positives through a combination of long and short windows, but its thresholds come from the rate at which the error budget is consumed, which differs from a rule of "exceeding a fixed threshold for N consecutive windows."
+
+### 2.4 Label Cardinality and Aggregation Cost
+
+Label cardinality is the number of time series formed by combinations of label values. A metric with three labels, method, route, and status, having 5, 20, and 6 possible values respectively, produces `5 × 20 × 6 = 600` series in the worst case; adding a pod label with 50 values turns the series count into `600 × 50 = 30,000`. Each series must be stored, indexed, and queried independently; cardinality grows multiplicatively, and the impact of adding one label often exceeds intuition.
+
+User IDs, request IDs, full URLs, and raw error messages are unsuitable as metric labels. Their values differ on almost every request, so the series count approaches the request count and eventually overwhelms collection, storage, and querying. When you need to investigate by user or by individual request, put such identifiers in traces or logs, and keep enumerable, bounded dimensions in metrics, such as route templates, service names, status code ranges, and instance identifiers.
+
+Cardinality needs a budget and controls. Before adding a new label, estimate the upper bound on its values, multiply the value counts of all labels, and compare the result with the series scale the team allows; if it exceeds the budget, you can switch to route templates, move details into logs, or keep business identifiers only in trace attributes. Cardinality problems often surface suddenly when new routes are released, promotions bring in large numbers of new parameters, or errors break out in a burst; calculating in advance is far cheaper than deleting labels after the bill goes up.
+
+### 2.5 Conventions for Metric Naming
+
+Naming fixes a metric's definition as a queryable interface. The Prometheus documentation on metric and label naming gives several conventions: metric names should carry an application prefix related to the domain; they must correspond to a single unit and a single quantity; units should prefer base units such as seconds, bytes, and meters; unit suffixes use the plural form; cumulative counts add a total suffix beyond the unit; and labels are used to distinguish characteristics of the measured object, so label names should not be repeated in the metric name[5].
+
+These conventions map directly onto a few common examples: request counts use `http_requests_total`, latency histograms use `http_request_duration_seconds`, and resident memory uses `process_resident_memory_bytes`. With the unit in the name, whoever queries it does not have to guess milliseconds or seconds; with the `_total` suffix on cumulative counts, whether rate is used correctly is obvious at a glance; and with labels distinguishing operation, stage, or status, the semantics remain clear during aggregation.
+
+Naming also needs to be stable. Renaming is equivalent to creating a new time series: historical charts no longer line up, and alerting rules and recording rules must be updated in sync. Casually renaming a metric during a release is a highly disruptive change in an observability system. Metric names that have already been published externally should be managed as a public interface; when a rename is truly necessary, use a versioned migration, expose both old and new names for a period if needed, and retire the old name only after queries and dashboards have been switched over.
+
+Label names need to be unified as well. Mixing `status` with `status_code`, or `route` with `path`, splits the same service into two sets of curves on a dashboard; cross-service aggregation then requires compatibility logic, and if one service changes a label name, a dashboard panel goes blank. Write the naming and label dictionary into the onboarding documentation and check it during onboarding review; version the dictionary itself, route new fields through review, and confirm that no queries depend on a field before removing it.
+
+Metrics can indicate which instance, which class of request, and which status code to start suspecting, but they cannot show the call order of the segments within a single request; to answer "which segment is slow, and who called whom," you need the call tree of an individual request.
+
+## 3. Distributed Tracing
+
+Chapter 2 constrained the collection, aggregation, and naming of metrics under a unified convention; once metrics narrow the scope to a particular service or route, the next step is to understand the latency structure inside a single request, which is the problem distributed tracing solves. Tracing presupposes that context can propagate across processes and asynchronous boundaries; any break turns the call tree into several unrelated records. This chapter starts with the structure of traces and spans, then discusses propagation breakpoints, naming and attributes, sampling locations, and gives a data volume worked example.
+
+### 3.1 Structure of Traces and Spans
+
+A trace represents the complete path of a request through a distributed system and consists of a set of spans. Each span records trace_id, span_id, parent_span_id, start time, duration, name, status, and attributes; trace_id stays constant across the entire request path, span_id identifies a single operation, and parent_span_id links them into a tree. The root span is usually created at the entry point, and downstream HTTP, gRPC, database, and external API calls create child spans; parallel calls share the same parent span, forming branches rather than a single chain.
+
+Cross-process propagation relies on HTTP headers or message attributes. W3C Trace Context is a W3C Recommendation published on November 23, 2021, defining standard HTTP headers and value formats for propagating context, where traceparent carries the version, trace-id, parent-id, and trace-flags, and tracestate carries provider-specific context information[6]. The sampled bit in trace-flags lets each service follow the same sampling decision, reducing the probability of half a trace. During integration, you can read traceparent at the entry point, create a new context when the header is absent, and write the current context back at the exit point; if a component in the middle of the chain does not support the specification, you need to confirm whether it can pass the header through, or bridge it via an explicit field.
+
+Span hierarchy should not expand without limit. If every middleware and every retry opens a span, a tree may end up with hundreds of nodes, making it hard to find the critical path during troubleshooting; a common practice is to keep spans for the entry point, key downstream calls, databases, and external APIs, and record retries as attributes or events on the same operation. This trade-off has a cost: opening a separate span per retry shows the timeline of each attempt, while merging records reduces the node count. When retries are the focus of investigation, creating separate spans and controlling the number of attributes makes analysis easier; the two approaches should be chosen according to the problem.
+
+### 3.2 Breakpoints in Context Propagation
+
+The most common breakpoint in context propagation is the asynchronous boundary: setTimeout, Promise callbacks, event listeners, message queues, and scheduled tasks. Synchronous calls can pass context in function parameters, but when an asynchronous callback executes, the call stack is already different, so it needs to rely on an asynchronous context mechanism such as AsyncLocalStorage or explicit parameter passing; miss one place and subsequent spans attach to a new trace.
+
+The second breakpoint is third-party libraries. Database drivers, HTTP clients, and messaging SDKs need corresponding auto-instrumentation plugins; without a plugin, no span is created. When the plugin version does not match the library version, instrumentation may fail silently, leaving a gap in the call tree with no obvious error in the logs. After upgrading a dependency, sending a marked test request to confirm that all kinds of spans still appear is more reliable than discovering the problem during an incident.
+
+The third breakpoint is team and system boundaries. Service A writes traceparent, but service B does not parse or pass it through, so the call chain after B breaks; a message producer writes context into message attributes, but if the consumer ignores those attributes, the asynchronous chain splits into two traces. Cross-team conventions should be written into the interface specification: read and validate traceparent at the entry point, creating one if missing; write the current context at the exit point; carry trace attributes in message bodies; and for scheduled tasks and background batch jobs, create a root span at task start and correlate logs with the task ID. Without a written convention, you only discover during integration testing that the two sides each have their own propagation method.
+
+### 3.3 Span Naming and Attributes
+
+Span names need low cardinality to support aggregation and comparison. A route template like `GET /orders/:id` works well as a name, whereas `GET /orders/12345` generates an operation name for every order, fragmenting the tracing backend's aggregation view and forcing fuzzy matching when querying "P95 of order details." The name describes the operation type and specific parameters go into attributes, a principle consistent with the metric label cardinality constraint in Section 2.4.
+
+| Attribute           | Example           | Purpose                           | Notes                                          |
+| ------------------- | ----------------- | --------------------------------- | ---------------------------------------------- |
+| Route               | `/orders/:id`     | Aggregation and grouping          | Use the template, not the real order number    |
+| Status code         | `500`             | Error filtering                   | Distinguish client errors from server errors   |
+| Downstream service  | `payment-gateway` | Dependency analysis and filtering | Use a stable logical service name              |
+| Retry count         | `2`               | Identify retry storms             | View together with the final status            |
+| Business identifier | `order_id`        | Jump to logs and business queries | Control length and redact                      |
+| Error type          | `ETIMEDOUT`       | Failure classification            | Do not write full stack traces into attributes |
+
+The attributes in the table are stored repeatedly per span; the more attributes, the higher the data volume and serialization overhead, so a whitelist and length limits are needed. Full request bodies, response bodies, user profiles, passwords, and tokens should not enter span attributes, and sensitive fields need redaction or removal; downstream service names should use stable logical names, avoiding temporary IPs or instance hostnames in attributes. Error types and retry counts should use enums or stable strings so the tracing backend can aggregate and filter by field.
+
+Errors must be explicitly marked on spans. Tracing backends typically compute error rates and filter error call trees based on the span's status field, and exception details can go into events or structured attributes; if errors are only written to logs without being marked on spans, the tracing-side error rate will be too low, and filtering by error will not find the corresponding call tree. The status field, error type, retry count, and final result need to be recorded together to distinguish a retry that succeeded after an initial failure from a persistent failure.
+
+### 3.4 Where Sampling Decisions Are Made
+
+Sampling decisions can happen in three places: inside the SDK, inside the Collector, and before backend storage. The location first affects the information available at decision time: the SDK decides when the request starts and cannot yet see whether a later error occurs; the Collector can wait until the whole trace or most spans have arrived before deciding; the backend sees the most complete data, but the data has already been transmitted to the backend.
+
+By decision timing and visible information, there are three common approaches: head sampling decides proportionally when the request starts; tail sampling decides after the whole trace ends based on errors, duration, or attributes; layered sampling combines the two between the entry point and the backend.
+
+| Sampling Method  | Decision Timing            | Advantages                                                                      | Disadvantages                                                               | Typical Location                                       |
+| ---------------- | -------------------------- | ------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------ |
+| Head sampling    | When the request starts    | Simple to implement, predictable overhead, can run at any point in the pipeline | Cannot see the whole trace at decision time; errors may be randomly dropped | SDK or entry point                                     |
+| Tail sampling    | After the whole trace ends | Can retain important traces by error, duration, or attributes                   | Requires state buffering and aggregation; complex to implement and operate  | Collector or backend                                   |
+| Layered sampling | Combination of two layers  | Cost and coverage can be tuned separately                                       | Final retention rate is the product of the layers, easy to miscalculate     | Entry-point head sampling plus Collector tail sampling |
+
+OpenTelemetry's sampling documentation describes head sampling as deciding early whether to retain a span or trace, with a common implementation doing consistent probability sampling based on trace ID and the desired ratio so that whole traces are retained at a stable rate; the advantages are that it is easy to understand and configure and has low overhead, while the disadvantage is that it cannot inspect the whole trace at decision time and cannot guarantee that all traces containing errors are retained. Tail sampling decides whether to retain after collecting all or most spans, based on errors, overall duration, or attributes, and can raise the sampling rate for anomalous traffic; the cost is implementation and operational complexity, since the sampling component must hold a large amount of state and its resources and fallback behavior must be monitored as traffic changes[7]. The documentation also notes that high-traffic systems often combine head sampling with tail sampling, first reducing the ratio at the front end to protect the pipeline and then making finer decisions at the backend[7].
+
+The easiest mistake in layered sampling is double discounting. If the entry point retains 10% via head sampling and the Collector then retains 20% of normal requests, normal requests end up at only 2%; and if error requests were already randomly dropped at the entry stage, the Collector's "keep all errors" can only cover the error traces that reach it. The configuration needs to state each layer's ratio, the different paths for normal and error traffic, and the final retention rate; both troubleshooting and budget discussions should use the final retention rate as the shared figure. See Section 3.5 for the data volume worked example and Section 6.2 for the buffering and routing costs of tail sampling.
+
+### 3.5 Trace Data Volume Example
+
+The following estimates trace data volume using a set of explicitly assumed parameters. Suppose the service handles 200 requests per second, each request generates 8 spans, it runs 86,400 seconds per day, and traces are retained for 30 days. The total span count is `200 × 8 × 86,400 × 30 = 4,147,200,000`, about 4.147 billion; assuming an average of 0.4 KB per span and using decimal units, the raw data is about `4,147,200,000 × 0.4 KB = 1,658,880,000 KB = 1.66 TB`, or about 1.51 TiB in binary units. The daily span count is 138,240,000, with about 55.30 GB of raw data.
+
+If entry-point head sampling retains 10%, the Collector retains another 20% of normal requests, error requests are all retained once they reach the Collector, and normal traffic is assumed to be 99% with error traffic at 1%, then the final retention ratio is `10% × (99% × 20% + 1% × 100%) = 2.08%`, and the 30-day data volume drops to `1.66 TB × 2.08% ≈ 34.5 GB`. Two limitations need to be seen at the same time: the final retention rate is the product of the two sampling rates; and 90% of error traffic was already dropped at the entry point, so the Collector's "keep all errors" only covers the 10% of error traces that reach it, giving overall error trace coverage of about 10% of error requests, equivalent to 0.1% of all requests. If all error traces must be retained, entry-point head sampling cannot discard them in advance; the entry sampling rate should be raised to 100% or switched to Collector tail sampling, with the cost shown in the worked example in Section 7.4.
+
+0.4 KB is a modeling assumption, not an industry constant. In systems with many attributes, a single span may reach 1 KB, increasing the data volume by a factor of 2.5; before launch, sampling real traffic to measure average span size and attribute distribution and then computing the budget with the chosen units and retention policy is more reliable than reusing rules of thumb. If traffic runs continuously at the 200 req/s peak, this example gives the order of magnitude; if peaks and troughs differ markedly, you should use the daily average traffic or integrate over time periods, and the result will be lower than the estimate assuming continuous peak traffic.
+
+Once tracing narrows the scope to a particular span, the business identifiers on the span still need to lead the investigator to specific logs; whether logs can catch this chain depends on field design and correlation methods.
+
+## 4. Correlation of Logs and Events
+
+The call tree in Chapter 3 locates a slow request to a particular service and span; at that granularity, you still need specific parameters, error messages, and business results to determine what happened to the request. Logs record the largest number of events, with low value density per entry; to bring logs into the troubleshooting path, you first solve fields and correlation, then storage and retrieval. This chapter discusses structured fields, trace_id injection, exemplar jumps, and log levels and retention.
+
+### 4.1 Minimal Fields for Structured Logs
+
+A searchable log contains at least a timestamp, level, service name, environment, event name or message, trace_id, and span_id. Timestamps use ISO 8601 or millisecond timestamps with a unified time zone so they align with metric windows; levels use a fixed enum such as debug, info, warn, error; service name and environment are used for grouping and filtering; trace_id and span_id are used to jump from tracing back to logs. Field naming stays stable so log pipelines and query statements can be reused.
+
+Business fields are added as needed while controlling count and type. High-cardinality fields such as order ID and user ID are suitable for logs but not for metric labels; amounts use numbers, times use a unified format, and booleans are standardized as true/false or an agreed enum, avoiding the same field mixing 0/1 and text across services. When field types are unstable, indexing and aggregation queries miss data, and during troubleshooting it is hard to tell whether the log is missing or the query condition is wrong.
+
+Event names should state a stable action or state, such as `payment_authorization_failed`, which is easier to search and count than free text like "something went wrong"; variables go into fields so that similar events can be aggregated by template. Logs may contain tokens, passwords, payment information, and personal data, so redaction rules and length limits should be defined before writing, and sensitive fields should not enter logs or should be recorded only as hashes and masks. Log messages and field templates also need version management, since renaming a field affects queries and alerting.
+
+### 4.2 Ways to Inject trace_id
+
+The injection method for trace_id determines whether logs can be automatically correlated with traces. There are three common approaches in Node.js: request middleware creates a request context and puts it into a child logger; AsyncLocalStorage holds the asynchronous context and the logging library reads it automatically; and the logging library's mixin or hooks add fields to every record. The three can be combined, with the goal that business code does not have to pass trace_id manually on every line.
+
+The child logger approach is the most direct: the entry point creates a logger carrying the request identifier and trace context, and subsequent functions obtain it via parameters or module-level context. The cost is that parameters must be passed across asynchronous boundaries, and missing one place loses the fields. AsyncLocalStorage provides asynchronous context storage and can reduce explicit parameter passing; its stability and behavior across Node.js versions need to be confirmed for the version in use, and the logging library wrapper must also ensure that callbacks, timers, and Promise chains can all retrieve the context.
+
+Injection must also cover background tasks and message consumers. HTTP requests can read traceparent from headers, but scheduled tasks have no headers, so they need to create a root trace at task start and use the task ID as a correlatable field; message consumers read traceparent from message attributes and create a new trace when it is absent, avoiding background logs that have no traceable context. The log backend indexes trace_id and the tracing system looks it up by the same value; the field names and formats on both sides must match, otherwise jump links cannot be constructed and investigators can only copy and paste timestamps and keywords to match manually.
+
+### 4.3 Exemplars and Jump Links
+
+An exemplar is a trace reference attached to a metric sample. Prometheus's feature flag documentation states that OpenMetrics allows scrape targets to attach exemplars to some metrics, with exemplars pointing to data outside the MetricSet, commonly used for program trace identifiers; exemplar storage is implemented as a fixed-size in-memory ring buffer that stores exemplars for all series and must be enabled with `--enable-feature=exemplar-storage`[8]. This mechanism connects "the metric shows a spike in a certain bucket" with "which specific request fell into that spike."
+
+A fixed-size ring buffer means the number of exemplars is limited and old samples are overwritten, so it cannot serve as a complete sampling or complete error retention scheme. Before using it, confirm the status of this feature in the current Prometheus version, whether the switch is enabled, and whether the collection pipeline preserves exemplars; otherwise data may be dropped during transmission or writing. Grafana's exemplar documentation states that exemplars are currently supported for Prometheus data sources and must be enabled in the data source configuration; once enabled, Grafana displays exemplars as highlighted stars in the Explore view and dashboards, hovering shows the trace ID, and clicking the button next to the trace ID shows the details of the corresponding trace[10]. The specific interaction and support scope change with Grafana versions and data source plugins, so verify against the version in use during integration. Without exemplars, you can correlate by time window: find the spike period on the metric chart, then filter slow requests in the tracing system by the same service name and time range; this is less precise but requires no extra instrumentation.
+
+Two jump chains need to be distinguished: metric chart to trace relies on exemplars or time-window filtering; trace to log relies on the trace_id field and the log backend index. Only when both chains work can an investigator move from aggregate numbers to a single request and then see parameters and error context; if either is missing, the localization process falls back to manual search midway.
+
+### 4.4 Log Levels and Retention
+
+Log levels differ by environment. Production defaults to info, with debug turned on temporarily when details are needed and turned off after troubleshooting; development can use debug. Leaving debug on in production long-term makes log write volume rise with the density of debug statements in the code, potentially far above info; the exact multiple depends on the implementation and request paths and cannot be estimated at a fixed ratio, so it should be controlled with a log volume budget and a temporary switch.
+
+Retention periods are layered by purpose. The following ranges can serve as an adjustable operational starting point: error logs and audit logs for 30 to 90 days, access logs for 7 to 30 days, and debug logs for 1 to 3 days; actual periods must be calibrated jointly by compliance requirements, incident lookback windows, and storage cost. Regulated businesses such as finance and healthcare have separate statutory retention requirements that should be confirmed with legal and compliance staff rather than applying generic values.
+
+Deletion policies should roll forward by time partition and index lifecycle, which is more reliable than manual deletion by condition. Manual deletion easily misses replicas, snapshots, or old shards in object storage, and storage space is not freed immediately. Retention policies belong in configuration and version management, with periodic checks that actual retention days match the configuration; expired data must be cleaned up along with backups and snapshots according to policy, and deleting only the primary index does not count as compliant deletion.
+
+## 5. SLOs and Alerting
+
+Chapters 1 through 4 addressed the problem of visibility: metrics, traces, and logs provide symptoms and context. Alerting answers a different question: does someone need to be paged right now, and what should they do first once they are awake? Reporting "something is abnormal" is only incidental information. SLOs and error budgets turn "how severe is it, and is it worth disturbing the on-call engineer" from a judgment call into a computable threshold. This chapter starts with SLI definitions, then discusses error budgets, multi-window burn rates, alert suppression and routing, and how to organize dashboards.
+
+### 5.1 Three Definitions of SLIs
+
+An SLI (Service Level Indicator) measures the level of service users actually perceive. The common categories are availability, latency, and quality. Availability is successful requests divided by total requests; latency is the proportion of requests completed within a threshold, for example the share completed within 300 ms; quality is a metric tied to business outcomes, such as the proportion of search results that get clicked or the proportion of payments that succeed on the first attempt. Google SRE's alerting chapter is built around SLIs, SLOs, and error budgets, converting budget consumption speed into notifications at different levels[9].
+
+The definition needs to spell out the numerator, the denominator, and the statistical window. Does the success rate include 4xx? Is a timeout a failure or a slow request? Are health check requests counted? If a user request is retried three times, is that one request or three attempts? For the same service, two definitions can differ by several percentage points. Write the definition into documentation and use the same set of definitions across dashboards, alerting rules, and weekly reports; otherwise discussions drift into arguments about numbers and can no longer determine whether the service has actually gotten worse.
+
+How retries are counted deserves separate mention. If retries are counted by attempt, a request that fails once and then succeeds on retry adds two to the denominator and one to the success count, so the success rate may be lower than when counting by user request; if only the final outcome is counted, intermediate failures are hidden. Both definitions have their uses: the former reflects the load the service handles, the latter reflects the user outcome. An SLI should explicitly choose one, and where necessary keep both request-level and attempt-level metrics.
+
+An SLI should be chosen from outcomes users can perceive. Database connection counts, GC counts, and thread pool queue lengths are cause metrics, not SLIs; what users perceive is whether the request succeeded, how long they waited, and whether the result was correct. Cause metrics explain why an SLI changed and cannot replace outcome-oriented metrics. The number of SLIs should also stay small: each core service can start with a few core metrics around availability and latency, then add quality metrics according to business importance. Too many metrics dilute attention to alerts and raise the cost of maintaining definitions.
+
+### 5.2 Error Budget Example
+
+Once an SLO is set, the error budget is the amount of failure allowed within the window. Take a 99.9% SLO with a 30-day statistical window: measured in time, the total duration is `30 × 24 × 60 = 43,200` minutes, and the allowed unavailability is `43,200 × 0.1% = 43.2` minutes; raising the SLO to 99.95% gives 21.6 minutes, and raising it to 99.99% gives 4.32 minutes. Each additional nine in the SLO shrinks the allowed unavailability to one tenth. The time-based definition assumes requests are evenly distributed across all hours; when traffic has clear peaks and troughs, a time-based budget may not match how much users are actually affected.
+
+Counting by request is closer to most web services: with 1 million requests and a 99.9% SLO, `1,000,000 × 0.1% = 1,000` failures are allowed. Failures are counted according to the SLI definition, and how retries are counted must match the definition in Section 5.1; if the SLI counts all 5xx as failures, how to handle a 504 returned on timeout versus a client-side timeout with no response at all needs to be stated in the definition.
+
+Budget consumption speed is expressed as a burn rate. The Google SRE Workbook defines burn rate as the speed at which the error budget is consumed relative to the SLO: a burn rate of 1 means the budget will be exactly exhausted at the end of the SLO window at the current rate; burning 2% of the budget in 1 hour within a 30-day window corresponds to a burn rate of 14.4[9]. This conversion gives alert thresholds an explainable meaning instead of relying on a fixed rule like "alert when the error rate exceeds some percentage." The derivation is simple: 30 days equals 720 hours, and 2% is 14.4 hours; consuming 14.4 hours of budget within 1 hour is exactly 14.4 times the speed.
+
+The budget should not become a performance review metric. Binding the error budget directly to team evaluations easily encourages hiding incidents or changing SLI definitions; its purpose is to decide release cadence and alerting intensity: when the budget is ample, more experiments and a faster release cadence can be supported; when it is consumed too quickly, tighten changes and focus on fixing reliability problems. How much budget remains and how long it will last at the current rate should be shown together, to avoid wrong judgments based only on the remaining percentage.
+
+### 5.3 Multi-Window Burn Rate
+
+The table below gives a set of alerting parameters from the Google SRE Workbook and their derived results. The long window, burn rate, and budget consumption percentage in the table correspond to [9]; the short window is taken as one twelfth of the long window per the document's recommendation, to confirm the problem is still ongoing[9].
+
+| Burn rate | Long window | Short window | Budget consumed | Alert level |
+| --------- | ----------- | ------------ | --------------- | ----------- |
+| 14.4      | 1 hour      | 5 minutes    | 2%              | Page        |
+| 6         | 6 hours     | 30 minutes   | 5%              | Page        |
+| 1         | 3 days      | 6 hours      | 10%             | Ticket      |
+
+With a 30-day window, 30 days equals 720 hours. To burn 2% of the monthly budget in 1 hour, 2% × 720 hours = 14.4 hours, so the consumption speed is 14.4 times; burning 5% in 6 hours corresponds to `0.05 × 720 ÷ 6 = 6`; 3 days equals 72 hours, and burning 10% corresponds to `0.10 × 720 ÷ 72 = 1`. The short window is one twelfth of the long window, namely 5 minutes, 30 minutes, and 6 hours. A 99.9% SLO corresponds to an allowed failure rate of 0.1%. Converting these burn rates into error rate thresholds for the corresponding windows: a 14.4x burn rate in a 1-hour window corresponds to `14.4 × 0.1% = 1.44%`, 6x in a 6-hour window corresponds to 0.6%, and 1x in a 3-day window corresponds to 0.1%.
+
+Multi-window alerting checks both the long window and the short window: the long window confirms the budget is indeed being consumed continuously, and the short window confirms the problem is still occurring now. Checking only the long window means the alert stays high for a long time after the incident recovers; checking only the short window means occasional jitter triggers notifications frequently. With the two windows combined, the short window drops first on recovery, so the alert can clear relatively quickly while the long window continues to reflect the budget loss. The Google SRE Workbook recommends taking the short window as one twelfth of the long window and requiring both windows to exceed the threshold to reduce false positives[9].
+
+Alerts are split into two levels: page and ticket. Pages are for problems that already affect users and need immediate handling; tickets are for trend-level problems that can be handled during working hours. Google SRE divides alerts into channels such as tickets, email, and pages, and emphasizes that pages should be reserved for events that truly need a person to intervene immediately[2]. When both levels of notification are mixed into the same channel, if the notification title and content cannot quickly distinguish priority, on-call engineers' sensitivity to notifications may decline; the specific impact depends on notification volume, title clarity, and the team's on-call conventions. Paging rules should stay few and actionable, and should be reviewed periodically for pages that have been silenced or ignored for a long time. Every alert should state which SLO it corresponds to, which window, how much budget it consumes, and the corresponding runbook.
+
+### 5.4 Alert Suppression and Routing
+
+Suppression rules eliminate causal noise. When the primary database fails, every service depending on it reports errors at the same time; if each service sends a page, the on-call engineer is flooded with dozens of messages and has a harder time seeing the root cause. Configuring a suppression rule that suppresses downstream services' database error alerts while the primary database alert is active focuses attention on the source of the failure. Suppression conditions should limit the label scope and validity period to avoid suppressing unrelated incidents as well; after changing a rule, check whether it has mistakenly suppressed an independent problem.
+
+Routing is divided by service ownership and severity. The payments team's alerts go to the payments on-call, infrastructure alerts go to the platform group; page-level alerts go over phone and instant messaging, ticket-level alerts go over email and a board. Routing configuration should have a verifiable test method: after every rule change, send a test alert and confirm it reaches the correct on-call group and channel; after the on-call schedule changes, also check that routing is still valid.
+
+Alert content determines how long it takes to get into the right state of mind after receiving a notification. An actionable alert should include the service, environment, current value, threshold, scope of impact, the most recent related change, a dashboard link, and a runbook link; if it can also include the failing endpoint or dependency, the on-call engineer can jump straight to the corresponding panel and trace. An alert that only says "error rate too high" makes the recipient spend extra time finding an entry point and confirming ownership; when the on-call engineer is unfamiliar with the service or panel entry points are unclear, this lookup time can noticeably lengthen incident handling, depending on on-call familiarity and panel quality.
+
+Alerts should also have a path to being turned off. Every page needs a clear recovery condition and a runbook, and the runbook should spell out the steps for degradation, rollback, rate limiting, and escalation contacts; alerts that cannot be acted on or have no runbook are not suitable for paging directly and should first be converted into tickets or have handling steps added. Regularly counting alert volume, false positives, and unhandled alerts can show whether thresholds and routing still match actual operational capacity.
+
+### 5.5 How to Organize Dashboards
+
+Organizing dashboards by troubleshooting path makes them easier to use during an incident than organizing them by technology stack. The first screen answers whether users are affected, showing request volume, error rate, latency quantiles, and remaining SLO budget; the second screen answers which layer the problem is in, broken down by entry point, application, database, cache, and third-party dependencies; the third screen shows resource details such as CPU, memory, GC, and connection pools. This order corresponds to the symptom/cause split in Chapter 1 and the RED/USE division of labor in Chapter 2: look at user-facing outcome metrics first, then use resource metrics to explain the cause[2].
+
+Every service uses the same template, substituting service name, routes, and instances through labels, avoiding hand-drawn panels for each service. The maintenance cost of hand-drawn panels grows linearly with the number of services; after a service is renamed or metrics are adjusted, stale panels quickly go unmaintained. With templating, onboarding a new service mainly involves adding label mappings, thresholds, and links, and reviews can check whether panels cover the three views of symptoms, layers, and resources.
+
+Panels should answer specific questions. If a chart leaves you unable to decide what to check next, its value is low; a common ineffective panel overlays a large number of metrics on one chart, with curves whose colors are hard to distinguish and a time range that spans too long, so in the end nobody opens it. The number of panels is a maintenance cost, not proof of observability capability; when evaluating a panel, you can ask which hypothesis it helped rule out, where to click next after finding a problem, and whether the default time range matches the troubleshooting rhythm.
+
+Alerting can decide whether to page someone only if data remains continuously available at an acceptable cost; as traffic grows, which portion of the data is worth keeping and where the cost lands need to be accounted for separately.
+
+## 6. Sampling and Cost
+
+Chapter 5 tied alert thresholds to budgets; both alerting and troubleshooting depend on continuously available observability data. Observability cost grows with traffic, number of services, and attribute scale. The means of controlling cost are sampling, aggregation, and retention tiering, and each loses some information. This chapter discusses where sampling happens, the trade-offs between head sampling and tail sampling, cost components, and retention strategies, with the goal of choosing which portion of information to lose under clearly defined troubleshooting needs.
+
+### 6.1 Three Places Where Sampling Happens
+
+Section 3.4 compared the three sampling locations—SDK, Collector, and backend—in terms of the information visible at decision time. Putting the locations into the cost account, the three save different stages: the SDK discards spans when they are generated, saving CPU, network, and backend storage; the Collector saves backend storage and querying, but transmission and Collector computation have already happened; backend sampling saves long-term storage, while transmission cost is still paid. When evaluating a sampling plan, the location needs to be recorded together with the sampling rate; otherwise the same ratio at different locations does not correspond to the same change in the bill.
+
+The choice of location also changes how changes are made. SDK sampling configuration is scattered across services, and adjusting the ratio requires a release or configuration push, which suits organizations that can define retention policies independently per service; Collector policies are centralized at the pipeline layer, and adjustments require no changes to business services, but need capacity planning, buffering, and monitoring of the Collector itself; backend sampling rules are centralized on the storage side, and the transmission volume of the previous step does not decrease with the retention ratio. Teams should include the sampling location in change reviews, clarifying who maintains ratio changes and how the final retention rate is verified.
+
+Sampling should be distinguished from aggregation. Metrics are usually not randomly sampled per sample, or are only downsampled by aggregating short granularities into longer ones, because metrics are already aggregated; randomly sampling metrics breaks counts, and both rate and quantiles become distorted. Traces and logs are record-by-record data and are suitable for per-record sampling; log sampling also needs to account for special retention requirements for error logs and audit logs, which cannot be handled with a uniform ratio.
+
+### 6.2 Head Sampling and Tail Sampling
+
+Section 3.4 already compared head sampling, tail sampling, and stratified sampling in terms of decision timing, visible information, and coverage differences. When deploying tail sampling, the additional resource cost comes mainly from buffering, routing, and operating the sampling component itself.
+
+Buffering for tail sampling has a definite cost. Using the parameters from Section 3.5—200 requests per second, 8 spans per request, 0.4 KB per span—the data volume buffered for 30 seconds while waiting for a decision is `200 × 8 × 0.4 KB × 30 s = 19,200 KB = 19.2 MB`. This number looks small, but at ten times the traffic it becomes 192 MB; if the sampler is configured with multiple instances and replicas to handle peaks and failover, for example 3 instances times 2 replicas, the memory budget needs to reach `192 MB × 6 = 1,152 MB`. This does not yet count per-span object overhead, indexes, and network queues, so actual usage will be higher.
+
+Tail sampling also requires all spans of the same trace to reach the same decision point; if spans are spread across multiple Collector instances, they need to be routed by trace_id or aggregated in the backend first, and routing and shared state add complexity and failure modes. The sampling component itself needs monitoring: buffer utilization, drop counts, decision latency, and instance restarts all affect final coverage. These operational costs should be evaluated together when deciding whether to adopt tail sampling, and placed in the same budget as the final retention rate and error coverage calculations in Section 3.4.
+
+### 6.3 The Four Components of Cost
+
+| Cost item                   | Driving factors                                                | Common misconception                                      | Control measures                                          |
+| --------------------------- | -------------------------------------------------------------- | --------------------------------------------------------- | --------------------------------------------------------- |
+| Collection and transmission | Data volume, span count, log line count, cross-region network  | Focusing only on storage unit price                       | Ingress filtering, head sampling, compression, batching   |
+| Storage                     | Retention time, replica count, snapshots, compression ratio    | Ignoring replicas and snapshots                           | Tiered retention, downsampling, lifecycle deletion        |
+| Query                       | Scan volume, refresh frequency, concurrent queries, time range | A big dashboard scanning 30 days of raw data every minute | Pre-aggregation, recording rules, limiting default ranges |
+| Labor                       | Pipeline and panel maintenance, rule cleanup, on-call handling | Not counted in total cost                                 | Templating, clear ownership, regular inventory            |
+
+Observability cost consists of four parts: collection and transmission, storage, querying, and labor. Collection is usually billed by data volume, span count, or log line count; storage by retention time, replica count, and compressed size; querying by scan volume, concurrency, or compute resources; labor includes pipeline upgrades, panel maintenance, alert rule cleanup, and on-call handling. Looking only at the storage unit price ignores query and labor spending; these two can grow faster than storage as query frequency, dashboard count, and pipeline maintenance complexity change, so budget estimates should list all four items separately and estimate them from actual usage.
+
+Storage cost can be estimated with a simple model: let D be the daily raw data volume, r the average compression ratio, k the replica count, and T the retention days; then the compressed retained volume is `D × T × k ÷ r`. The compression ratio r depends on data type, field repetition rate, and encoding; log text, trace attributes, and metric values compress very differently, so it must be measured on actual samples rather than using a fixed constant. Replicas and snapshots multiply occupancy, so the backup strategy should be included when calculating the budget.
+
+Query cost is easily underestimated. A dashboard that refreshes every minute and scans 30 days of raw data each time may consume more compute resources than storage itself; when multiple on-call engineers open multiple dashboards at the same time, query amplification is even more pronounced. Common queries should be precomputed through recording rules or materialized views, dashboard default time ranges should be set to the common troubleshooting window, and long-period analysis should go to a separate archive data source.
+
+### 6.4 Retention Periods and Downsampling
+
+A common starting point for retention strategy is tiering by "recent is precise, old is coarse": keep raw granularity for the most recent 7 days, 1-minute aggregates for 7 to 30 days, and 5-minute or 1-hour aggregates beyond 30 days. The reason for tiering is that troubleshooting mostly happens in the most recent few days, while historical data is used more for capacity planning and trend analysis, with different precision requirements; the specific boundaries should be adjusted according to traffic, storage cost, and lookback needs.
+
+Downsampling loses peaks. After aggregating instantaneous spikes within a minute into a one-minute average, P99 and maximum values may be smoothed away; downsampled data is suitable for observing trends, not for locating short-lived incidents. Short-lived incidents need to be confirmed against raw data or traces; a downsampled curve cannot be used to prove there was no spike at the time. When downsampling quantiles, keep histogram buckets or merged bucket counts rather than directly averaging quantiles.
+
+Retention periods also need to align with compliance and audit requirements. Audit logs, access logs, and error logs may have different legal or internal retention periods and cannot all be set to the same value; data beyond the retention period must actually be deleted, including backups and snapshots. Cleaning only the primary index without cleaning snapshots leaves the data in existence, and it still counts as retained in a compliance audit. Retention policy changes should go through review and be recorded, to avoid mistakenly deleting data still within the investigation window in order to save cost.
+
+These trade-offs ultimately need to land on a configurable, verifiable set of data volumes and budgets; when parameters change, coverage, storage, and alert thresholds should all be recalculable.
+
+## 7. Complete Example
+
+The first six chapters discussed signal division of labor, metric definitions, trace and log correlation, SLO alerting, and sampling and cost. Below, a parameter example for an order service ties these choices together. All traffic, latency, SLO, cost, and budget parameters in this example are assumptions set to demonstrate the calculation structure; they do not represent any team's actual production data. After replacing the parameters, you can re-verify the configuration, coverage, and budget.
+
+### 7.1 Scenario and Constraints
+
+Suppose a Node.js order service is deployed on 8 instances, with peak traffic of 200 req/s, a P95 latency target of 300 ms, an SLO of 99.9% (30-day window), 30-day observability data retention, and an assumed monthly observability storage budget of 500 GB. The service accesses PostgreSQL when handling order requests and calls an external payment gateway; the payment gateway occasionally times out, and observability data must be used to determine whether it affects users. The constraints also include keeping observability overhead below 3% of CPU; this ceiling needs to be verified in the staging environment by comparing CPU usage before and after enabling instrumentation under the same load-test traffic.
+
+The three questions to answer correspond to the three signal types: whether payment gateway timeouts affect users requires traces showing the call chain and error status; how much of the latency comes from slow database queries requires latency distributions broken down by instance and route plus resource metrics; whether a specific failed request can be traced to a particular order and downstream dependency requires logs correlated with trace_id. The three questions are connected through the same trace_id; if any layer lacks the correlation field, the chain breaks in the middle.
+
+The acceptance criteria are therefore written as follows: all three layers—entry, database, and payment call—have spans; error spans carry status and error type; latency metrics can be broken down by instance and route; any error log can find its corresponding trace in the tracing system. Only when these conditions are met can the path from metrics to traces to logs be followed through during an incident.
+
+The most easily overlooked constraint is the CPU ceiling. Auto-instrumentation adds object allocation, context propagation, and attribute serialization overhead to every request; the more attributes, the higher the sampling ratio, and the greater the concurrency, the more noticeable the overhead. 3% is the target set in this example; actual overhead must be measured under load testing. If it exceeds the target, first trim attributes and disable low-value plugins before considering lowering the sampling rate, because lowering the sampling rate also affects error coverage.
+
+### 7.2 Instrumentation Implementation
+
+The minimal tracing configuration is loaded at the earliest point in the application entry. The code below gives the integration skeleton; package names and exporter configuration evolve with SDK versions, so verify against the documentation for the version in use.
+
+```js
+// tracing.js: load at the earliest point in the application entry
+const { NodeSDK } = require('@opentelemetry/sdk-node')
+const { OTLPTraceExporter } = require('@opentelemetry/exporter-trace-otlp-http')
+const { HttpInstrumentation } = require('@opentelemetry/instrumentation-http')
+const { ExpressInstrumentation } = require('@opentelemetry/instrumentation-express')
+const { PgInstrumentation } = require('@opentelemetry/instrumentation-pg')
+const { ParentBasedSampler, TraceIdRatioBasedSampler } = require('@opentelemetry/sdk-trace-base')
+
+const rawHeadRatio = Number(process.env.OTEL_HEAD_SAMPLE_RATIO ?? '1')
+const headRatio = Number.isFinite(rawHeadRatio) ? Math.min(1, Math.max(0, rawHeadRatio)) : 1
+
+const sdk = new NodeSDK({
+  serviceName: 'order-service',
+  sampler: new ParentBasedSampler({ root: new TraceIdRatioBasedSampler(headRatio) }),
+  traceExporter: new OTLPTraceExporter(),
+  instrumentations: [new HttpInstrumentation(), new ExpressInstrumentation(), new PgInstrumentation()],
+})
+
+sdk.start()
+```
+
+This configuration does three things: it automatically creates spans for inbound and outbound HTTP calls, Express routes, and PostgreSQL queries; it uses ParentBasedSampler so downstream services inherit the entry's sampling decision, reducing half-traces; and it sets the entry head sampling ratio from an environment variable, clamps the value between 0 and 1, and falls back to the default value of 1 when the environment variable is not a valid number. The example sets the default entry ratio to 100% so the Collector can see complete traces and then perform tail sampling under the rule of keeping all errors and sampling normal requests. The exporter can use standard OTLP environment variables to specify the Collector address and protocol, such as `OTEL_EXPORTER_OTLP_ENDPOINT`, avoiding hardcoding environment-specific addresses in code; confirm the exact variable names and exporter options for the SDK version in use. If order service traffic is too high, the entry can apply a low sampling ratio first, but you must accept the error coverage ceiling calculated in Section 3.5, or move the error retention policy forward to dimensions the entry can recognize.
+
+On the logging side, use a child logger or a logging library hook to add trace_id, avoiding passing it manually on every line. Below, pino and the OpenTelemetry API demonstrate reading identifiers from the current span and writing them into log fields.
+
+```js
+const pino = require('pino')
+const { trace } = require('@opentelemetry/api')
+
+const logger = pino({ base: { service: 'order-service', env: process.env.NODE_ENV } })
+
+function logEvent(level, event, fields) {
+  const span = trace.getActiveSpan()
+  const ctx = span ? span.spanContext() : null
+  logger[level]({ ...fields, trace_id: ctx?.traceId, span_id: ctx?.spanId }, event)
+}
+```
+
+logEvent writes the currently active trace_id and span_id into every log line; the log backend indexes by trace_id, and the tracing system looks up the same field in reverse. The field names and formats in both systems must match for jump links to be constructed; in production, AsyncLocalStorage or an equivalent mechanism should also ensure asynchronous callbacks can retrieve the current span, and timestamps, level, and environment fields should be added uniformly in the logging library. Business fields such as order_id in logs are used to jump from traces to business records; sensitive information is handled according to the redaction rules in Section 4.1.
+
+Sampling ratios are not hardcoded. The entry ratio, the Collector's tail retention rules, and the error retention policy are configured separately; environment variables provide defaults and bounds, and non-numeric input falls back to the default, preventing a single misconfiguration from sending all spans to the backend. After changing sampling configuration, re-verify the final retention rate and error coverage, because the entry and Collector ratios multiply; looking at only one layer easily leads to misjudgment.
+
+On the metrics side for Prometheus, the application or collection middleware also needs to expose request counts and latency histograms, using the `_total` and unit suffixes per the naming conventions in Section 2.5. The `http_requests_total` used in the alert rule below assumes aggregation by `service` and `status` labels; route and instance labels can be added, but cardinality must be estimated first.
+
+### 7.3 Alerting Rules
+
+An SLO of 99.9% corresponds to an allowed failure rate of 0.1%. Using the multi-window parameters from Section 5.3, burning 2% of the monthly budget in 1 hour corresponds to a burn rate of 14.4, and the 1-hour window error rate threshold is `14.4 × 0.001 = 0.0144`, or 1.44%; the 5-minute short window uses the same threshold to confirm the problem is still occurring[9]. The rule is written in PromQL as follows.
+
+```yaml
+groups:
+  - name: order-service-slo
+    rules:
+      - alert: OrderServiceErrorBudgetBurn
+        expr: |
+          (
+            sum(rate(http_requests_total{service="order-service",status=~"5.."}[1h]))
+            / sum(rate(http_requests_total{service="order-service"}[1h]))
+            > 14.4 * 0.001
+          )
+          and
+          (
+            sum(rate(http_requests_total{service="order-service",status=~"5.."}[5m]))
+            / sum(rate(http_requests_total{service="order-service"}[5m]))
+            > 14.4 * 0.001
+          )
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: 'order-service 1h error budget burn above 14.4x'
+          dashboard: '/d/order-service'
+          runbook: '/runbooks/order-service/error-budget-burn'
+```
+
+In the rule, `status=~"5.."` counts server errors as failures; if the SLI also treats client timeouts as failures, you need a unified failure counter or include timeouts in the expression, otherwise the numerator in alerts and SLO reports will not match. `for: 5m` makes the condition trigger only after persisting for 5 minutes, preventing transient jitter from paging directly; the 1-hour window confirms sustained budget consumption, and the 5-minute window confirms the problem has not recovered. The 14.4 and 0.001 in the rule come from the burn rate table in Section 5.3 and the SLO conversion, respectively; update them together when changing the SLO or windows. The dashboard and runbook annotation examples use relative paths on the internal platform, with the notification template prepending the site address; replace them with the team's actual addresses during integration and check in a test notification that the links open.
+
+Before the rule goes live, run an injection test. The following times are estimated under the assumptions of "error rate is 0 before injection, total request rate stays stable during injection, and evaluation occurs at 1-minute intervals": starting at t = 0, make 2% of requests return 500; let t be the injection duration in minutes; the error share in the 1-hour window is `2% × min(t, 60) ÷ 60`, crossing the 1.44% threshold at `t ≈ 43.2` minutes (first exceeding at minute 44 under 1-minute evaluation); the 5-minute window crosses the threshold at `t ≈ 3.6` minutes and is already at 2% by minute 43.2. Therefore, "both the 1-hour and 5-minute windows exceed the threshold" holds from about minute 43.2; adding the 5-minute persistence of `for: 5m`, the alert fires only at about minute 48.2 (about minute 49 under 1-minute evaluation), so the staging test needs to inject continuously for about 48 to 50 minutes. After firing, confirm that one page notification is produced per route (whether notifications repeat depends on Alertmanager's repeat and grouping configuration); then stop injection. The 5-minute window falls below 1.44% after about 1.4 minutes and the alert resolves, while the 1-hour window falls below 1.44% only after about 16.8 minutes. If you check only the long window, the alert persists after recovery; if you look only at the short window, brief jitter triggers repeatedly. The test also verifies that routing reaches the order service on-call and that the notification contains openable dashboard and runbook paths.
+
+### 7.4 Result Verification
+
+Recompute the data volume for this example using the parameters from Sections 3.5 and 6.2. The raw span volume is still calculated at 200 req/s, 8 spans per request, 0.4 KB per span, and 30-day retention, again giving 4,147,200,000 spans, about 1.66 TB. The example in Section 7.2 keeps entry head sampling at 100%; assuming error traffic is 1% and fully retained while normal traffic is 99% and retained at 2%, the final retention ratio is `1% × 100% + 99% × 2% = 2.98%`, and 30-day storage is `1.66 TB × 2.98% ≈ 49.4 GB`, about 9.9% of the 500 GB monthly budget, below the budget ceiling. If the entry switches to 10% head sampling, the combination from Section 3.5 drops to about 34.5 GB, but error trace coverage also drops to 10% of error requests, requiring an explicit trade-off between budget and error visibility.
+
+The tail sampling buffer, using the parameters from Sections 3.5 and 6.2, is 19.2 MB (30-second buffer, 200 req/s, 8 spans/request, 0.4 KB/span); if peak traffic is estimated at ten times and configured with 3 instances × 2 replicas, the buffer memory budget is about 1.15 GB, which must be reserved in the Collector deployment specification and monitored for actual usage. This calculation assumes each span's serialized size is stable and decisions complete within 30 seconds; larger attributes or longer timeouts raise usage.
+
+CPU overhead cannot be calculated directly from the above parameters; it must be measured in staging by comparing CPU usage before and after enabling observability under the same load-test traffic. If the measurement exceeds the 3% constraint, check in order of impact: high-cardinality fields or large attributes entering spans, non-critical libraries and frameworks being auto-instrumented, synchronous log serialization blocking requests, and increased serialization volume from sampling ratio and concurrency. After identifying the cause, adjust the configuration and rerun a load test to confirm overhead returns within the constraint.
+
+Latency and error verification likewise follows the troubleshooting path rather than relying on a set of hardcoded production numbers. Pick a hypothetical slow trace with duration near the 300 ms target and read the segment durations from the call tree: assuming the root span is 300 ms, of which the payment call is 240 ms, the database query 30 ms, and application processing 30 ms, the tail latency falls mainly on the payment call; the next step is to inspect the payment client's timeout, retry, and connection pool metrics, and open the corresponding logs via trace_id to confirm the order and response code. In a real system the numbers come from actual spans; the key is that the call tree, error markers, and trace_id support this verification path.
+
+Alert and log verification is completed in the staging injection test: per the assumptions in Section 7.3, inject 2% 500 errors continuously for about 48 to 50 minutes, observe the 1-hour window crossing 1.44% after about 43.2 minutes and the 5-minute window crossing earlier, and one page firing once `for: 5m` is satisfied; after stopping injection, the 5-minute window falls below the threshold after about 1.4 minutes and the alert resolves, while the 1-hour window falls below 1.44% only after about 16.8 minutes. Any log with an error marker should find its corresponding trace by trace_id; any sampled trace should jump to its corresponding logs. A rule that has not been verified by injection or replay counts only as configured, not as usable. Verification records should save parameters, observed results, and deviations for comparison the next time the SLO or sampling strategy is changed.
+
+## 8. Failure Modes and Troubleshooting
+
+The worked example in Chapter 7 shows the normal configuration and verification process, and those processes depend on the observability system itself working correctly. Observability systems also fail, and their failures are often more insidious: the business keeps running, but you can no longer see it, or you can't see it accurately. This chapter lists common symptoms and the order in which to handle them, and discusses how to use postmortems and regression to prevent the same problems from recurring.
+
+### 8.1 Failure Mode Table
+
+| Symptom                            | Possible Cause                                                                          | How to Check                                                              | Direction for Fix                                                          |
+| ---------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| Dashboards completely empty        | Collection target changed, label rewriting, wrong scrape address                        | Check target status, recent scrapes, and release records                  | Fix collection config, restore labels, re-register targets                 |
+| Metrics jump in a sawtooth pattern | Counter reset to zero on restart, wrong type used, rate window too short                | Check raw series, process restart records, and rate window                | Use counter with rate, tune the window to the restart cadence              |
+| P95 suddenly improves              | Quantiles averaged, buckets too coarse, sampling bias                                   | Check the query expression, aggregation dimensions, and bucket boundaries | Merge histogram buckets, reset buckets, verify the sampling distribution   |
+| Trace only half complete           | Context lost at async or service boundaries, plugin failure                             | Walk through traceparent and the log timeline segment by segment          | Add plugins, propagate context explicitly, fix pass-through config         |
+| Errors not found in logs           | Level filtering, dropped by sampling, wrong index field mapping                         | Check collection config, drop counts, and index mapping                   | Adjust levels, keep all errors, fix field mapping                          |
+| Alert storm                        | Downstream failure triggers cascading alerts, thresholds too dense, missing suppression | Look at alert time ordering, dependencies, and suppression rules          | Add suppression, route by root cause, merge duplicate rules                |
+| Bill suddenly doubles              | Label cardinality growth, retention or replica changes, debug logging enabled           | Check series count, span count, index size, and config changes            | Remove high-cardinality labels, tier retention, disable debug and set caps |
+| Query timeouts                     | Scan range too large, no pre-aggregation, too many concurrent queries                   | Check query plans, dashboard default ranges, and refresh frequency        | Pre-aggregate, shorten default ranges, adjust resources and concurrency    |
+
+The symptoms in the table often appear in groups. A doubled bill and query timeouts may come from the same newly added high-cardinality label; a half-complete trace prevents latency metrics and logs from aligning with each other; a sudden improvement in P95 may mean either a higher cache hit rate or that the aggregation switched from a histogram to an average. The checking methods must be able to trace a symptom back to raw data and configuration, rather than stopping at dashboard-level comparison.
+
+### 8.2 Troubleshooting Order
+
+When troubleshooting problems in the observability system itself, the order is the reverse of troubleshooting business failures: first confirm whether the data arrived, then confirm whether the data is correct, and finally confirm whether the display is correct. If the collection side is dropping data, no amount of dashboard tuning downstream will help; if the data arrives but the definitions are wrong, the more refined the dashboard, the more misleading it becomes.
+
+The first step is to check collection targets: whether the target is up, whether the most recent scrape succeeded, whether labels were rewritten or dropped, and whether there was a recent instance migration or configuration release. The second step is to check raw series: read a single series directly in the query interface, confirm that timestamps advance and values change, and compare against application-side counters or logs to rule out a wrong dashboard query expression. The third step is to check aggregation: verify the rate window, aggregation dimensions, quantile algorithm, and bucket boundaries, confirm that nothing that should use sum is being averaged, and confirm that counter and gauge types are chosen correctly.
+
+The fourth step is to check downstream: whether the tracing backend is rejecting or rate limiting, whether the log pipeline queue is backing up, whether alerts are covered by suppression rules, and whether notification channels are reachable. The observability pipeline itself has queues and backpressure: a Collector drops data once memory hits its limit, and a log collector stops sending once its disk fills up. The drop counts, queue lengths, latency, and own resource usage of these components need to be monitored. Otherwise, when a failure occurs, the observability pipeline's own drop counts and queue metrics may go missing along with everything else, making it hard for the troubleshooter to tell which segment the data stopped at.
+
+### 8.3 Postmortems and Regression
+
+A postmortem should answer five questions: when the symptom started, why it wasn't detected earlier, which signal could have exposed it earlier, what the fix did, and how to prevent the same problem from recurring. The second and third questions point directly at gaps in the observability system, such as a missing metric, a missing span attribute, a missing alert, or a missing dashboard view; only when these two questions are answered clearly will the postmortem leave behind actionable improvement items.
+
+Action items must be specific down to fields, thresholds, and verification methods. Writing "strengthen monitoring" cannot be accepted; writing "add a timeout counter to payment calls and set multi-window alert thresholds based on the SLO" can be implemented. Each action item should have an owner, a completion date, and verification conditions; once complete, replay a failure scenario in staging to confirm that the new signal actually appears, the alert actually fires, and the runbook can be followed end to end.
+
+Regression testing must cover the observability pipeline itself. Before a release, use a fixed script to send a batch of tagged requests and confirm that metrics, traces, and logs can all find the same trace_id and the same business identifier; after changing sampling, collector, or log pipeline configuration, run it again and verify that fields, sampling coverage, and drop counts have not changed unexpectedly. The observability system is also a production system, and its configuration changes likewise need review, canary or replay verification, and a rollback plan.
+
+The practices for troubleshooting and regression should in turn guide the build: which conditions count as acceptance, which scenarios are not worth investing in, and who maintains the system after launch all need to be written down clearly at the start of the project.
+
+## 9. Acceptance and Boundaries
+
+The first 8 chapters go from the localization path to failure troubleshooting; when it comes to the build phase, the hardest part is confirming whether the observability system can actually answer questions, under what conditions you should not build your own, and who maintains it after launch, rather than connecting more data sources. This chapter organizes these questions into an acceptance checklist, boundary notes, and maintenance responsibilities, to serve as a reference for project kickoff and postmortems.
+
+### 9.1 Acceptance Checklist
+
+The checklist is organized around "can it answer questions," not around how many data sources are connected. Each item should be verifiable during a failure drill or on the day of a real failure, without relying on documentation written after the fact:
+
+- Any user-visible endpoint can be broken down in metrics by instance, route, and status code.
+- Any error log can be traced to its corresponding trace via trace_id, and vice versa.
+- Every SLO has an explicit SLI definition, statistical window, error budget, and budget consumption rule.
+- Every paging alert corresponds to an executable runbook and has undergone at least one injection or failure drill.
+- Collection overhead has a cap; time series count, span count, log volume, and query resources are all within budget.
+- Retention policy is tiered by data purpose, and expired data is deleted along with backups and snapshots according to policy.
+- On-call staff can complete a "metrics to traces to logs" investigation within ten minutes during a drill.
+- Metric naming, the label dictionary, and SLO definitions are documented, and changes are reviewed and traceable.
+
+These items depend on one another. Without a unified SLI definition, budget rules cannot be verified; without trace_id correlation, logs and traces can only be compared by hand; without a collection budget and tiered retention, the earlier items may hold initially but will fail as traffic grows. During acceptance, you can record the verification method and result for each item, for example by walking from an injected error's alert through to the logs and recording the time taken and the breakpoints, as a basis for later improvement.
+
+### 9.2 Boundary Notes
+
+Building your own observability platform has clear scope and boundaries. In scenarios with few services, no dedicated ops staff on the team, and failures that can be quickly recovered by restarting, a managed APM or the cloud provider's built-in monitoring is usually more cost-effective. Building your own means maintaining four systems: collectors, storage, query, and alerting; component upgrades, capacity planning, and failure handling all consume engineering time. Labor cost is often higher than software and hardware cost, and it grows with the number of services.
+
+Batch processing, offline jobs, and internal tools are also not suited to having online-service SLOs applied directly. They have no sustained traffic, and P95 and error budgets fluctuate heavily at low sample sizes, so they mean little; it is more appropriate to observe job success rate, runtime, latency distribution, failure retries, and data quality. Forcing an online-service template onto batch jobs produces a large number of dashboards and alerts with no explanatory power.
+
+There is another situation where further investment is not appropriate: the team has no on-call mechanism, and nobody looks at alerts. In that case, prioritize establishing on-call and incident response processes, and keep only the most basic availability and error rate in the observability system; when alerts go out and nobody handles them, it can create the impression within the team that "someone is already on it," and before the response process is stable, keeping a small number of basic metrics that someone actually watches is more appropriate than continuing to add alerts nobody receives. Logs subject to compliance retention need separate confirmation with legal and compliance, and are outside the coverage of the online SLO template.
+
+### 9.3 Maintenance Responsibilities
+
+The platform team owns the collection pipeline, storage, query, and alert routing; the service team owns instrumentation, SLI definitions, and runbooks. Both sides need clear points of contact and change processes, otherwise when problems occur you get the mutual waiting of "the pipeline is fine, the instrumentation is wrong" and "the instrumentation is fine, the pipeline is dropping data." Review of new metrics and labels, review of SLO definition changes, and approval of alert threshold adjustments are all concrete points where the responsibility boundary lands.
+
+Conduct a periodic inventory of observability assets (for example, quarterly): which metrics nobody has queried for a long time, which dashboards haven't been opened in ages, which alerts have never fired or were never handled when they did. Assets nobody uses should first be downsampled or archived, then considered for retirement; the observability system also needs metabolism, and assets that only grow will slow down queries, raise costs, and make the genuinely useful dashboards hard to find.
+
+Changes must leave a record. Collection configuration, sampling rates, retention periods, alert thresholds, and dashboard templates are all managed as configuration, with changes going through review and a rollback path preserved. Changes to the observability system do not directly affect user requests, but they directly affect the ability to troubleshoot the next failure, so their change risk should be treated the same as business code; critical changes should also be paired with replay testing or canary verification.
+
+Acceptance, boundaries, and responsibilities define the scope of the observability system; within that scope, the implementation order depends on the breakpoints along the existing troubleshooting path and on cost constraints.
+
+## 10. Conclusion
+
+The maturity of an observability system depends on whether on-call staff can rely on it to make verifiable judgments at 3 a.m.; the number of connected data sources does not demonstrate this. Returning to the question at the start of the article: when a user says "the endpoint got slow," can the team get to the piece of code that caused the problem within ten minutes? The following expands on three aspects: the troubleshooting path, definitions, and cost.
+
+In terms of implementation order, the troubleshooting path should be established before dashboards. Dashboards are organized by question, and every chart should point to the next step; metrics, traces, and logs are connected into a path through unified identifiers, and idle dashboards and long-unqueried metrics need to be cleaned up. If you accumulate dashboards first and add correlation fields later, troubleshooting will still involve manual comparison across multiple systems.
+
+Definitions are the prerequisite for numbers to be comparable. Quantiles, error rates, the numerator and denominator of SLOs and budgets, statistical windows, and aggregation methods need to be defined in advance and reused consistently across dashboards, alerts, and postmortems; when definitions are inconsistent, new metrics are hard to align across the team and instead increase the cost of explanation.
+
+When choosing a sampling method, account for cost and visibility together. Collection, storage, query, and labor all have costs, and sampling location and retention policy should be calculated based on the final retention rate, error coverage, and troubleshooting needs; the visibility of errors and slow requests must be accounted for separately and must not be masked by the average sampling rate, and if necessary, recalculate with your own parameters using the worked example in Chapter 7.
+
+In practice, you can start by covering three layers—entry, database, and downstream calls—then add cache, queues, and third-party dependencies; start by defining two SLIs, error rate and latency, then add quality metrics by business importance; start by using a managed service to validate the troubleshooting path and cost, then decide whether to build your own. At each step, replay a real failure or a staging injection once, record the parameters, results, and breakpoints, and then adjust the next round of configuration.
+
+The worked examples and tables in this book are decision models: the formulas are for checking which item is amplifying cost or risk, and the parameters need to be replaced with your own traffic, latency, compliance, and budget; when the assumptions do not hold, you should revise the model or add actual measurements, rather than treating the example results as promises.
+
+For a more complete implementation of log structuring, collection, and visualization, you can continue reading [Node.js Logging: Structuring, Collection, and Visualization](/posts/nodejs-logging-monitoring-guide).
+
+## References
+
+1. OpenTelemetry. Signals. OpenTelemetry Documentation. [Signals | OpenTelemetry](https://opentelemetry.io/docs/concepts/signals/)
+2. Ewaschuk, R. Monitoring Distributed Systems. Site Reliability Engineering, Chapter 6 (Beyer, B., ed.). Google. [Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/)
+3. Prometheus Authors. Metric types. Prometheus Documentation. [Metric types | Prometheus](https://prometheus.io/docs/concepts/metric_types/)
+4. Prometheus Authors. Histograms and summaries. Prometheus Documentation. [Histograms and summaries | Prometheus](https://prometheus.io/docs/practices/histograms/)
+5. Prometheus Authors. Metric and label naming. Prometheus Documentation. [Metric and label naming | Prometheus](https://prometheus.io/docs/practices/naming/)
+6. W3C. Trace Context. W3C Recommendation, 23 November 2021. [Trace Context](https://www.w3.org/TR/trace-context/)
+7. OpenTelemetry. Sampling. OpenTelemetry Documentation. [Sampling | OpenTelemetry](https://opentelemetry.io/docs/concepts/sampling/)
+8. Prometheus Authors. Feature flags. Prometheus Documentation. [Feature flags | Prometheus](https://prometheus.io/docs/prometheus/latest/feature_flags/)
+9. Thurgood, S., Frame, J., Lenton, A., Quinito, C., Tolchanov, A., Trdin, N. Alerting on SLOs. The Site Reliability Workbook, Chapter 5. Google. [Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/)
+10. Grafana Labs. Introduction to exemplars. Grafana documentation. [Introduction to exemplars | Grafana documentation](https://grafana.com/docs/grafana/latest/fundamentals/exemplars/)
+
+## Appendix: Core Glossary
+
+| Term                  | Explanation                                                            | Role in Observability and Troubleshooting                                     |
+| --------------------- | ---------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| APM                   | A monitoring and analysis system for application performance           | Organizes application-layer metrics, traces, logs, and alerts                 |
+| SLI                   | A metric used to measure service quality                               | Its definition determines whether the SLO and budget are trustworthy          |
+| SLO                   | A target value set for an SLI                                          | Determines the error budget, release cadence, and alert intensity             |
+| Error budget          | The failure allowance within a statistical window                      | Converts a reliability target into a consumable allowance                     |
+| Burn rate             | The multiple of the normal rate at which the error budget is consumed  | Determines multi-window alert thresholds and budget consumption speed         |
+| Multi-window alerting | Checking burn rate conditions on long and short windows simultaneously | Reduces false positives and speeds up alert resolution after recovery         |
+| trace                 | The complete call record of one request across services                | Locates which segment is slow and who called whom                             |
+| span                  | A single operation within a trace                                      | Records duration, status, attributes, and errors                              |
+| Context propagation   | Passing trace context via HTTP headers or message attributes           | Ensures cross-process and async calls belong to the same trace                |
+| Head sampling         | Deciding proportionally whether to keep a request at its start         | Low overhead, but errors may be randomly dropped                              |
+| Tail sampling         | Deciding whether to keep a trace after it completes                    | Can retain errors and slow requests, but needs buffering and state management |
+| Label cardinality     | The number of time series formed by metric label combinations          | Determines storage and query cost and collection stability                    |
+| exemplar              | A trace reference attached to a metric sample                          | Jumps from a metric chart to a specific trace                                 |
+| RED / USE             | Request-oriented and resource-oriented metric methods                  | Determines which metrics to watch at the service and resource layers          |
+| Structured logs       | Log records with fixed, searchable fields                              | Correlate with traces via trace_id and provide event context                  |

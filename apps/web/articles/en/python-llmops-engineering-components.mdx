@@ -1,0 +1,814 @@
+---
+title: 'Python LLMOps Engineering: VSCode, Components, and Pipelines'
+summary: 'Turn one-off LLM scripts into reproducible, resumable, and accountable Python engineering: pin the interpreter and lock files, configure a dev container, validate configuration and secrets with pydantic-settings, set timeouts and jittered retries for model clients, version evaluation sets, support checkpoint resume and task orchestration, and provide recomputable cost and retry worked examples, failure modes, an acceptance checklist, and applicability boundaries.'
+category: 'AI'
+tags: ['Python', 'LLMOps', 'VSCode', 'Pipeline', 'Engineering']
+author: 'Max Zhang'
+date: '2024-09-21'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+Calling a large model API once from Python takes only a few dozen lines of code. When that code needs to run every day, be maintained by multiple people, and produce results used for launch decisions, the problem expands from "did the request succeed" to another set of constraints: can the same set of dependencies be installed six months later, how should configuration and secrets be layered, how should timeouts and rate limiting be brought under control, can results be compared after the evaluation set changes version, and does an interrupted batch task need to be billed again. Model output carries sampling randomness and cannot be fixed word for word; the engineering components around the model can fix the remaining variables so that differences are locatable, costs are accountable, and failures are recoverable. This article discusses that engineering shell; it does not go into prompting techniques, model selection, or fine-tuning methods.
+
+The core criterion throughout the article is **reproducibility**: the same code, the same set of locked dependencies, the same configuration and data version, the same model snapshot, and the same judging criteria, run on another machine or in CI, produce results with comparable distributions, and the difference between two results can be traced to a specific variable. Reproducibility does not aim for word-for-word identity; it requires that every variable other than model randomness be recorded and constrained. The generative AI profile published by NIST (NIST AI 600-1) is a cross-sector companion document to the AI Risk Management Framework (AI RMF 1.0) aimed at generative AI[8]. Mapping its risk management process onto a code repository, version pinning, reviewable evaluation, and attributable logs are a few of the engineering foundations selected in this article; this mapping is the author's judgment and does not mean the document prescribes these practices article by article. This article offers engineering practice recommendations and does not constitute compliance advice; where specific regulatory requirements are involved, they still need to be checked against the relevant industry.
+
+The article proceeds in the dependency order of engineering components. Chapter 1 breaks down the common breakpoints of a script and gives the boundaries of reproducibility and directory layering; Chapters 2 and 3 handle environment dependencies and configuration and secrets respectively; Chapter 4 discusses the client, timeouts, retries, idempotency, and logs of the model call layer; Chapters 5 and 6 handle versioned evaluation sets, batch processing, and task orchestration; Chapter 7 uses a parameterized worked example with 2,000 samples to connect configuration, client, resumable execution, and cost accounting; Chapter 8 uses a failure mode table and observability metrics to explain the troubleshooting order; Chapters 9 and 10 give the acceptance checklist, scope and boundaries, and conclusion. The cost and pass-rate figures in the article are parameterized worked examples with labeled assumptions or information from public sources, and do not represent statistics from any real organization.
+
+---
+
+## 1. From Script to Engineering
+
+Chapter 0 takes reproducibility as the dividing line of engineering. This dividing line is not determined by the number of directories or frameworks; it comes from a set of checkable constraints. Where a script breaks, which variables reproducibility needs to fix, how directories map to runtime boundaries, and in what order components should be filled in are the questions the following four sections answer in turn.
+
+### 1.1 The Three Breakpoints of a Script
+
+A working call script usually rests on three kinds of assumptions: the runtime environment does not change, inputs and configuration are clean, and failures rarely happen. The script works on the author's machine because these assumptions temporarily hold; handing it to a team to maintain means replacing each assumption with an executable check.
+
+The first breakpoint is the environment. Without a lock file, `pip install` resolves versions against the index as of the day of installation, and both direct and transitive dependencies drift; even if not a line of code changes, rebuilding the environment three months later may install different library versions, and the behavioral difference will be traced all the way from the model layer down to the dependency layer. Even if direct dependencies are pinned to fixed versions, transitive dependencies can still change, so a lock file recording the full resolution result and hashes is needed, along with a pinned Python minor version.
+
+The second breakpoint is configuration. Secrets, model names, concurrency counts, and timeouts are scattered across code constants, so changing one value means changing code and redeploying; problems like a misspelled model name or concurrency set to 0 often surface only at the first request. When configuration lacks type and range validation, errors can only be discovered through incidental runtime failures.
+
+The third breakpoint is failure handling. Network timeouts, 429 rate limiting, 5xx service errors, and malformed responses can all occur in batch tasks. A script that exits on an exception leaves no on-disk record of the completed portion, so a rerun either pays again for all samples or skips failed samples and contaminates the statistics. The three breakpoints correspond to three minimal components: interpreter and dependency locking, startup configuration validation, and task records with idempotency keys. Directory structure and orchestration frameworks should be considered only after these three are in place.
+
+### 1.2 A Minimal Definition of Reproducibility
+
+Reproducibility means that the same set of inputs produces outputs with comparable distributions once non-model variables are fixed. Temperature, sampling parameters, provider-side batching, and the model snapshot itself all affect results; what engineering can do is fix the interpreter, dependencies, configuration, data and prompt versions, model snapshot, and judging criteria, and write failures and retries into the record. That way, when the run moves to another machine, the remaining difference comes mainly from model randomness and can be identified and quantified.
+
+| Dimension        | Script approach           | Engineering approach                                            | Variables to fix                                    |
+| ---------------- | ------------------------- | --------------------------------------------------------------- | --------------------------------------------------- |
+| Interpreter      | Machine default version   | Minor version written into project config and `.python-version` | Python minor version and platform dependencies      |
+| Dependencies     | Manual pip install        | pyproject constraints plus lock file and hashes                 | Direct dependencies and all transitive dependencies |
+| Configuration    | Hardcoded in code         | Layered configuration plus startup validation                   | Effective configuration, units, and value ranges    |
+| Data and prompts | Local CSV, inline prompts | Versioned manifest plus prompt version number                   | Sample file hashes, prompt text version             |
+| Model            | Default alias             | Pinned snapshot or recorded alias and call date                 | Model snapshot, provider, and API version           |
+| Failure handling | Raise and exit            | Record sample status, retry budget, and checkpoints             | Attempts made, failure type, and location           |
+
+This table shows that reproducibility is a set of constraints, not a single switch. Fix the code but let the environment change, and the problem shows up in dependency differences; fix the environment and dependencies but use a movable model alias, and behavior still changes after a provider upgrade; without versions for data and prompts, historical scores lose comparability. If the model provider offers snapshot versions, pin the snapshot in configuration; if only a rolling alias is available, at least record the alias, call date, and the model identifier in the response in the run manifest, treating external changes as inputs that need regression testing.
+
+There is a direct way to verify reproducibility: have another team member start from a blank machine, install dependencies and run a small batch using only the repository instructions, and observe whether the result format, duration, and logs match CI. The specific time limit is a team convention; what needs checking is whether there are manual steps not written into the repository, and whether local and CI read the same lock file and startup entry point. If the two reach different conclusions, variables are still left outside the repository.
+
+### 1.3 Boundaries of the Directory Structure
+
+The directory structure should reflect runtime boundaries, not personal categorization habits. A workable layout puts application code in `src/`, executable entry points in `tasks/`, per-environment configuration in `configs/`, tests in `tests/`, and keeps only data manifests and documentation in `data/`, with the data files themselves in object storage or a gitignored location.
+
+<Layers
+  label="Four-layer structure of a Python LLM application"
+  caption="The lower you go, the more stable it is: environment and dependencies fix the runtime, the application layer carries configuration, clients, and evaluation logic, and the task layer handles entry points, scheduling, and checkpoint recovery; dependencies point downward, and the application layer never imports the task layer."
+>
+  <Layer title="Task" note="Entry points / scheduling / checkpoint recovery" tone="amber" />
+  <Layer title="Application" note="Configuration / clients / evaluation logic" tone="mint" />
+  <Layer title="Dependencies" note="pyproject / lock file / hashes" />
+  <Layer title="Environment" note="Python version / virtual environment / container" />
+</Layers>
+
+The four layers in the diagram have a clear dependency direction. The task layer can import the application layer, and the application layer does not import the task layer, so tests can directly import configuration models, client wrappers, and judging functions without connecting to a database or parsing command-line arguments; configuration objects and clients are created by the task entry point and then injected. The dependency layer only describes libraries and version constraints and carries no business rules; the environment layer provides the interpreter and system libraries. Reverse imports cause module imports to have side effects, such as reading environment variables or opening network connections when a utility function is imported, which makes testing and reuse difficult.
+
+The number of directories is meaningless in itself. A small project can stay clear with a single module file plus `pyproject.toml`; many directories with entry points still scattered across multiple notebooks means the structure does not correspond to runtime boundaries. When splitting the structure, one criterion can be used: when a failure occurs, can you locate within a minute the files responsible for the interpreter, dependencies, configuration, clients, and task entry points; when writing tests, can you run the application-layer logic without network access.
+
+### 1.4 Order of Investment
+
+Engineering components are ordered by failure cost and information gain. Dependency locking comes first, because environment drift removes the baseline for all subsequent troubleshooting; next is startup configuration validation, which stops errors before money is spent calling the model; then structured logs and version records, so failures can be attributed to specific samples, prompts, and models; after that come client timeouts, bounded retries, and idempotency keys; when tasks need multiple triggers, cross-process recovery, or step dependencies, add checkpoints and orchestration.
+
+Inverting the order carries extra cost. Adding retries without logs leaves failures invisible and merely resends the same request; adding orchestration without a lock file lets different nodes resolve different dependencies, and the scheduler cannot correct the resulting differences; adding checkpoint recovery without idempotency keys bills completed samples again after a restart. To judge whether a component is worth adding, check whether it corresponds to a specific failure mode and its consequences; when the only reason is "we might need it later," record a todo first and revisit it when the same kind of problem appears a second time or before external delivery. This rule is a prioritization judgment; security, privacy, or contractual requirements can move it earlier.
+
+---
+
+## 2. Environment and Dependencies
+
+Failing to run on another machine is the first phenomenon engineering exposes, and the cause usually lies in the interpreter and dependency resolution. Chapter 1 listed environment drift as the first breakpoint; next we need to pin the interpreter and virtual environment, distinguish pyproject declarations from lock files, judge when a dev container is appropriate, and arrange dependency upgrades and security handling.
+
+### 2.1 Interpreter and Virtual Environment
+
+A project needs to pin the Python minor version, for example 3.12, not just write 3.x. Minor versions can include standard library deprecations, asyncio implementation adjustments, and security patches, and the behavioral differences are enough to make the same code fail on a new interpreter. Write `requires-python = ">=3.12,<3.13"` into `pyproject.toml` to declare the interpreter range the project supports; packaging and installation tools check the environment against it[1]. Under conventions supported by the local toolchain, use `.python-version` to hand the same version to the version manager, so the terminal and CI read the same declaration. The specific file names and behavior vary by tool, and the team should document actual usage in the README.
+
+A virtual environment isolates the package directory, not the interpreter itself. The environment created by `python -m venv .venv` is bound to the interpreter path used at creation time; after upgrading or removing the system Python, the old environment may stop working, so the virtual environment should be deleted and recreated after changing the interpreter. Conda suits scenarios that need non-Python binary dependencies, such as a specific version of a CUDA library; a pure Python service is lighter with venv plus a lock file, and its dependency sources are more uniform. Mixing the two in one environment makes dependency provenance hard to trace and is especially prone to resolution differences in CI.
+
+Choosing the wrong interpreter in the editor is a common failure. The interpreter path in the VSCode status bar at the bottom right or in `.vscode/settings.json` needs to point to `.venv/bin/python` (`.venv/Scripts/python.exe` on Windows), consistent with `which python` in the integrated terminal; otherwise you get the illusion that package installation succeeds in the terminal while imports fail in the editor. What the team standardizes is the install and startup commands; a specific tool or OS shell can follow each member's preference, as long as the commands are written into the repository.
+
+### 2.2 pyproject and Lock Files
+
+`pyproject.toml` is the declaration file for project metadata and direct dependencies. It describes the name, version, `requires-python`, `dependencies`, and `optional-dependencies` through the `[project]` table[1], and is maintained by people to express dependency ranges; it records constraints and does not contain the full resolution result of transitive dependencies. A lock file records all package versions and hashes from a particular resolution, is generated by a tool, and is handed to the installer to reproduce the environment.
+
+```toml
+[project]
+name = "llm-eval"
+version = "0.3.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "pydantic>=2.7,<3",
+  "pydantic-settings>=2.2,<3",
+  "httpx>=0.27,<1",
+  "tenacity>=8.3,<9",
+  "structlog>=24.1,<25",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.2,<9", "ruff>=0.5,<1"]
+```
+
+This declaration separates runtime dependencies from development tools: production or evaluation environments install the base dependencies, and development environments add the `dev` group. A common version-range strategy is to cap the major version and loosen the minor version, which leaves room for security patches while preventing incompatible cross-major changes from entering the build directly. Ranges that are too wide introduce behavioral changes through inadvertent upgrades, and ranges that are too narrow prevent new versions that fix vulnerabilities from being installed; running an upgrade test once a month is more sustainable than locking ranges down once and for all.
+
+| Tool      | Lock file or artifact | Generation method and characteristics                                   | Suitable scenarios                             |
+| --------- | --------------------- | ----------------------------------------------------------------------- | ---------------------------------------------- |
+| pip       | requirements.txt      | `pip freeze` records the environment; hashes must be enabled separately | Simple projects, fixed base images             |
+| pip-tools | requirements.txt      | Compiles a full resolution from requirements.in and supports hashes     | CI that needs explicit hash verification       |
+| Poetry    | poetry.lock           | Dependency resolution, virtual environments, and packaging in one       | Projects that publish Python packages          |
+| uv        | uv.lock               | Project workflow manages dependencies and lock file around pyproject[9] | New projects and frequent environment rebuilds |
+
+These tools produce different artifact formats but follow the same principles: commit the lock file to the repository, have CI install from the lock file and verify hashes or let the tool verify them, submit upgrades separately, and on conflicts regenerate the lock file with the tool and then run tests rather than manually merging conflict lines. Putting the lock file in gitignore, or having CI re-resolve the latest versions from pyproject on the spot, makes local and CI diverge again.
+
+### 2.3 Dev Container and VSCode
+
+A dev container writes OS packages, the interpreter, command-line tools, and editor extensions into `.devcontainer/devcontainer.json` in the repository. The Development Containers specification describes a development container as a container that can be used directly as a full development environment, with the goal of enriching the common development settings, tools, and configuration in the existing format[3]. The VSCode Dev Containers extension reads the `.devcontainer` configuration and opens the project in the container, which is a common usage in the tool ecosystem; specific menu names and operations vary with extension versions, and the team should record the client and opening steps in the README. It solves system-level differences: missing shared libraries such as libpq, inconsistent time zones and locale settings, and different compiler or command-line tool versions.
+
+Containers do not replace lock files. The container image provides the base runtime, and Python dependencies should still be installed from the lock file during the build step; otherwise version drift is merely sealed into the image. If the base image uses a mutable tag such as `python:3.12`, the image contents update over time and yesterday's environment differs from today's; for long-term reproducibility, pin the patch version and record the image digest, and write the extension list into the container configuration to avoid "only one member ever installed that plugin."
+
+The costs of containers are image build and startup time, file synchronization overhead, and requiring members to install a container runtime. When there are few dependencies and members use the same OS, venv plus `.python-version` and editor interpreter configuration are enough; when local compilation of extensions is needed, when collaborating across macOS/Linux/Windows, when external people need temporary access, or when CI should reuse the same image, dev containers pay off more. This is a trade-off; there is no default answer that fits every project.
+
+### 2.4 Dependency Upgrades and Security
+
+Dependencies need regular upgrades, with frequency determined by change risk. A common arrangement is to handle minor and patch versions monthly, evaluate major versions quarterly, and let security advisories trigger exceptions with patches applied at any time. Upgrades and feature development go into separate commits, so rollback does not require untangling business changes. A complete upgrade consists of modifying constraints, re-resolving the lock file, running unit tests, and running a small real evaluation batch; the last step cannot be skipped, because unit tests usually mock out the network client, and the effects of library version changes on default timeouts, retries, or serialization behavior will not surface under mocks.
+
+Security scanning goes into CI, for example running `pip-audit` against the environment resolved from the lock file to check a known vulnerability database. Scanners cover known issues in public databases; internal packages and undisclosed vulnerabilities still need code review. Scanning from the lock file is what makes the results correspond to the actually deployed versions. The policy can block merges when new high-severity vulnerabilities are found, and when an exception is truly needed, record the reason, owner, and expiry date rather than just sending a notification and waiting for someone to notice.
+
+Rolling back a failed upgrade should be done through version control: revert the corresponding commit and reinstall the lock file. Manually "installing the old version back" changes only one package, transitive dependencies do not roll back with it, and the environment may end up in an unverified combination. After rolling back, write the failure cause, conflicting versions, and reproduction commands into the change record so the next upgrade can avoid the same problem.
+
+---
+
+## 3. Configuration and Secrets
+
+Chapter 2 fixed the runtime environment and dependencies; the remaining variables are runtime configuration and credentials. How configuration is layered, where typed validation sits, the storage boundaries for secrets, and which errors should surface at startup versus only at call time determine whether the system can intercept foreseeable errors before the first model call.
+
+### 3.1 Configuration Layering
+
+Configuration is layered by maintainer and scope of effect, commonly in four layers: code defaults, `.env` files, environment variables, and command-line arguments. Defaults are maintained by developers and guarantee a safe, usable starting point locally after the repository is checked out; `.env` files are maintained by local developers, hold personal keys and debug switches, and do not enter version control; environment variables are injected by the deployment platform or operations, carrying production keys and instance information; command-line arguments are passed by the runner of the current task for one-off overrides, such as a quick validation run of only 100 samples.
+
+| Layer                  | Typical Source      | Maintainer      | Typical Content                                  | Enters Version Control                      |
+| ---------------------- | ------------------- | --------------- | ------------------------------------------------ | ------------------------------------------- |
+| Code defaults          | Configuration model | Developer       | Timeouts, concurrency, retry counts              | Yes                                         |
+| Environment file       | `.env`              | Local developer | Local keys, debug switches                       | No, only a field example is committed       |
+| Environment variables  | Deployment platform | Operations      | Production keys, instance and region identifiers | No                                          |
+| Command-line arguments | Launch command      | Current runner  | Batch size, sample limit, output path            | Enters the repository with scripts and docs |
+
+Priority runs from low to high in the same order as the table: later sources override earlier values. Temporary overrides are done via the command line without editing files; environment variables injected by the deployment platform override code defaults; `.env` files take effect only in the local environment. pydantic-settings supports reading configuration from environment variables, dotenv files, secret sources, and the command line, and allows customizing source priority[2], so layering does not require manually stitching together `os.environ`.
+
+The combination of the four layers can be trimmed to project complexity. The minimum usable configuration is code defaults plus deployment environment variables; add `.env` when multiple keys are needed locally; add the command-line layer when one-off batch parameters appear. The key boundary is that runtime environments do not contaminate each other: a production process should not accidentally read a `.env` on a developer's machine, and local debugging should not depend on the deployment platform's environment variables. One approach is to explicitly decide at the entry point whether to enable the dotenv source, for example passing `env_file=".env"` only in the local environment while other environments read from environment variables or a secret management service. When the startup log prints the effective configuration, secret fields must be masked, and non-sensitive fields should record their source and final value so it is easy to check which layer overrode which item.
+
+Naming conventions are also part of configuration design. All time fields carry a unit suffix, such as `timeout_seconds` and `connect_timeout_seconds`; concurrency and retries use `concurrency` and `max_retries`; token budgets use `max_output_tokens`. Use the same suffix for the same kind of value, to avoid putting milliseconds into a seconds field and to make startup validation error messages readable at a glance.
+
+### 3.2 pydantic-settings Validation
+
+Configuration is declared with a typed model and instantiated once at the process entry point to complete all validation. pydantic-settings loads settings from environment variables and secret files, and raises `ValidationError` on validation failure, with the error pointing to the mismatched field and environment value[2]. Missing fields, type errors, and out-of-range values all fail at startup, which is far cheaper than discovering a misspelled model name on the first call.
+
+```python
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="forbid",
+    )
+
+    api_key: SecretStr
+    base_url: str
+    model: str = "model-snapshot-2024"
+    prompt_version: str = "v7"
+    concurrency: int = Field(default=8, ge=1, le=32)
+    timeout_seconds: float = Field(default=30.0, gt=0, le=120)
+    max_retries: int = Field(default=2, ge=0, le=5)
+```
+
+Every field in the model has an explicit type and range constraint; the API endpoint and key are required items injected from the environment, avoiding different environments sharing the same default endpoint. `SecretStr` displays as a mask in prints and logs, and the raw value is read via `get_secret_value()` only when constructing the client, reducing the chance of secrets entering logs. The example's `env_file=".env"` targets local development; deployment environments should disable the dotenv source via a parameter or environment switch and instead have the deployment platform inject environment variables or a secret management service. The range constraints on `concurrency` and `timeout_seconds` block "concurrency of 0" and "negative timeout" at startup. The behavior of `extra="forbid"` needs to be spelled out: in pydantic-settings, the default strict setting causes entries in a `.env` file that match no field to trigger a validation error, whereas keys in ordinary environment variables that are not accepted by any model field are not read[2]. So when a field name is misspelled, required fields report missing, while fields with defaults may silently keep their default values. When strict interception of typos is needed in a multi-source environment, you can add a uniform `env_prefix` to fields and check at the entry point whether unknown environment variables under that prefix exist.
+
+After validation passes, the entry point passes the `Settings` object to the application layer, and business code no longer reads environment variables. Read once, validate once, pass down: only then does configuration have a single source, and tests can replace the external environment with a constructed `Settings` object. On load failure, output the field path, expected type, and validation reason given by pydantic verbatim to the log and exit with a non-zero exit code; do not cover the details with a vague "configuration error," since the field name and range are exactly the information needed to fix the configuration.
+
+### 3.3 Storage Boundaries for Secrets
+
+Local secrets go in a gitignored `.env`, and the repository commits only `.env.example`, listing field names, formats, and how to obtain them, without real values. Before committing, use hooks or CI to scan for secrets and prevent them from entering history. Once a secret is committed, deleting the file is not enough to eliminate the leak; clones, caches, and CI logs may retain copies, so the secret must be rotated immediately and access records checked.
+
+Production secrets are injected by the deployment platform or a secret management service and are not written into image layers or repository files. Container environment variables, cloud provider secret management services, and Kubernetes Secrets can all serve this role; the choice depends on whether the team can audit "who read the secret and when" and whether rotation requires rebuilding the image. Environment variables can be read within the process; a secret management service offers finer access control and auditing at the cost of an extra network read at startup, for which retry and timeout handling must be designed.
+
+Permissions are granted on a least-privilege basis. An evaluation task only needs permission to call the model, not account management, billing, or dataset management permissions; development, staging, and production use different secrets, and test environment secrets must not access production resources. When permissions are too broad, the impact of a single script mishap or secret leak extends beyond the cost of the calls themselves. Logs, exception stack traces, and error reports must filter out the `Authorization` request header, secret variables, and URL parameters containing secrets.
+
+Rotation follows the order "write the new, then switch, then revoke": write the new secret to the deployment platform, release a process that reads the new secret and confirm calls succeed, then revoke the old secret. Reversing the order creates a window of failed calls. Rotation records go into the operations log, noting time, environment, secret identifier, and operator, so they can be aligned with the provider's usage records.
+
+### 3.4 When Configuration Errors Surface
+
+Configuration and credential errors fall into four categories: structural errors, non-retryable runtime errors, retryable runtime errors, and business failures. Structural errors include missing fields, type mismatches, malformed URLs, and out-of-range values, and should fail at startup; non-retryable runtime errors include invalid keys (401/403), nonexistent model names (404), blocked quotas, and content moderation rejections, which should fail immediately and notify once detected; retryable runtime errors include 429 rate limiting, 5xx service errors, and connection timeouts, retried according to the budget in Chapter 4; business failures occur during response parsing and judging, recorded as failed samples and fed into aggregation and spot checks.
+
+| Error Category        | Typical Examples                                | When Detected | Handling                                                    |
+| --------------------- | ----------------------------------------------- | ------------- | ----------------------------------------------------------- |
+| Structural error      | Missing field, type error, timeout less than 0  | At startup    | Non-zero exit, output field path and reason                 |
+| Non-retryable runtime | 401 authentication failure, 404 model not found | On first call | Fail immediately, alert, keep provider error code           |
+| Retryable runtime     | 429, 502/503/504, connection timeout            | During calls  | Bounded backoff retry, fail when budget is exceeded         |
+| Business failure      | Output does not match format, refusal to answer | At judging    | Record sample result, feed into aggregation and spot checks |
+
+These four categories correspond to different recovery actions; mixing them causes retries to amplify unrecoverable problems. Startup validation blocks structural errors before the task loop; the entry point catches validation exceptions and exits with a non-zero status so the scheduler can recognize the failure and trigger alerting. Runtime errors must preserve the provider's original error code, request identifier, and a necessary response summary, while generating an actionable hint, such as "401 authentication failure: check whether `LLM_API_KEY` and `base_url` match in the current environment." Error messages serve on-call handling, and original error codes serve reconciliation with the provider; both should enter structured logs.
+
+---
+
+## 4. Model Call Layer
+
+Chapter 3 makes configuration and secrets converge at startup. The model call layer handles the interaction between the application and the provider: reuse a single client, set separate timeouts for connect, read, and connection pool wait, retry recoverable errors with a budget, provide idempotent records for batch tasks, and use structured logs and traces to reconstruct a failure. Business code only submits input and gets output; it does not assemble these network policies itself.
+
+### 4.1 Clients and Timeouts
+
+A process reuses one client and reuses the connection pool. Creating a new client per request repeats the TCP and TLS handshakes and authentication initialization; the per-call overhead is small, but across a batch task of 2,000 samples it accumulates into observable latency. Create the client at the task entry point, pass it to call functions as a parameter, and close it uniformly when the task ends.
+
+HTTPX's timeout configuration distinguishes four timeout types: connect, read, write, and pool wait[4]. You can set defaults on the client or override them per request. The connect timeout covers establishing the TCP and TLS connection; the read timeout covers waiting for response data, which for model calls is usually dominant; the write timeout covers uploading the request body; the pool timeout covers waiting for a free connection when the connection count is exhausted. Collapsing the four into a single total timeout makes network failures and slow model generation look identical in the logs, so you cannot tell them apart during troubleshooting.
+
+```python
+import httpx
+
+timeout = httpx.Timeout(
+    connect=5.0,
+    read=settings.timeout_seconds,
+    write=10.0,
+    pool=10.0,
+)
+limits = httpx.Limits(
+    max_connections=settings.concurrency * 2,
+    max_keepalive_connections=settings.concurrency,
+)
+client = httpx.AsyncClient(
+    base_url=settings.base_url,
+    timeout=timeout,
+    limits=limits,
+)
+```
+
+Timeout values go into configuration, not hardcoded in business functions. Different tasks need different ceilings: interactive Q&A can use a shorter read timeout so users get feedback quickly; batch generation can relax it to tens of seconds or more in exchange for a lower timeout failure rate. The connection pool limit should exceed the concurrency count, for example 16 connections at concurrency 8, so retries, health checks, and temporary bursts have connections available. When the pool equals the concurrency count, one slow response occupies a connection, and subsequent requests waiting on the pool timeout look like model failures when the actual bottleneck is the client.
+
+### 4.2 Retries and Backoff
+
+Retries apply only to recoverable errors. 429 rate limiting, 500/502/503/504 server errors, connect timeouts, and read timeouts are suitable for retry; 400 parameter errors, 401/403 authentication failures, 404 missing resources, and content moderation rejections will return the same result if resent, so they should fail directly and be recorded. For samples whose model output does not match the required format, whether to retry in the same round needs a separate decision: resampling may produce parseable output, but retry counts count against the same budget and must not be stacked indefinitely on top of network retries.
+
+Tenacity combines a retry predicate, a stop condition, and a wait strategy into a budgeted retry[5]: `retry_if_exception_type` specifies the exception types to retry, `stop_after_attempt` limits the total number of attempts, and `wait_random_exponential` produces exponential waits with random jitter, reducing the chance that multiple clients resend at the same instant. If the provider response carries a `Retry-After` header, a custom wait strategy can parse that header and take the larger of it and the backoff value; Tenacity does not read that response header automatically. Fixed-interval retries make a batch of failed requests hit the service again at the same moment; jitter spreads the retries out.
+
+Retry cost can be estimated with a parametric model. Assume each attempt is independent, the single-attempt failure probability is p, and at most n attempts are allowed (including the first call). Then the probability that all attempts fail is pⁿ, and the expected number of attempts is a truncated geometric series:
+
+E = 1 + p + p² + … + pⁿ⁻¹ = (1 − pⁿ) / (1 − p)
+
+When p = 0, E = 1; the closer p is to 1, the closer E is to n. The following examples assume each attempt is billed at the full single-call cost and that failures are independent; actual bills may charge only for processed tokens, so the results are conservative:
+
+| Single-attempt failure rate p | Final failure rate p³ (at most 3 attempts) | Expected attempts E | Increase relative to single-call cost | Infinite-retry upper bound 1/(1−p) |
+| ----------------------------- | ------------------------------------------ | ------------------- | ------------------------------------- | ---------------------------------- |
+| 5%                            | 0.0125%                                    | 1.0525              | 5.25%                                 | 1.0526                             |
+| 10%                           | 0.1%                                       | 1.11                | 11%                                   | 1.1111                             |
+| 30%                           | 2.7%                                       | 1.39                | 39%                                   | 1.4286                             |
+| 50%                           | 12.5%                                      | 1.75                | 75%                                   | 2.0                                |
+
+The last column of the table is often misused: `1/(1−p)` is the limiting expectation when unlimited retries are allowed and cannot be used directly as the expectation for three attempts. At p = 30%, the truncated value is 1.39 and the infinite-retry upper bound is 1.43; at p = 50%, the gap widens to 1.75 versus 2.00. The value of retries also shows up in the failure rate: three attempts reduce a 10% single-attempt failure rate to 0.1%, but reduce a 30% single-attempt failure rate only to 2.7%. Once the single-attempt failure rate reaches 30%, fixing the root cause (quota, format errors caused by the prompt, regional service outages) is more effective than adding more retries.
+
+Set retry budgets at both the sample and batch levels. Allow at most 2 retries per sample, and set a total retry ratio or total elapsed-time ceiling for the batch; once exceeded, stop and report to the alerting channel. The retry decorator wraps only a single call, not the whole batch task, to avoid one retry layer nesting inside another and multiplying attempt counts. Using the per-item cost of 0.0052 CNY from Chapter 7 and 2,000 samples, the no-retry baseline is 10.4 CNY; at p = 10% with at most 3 attempts, the expected cost is 10.4 × 1.11 ≈ 11.5 CNY; at p = 30% it rises to 10.4 × 1.39 ≈ 14.5 CNY, and at p = 50% it reaches 10.4 × 1.75 = 18.2 CNY. Set the budget ceiling as this product times a safety factor, to prevent a prompt error or provider outage from amplifying the bill without limit.
+
+### 4.3 Idempotency and Deduplication
+
+Model calls have no natural idempotency key. Sending the same input twice is billed twice and may produce different outputs under sampling parameters. When a batch task reruns, it needs to determine whether a given sample is already complete, and that determination cannot rely on an in-memory set, because the set disappears when the process exits.
+
+A common approach is to generate a stable key for each sample: hash the normalized input, prompt version, model snapshot, and parameters that affect output, for example `sha256(canonical_json({"input": input_text, "prompt_version": "v7", "model": "model-snapshot-2024", "temperature": 0.2}))`. Input normalization must fix field order and whitespace handling so the same content does not produce different hashes due to serialization differences. Result records carry this key; before a rerun, read existing results and skip samples whose keys match. When the prompt version or model snapshot changes, the key changes with it, so old results are not reused incorrectly.
+
+Deduplication records need persistence. A JSONL append file, a SQLite database, or object storage all work; the selection criteria are whether it can recover after a crash and whether concurrent writes are safe. A single-process task can append line by line to JSONL with a lock before writing, losing at most the last line on a crash; use SQLite for multiple processes or when querying by status is needed; use object storage or a database for cross-machine sharing. Whichever you choose, result rows must carry the sample id, idempotency key, status, output or error summary, timestamp, and run manifest fields, and on restart you first rebuild the completed set.
+
+Idempotency records are not database transactions. If a call succeeds but writing the result fails, a rerun calls again and is billed again; conversely, if the process crashes after writing an "in progress" status, a rerun cannot confirm whether the provider already finished processing. One compromise is to write a record with status `pending` before calling, append an `ok` result on success, and on restart retry and mark `pending` records that have timed out as suspect items. For delivery-type side effects (sending email, charging a card), this duplication is unacceptable and requires a provider-side idempotency key or manual reconciliation. Evaluation tasks can usually tolerate a small number of duplicate calls, trading recoverable records for implementation simplicity, but the duplication rate and duplicate cost need to be included in observability.
+
+### 4.4 Structured Logging and Tracing
+
+Logs use JSON lines, one event per line, with fixed fields that query systems can parse directly. Strings concatenated with `print` support only keyword search and cannot be filtered by field; structured logs let you directly query "all samples with failed status under a given `prompt_version`" and aggregate the cost and latency of a run by `run_id`.
+
+| Field                            | Description                                         | Purpose                                    |
+| -------------------------------- | --------------------------------------------------- | ------------------------------------------ |
+| `ts` / `level`                   | Timestamp and log level                             | Sorting, filtering, and alert routing      |
+| `event`                          | Event name, such as `sample_started`, `sample_done` | Aggregate statistics and rule matching     |
+| `run_id`                         | Unique identifier for one batch task                | Link all samples of one run                |
+| `sample_id` / `request_id`       | Sample identifier and single-request identifier     | Locate failed samples and retry chains     |
+| `model` / `prompt_version`       | Model snapshot and prompt version                   | Attribute behavior changes                 |
+| `attempt`                        | Attempt number (starting from 1)                    | Distinguish first calls from retries       |
+| `input_tokens` / `output_tokens` | Input and output token counts                       | Account for cost and output-length changes |
+| `latency_ms`                     | Single-call latency                                 | Analyze latency distribution and timeouts  |
+| `status` / `error_code`          | Result status and provider error code               | Classify failure causes                    |
+
+Log levels need restraint. Per-sample completion events can be enabled during debugging; in normal operation, emit progress summaries at fixed intervals. Sample failures use warning level with an error code, and tasks that cannot continue use error level. Logging every sample at info level makes log volume grow linearly with sample count, slowing retrieval and raising storage cost. Redaction happens before logs are written: user input and model output may contain private information, so record only length, hash, or a truncated fragment, store the original in controlled sample storage with a retention period, and keep authentication headers, secrets, and sensitive variables in full prompts out of the logs.
+
+Tracing links the retrieval, call, parsing, and judging that a sample goes through. OpenTelemetry provides Python APIs, SDKs, and auto-instrumentation extensions for traces, metrics, and logs[6]; you can use `run_id` or `request_id` as the correlation identifier, create a span on each model call, and attach `model`, `prompt_version`, and `attempt` attributes. For small projects, structured logs plus `run_id` are enough; when requests span multiple services or asynchronous queues, add OpenTelemetry context propagation, to avoid maintaining two sets of identifiers that cannot be aligned.
+
+---
+
+## 5. Data Processing and Evaluation
+
+Observable, retryable model calls do not automatically make evaluation conclusions trustworthy. When the same model produces different scores on the same batch of samples, the common causes lie in data versions, judging criteria, or aggregation methods. Chapter 4 addressed the reliability of a single request; the following four sections turn to evaluation data and process: dataset versioning, batch concurrency, judge calibration, and result aggregation.
+
+### 5.1 Dataset Versioning
+
+Evaluation sets use JSONL, one sample per line, with fixed fields and a schema. Each version comes with a manifest that records the sample count, file SHA-256, field schema version, creation time, source, and change notes. Data files can live in object storage while the manifest goes into version control; reading the manifest at task startup and verifying line count and hash catches file corruption or version mismatch at the loading stage.
+
+| Field        | Description                                                    | Example                           |
+| ------------ | -------------------------------------------------------------- | --------------------------------- |
+| `id`         | Unique sample identifier, stable across versions               | `qa-000123`                       |
+| `input`      | User input or complete task input                              | What is the reimbursement process |
+| `expected`   | Expected answer, structured fields, or judging criteria        | Includes three-level approval     |
+| `slice`      | Stratification label, used for grouped aggregation             | `process/high-risk`               |
+| `source`     | Sample origin, such as production feedback or manual authoring | `production` / `golden`           |
+| `created_at` | Date the sample was added to the version                       | 2024-08-01                        |
+
+The shape of `expected` determines the judging method: deterministic answers can store exact values or acceptable sets, while open-ended Q&A is better served by judging criteria and counterexamples. `slice` is not a decorative field; it feeds the stratified report in Section 5.4, and samples missing a stratification label can only appear in the overall score. `source` records where a sample came from, making it easier to investigate data leakage and distribution skew: production feedback samples reflect the real distribution but may contain sensitive information, while manually authored golden samples cover edge cases but may not represent traffic. Samples must be de-identified before entering the evaluation set: names, phone numbers, order numbers, and addresses are replaced or removed by script while preserving business structure; de-identification rules need test cases, and a sample of results should be checked manually.
+
+Datasets only grow; they are never edited in place. When an expected answer needs correcting or an erroneous sample needs deleting, create a new version and state in the change notes the reason, the affected sample ids, and whether historical scores are affected; directly modifying an old file makes past run reports impossible to recompute and makes it impossible to tell whether a score change came from the model or the samples. Version numbers can use a date plus a sequence number (such as `2024-09-01.1`), which is simple and sortable; the manifest retains the previous version identifier, and reports cite the version number and file hash.
+
+### 5.2 Batch Processing and Concurrency
+
+Batch processing is constrained by both concurrency and memory. Let the sample count be N, the average token count per sample be T, and each token occupy about b bytes; the raw text volume is roughly N × T × b. Taking b = 3 bytes (a rough estimate assuming mostly English; recheck at 2 to 4 bytes for Chinese or content with many structured fields), 2,000 inputs of 2,000 tokens each come to about 2,000 × 2,000 × 3 = 12 MB, which may expand several times over once parsed into Python objects, request bodies, and response caches, but remains manageable; at 200,000 samples the raw volume is about 1.2 GB, and reading everything at once and creating coroutines will exhaust memory. Batch processing reads and writes in chunks of a few hundred samples, decoupling memory usage from the total sample count.
+
+Concurrency is controlled with `asyncio.Semaphore`. A semaphore maintains a counter that limits how many coroutines enter the critical section at once, and `BoundedSemaphore` additionally prevents releases from exceeding the initial value[7]. With concurrency C and average call latency L seconds, the theoretical throughput ceiling is about C / L requests per second; at C = 8 and L = 0.8 seconds the ceiling is 10 requests per second, and 2,000 samples take an ideal 2,000 ÷ 10 = 200 seconds. If the provider rate-limits at R requests per second, the concurrency ceiling should satisfy C ≤ R × L; for example, with R = 5 requests per second and L = 0.8 seconds, C ≤ 4, and setting it to 8 only increases the 429 rate. When rate limiting is by token, input and output tokens must also be converted into a per-minute quota, and the sustainable sample rate calculated separately.
+
+Backpressure is implemented by submitting in chunks: read one chunk of samples, run them concurrently within the chunk using the semaphore, wait for the chunk's results to be written, then read the next chunk. Emit a progress log every few samples, including completed count, failure count, retry rate, average latency, and current chunk number; a task that only prints a summary at the end cannot distinguish "no progress" from "slow progress" when it stalls. Record the error type for failed samples and continue processing the rest, so a single exception does not abort the whole batch; when the failure rate rises noticeably over some interval, pause submission of new samples and resume after a backoff window.
+
+### 5.3 Evaluation Execution and Judging
+
+Judging usually has two layers: deterministic checks and semantic judging. Format, required fields, length, enum values, and required keywords or citation markers are checked by code, which is cheap and repeatable; semantic correctness, whether the reasoning is sufficient, and whether citations support the conclusion go to a human or a model judge. Run deterministic checks first so failing samples are not sent to expensive semantic judging. The proportion of deterministic failures depends on the data and how strict the rules are; it should be measured from historical runs rather than assumed to be some fixed percentage.
+
+Model judging needs calibration. Draw a batch of samples from the evaluation set for human annotation, and compare the model judge's agreement rate and confusion matrix against human judgment; the number of calibration samples determines the precision of the estimate. With an observed agreement rate of 0.85, independent samples, and an approximately binomial distribution, the standard error is √(p(1−p)/n), and the 95% normal approximation interval is 0.85 ± 1.96 × √(0.85 × 0.15 / n):
+
+| Calibration sample count n | Standard error | Half-width of 95% approximate interval |
+| -------------------------- | -------------- | -------------------------------------- |
+| 50                         | 5.05%          | ±9.9 percentage points                 |
+| 100                        | 3.57%          | ±7.0 percentage points                 |
+| 300                        | 2.06%          | ±4.0 percentage points                 |
+
+This worked example shows that 100 calibration samples give a 95% interval of roughly 78% to 92%, which cannot reliably separate 80% from 90%; at 300 samples the half-width narrows to 4.0 percentage points, and sampling error still deserves attention. Using "adjust the judging prompt when agreement falls below 80%" as a gate is a team convention, not a universal threshold; a more robust practice is to record precision, recall, and the confusion matrix together and see which categories the errors concentrate in. With small samples or extreme proportions the normal approximation is inaccurate, so switch to Wilson intervals or exact methods and report interval estimates rather than a single percentage.
+
+The judge model is itself a replaceable component. Each judging run records the judge model snapshot, prompt and rubric version, raw output, and judging rationale; storing only a boolean makes misjudgments impossible to review. Store generation results and judging results separately: when the rubric changes, saved outputs can be re-judged without calling the generation model again, which saves cost and lets old and new rubrics be compared directly on the same batch of outputs.
+
+### 5.4 Result Aggregation and Reporting
+
+Results are aggregated overall and by stratum. Let stratum i have nᵢ samples and pass rate pᵢ; the overall score is the weighted average (Σ nᵢpᵢ) / (Σ nᵢ). With two strata of 1,000 samples each, a process-category pass rate of 95% and an open-ended pass rate of 68%, the overall score is (950 + 680) / 2,000 = 81.5%; if the report states only the overall score, the 68% problem in the open-ended category is hidden by the average. An overall score crossing the 80% target does not mean every stratum meets it; the stratified report must show sample counts and intervals, and strata with small sample counts should avoid pass rates reported to decimal places.
+
+| Report section            | Content                                                                                    | Primary readers                |
+| ------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------ |
+| Conclusion summary        | Changes, sample version, pass-rate differences, and whether to continue the canary rollout | Decision makers                |
+| Primary metric comparison | Pass rates for old and new versions, stratified pass rates, P95 latency, per-sample cost   | Developers and reviewers       |
+| Failure analysis          | Failure type distribution, typical failing sample ids and judging rationale                | Debugging and annotation staff |
+| Run manifest              | Code commit, data version and hash, prompt version, model snapshot, judge version, config  | Reproduction and audit staff   |
+
+Reports need a baseline comparison. Under the same data version and judging standard, list primary metrics and guardrail metrics for old and new versions, with a fixed report format of machine-readable JSON plus a Markdown summary generated from the same results. Differences in the table must come with explanations of failing samples: saying only "pass rate dropped 3 percentage points" leaves readers unable to tell whether one stratum collapsed or a few random fluctuations occurred; attaching typical failing sample ids and reasons is what enables a decision to roll back, change the prompt, or add samples. All numbers in the report must be generated from the same result data; hand-copying them into another document is forbidden, or versions and numbers will quickly diverge.
+
+The result data itself must retain recomputable fields: the run manifest, each sample's status, raw output, token counts and latency, and judging results and rationale. With these records, reports can be regenerated, and the next prompt version can be compared directly on the same batch of samples without rerunning the old version.
+
+---
+
+## 6. Task Orchestration
+
+Once an evaluation pipeline runs on a single machine, the next question is how it starts unattended, how it resumes after interruption, and how it stops before resources run out. Chapter 5 organized data, judging, and results into a comparable process; now we need to choose between a single script and a task graph, and add triggers, checkpoint recovery, and resource limits.
+
+### 6.1 Single Scripts and Task Graphs
+
+Batch evaluation is a linear pipeline: load data, verify the manifest, call the model, judge, aggregate, publish the report. The six steps can be written in one script, each step implemented as a function, with intermediate artifacts written to disk and steps connected by file paths. This way, a failure in the calling stage can resume from saved sample results, a failure in the judging stage does not require calling the generation model again, and a failure in the publishing stage does not require re-judging.
+
+<Flow
+  label="The six-step pipeline of a batch evaluation"
+  caption="Steps are connected by on-disk artifacts: loading and verification fix the input version, calling and judging each save per-sample results, and aggregation and publishing generate the report from the same results; any step can resume from the previous checkpoint after a failure."
+>
+  <FlowStep title="Load" note="Read JSONL and manifest" />
+  <FlowStep title="Verify" note="Line count / hash / schema" tone="mint" />
+  <FlowStep title="Call" note="Concurrency / retry / idempotency" />
+  <FlowStep title="Judge" note="Rules first, then semantic judging" tone="amber" />
+  <FlowStep title="Aggregate" note="Overall and stratified statistics" />
+  <FlowStep title="Publish" note="JSON and Markdown reports" />
+</Flow>
+
+Each segment in the diagram corresponds to a file or directory: the verification step produces a record with a hash, the calling step produces per-sample raw output, the judging step writes judging results with rationale, the aggregation step generates a metrics JSON, and the publishing step generates the report from metrics and sample results. Intermediate artifacts all carry version fields, steps read what they need, and no stage's output is stuffed into global variables. This way every step of the pipeline can be rerun and validated on a small batch independently, and the fault-localization scope shrinks to a single stage.
+
+Task graphs pay off once dependencies become complex. Evaluation results depend on the data version, prompt version, model snapshot, and judge version, and a change in any of them may require rerunning a specific branch; when multiple tasks share a data preparation step, or multiple prompt versions must run in parallel, conditional logic in a script quickly becomes hard to read. At that point a workflow engine expresses dependencies, retries, and scheduling more clearly. For small projects, a `tasks/eval.py` plus a Makefile or shell script already expresses ordering, and the deployment, upgrade, and UI maintenance costs of an engine often outweigh the benefits. Signals to switch include: more than two or three pipelines sharing intermediate artifacts, cross-team scheduled runs, a need for visual run records and auditing, and manual recovery no longer being reliable.
+
+### 6.2 Scheduling and Triggers
+
+Scheduling comes in three kinds: scheduled, event-driven, and manual. Scheduled triggers serve daily regression, catching provider-side changes and sample aging even in periods with no code commits; event triggers serve validation after a dataset or prompt version update; manual triggers serve full evaluation and major-version comparison before release. The three can coexist, but there should be at least one automatically triggered regression path, so that not all validation depends on someone remembering to run it.
+
+| Trigger type | Typical scenario                        | Metadata to record                            | Handling after failure                            |
+| ------------ | --------------------------------------- | --------------------------------------------- | ------------------------------------------------- |
+| Scheduled    | Daily or weekly regression              | Scheduled time, time zone, last success time  | Retry next round; alert on consecutive failures   |
+| Event        | Data, prompt, or code update            | Upstream event id, changed version and commit | Deduplicate by event id; manual replay on failure |
+| Manual       | Pre-release evaluation, incident review | Operator, reason, baseline version compared   | Wait for handling and complete the run manifest   |
+
+Each run generates a unique `run_id` and writes it into the run manifest: trigger type and source, code commit, dataset version and hash, prompt version, model snapshot, judge version, config summary, start and end times, and operator. Without a `run_id`, results from two runs cannot be distinguished, and the numbers in a report cannot be traced to a particular set of inputs. Event triggers must deduplicate by upstream event id to avoid duplicate runs from upstream redelivery; scheduled tasks should stagger execution minutes or add random delay to reduce the impact of concentrated on-the-hour requests on provider quotas and internal resources; time zones go into the schedule configuration to avoid missed or duplicate runs at daylight saving transitions. Manual triggers likewise record operator and reason, making it easy to review "why this version was rerun."
+
+### 6.3 Failure Recovery and Checkpoints
+
+Checkpoints are implemented with a completed set and an append-only results file. The results file writes JSONL per sample, each record containing sample id, idempotency key, status, output or error summary, and version fields. On rerun, parse the results file line by line, discard the last line if it is incomplete, then add records with success status to the completed set and skip the corresponding samples. Append-only writes combined with line-by-line parsing cover the common case of a process being terminated mid-write.
+
+Recovery must distinguish three states: not started, failed but retryable, and permanently failed. Not-started samples run normally; retryable failures (timeouts, 429, 5xx after retries are exhausted) are allowed to retry in the next round, but cumulative attempt counts must be kept so that every restart does not retry indefinitely; permanent failures (401, model not found, malformed request structure) are written to results and included in the failure report, so restarts need not request them again, but they must still be visible in the report. Treating all failed samples as incomplete makes reruns repeatedly hit the same error; treating every sample with a written result as complete hides real failures.
+
+Checkpoint write frequency is a trade-off between cost and recovery granularity. Appending and flushing as each sample completes loses at most the small batch in progress on a crash; batching writes every 100 samples loses at most 100 completed records on a crash, and the rerun calls the model again for those samples. At a per-sample cost of 0.0052 CNY, losing 100 samples costs about 0.52 CNY extra, and losing a whole batch of 2,000 samples costs about 10.4 CNY extra; disk write overhead also matters for the records themselves, so append-only writes with a reasonable flush interval suffice, and forcing a synchronous flush per record is unnecessary. Checkpoints must carry the dataset hash, prompt version, model snapshot, and judge version; when any version changes, old results cannot be reused: either switch to a new output directory, or write the manifest into the file header and compare it at startup, stopping and prompting for a new task on mismatch. Concurrent writes to the same file from multiple processes need a file lock or a transactional store such as SQLite; within a single process, serializing writes with `asyncio.Lock` is enough.
+
+### 6.4 Resource Limits and Concurrency
+
+Resource limits include concurrency, memory, total runtime, and cost, and all four must be set separately. Concurrency limits in-flight requests to avoid triggering provider rate limits; memory is bounded by chunked reads and streaming writes, avoiding linear growth as the sample count increases; total runtime covers scenarios a per-call timeout cannot constrain, so a batch task exits at the deadline when the provider keeps slowing down; the cost ceiling accumulates from token usage and unit price, preventing a bad prompt or runaway output from burning the budget.
+
+```text
+Estimated call cost = sample count × per-sample cost × expected attempts
+Hard cost ceiling   = estimated call cost × safety factor
+Concurrency ceiling ≤ provider requests-per-second limit × average call latency
+```
+
+Using the parameter example from Chapter 7, with 2,000 samples, a per-sample cost of 0.0052 CNY, and a per-call failure rate p = 10%, the expected attempts are 1.11, the estimated call cost is 10.4 × 1.11 ≈ 11.5 CNY; with a safety factor of 1.3 the hard ceiling is about 15.0 CNY, and an alert fires at 80%, that is, 12.0 CNY. Cost accumulates from the input and output tokens of each response, including failed requests if they are billed too; on reaching the hard ceiling, stop submitting new samples, wait for in-flight requests, and write the checkpoint to disk. The runtime deadline uses the same wind-down: stop submitting new tasks, give in-flight requests a short grace window, write the checkpoint, and exit with a non-zero status so the next round resumes from the checkpoint. Set a `max_output_tokens` limit to prevent a single prompt from letting response length run away.
+
+Matching concurrency to quota reduces wasted retries. When the provider allows 10 requests per second and average call latency is 0.8 seconds, the concurrency ceiling is about 10 × 0.8 = 8; configuring 32 concurrent requests only turns the extra requests into 429s, which retries then amplify into latency. If the quota is per-minute tokens, the throughput ceiling is converted from total input and output tokens, and concurrency takes the smaller value across the most conservative quotas. Memory and disk are also resource boundaries: archive results files per run and set retention periods for logs, so long-running operation does not fill the disk and cause the task to fail at the finishing stage.
+
+---
+
+## 7. Complete Example
+
+The previous chapters separately covered configuration, clients, judging, checkpoints, and resource constraints. Putting them into a single task requires a set of explicit assumptions and a recomputable budget: compare three prompt versions on the same batch of 2,000 samples, with all cost and duration figures calculated from the assumed parameters listed in this section. Replacing the unit prices, latencies, and per-call failure rates lets you recalculate.
+
+### 7.1 Requirements and Constraints
+
+The task is to compare the pass rate, call cost, and duration of three prompt versions on 2,000 evaluation samples. The constraints are: a single run must not exceed 10 minutes, cost must not exceed 15 CNY, failures must be resumable from checkpoints, and the output must be aggregated by total score and by stratum. The three versions share the same batch of samples, the same judging criteria, and the same model snapshot; only the prompt content and version number differ.
+
+The parameter assumptions used in this section are as follows: each sample averages 2,000 input tokens and 200 output tokens; the assumed unit prices are 0.002 CNY per thousand input tokens and 0.006 CNY per thousand output tokens; concurrency is set to 8; the average per-call latency for v5, v6, and v7 is assumed to be 0.9 seconds, 0.8 seconds, and 0.8 seconds respectively; and the per-call failure rate is assumed to be 10%, 3%, and 1% respectively. The unit prices and failure rates are assumed values used to illustrate the calculation method; in actual use, replace them with vendor quotes and log statistics.
+
+The cost of a single call is calculated separately for input and output:
+
+```text
+cost per call = input tokens ÷ 1,000 × input unit price + output tokens ÷ 1,000 × output unit price
+              = 2,000 ÷ 1,000 × 0.002 + 200 ÷ 1,000 × 0.006
+              = 0.004 + 0.0012 = 0.0052 CNY
+```
+
+The baseline cost for 2,000 samples with no retries is 2,000 × 0.0052 = 10.4 CNY. With at most 3 attempts, the expected number of attempts and the expected cost are calculated with the following formulas:
+
+```text
+E = 1 + p + p²
+expected cost = sample count × cost per call × E
+```
+
+When p = 10%, E = 1 + 0.10 + 0.01 = 1.11, and the expected cost is 10.4 × 1.11 ≈ 11.5 CNY; when p = 3%, E = 1 + 0.03 + 0.0009 = 1.0309, and the cost is about 10.7 CNY; when p = 1%, E = 1.0101, and the cost is about 10.5 CNY. Generation duration is calculated from the concurrency level:
+
+```text
+estimated generation duration = sample count × E × per-call latency ÷ concurrency
+```
+
+With concurrency 8 and latency 0.9 seconds, v5's generation duration is about 2,000 × 1.11 × 0.9 ÷ 8 = 249.8 seconds, or about 4 minutes 10 seconds; adding rule-based judging, model judging, and disk-write overhead, assumed to be about 1 minute, the total still falls within the 10-minute constraint. If the actual latency doubles to 1.8 seconds, the generation duration doubles accordingly, approaching or exceeding the 10-minute ceiling. In that case you need to reduce the sample count, raise concurrency, or adjust the deadline and resume from a checkpoint, rather than discovering the problem only after the run times out.
+
+### 7.2 Configuration and Client
+
+The configuration reuses the `Settings` from Chapter 3; the entry point instantiates it once and passes it to the client constructor. The three prompt versions share the same client, replacing only the prompt content and the `prompt_version` field in the request body; this way the connection pool and authentication are reused across the whole batch, without repeating the handshake for every sample.
+
+```python
+import httpx
+from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_random_exponential
+
+from app.settings import Settings
+
+
+def is_retryable(error: Exception) -> bool:
+    if isinstance(error, (httpx.TimeoutException, httpx.TransportError)):
+        return True
+    if isinstance(error, httpx.HTTPStatusError):
+        code = error.response.status_code
+        return code == 429 or code >= 500
+    return False
+
+
+def build_client(settings: Settings) -> httpx.AsyncClient:
+    timeout = httpx.Timeout(
+        connect=5.0,
+        read=settings.timeout_seconds,
+        write=10.0,
+        pool=10.0,
+    )
+    return httpx.AsyncClient(
+        base_url=settings.base_url,
+        timeout=timeout,
+        limits=httpx.Limits(
+            max_connections=settings.concurrency * 2,
+            max_keepalive_connections=settings.concurrency,
+        ),
+        headers={"Authorization": f"Bearer {settings.api_key.get_secret_value()}"},
+    )
+
+
+class ModelCallFailed(RuntimeError):
+    def __init__(self, cause: Exception, attempt: int):
+        super().__init__(str(cause))
+        self.cause = cause
+        self.attempt = attempt
+
+
+def make_call_model(settings: Settings):
+    async def call_model(client: httpx.AsyncClient, payload: dict) -> tuple[dict, int]:
+        retrying = AsyncRetrying(
+            retry=retry_if_exception(is_retryable),
+            stop=stop_after_attempt(settings.max_retries + 1),
+            wait=wait_random_exponential(multiplier=1, max=8),
+            reraise=True,
+        )
+        last_attempt = 0
+        try:
+            async for attempt in retrying:
+                last_attempt = attempt.retry_state.attempt_number
+                with attempt:
+                    response = await client.post("/chat/completions", json=payload)
+                    response.raise_for_status()
+                    return response.json(), last_attempt
+        except Exception as error:
+            raise ModelCallFailed(error, last_attempt) from error
+        raise RuntimeError("unreachable")
+
+    return call_model
+```
+
+The retry predicate treats timeouts, transport errors, 429, and 5xx as retryable, while other HTTP errors fail immediately. `make_call_model` builds the retry process with `AsyncRetrying`; `stop_after_attempt(settings.max_retries + 1)` converts the configured per-call retry budget into a total attempt count. With the default `max_retries=2`, that is 3 attempts, consistent with the E formula in Section 7.1; changing the configuration changes the retry ceiling accordingly. `reraise=True` preserves the original type of the final exception, and the outer layer wraps the original exception together with the last attempt number into `ModelCallFailed`, so the batch task can record the error category and the `attempt` field. The wait strategy uses exponential backoff with random jitter, preventing a batch of clients from retrying simultaneously. The retry loop wraps a single call, not the whole batch, so there is no multiplicative multi-layer retry problem.
+
+The client is created and closed through an async context manager:
+
+```python
+call_model = make_call_model(settings)
+async with build_client(settings) as client:
+    await run_batch(samples, client, call_model, settings, out_path, prompt_version="v7")
+```
+
+Even if the task raises an exception midway, the context manager closes the connection pool; before closing, the outer layer should wait for the already-submitted sample coroutines to finish, avoiding a process hang after a partial response is written to the results file. If you instead created a new client per sample, 2,000 calls would add 2,000 TLS handshakes and authentication overhead, and that cost would show up directly in the run duration.
+
+### 7.3 Batch Evaluation Task
+
+The batch task deduplicates by sample id and idempotency key, submits 200 samples per chunk, limits concurrency within a chunk to the configured value with a semaphore, appends results to JSONL, and records errors for failed samples before continuing with the rest.
+
+```python
+import asyncio
+import hashlib
+import json
+import logging
+import time
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+
+def idempotency_key(sample: dict, prompt_version: str, model: str) -> str:
+    payload = {
+        "input": sample["input"],
+        "prompt_version": prompt_version,
+        "model": model,
+        "temperature": 0.2,
+    }
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def load_ok_keys(path: Path) -> set[str]:
+    if not path.exists():
+        return set()
+    done: set[str] = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if record.get("status") == "ok" and record.get("key"):
+            done.add(record["key"])
+    return done
+
+
+def append_jsonl(path: Path, record: dict) -> None:
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        handle.flush()
+
+
+def build_payload(sample: dict, prompt_version: str, model: str) -> dict:
+    return {
+        "model": model,
+        "messages": [{"role": "user", "content": sample["input"]}],
+        "temperature": 0.2,
+        "metadata": {"prompt_version": prompt_version},
+    }
+
+
+def log_progress(counts: dict) -> None:
+    logger.info("progress", extra=counts)
+
+
+async def run_batch(
+    samples, client, call_model, settings, out_path: Path, prompt_version: str
+):
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    done = load_ok_keys(out_path)
+    semaphore = asyncio.Semaphore(settings.concurrency)
+    lock = asyncio.Lock()
+    counts = {"ok": 0, "error": 0, "skipped": 0}
+
+    async def run_one(sample):
+        key = idempotency_key(sample, prompt_version, settings.model)
+        if key in done:
+            counts["skipped"] += 1
+            return
+        async with semaphore:
+            started = time.perf_counter()
+            try:
+                payload = build_payload(sample, prompt_version, settings.model)
+                data, attempt = await call_model(client, payload)
+                latency_ms = round((time.perf_counter() - started) * 1000)
+                usage = data.get("usage", {})
+                record = {
+                    "id": sample["id"],
+                    "key": key,
+                    "status": "ok",
+                    "prompt_version": prompt_version,
+                    "model": settings.model,
+                    "attempt": attempt,
+                    "latency_ms": latency_ms,
+                    "input_tokens": usage.get("prompt_tokens"),
+                    "output_tokens": usage.get("completion_tokens"),
+                    "output": data,
+                }
+            except Exception as error:
+                latency_ms = round((time.perf_counter() - started) * 1000)
+                cause = getattr(error, "cause", error)
+                record = {
+                    "id": sample["id"],
+                    "key": key,
+                    "status": "error",
+                    "prompt_version": prompt_version,
+                    "model": settings.model,
+                    "attempt": getattr(error, "attempt", None),
+                    "latency_ms": latency_ms,
+                    "error_type": type(cause).__name__,
+                    "error": str(cause)[:500],
+                }
+        async with lock:
+            append_jsonl(out_path, record)
+            counts[record["status"]] += 1
+            processed = counts["ok"] + counts["error"]
+            if processed % 100 == 0:
+                log_progress(counts)
+
+    for start in range(0, len(samples), 200):
+        chunk = samples[start : start + 200]
+        await asyncio.gather(*(run_one(sample) for sample in chunk))
+```
+
+The example above also lists the helper functions: `load_ok_keys` parses the results file line by line, skips a corrupted or incomplete final line, and adds only idempotency keys with a success status to the set; `append_jsonl` appends and flushes a single line of JSON; `build_payload` assembles the request according to the prompt version; and `log_progress` emits a progress record. Success records include `attempt`, `latency_ms`, `input_tokens`, `output_tokens`, and `output`, which feed the logging in Section 4.4 and the metrics aggregation in Section 8.3 respectively; token counts come from the response's `usage` field, and when missing they are recorded as empty and covered by local estimation during aggregation.
+
+This code assumes each sample can be rerun independently and that appending results is serialized within a single process by `asyncio.Lock`. The idempotency key example includes a fixed `temperature=0.2`; if decoding parameters come from configuration, the effective values should be included in the hash as well, otherwise changing sampling parameters would still hit old results. Failed samples are retried on the next run, while already-successful samples are skipped. The chunk size of 200 bounds the number of samples and coroutines in memory at once, avoiding creating a large number of coroutines at once as the sample count grows. The progress log emits cumulative counts every 100 records; if a run stalls, you can use the most recent log entry to tell whether the vendor is responding slowly or the task has stopped.
+
+Error records keep the error type and a truncated message; the error type comes from the original exception wrapped by `ModelCallFailed`, and the `attempt` on the error path comes from the last attempt number, recorded as empty when it cannot be determined. Full stack traces must be redacted before being written to debug logs, so that request headers, keys, or user input do not enter shared logs. Failed samples are not retried indefinitely within the same batch; the retry count is already bounded by the per-call maximum of `max_retries + 1` attempts. After the batch finishes, review the error categories together, then decide whether to fix the configuration, wait for quota, or rerun. When running across multiple processes or nodes, `asyncio.Lock` does not work across processes; you need to switch to SQLite transactions, file locks, or per-process output files that are merged afterward.
+
+### 7.4 Results and Cost
+
+Substituting the assumed parameters from Section 7.1 into the formulas gives the following comparison of the three prompt versions. The pass rates, per-call failure rates p, and average latencies in the table are all assumed values, used to demonstrate the aggregation and cost accounting method; they do not represent measurements from any real model or team.
+
+| Version | Pass rate (assumed) | Per-call failure rate p (assumed) | Expected attempts E | Expected call cost | Average latency (assumed) | Estimated generation duration |
+| ------- | ------------------- | --------------------------------- | ------------------- | ------------------ | ------------------------- | ----------------------------- |
+| v5      | 78%                 | 10%                               | 1.11                | 11.5 CNY           | 0.9 s                     | about 4 min 10 s              |
+| v6      | 81%                 | 3%                                | 1.0309              | 10.7 CNY           | 0.8 s                     | about 3 min 26 s              |
+| v7      | 84%                 | 1%                                | 1.0101              | 10.5 CNY           | 0.8 s                     | about 3 min 22 s              |
+
+Recomputing the cost column: with a cost per call of 0.0052 CNY and 2,000 samples, the baseline is 10.4 CNY; v5 is 10.4 × 1.11 = 11.544 CNY, about 11.5 CNY to one decimal place; v6 is 10.4 × 1.0309 ≈ 10.72 CNY, about 10.7 CNY; v7 is 10.4 × 1.0101 ≈ 10.51 CNY, about 10.5 CNY. Recomputing generation duration as "sample count × E × latency ÷ concurrency": v5 is 2,000 × 1.11 × 0.9 ÷ 8 = 249.75 seconds; v6 is 2,000 × 1.0309 × 0.8 ÷ 8 ≈ 206.2 seconds; v7 is 2,000 × 1.0101 × 0.8 ÷ 8 ≈ 202.0 seconds. Adding about 1 minute of judging and disk-write overhead, all three versions stay under the 10-minute constraint; all costs stay under the 15 CNY hard ceiling, with v5's 11.5 CNY closest to the 12 CNY alert line.
+
+The cost difference comes mainly from the per-call failure rate. v5 and v6 have the same unit prices, sample count, and input/output lengths; lowering the assumed p from 10% to 3% reduces the expected cost from 11.5 CNY to 10.7 CNY, saving about 0.8 CNY, while generation duration drops from about 4 minutes 10 seconds to 3 minutes 26 seconds. If p rises to 30%, even without adding samples, the expected number of attempts becomes 1.39 and the cost is about 10.4 × 1.39 ≈ 14.5 CNY, close to the 15 CNY ceiling; at that point you should revisit the error categories and address rate limiting, quota, or format failures rather than raising the cost ceiling.
+
+On pass rate, v7 is 6 percentage points higher than v5, which corresponds to a difference of 2,000 × 0.06 = 120 samples out of 2,000. Treating the two versions as independent binomial samples, the standard error for a single group is about √(0.8 × 0.2 / 2,000) ≈ 0.89 percentage points, and the standard error of the difference between the two versions is about √2 × 0.89 ≈ 1.27 percentage points; the 6-percentage-point difference is about 4.7 standard errors, with a 95% normal-approximation interval of about 6 ± 2.5 percentage points. In practice, comparisons are usually made on the same batch of samples and share a judge, so the paired structure changes the variance estimate, and the judge's own error also enters the interval. This table can therefore support the judgment of a candidate for the next canary rollout, but it cannot replace checking judge calibration and stratified results.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+When batch jobs actually run, failures rarely show up as field names or exception class names; more often they look like slow runs, mismatched results, or rising bills. Chapter 7 gave the cost and duration under the parameter example; to get from these symptoms back to engineering causes, you need a lookup table, a troubleshooting order, and a set of observability metrics kept over the long term.
+
+### 8.1 Failure Mode Table
+
+| Symptom                       | Possible cause                                                       | How to check                                                           | How to fix                                                                    |
+| ----------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Fails on a different machine  | Dependencies not locked or interpreter version differs               | Compare lock files, Python minor versions, and platform dependencies   | Pin the interpreter, install from the lock file, use a container if necessary |
+| Errors immediately on startup | Missing config fields, invalid types or ranges                       | Read the field path and expected value in the validation error         | Fill in the config, check for extra keys in dotenv                            |
+| Results differ every run      | Prompt version, model alias, or sampling parameters drift            | Compare the run manifests and log version fields of two runs           | Pin snapshots and prompt versions, record call parameters                     |
+| Bill rises abnormally         | Retry amplification, longer outputs, or duplicate sample execution   | Aggregate retry counts, output tokens, and idempotency keys per sample | Set retry and token budgets, enable deduplication                             |
+| Job fails midway              | No checkpoints or non-atomic result writes                           | Inspect the end of the result file and the completed set               | Append-write JSONL, flush per chunk, verify recovery                          |
+| Evaluation scores inflated    | Sample leakage, overly lenient judging, or rubric drift              | Manually spot-check failed samples, verify sample sources and rubric   | Switch to a holdout set, calibrate the judge, separate strata                 |
+| Concurrency won't go up       | Insufficient connection pool, rate limiting, or synchronous blocking | Look at the 429 ratio, connection pool waits, and event loop blocking  | Match concurrency to quota, leave headroom in the pool, switch to async calls |
+| Logs don't explain the cause  | Missing fields, level too high, or identifiers not retained          | Check the JSON schema, `run_id`, and `request_id`                      | Fix fields and levels, complete identifiers after redaction                   |
+
+The value of this table is that it breaks symptoms back down into verifiable hypotheses. Take a rising bill: call cost is jointly determined by sample count, per-token unit price, output length, and expected number of attempts, and any change in one of them shows up on the bill. If sample count and unit price are unchanged and mean output tokens are stable, yet cost rises from 11.5 CNY to 14.5 CNY, the table in Chapter 4 lets you back out that the expected number of attempts rose from 1.11 to about 1.39, corresponding to a single-attempt failure rate of about 30%; aggregating by error type then shows the common causes are rate limiting (a higher 429 ratio), a prompt version causing format failures, or a regional provider outage. Once the specific cause is located, the remedies are matching quota and backoff, fixing the prompt and judging rules, or pausing the job until the service recovers; simply raising the retry count only pushes cost higher.
+
+When concurrency won't go up, it is easy to misdiagnose the model as slow. Connection pool wait timeouts appear in logs as timeout failures, but error codes and request duration distributions show that requests are queuing on the client side; HTTPX's connection pool timeout and read timeout are separate [4], so checking the ratio of the two error types distinguishes whether the bottleneck is the network, the model, or the connection pool. Inflated evaluation scores need checking on both the data and judging sides: whether samples come from training data or prompt examples, whether the judge mistakes format correctness for semantic correctness, and whether the rubric was quietly changed between versions; these problems don't show up in run logs and require going back to the data manifest, prompt version, and calibration records.
+
+### 8.2 Troubleshooting Order
+
+Troubleshooting starts with the environment: for problems that appear after switching machines, rebuilding images, or upgrading dependencies, first check the Python minor version, lock file hash, and system libraries; a common feature of environment failures is that the same commit runs in the old environment and fails in the new one. Once the environment is confirmed, look at configuration: failures at startup are usually intercepted by config validation, while sudden behavior changes during a run may mean environment variables overrode defaults, a dotenv file was loaded unexpectedly, or a different key and endpoint were switched in.
+
+Next, compare the inputs of two runs rather than reading code first. In the run manifest, view the code commit, dataset version and hash, prompt version, model snapshot, judge version, concurrency, and timeout settings side by side; a change in any one of them may be the source of the difference. Exporting the manifest as two columns of text for a diff is faster than rereading logs, and it also avoids mistaking a provider upgrade for a bug in your own code. When version information is complete, many "results don't match" problems have a candidate cause as soon as the manifests are compared.
+
+Once input versions are confirmed, move on to failed sample analysis. Draw a batch of samples from the failure records (for example, 20 in total across categories; view all of them if the total failure count is smaller), and group them by error type: connection and read timeouts, 429 rate limiting, 5xx service errors, response format errors, and judging failures. Within each group, check whether input length, stratum labels, or prompt versions cluster. Failures concentrated in one stratum or one type of input usually point to rule or prompt problems; failures that cluster in time usually point to provider or network fluctuations; failures scattered randomly call for considering model sampling randomness and judge noise. The 20 samples are only for forming hypotheses; to estimate the overall failure rate, go back to the full result file and compute proportions and intervals, avoiding extrapolation from a small sample. When neither logs nor results explain the problem, go back to the code and check retry conditions, concurrency control, and write logic along the call chain.
+
+### 8.3 Observability Metrics
+
+Each batch run should retain at least five core metrics that can be compared month over month: completion rate, failure rate, mean latency, P95 latency, and per-item cost. Completion rate is successful samples divided by samples to process, with skipped samples not counted as successful; failure rate is finally failed samples divided by samples to process, or the report lists skipped counts and failure categories alongside it. Mean latency reflects overall speed, while P95 latency reflects tail requests; connection pool queuing and provider long tails show up in P95 first. Per-item cost is input and output token usage multiplied by unit price, then divided by successful samples; when it includes billed failed attempts, note the definition in a remark.
+
+| Metric              | Calculation or source                               | Question it answers                          |
+| ------------------- | --------------------------------------------------- | -------------------------------------------- |
+| Completion rate     | Successful samples ÷ samples to process             | Did the job run to completion                |
+| Failure rate        | Final failures ÷ samples to process                 | Is result coverage complete                  |
+| Mean latency        | Mean duration of successful calls                   | Is overall speed as expected                 |
+| P95 latency         | 95th percentile of successful call duration         | Is tail latency degrading                    |
+| Per-item cost       | Token usage × unit price ÷ successful samples       | Is the budget under control                  |
+| Retry rate          | Retry count ÷ first-attempt call count              | Are errors and rate limiting amplifying cost |
+| Checkpoint position | Sample index or time of the most recent persistence | How much work must be rerun after a failure  |
+
+Token usage and retry count need to be read together: a rising mean output token count means responses are getting longer, and a rising retry count means errors are increasing; both push cost up, but they are handled differently. Token usage comes from each response's usage field with a locally estimated fallback, and retry count comes from the `attempt` field or a counter metric. At the job level, also record run duration and checkpoint position; trigger an alert when run duration exceeds 1.5 times the estimate, or check process state when no new checkpoint has been written for several consecutive minutes; thresholds are configuration items that can be adjusted based on historical fluctuation. Metrics must be drillable by version, dataset, and stratum, showing the latest version by default while retaining same-definition numbers for historical versions, so you can answer "which version degraded in which stratum." These metrics can be exported from JSON logs or the OpenTelemetry metrics API [6]; the export method does not affect the consistency of metric definitions.
+
+Under the definitions in the table above, per-sample retry rate equals total retry count divided by first-attempt call count; assuming one first attempt per sample, the expected number of attempts is E = 1 + retry rate. The p in Sections 4.2 and 7.4 denotes the single-attempt failure probability, and the two must not be mixed directly: in a model with at most 3 attempts, the expected retry rate is p + p²; when p = 10%, E = 1.11 corresponds to a retry rate of 11%, which is not the same as p = 10%.
+
+---
+
+## 9. Acceptance and Boundaries
+
+Once failures can be observed and attributed, two things are still missing before delivery: a set of acceptance conditions that can be checked item by item, and a clear statement of which projects do not need full engineering. The troubleshooting path discussed in Chapter 8 is oriented toward runtime; the next three sections turn to delivery: the acceptance checklist, scope and boundaries, and delivery conventions.
+
+### 9.1 Acceptance Checklist
+
+Before delivery, confirm the following conditions item by item, and leave a checkable location for each (command output, file path, or CI record):
+
+- On a new machine, a small batch runs through within the agreed time following the README; the Python minor version matches the lock file, and local and CI use the same entry point.
+- The lock file is committed to the repository; CI installs from the lock file with hash verification or the tool's built-in lock verification enabled, rather than resolving the latest versions on the fly from `pyproject.toml`.
+- Configuration has type and range validation; missing fields, type errors, or out-of-range values fail at startup with a non-zero exit code, and secret fields are redacted in logs.
+- There are no real secrets in the repository or its history; a `.env.example` containing only field names exists; production secrets are injected by the deployment platform or a secrets management service, and separate secrets are used per environment.
+- The model client reuses a connection pool; connect, read, and connection pool timeouts come from configuration; retries cover only recoverable errors and are bounded by attempt count and total budget.
+- Batch jobs support resuming from checkpoints; results are append-written and can handle an incomplete final line; after a restart, successful samples are not called again, and failed samples have an explicit status.
+- The evaluation set carries a version manifest (sample count, hash, schema), and the report carries a run manifest (code commit, dataset version, prompt version, model snapshot, judge version, config summary).
+- Logs are structured JSON containing fields such as `run_id`, `sample_id`, `attempt`, `status`, and `error_code`; sensitive fields are redacted before writing.
+- Four kinds of limits—concurrency, memory, total duration, and cost—are configured, and a drill with low limits has verified stopping submission, writing checkpoints, and the recovery flow.
+
+Beyond the checklist, run one drill: delete the local virtual environment or use a fresh container, install from scratch per the README, and run a small batch; terminate the process mid-batch and rerun per the instructions, confirming that successful samples are skipped; lower the cost limit to a small value and confirm the job stops when the limit is reached and retains a checkpoint. The drill exposes steps missing from the documentation and edge cases in the recovery logic, and is more reliable than a verbal handoff. Write the drill results into the delivery record, and rerun it whenever the environment or task entry point changes.
+
+### 9.2 Boundaries
+
+One-off exploration scripts do not need a full structure. When running a dozen samples in a notebook to observe model style and boundaries, lock files, task orchestration, and full logging slow down iteration; during exploration, messy code and results written only to local files are acceptable, but real secrets should not sit in notebooks, and exploration should not point at production data or use production keys. Once conclusions stabilize and the work is ready to enter a shared repository, add the components in the investment order from Chapter 1.
+
+Small tools maintained by one person can also stay simple. One script plus one scheduled job, with results written to a local file, already meets the needs of repeated runs and manual inspection; when a second maintainer appears, failures have business impact, the work must be delivered externally, or the data contains sensitive information, add lock files, config validation, logging, and checkpoints. Projects with minimal dependencies can skip the dev container; with only the standard library plus a few packages, a virtual environment plus `.python-version` costs less, and the startup and sync overhead of a container may exceed the system differences it resolves. For outsourcing or cross-time-zone collaboration, boundaries need to be stricter: the README, lock file, environment or container configuration, and acceptance checklist must all be in place, and handoffs rely on records in the repository rather than verbal explanations in chat logs.
+
+For high-risk outputs or regulated scenarios, engineering components are only the foundation. NIST AI 600-1 is the cross-industry companion profile of the AI risk management framework for generative AI [8]; in a specific product, human review, access control, data authorization, and audit trails are also needed. The content of this article is engineering practice advice and does not constitute legal, compliance, or industry regulatory opinion; when specific obligations are involved, have qualified personnel review them.
+
+### 9.3 Delivery Conventions
+
+Provide a run guide at the repository root covering environment installation, configuration fields and examples, task startup commands, handling of common errors, and checkpoint recovery steps. The guide must let a new member execute independently without asking the author; write commands, parameters, and exit codes clearly, and put environment-specific differences in a separate section.
+
+Keep the task entry point uniform. Batch processing is launched through scripts under `tasks/`, with parameters passed on the command line, rather than manually passing intermediate files between notebooks. Provide a minimal command with defaults, for example:
+
+```bash
+python -m tasks.eval \
+  --dataset data/manifests/eval-2024-09-01.1.json \
+  --prompt-version v7 \
+  --output results/eval-2024-09-01.1/v7.jsonl
+```
+
+When the command runs, it prints the `run_id`, the effective config summary, and the output path, and returns an explicit exit code at the end: zero on success, non-zero by convention for sample-level failures while retaining recoverable results, and immediate exit on configuration errors. Version information is written into the artifacts; every run's report and result file carries the code commit, dataset version and hash, prompt version, model snapshot, judge version, and config summary; a report missing these fields can only describe that run's numbers and cannot participate in later comparisons or reproduction. Attach the most recent drill record and known limitations at delivery, so the person taking over can judge which components are covered and which failure modes remain unhandled.
+
+---
+
+## 10. Conclusion
+
+Python LLMOps engineering work revolves around a probabilistic system: model outputs vary with sampling and the provider, while the environment, dependencies, configuration, data, prompt versions, and judging definitions can be constrained by people. Only when these constraints are written into the repository and leave checkable evidence does the problem scope shrink from "the results are wrong" to specific variables. The minimal reproducible set includes a pinned interpreter and lock file, configuration validated at startup, data and prompt versions with manifests, traceable model and judge versions, and a manifest recording each run.
+
+Several mechanisms in the call layer are worth rechecking repeatedly during implementation. Timeouts are split into connect, read, write, and connection pool wait; retries cover only recoverable errors and compute expected cost under a truncated geometric series; jitter spreads out retry times. A batch job's idempotency key is composed of the input, prompt version, model snapshot, and parameters that affect output; results are append-written and distinguish not started, retryable failure, and permanent failure. Evaluation results and judging results are stored separately; judge calibration reports sample size and intervals; the aggregate report shows both total scores and strata, along with the run manifest and typical failed samples.
+
+Trade-offs in engineering components still come back to the cost of failure. Exploration scripts, small tools, and projects with minimal dependencies can stay lightweight, adding structure once collaboration, delivery, or business impact appears; for high-risk outputs and regulated scenarios, human review and auditing are needed beyond engineering constraints. Write "how to install, how to run, how to recover after failure" into the repository and maintain it alongside the code, and the next maintainer can pick up this structure. For further discussion of evaluation rubrics and sample bias, see [AI Product Evaluation: Rubrics, Samples, and Attribution](/posts/ai-product-evaluation).
+
+---
+
+## References
+
+1. Python Packaging Authority. Writing your pyproject.toml — Python Packaging User Guide. [Python Packaging User Guide](https://packaging.python.org/en/latest/guides/writing-pyproject-toml/)
+2. Pydantic. Settings Management — Pydantic Docs. [Pydantic Docs](https://docs.pydantic.dev/latest/concepts/pydantic_settings/)
+3. Development Containers (containers.dev). An open specification for enriching containers with development specific content and settings. [containers.dev](https://containers.dev/)
+4. Encode. Timeouts — HTTPX. [HTTPX documentation](https://www.python-httpx.org/advanced/timeouts/)
+5. Tenacity. Tenacity Documentation. [Tenacity documentation](https://tenacity.readthedocs.io/en/latest/)
+6. OpenTelemetry. Python — OpenTelemetry. [OpenTelemetry documentation](https://opentelemetry.io/docs/languages/python/)
+7. Python Software Foundation. Synchronization Primitives — Python 3 documentation. [Python documentation](https://docs.python.org/3/library/asyncio-sync.html)
+8. NIST. Artificial Intelligence Risk Management Framework: Generative Artificial Intelligence Profile (NIST AI 600-1). [NIST publication page](https://www.nist.gov/publications/artificial-intelligence-risk-management-framework-generative-artificial-intelligence)
+9. Astral. Working on projects — uv documentation. [uv documentation](https://docs.astral.sh/uv/guides/projects/)
+
+---
+
+## Appendix: Core Glossary
+
+The table below summarizes the terms used repeatedly throughout the article. Definitions were given where each term first appeared in the body; this table serves as a lookup index.
+
+| Term                        | Explanation                                                                                                     | Role in engineering                                                          |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Lock file                   | A file recording the complete dependency resolution results and hashes                                          | Ensures the same set of libraries is installed on another machine            |
+| Dev container               | A development environment described by configuration files that specifies the toolchain and system dependencies | Reduces system-level differences                                             |
+| Configuration layering      | The precedence of defaults, environment files, environment variables, and command-line arguments                | Prevents configurations from overriding each other and environment pollution |
+| Idempotency key             | A stable identifier computed from inputs and version information                                                | The basis for resuming from checkpoints and deduplication                    |
+| Structured logs             | JSON line logs with fixed fields                                                                                | Aggregatable, searchable, and attributable                                   |
+| Evaluation set version      | An immutable snapshot of a dataset and its manifest                                                             | Makes historical evaluation results recomputable                             |
+| Resuming from checkpoints   | Continuing from the persisted completion point after a failure                                                  | Reduces duplicate calls and duplicate billing                                |
+| Semaphore                   | A synchronization primitive that limits the number of tasks executing concurrently                              | Controls concurrency and provider rate limiting                              |
+| Expected number of attempts | The average number of calls, including retries                                                                  | Estimates retry cost and elapsed time                                        |
+| Run manifest                | Metadata recording all version and configuration information for a task                                         | Supports reproduction, comparison, and attribution                           |
+| Checkpoint                  | A recoverable position already written to the results file                                                      | Determines where to continue after a crash                                   |
+| Calibration sample          | A sampled set used to compare the agreement between human judgment and model judging                            | Determines whether a judge can be used for automated decisions               |

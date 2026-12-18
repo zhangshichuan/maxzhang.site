@@ -1,0 +1,550 @@
+---
+title: 'Agent Context: Message Sequences, Rollback, and Compression'
+summary: 'Treat long-task context as verifiable, rollback-able, compressible message state: from role and pairing invariants, Planner and ReAct dual memory, tool call repair, user insertion and rollback, compression deletion and retention with validation, attachment lifecycle, to persistence and concurrency, explaining design boundaries with public documentation and reproducible worked examples.'
+category: 'AI'
+tags: ['Context Engineering', 'Message Sequences', 'Memory Compression', 'Rollback', 'Attachments']
+author: 'Max Zhang'
+date: '2027-01-05'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+What a large language model sees in a single sampling pass is a set of tokens forming a context; context engineering is about how to configure those tokens under the model's inherent constraints so that results are as stable as possible[1]. This perspective shifts attention from "is the prompt well written" to "what exactly does the model see right now." As the token count grows, the model's use of context does not improve linearly: the context window is treated as a limited working memory, and more tokens dilute the attention budget the model can spend on the current task[1]. Actual performance may also degrade as context lengthens, producing so-called context rot[3]; when key information sits in the middle of a long context, the model often performs worse than when the information appears at the beginning or the end[7].
+
+Multi-turn tool calling amplifies this problem further. A long task typically contains the user's goal, planning text, tool calls initiated by the assistant, observations returned by tools, constraints the user adds midway, and attachment references. Real failures are often not about the window being too small; more often the sequence state has been corrupted: a tool call has no corresponding result, a user message lands between a call and its result, compression deletes an observation needed for later judgment, or a concurrent save overwrites newly written messages. With a larger window, these problems may surface later, but they do not disappear on their own.
+
+The scope of this article is limited to the message sequence and its derived state within a single task: how a message is written and validated, how tool calls are paired, which boundary to roll back to after a user insertion, how compression's deletions and retentions stay traceable, how attachment references stay synchronized across their lifecycle, and how the persistence layer avoids concurrent overwrites. Long-term memory across sessions requires separate write, retrieval, and forgetting mechanisms; see [Context and Memory: Writing, Retrieval, and Forgetting](/posts/agent-memory-and-planning). Prompt template design, model training, and evaluation methods are also outside the scope of this article.
+
+The rest of the article follows the data flow: Chapter 1 gives the invariants a message sequence must satisfy; Chapter 2 explains the division of labor and synchronization between the Planner and ReAct memories; Chapter 3 discusses the fields of tool calls and results, parallel execution, repair of missing calls, and passing back reasoning content; Chapter 4 handles user insertion, pause, and rollback; Chapter 5 analyzes compression triggers, deletions and retentions, and validation; Chapter 6 handles attachments and file synchronization; Chapter 7 moves down to the storage model, overwrite writes, and concurrency control; Chapter 8 strings the whole flow together with a reproducible constructed task; Chapter 9 summarizes failure modes, troubleshooting order, the acceptance checklist, and applicable boundaries; Chapter 10 closes the article.
+
+---
+
+## 1. Invariants of Message Sequences
+
+Rollback, compression, and persistence all depend on one premise: there is a structurally valid message sequence to operate on. Chapter 1 breaks this premise into four parts: roles and fields, order and pairing, append-only and replayability, and validation at write time. Together they determine whether a message can enter the history, and whether the history can be re-parsed by the model and by recovery flows.
+
+### 1.1 Four Roles
+
+In common chat message formats, system carries global rules, tool declarations, and output format constraints; user expresses the task goal, additional constraints, and confirmation of results; assistant produces plans, tool calls, and natural-language answers; tool carries tool execution results. The role determines the fields, and the fields determine how the model interprets the message. Different platforms carry these slightly differently: Anthropic represents tool calls as tool_use blocks in assistant content, with results returned as tool_result blocks in the immediately following user message[2]; OpenAI-compatible formats typically use assistant.tool_calls and tool role messages, linked via tool_call_id[4]. An adapter can convert between the two formats, but call ids, arguments, and scope must keep their original meaning.
+
+system generally carries global rules, and a common practice is to place it at the start of the sequence and keep it unique. Rules added later are injected through new user messages or platform-controlled constraint messages; stuffing rules into an assistant message mixes them with the model's own historical output, and the protocol layer lacks the corresponding permission semantics. Tool messages must carry tool_call_id or an equivalent linking field and follow the assistant message that initiated the call (pairing requirements in [2][4]); when a role or field violates the protocol, the API rejects the request, commonly returning validation errors such as 400, with the specific error code depending on the platform.
+
+Roles also determine compression and permission policies. system and the most recent user messages usually need to stay as-is; early assistant plans can be compressed into structured conclusions; raw tool output can be truncated but must retain key fields, errors, and truncation flags. Applying the same rules to all roles easily deletes constraints that should not be deleted or leaves orphaned calls behind. Tool permissions likewise fall on role boundaries: the tool set declared in system or the task configuration must match the tool names that actually appear in the history; write-time validation needs to check whether a tool name is in the current allowlist and reject calls to undeclared tools, preventing stale versions or prompt injection from carrying calls outside the authorized scope.
+
+### 1.2 Order and Pairing
+
+A message sequence that can be accepted by the next request must satisfy three structural constraints at once: every tool_call initiated by assistant has one and only one corresponding result; the result message is not earlier than the call; and no user message is inserted between a call and its result. Anthropic's platform documentation describes the full round trip: the model returns a message with tool_use blocks, the application executes the tool, and then sends back tool_result blocks with tool_use_id in the next user message[2]; OpenAI-compatible formats write results as tool messages with tool_call_id, and DeepSeek's thinking-mode example code fills them back the same way[4]. When converting across protocols, as long as the id correspondence and order constraints are unchanged, the message can be parsed by either side.
+
+With parallel calls, one assistant message can carry multiple tool_calls or tool_use blocks, followed by multiple results[2]. Results need not arrive or be written back in the same order as the calls, but ids must correspond one-to-one; extra results become orphan messages, and missing results leave calls dangling, both of which break the pairing structure of subsequent requests (protocol requirements in [2][4]); whether the API errors immediately and with which code depends on the platform. Pairing is a structural constraint, judged separately from content quality: result content can be empty or a tool error, but the message itself must still exist and carry the correct id. Using a field name or business id from the structured JSON returned by a tool as a message id will collide under parallel calls or duplicate ids; a call id should be treated as an opaque unique string generated by the protocol side, with the application only storing and returning it.
+
+Call order also affects cost. DeepSeek's context caching documentation states that when a subsequent request shares an overlapping prefix with a previous request, the overlapping portion can be read from disk cache; a cache hit requires the request prefix to match a persisted cache prefix unit[5]. Inserting, deleting, or reordering messages in the middle of the history changes the prefix after the insertion point, so subsequent requests cannot reuse the original cache from that point on. Keeping the history stable in long tasks and writing parallel results back in a deterministic call order helps reduce unnecessary cache invalidation.
+
+### 1.3 Append-Only and Replayability
+
+The message sequence is appended in monotonically increasing seq order; edits are implemented by appending a new version or writing an event, never by modifying old rows directly. Append-only provides a stable baseline for replay, auditing, and concurrency control: any history entry can be located to a definite write order, and conflict detection has comparable version numbers. LangGraph's persistence documentation saves graph state per thread as checkpoints, used for conversation continuity, human intervention, time travel, and failure recovery[6]; the message-layer append log and this checkpoint mechanism have complementary responsibilities: the former stores raw facts, the latter stores recoverable state snapshots.
+
+Replay must be able to rebuild the context from any seq. During reconstruction, filter by role and pairing rules, and do not assume storage order equals model input order; a database may return rows by write time, but they must be sorted by seq before being sent to the model. Deleting messages should use soft deletion and keep placeholder records; physical deletion leaves subsequent tool_call_id values unable to find their results and creates unexplainable gaps in audit records.
+
+Append writes must carry a session id and a uniqueness constraint. When two background tasks write to the same session at once, the database is responsible for rejecting duplicate (session_id, seq), and the application layer then decides whether to retry, merge, or reject; without the uniqueness constraint, duplicate seq values are written silently and replay order becomes unstable. seq should also be generated by the storage layer, not supplied by the model or the client: client-generated sequence numbers may repeat on retry and can be forged; only by allocating them with an auto-increment column or a dedicated sequence service, with callers read-only, does the definition of order stay on the storage side.
+
+### 1.4 Validation at Write Time
+
+Validation belongs before the write, not deferred until the model request is constructed. Rejecting a broken sequence at write time lets the problem be traced directly to the producer, the message type, and the specific seq; discovering it only before the request often leaves only whole-segment rollback or ad hoc patching. A minimal validation set covers at least: valid role, tool_call and result pairing, contiguous seq, content size within limits, and existence of attachment references. Each failure should return an explicit error code, the failing seq, and the error type; a check function that returns specific location information is more useful for automated repair than one that returns a boolean.
+
+Validation rules need a migration path for historical data. Old sessions may already contain calls missing results or messages in incompatible formats; during migration, you can first repair them with a tool that fills in error results, then enable mandatory validation; turning on strict mode directly would make all old sessions unreadable. Each write should also record the validation version and result, so that after a rule upgrade you know which messages passed under the old rules, and have a basis for filtering when replay or re-validation is needed.
+
+The table below summarizes fields, allowed subsequent messages, and typical errors to intercept, by role. "Allowed subsequent" in the table is a simplified formulation for structural validation; cross-protocol adaptation also needs to map the correspondence between tool_use/tool_result and tool_calls/tool.
+
+| Role      | Required fields       | Allowed subsequent                               | Common errors and validation points                           |
+| --------- | --------------------- | ------------------------------------------------ | ------------------------------------------------------------- |
+| system    | content               | any                                              | multiple competing system messages; position not at the start |
+| user      | content               | assistant (or tool result blocks)                | empty content; inserted between a call and its result         |
+| assistant | content or tool_calls | when calls exist, the next batch is tool results | empty message; call missing id; arguments not an object       |
+| tool      | tool_call_id, content | user, assistant                                  | missing id; id mismatch; duplicate result                     |
+
+Role and pairing constraints solve the validity of a single message and a single round of tool round trips. As tasks lengthen, the system also needs to distinguish which state enters decision-making and which state stays in the execution trace.
+
+---
+
+## 2. Dual Memory
+
+As a long task progresses, the model needs to know both what to do next and what was just executed; these two kinds of information differ in update frequency, retention period, and compression method, and merging them into one array lets planning and execution crowd each other out. The Planner and ReAct layering follows from this. Below we explain the responsibilities of each, how they synchronize, and how conflicts are handled; they serve a single task and do not involve long-term memory across sessions.
+
+### 2.1 Planner Memory
+
+Planner memory stores goals, constraints, plan versions, step states, completed conclusions, and open questions. It is oriented toward decision-making and must be compact, stable, and comparable; it usually does not store raw tool output. Plan steps are linked by stable step ids, not array indices: after inserting, deleting, or reordering steps, indices drift and historical results attach to the wrong steps. Step states are bound to step ids so the Planner can tell which steps are complete, which are blocked, and which need replanning.
+
+Plans need versions. Replanning generates a new version number, old versions are kept read-only, and the task record references the version in use at the time; only then can a retrospective restore the decision basis of that moment, and diff two versions to see which step replanning changed and why. Anthropic's context engineering article lists structured note-taking as a means of externalizing key state and reducing context accumulation[1]; Planner memory can be seen as an implementation of that idea at the task-planning layer.
+
+Planner memory should have a size budget. A usable starting assumption is: a plan of about 20 steps plus a summary of completed work, kept within roughly 2,000 tokens; the exact limit should be determined by the model, the window, and task complexity. Putting raw tool output into the Planner makes every planning call pay again for the same log segment and crowds out the constraints and open questions that are actually needed.
+
+The open-questions list is the part of Planner memory most easily omitted, yet it directly affects efficiency. As the plan advances to a given step, which information is still missing, which assumptions are unverified, and which external states need rechecking should be recorded separately; without this list, replanning easily re-asks things already confirmed or continues using unchecked inferences as facts. Each item in the list can be linked to the step id or ReAct turn id that produced it, for easy lookup.
+
+### 2.2 ReAct Memory
+
+ReAct memory stores the assistant tool calls and tool results of the most recent several turns. It is oriented toward execution and must be faithful, pairable, and truncatable. Tool calls and results need to be stored with their original protocol fields, not rewritten into simplified structures to save space; truncation is bounded by turn count or token budget, and when the limit is exceeded, processing starts from the oldest turn. It also carries intermediate observations from execution and does not bear long-term decisions.
+
+ReAct memory is organized by turn, where each turn contains one assistant message with tool calls and all the tool results it triggered. A turn is the smallest unit of rollback and compression; splitting a turn breaks pairing, so compression and truncation must be done in groups. Tool output can be long; before entering ReAct memory it can be truncated with a summary attached, but the truncation flag must be written into the result so the model knows more content is available for lookup; error messages, though short, usually need to be kept verbatim, since they determine whether the model changes arguments, changes tools, or stops next.
+
+The window of recent turns needs an upper bound. You can set a threshold by turn count or tokens and process the oldest turns first when exceeded; without an upper bound, a single tool output can crowd out the plan and constraints. A suggested starting point is to keep the last 6 to 10 turns verbatim for interactive tasks and 2 to 4 turns for batch processing, then generate summaries for earlier content; this range is the author's suggested configuration starting point, not an empirically measured statistical conclusion, and should be adjusted according to average tokens per turn and the actual window. The Lost in the Middle study found that models generally use information in the middle of a long context less well than information at the beginning and end[7]; this yields a layout principle: put stable constraints and summaries near the front, keep the last several turns verbatim at the end, and avoid relying on key numbers buried deep in the middle.
+
+<Layers
+  label="Four Sources of Context"
+  caption="System rules, plans, tool observations, and attachments serve different roles; set retention rules by layer during compression so constraints, evidence, and references are not deleted together."
+>
+  <Layer title="System Rules" note="identity / tools / output format" />
+  <Layer title="Plan" note="goals / steps / open questions" tone="mint" />
+  <Layer title="Tool Observations" note="calls / results / errors" />
+  <Layer title="Attachments" note="file id / hash / summary" tone="amber" />
+</Layers>
+
+The four sources in the diagram correspond to different lifecycles. System rules stay stable throughout the task and must be kept verbatim in every request; the plan updates its version as steps advance and can be compressed into conclusions and open questions; tool observations are evicted or truncated by turn, with the most recent turns kept verbatim and earlier parts moved into summaries or cold storage; attachments are usually represented in messages by file id, hash, and metadata, with the body kept in object storage. When compression strategy is designed by layer, system constraints and tool evidence are not trimmed at the same ratio.
+
+### 2.3 Synchronization of the Two Memories
+
+Synchronization happens at step boundaries: when a step completes, its conclusions, artifact references, and failure reasons are written to Planner memory, while the raw calls and results stay in ReAct memory. Synchronization is one-way: the Planner can reference ReAct turn ids or step ids, but ReAct does not modify the plan in reverse; bidirectional writes let the two states overwrite each other and leave no authoritative source when they conflict.
+
+Synchronization failures must be retryable. If ReAct records are deleted before the Planner write, a failed write loses the raw observations; the safer order is to first write a completion marker carrying the step id, confirm success, then clean up or archive the old ReAct turns, using the step id as the idempotency key so retries do not produce duplicate conclusions. Before reading synchronization results, the Planner must wait for write confirmation, with a delay cap or barrier, to avoid replanning on a half-finished result that has not yet landed.
+
+The synchronization process must distinguish facts from inferences. Tool return values are facts; the Planner's interpretation of results is inference; store them in separate fields. Mixed together, you can no longer tell which part needs re-verification, nor update only the fact field after a tool is re-executed. Steps should not advance while synchronization is incomplete; write confirmation is the barrier to advancing. When synchronization times out or fails repeatedly, it should turn into observable waiting or human handling rather than continuing to consume the next step's budget.
+
+### 2.4 Conflicts and Priority
+
+When the plan conflicts with actual observations, treat observations as fact and the plan as intent. If a tool returns that a file does not exist while the plan still assumes the file is available, the correct response is to trigger replanning or add verification, not to reissue the same call; conversely, the goals and constraints in the plan must not be quietly rewritten by a single tool output, and the Planner must explicitly evaluate whether to adjust them. Replanning should preserve completed steps and continue from the current step rather than starting over, avoiding duplicate side effects and wasted budget.
+
+Conflicts must be recorded. Writing the conflict type, triggering step, observation summary, and final choice into task events provides samples for later tuning, evaluation, and retrospectives. Conflict handling should also have a cap: when repeated replanning still cannot advance the same task, stopping the automatic loop and handing off to a human is more controllable than infinite replanning; three consecutive times is just an example of a configurable threshold, and the specific value should be set according to task risk and budget. The table below compares the responsibilities of the two memories; its six rows correspond to content, lifecycle, write timing, compression method, failure impact, and reader, helping you decide during implementation which side a new piece of information should land on.
+
+| Dimension      | Planner Memory                        | ReAct Memory                 |
+| -------------- | ------------------------------------- | ---------------------------- |
+| Content        | goals, constraints, plan, conclusions | tool calls and raw results   |
+| Lifecycle      | entire task                           | most recent several turns    |
+| Write timing   | step completion                       | every tool return            |
+| Compression    | summaries and versions                | truncation and turn eviction |
+| Failure impact | decision drift                        | broken pairing               |
+| Reader         | planner                               | executor                     |
+
+In the table, Planner failures show up more as decision drift, while ReAct failures quickly show up as broken pairing; this also explains why the two need different validation and retention strategies. The two memories share the same set of tool call records; if fields, order, or pairing violate the protocol anywhere, no matter how reasonable the upper-layer plan is, the model cannot read it.
+
+---
+
+## 3. Tool Call Pairing
+
+Tool calling turns a natural-language plan into external actions and brings external results back into the context; it includes both the calls initiated by the assistant and the results after the application executes them, along with branches such as parallelism, timeouts, and errors. The following starts with the field format and then examines pairing, parallel write-back, repair of missing results, and reasoning content return one item at a time.
+
+### 3.1 Fields of Calls and Results
+
+In the OpenAI-compatible format, each item in assistant.tool_calls contains id, type, function.name, and function.arguments; the corresponding tool message contains tool_call_id and content. The example code in DeepSeek's thinking mode documentation appends tool results according to this structure: iterate over tool_calls, execute the corresponding function, then write back a tool message carrying tool_call_id[4]. Anthropic's format represents a call with a tool_use block in the assistant content, containing id, name, and input; the application places the result as a tool_result block in the next user message and associates it with tool_use_id[2]. The field names differ between the two formats, but id pairing and the constraint that "the call precedes the result" are the same.
+
+arguments is a JSON string; you cannot assume it is already an object. A parse failure must be returned as a tool error while preserving the same call id; silently passing an empty object causes the tool to execute with wrong parameters and produce hard-to-detect side effects. Results must carry an explicit status, expressing success, failure, timeout, and rejection separately, and using the protocol's error marker when one is provided[2]; only then can the model decide whether to retry, change parameters, or stop.
+
+Fields must be stored verbatim. Rebuilding tool_calls into a simplified structure to save space discards ids, parameter types, or the original format, so historical replay cannot restore the request as it was, nor determine whether an error came from the model's call or from adapter conversion. Field validation happens before the call executes: the tool name is in the registry, arguments parses into an object, and required parameters are present; a validation failure directly generates an error result with the same tool_call_id and never reaches the executor. The raw text of tool results should also be preserved; converting everything to JSON should be a separate parse performed only when structured retrieval is needed, to avoid losing format information.
+
+### 3.2 Parallel Calls
+
+The model can initiate multiple tool calls in one round; Anthropic's documentation lists this case as parallel tool use[2], and the protocol allows a single assistant message to contain multiple tool_use blocks or tool_calls. The executor can run these calls in parallel, but when writing messages back they must be paired by id, not concatenated in completion order. Parallel results may arrive out of order; the storage layer can append them in completion order and sort them by call order when constructing model input, and reordering changes only display order, not ids or content.
+
+Partial failure requires writing back all results of the round. Successful calls write results, failed calls write error results; you cannot discard the whole round because one call failed, or the remaining calls lose their pairing. Concurrency must be limited by tool type; ten calls hitting one database at once will overwhelm the tool layer, and setting a per-tool concurrency cap is usually safer than global parallelism. Parallel calls also need an overall budget: allocate a separate timeout per tool and an overall time limit for the round, and write back a slow tool's timeout as an error result so the model can continue; if one slow call holds up the round, other results are also blocked before being written.
+
+Write-back order should be deterministic, for example by the call's order in the assistant message or sorted by id. This way identical input produces an identical prefix, which helps context cache hits[5] and makes regression testing comparisons easier. All results of a tool round should land in the same batch or behind the same transaction barrier, so the next round does not read a half-written message.
+
+### 3.3 Missing Calls and Repair
+
+Missing tool results usually have three causes: the execution process crashed, result write-back failed, or compression or cleanup deleted them by mistake. When a missing result is found, you can add an interrupted/error placeholder result (synthetic) and keep the original call record; it only marks that the call has no available observation, is not a real tool output, and must not be marked as successful. Deleting the call outright erases the evidence of why the model initiated it at the time, and may also prevent auditing from determining whether the side effect actually occurred. The placeholder result must carry a specific error code or synthetic marker so both the model and auditing can recognize that it is not a tool observation.
+
+After compression, run a pairing check: whether every tool_call_id has a result, whether every tool result has a corresponding call, and whether a user message is wedged between a call and its result; if the check fails, refuse to save this compression. Repair must leave a trace, recording which call was filled in, why, and what the original call parameters were; without an event record, you cannot later determine whether the tool executed, nor decide whether idempotent compensation is needed.
+
+Placeholder results should restore the error type as closely as possible: fill in timeout for executor crashes or timeouts, invalid_argument for parameter parse failures, permission_denied for insufficient permissions; filling in internal_error for every case makes it hard for the model to choose a repair path. After filling in, rerun the pairing check to confirm no new orphan results were introduced. Note that filling in a timeout placeholder does not mean the tool produced no side effect; before retrying, still confirm with a business idempotency key or an external state query to avoid duplicate execution. The division of labor with runtime recovery can be stated more explicitly: for read-only calls or calls confirmed not yet executed, you can fill in an interrupted/error placeholder and continue; for calls with side effects or unknown results, first query external state by idempotency key or have the outer layer reschedule, and only record the result after confirming the actual outcome; you must not generate a message that looks successful. For how the runtime side reschedules and rolls back side effects, see [Agent Runtime: Planning, Execution, and Recovery](/posts/agent-runtime-plan-execute-recovery).
+
+### 3.4 Handling of reasoning_content
+
+Whether reasoning content is returned depends on the vendor, the model, and the request shape. DeepSeek's thinking mode documentation states that chain-of-thought reasoning during thinking is returned through the reasoning_content field, at the same level as content; whether subsequent requests return it and whether it is concatenated into the context depends on whether the request carries the tools parameter: when tools is carried, reasoning_content from all preceding rounds should be returned and is concatenated into the context; the documentation also emphasizes that even if some rounds did not initiate tool calls, reasoning_content must still be returned in full, otherwise the API returns 400. When the request does not carry the tools parameter, reasoning_content does not need to be returned, and even if passed it is ignored and does not enter the context[4].
+
+The handling must be implemented explicitly in the adapter: the storage layer keeps the raw text, and when constructing a request it decides whether to include it according to the rules for the current model and request shape; when using tools, you cannot casually delete historical reasoning_content because of compression, nor splice old rounds' reasoning back into a new system prompt. Reasoning content is also sensitive data; before recording it, assess retention period and access permissions, and show a summary when displaying it externally to avoid exposing the full chain of thought. When one platform connects multiple models, they cannot share a single message-cleaning logic; write the rules into the model adapter, and let the message layer be responsible for fidelity and pairing.
+
+The table below summarizes the checkpoints from the preceding sections into executable assertions, covering calls and results, order, parameters, status, and reasoning return; the pass condition in the last row varies with the model and tools configuration and must be covered separately in adapter tests.
+
+| Check item                    | Pass condition                                                                   | Consequence of failure             | Repair                                                      |
+| ----------------------------- | -------------------------------------------------------------------------------- | ---------------------------------- | ----------------------------------------------------------- |
+| Call has a result             | Each call id has exactly one tool result or placeholder result                   | Request validation fails or 400    | Fill in a placeholder result and leave a trace              |
+| Result has a call             | Each tool result's id maps to a preceding call                                   | Orphan result                      | Delete or archive and record an event                       |
+| Order is valid                | No user message wedged between a call and its result                             | Broken pairing, confused semantics | Roll back to before the round, then append the user message |
+| Parameters parse              | arguments is valid JSON with all required fields present                         | Tool execution error               | Return a parse error with the original id                   |
+| Result has a status           | At least one explicit status among success, failure, timeout, rejection          | Model misjudgment                  | Add a status field or protocol error marker                 |
+| Reasoning return is compliant | When tools is carried, return the corresponding fields in full per adapter rules | Request returns 400                | Fix the adapter's request construction logic[4]             |
+
+Pairing and repair address the integrity of a single tool round trip. A complete single round trip only shows that this one interaction between the model and the service can complete; users do not act in rounds, and interruptions can happen at any time.
+
+---
+
+## 4. User Insertion and Rollback
+
+While a tool is still executing, the user may add constraints, change the goal, pause, or cancel. The interface allows sending at any time, but the message sequence must wait for a turn boundary so pairing is not broken; these requests also trigger another problem: truncating history is easy, undoing side effects is hard. The following explains the insertion queue, pause and resume, rollback units, and replay constraints in turn.
+
+### 4.1 Insertion Points
+
+The user can send a message at any moment, but the message can only land at a safe boundary: after a round of tool calls and their results complete, or when the task is waiting for input. Inserting a user message between a call and its result directly breaks the pairing constraint[2]; changing the goal halfway through tool execution also disconnects subsequent plans from results already produced. Online insertion first enters a queue: the platform records the user's original text, priority, and client message id, and hands it to the model only after the current round lands; the interface can immediately show "received," but the sequence must wait for the round to end before inserting.
+
+Insertion must carry priority and original text. Correcting the goal, adding constraints, and canceling the task are different intents; the platform can use this to decide whether to abort subsequent steps, but in-flight tools must still complete or time out and write back results, to avoid leaving dangling calls. The user's original text must be saved verbatim; rewriting user messages prevents auditing from reconstructing what the user actually said; when structured parsing is needed, store the parse result separately without changing the original. The client message id is used for deduplication: repeated clicks on send or network retries may produce two identical texts, and without an id they create two independent constraints in the sequence. Inserted messages of different priorities must also preserve their relative order, so a cancel intent does not take effect after a newly added constraint.
+
+### 4.2 Pause and Resume
+
+Pausing means stopping the initiation of new calls, not killing in-flight calls. In-flight tools must have timeouts; after results land they are written to the sequence, and then the paused state is entered; if in-flight results are discarded on pause, the next round's request will lack pairing and still need repair after resume. The paused state must be persisted to the storage layer so the process can resume to the same seq after a restart, rather than relying on an in-memory flag; LangGraph's persistence documentation also notes that in-memory savers do not retain state across restarts and a persistent backend is needed to support recovery and human-in-the-loop scenarios[6]. Pause time counts against the task budget, to prevent indefinite pauses from draining the budget.
+
+Pause must notify the frontend so the interface knows whether the current round is still executing, preventing duplicate submissions from the user; duplicate submissions create extra inserted messages during rollback. During pause, state and logs can be read, but new tool calls cannot be initiated, and writes queue up until after resume. Before resuming, check sequence integrity: fill in missing results first, fix inconsistent state first, and dequeue pending insertions by priority; resuming with a broken sequence causes the model to error on the next round, or to produce wrong reasoning based on incomplete observations. The resume flow should first confirm the pause position, whether the in-flight round has landed, and the contents of the pending insertion queue, and only then advance the plan.
+
+### 4.3 Rollback Units
+
+The rollback unit is a whole round of tool calls, not split by individual message. Return to the seq before the call, discard this round's assistant call message and all tool results, and keep previously completed steps, summaries, and user messages. Deleting only one tool result leaves a call without a result; deleting only the assistant call leaves an orphan result; truncating in groups by round is what maintains pairing. If the rollback target is a user insertion point, truncate to before that user message, then place queued messages at the new round boundary according to the rules in Section 4.1.
+
+Rollback must distinguish messages from side effects. Files already written, APIs already called, notifications already sent—these actions cannot be undone by deleting messages and require compensating operations or human confirmation; compensation records are maintained separately from message rollback, and replay uses compensation status to decide which steps can be redone. Rollback must also write an event recording the rollback reason, target seq, discarded message ids, and compensation actions, so that later you can explain why a result disappeared. The rollback interface should be idempotent: repeated calls to the same target seq return the same result and must not truncate another segment each time; concurrent rollbacks need a session lock or entry into the same single-writer queue.
+
+<Flow
+  label="Rollback path after user insertion"
+  caption="Insertions queue first and wait for the current round to land; locate the boundary, truncate by round, fill in pairing and validate, then generate a new plan and replay; side effects are handled separately by the compensation table."
+>
+  <FlowStep title="Receive insertion" note="original text / priority / client id" />
+  <FlowStep title="Wait for round" note="in-flight tools land or time out" tone="mint" />
+  <FlowStep title="Locate boundary" note="seq / turn id / round id" />
+  <FlowStep title="Truncate" note="discard the unfinished round" />
+  <FlowStep title="Fill in pairing" note="placeholder results / validation passes" tone="amber" />
+  <FlowStep title="Replay" note="new plan / new call ids" />
+</Flow>
+
+The order in the diagram has real constraints. On receiving an insertion, enqueue it first rather than immediately rewriting history, to avoid the insertion landing in the middle of a call; waiting for the round is because an in-flight result that arrives after truncation becomes an orphan result with no call; locating the boundary relies on seq, turn id, and round id, not on guessing array indices; truncation is in whole-round units; filling in pairing and validation are gates before replay, especially when historical damage already exists near the truncation point, where placeholder results must be filled in first; replay generates new calls only after the boundary, and side effects are handled by the compensation table and cannot be automatically undone by message rollback. If the insertion intent is cancellation, the flow can stop after truncation and validation, record a cancellation event, and not enter replay.
+
+### 4.4 Replay After Rollback
+
+Replay starts after the rollback point, using a new messageId and a new plan version; old messages remain read-only and are not reactivated. New tool call ids are regenerated, the business idempotency key reuses the original task id, and external state is checked before rerunning to avoid duplicate charges, duplicate sends, or duplicate file writes. The replay scope is limited to unfinished steps; steps already completed with a conclusion directly reference Planner memory and are not re-executed.
+
+Rollback changes the prefix. Context caching relies on overlap between the request prefix and cached prefix units[5]; the original cached prefix after the rollback point no longer matches, and subsequent requests need recomputation from that point; therefore rollback should have a clear reason and a cap on the number of times, and cannot be used as a routine retry mechanism. Repeated rollback and replay usually indicates a problem with the plan or tool design; handing off to a human when a configured threshold is exceeded is more controllable than continuing to burn budget.
+
+If a summary was already generated before replay, it must be recompressed after replay. The old summary may contain conclusions, file references, or numbers from the rolled-back branch, and continuing to use it pollutes the new context; regenerate the summary from the new sequence and update the source seq range and round index. The table below lists rollback targets and retained content for common scenarios; "retain user message" in the table means retaining the queued message that triggered this constraint, to avoid leaving it in the middle of the old round.
+
+| Scenario                       | Roll back to                | Retain                                 | Discard                                   |
+| ------------------------------ | --------------------------- | -------------------------------------- | ----------------------------------------- |
+| User adds a constraint         | Before the current round    | Completed steps and queued message     | Unfinished calls and results              |
+| Tool result error              | Before that round's calls   | Previous steps and fact records        | Calls and results of the erroneous round  |
+| Plan infeasible                | Before the current step     | Completed summaries and checkpoints    | Unexecuted plan and derived summaries     |
+| Task canceled                  | No rollback or replay       | All history and the cancellation event | Subsequent calls not yet initiated        |
+| Compression deleted by mistake | Snapshot before compression | Original rounds and validation records | Erroneous summary and replacement results |
+
+These boundaries maintain the valid window of the sequence, but they do not stop the total message volume from growing with steps. As the task keeps running, it will sooner or later face capacity limits and declining comprehension quality.
+
+---
+
+## 5. Compression
+
+Once the context space is filled with continuously generated tool observations, the model's ability to use key information may actually degrade. Anthropic's context engineering article describes compaction as summarizing the conversation when approaching the window limit and starting a new context with the summary[1]; Claude's context window documentation also notes that a larger window does not automatically produce better results, and that token growth is accompanied by declining accuracy and recall[3]. Compression therefore enters the main flow; below we discuss trigger conditions, deletion and retention rules, replacement implementation, and post-compression validation in turn.
+
+### 5.1 Trigger Conditions for Compression
+
+Compression can be triggered by three classes of signals: context occupancy reaching a budget ratio, task steps or loop count exceeding a threshold, or single-request or cumulative input cost exceeding a budget. Any signal crossing its boundary can enter the compression flow, with specific thresholds calibrated by model and task. Occupancy must be estimated with the tokenizer, not judged by character count: Chinese, English, code, and tool schemas have different character-to-token ratios, and estimating by characters produces large deviations on long Chinese text and structured tool output.
+
+Window capacity needs to be converted into an available budget. Take a nominal 128,000-token window as an example: assuming 8,000 tokens reserved for output, 8,000 tokens for the system prompt and tool schemas, and a 16,000-token safety margin, the budget available for message history is 128,000 − 8,000 − 8,000 − 16,000 = 96,000 tokens. If the compression threshold is set to 70% of the available message budget, the trigger point is 96,000 × 0.70 = 67,200 tokens; if it is mistakenly computed as 70% of the nominal window, the result is 89,600 tokens, already close to 93% of the available budget, leaving little room for subsequent tool output and retries. These numbers are parameter assumptions; actual reservations must be measured against the model's output limit, system prompt, and tool count and then substituted.
+
+Triggers can be tiered, for example lightweight truncation at 70% of the available budget, structured summarization at 85%, and stopping new tool calls and entering wrap-up at 95%; with only one tier, compression is quickly followed by crossing the threshold again, making it easy to oscillate around the critical point. The cost signal is independent of occupancy: even if a long task has not reached the window limit, resending the entire history every round makes input cost grow linearly, and comparing cumulative input tokens against the task budget allows early compression while the window still has headroom. The findings of Lost in the Middle also suggest that compression is not just a capacity problem; where key content is retained affects whether the model can use it[7].
+
+### 5.2 What to Delete and What to Keep
+
+Objects to delete include duplicate tool output, intermediate reasoning of completed steps, old plans superseded by new versions, and attachment bodies unrelated to the current question. Objects to keep include goals and constraints, step conclusions, original errors, file references, and the most recent several rounds of raw messages. Intermediate reasoning can in most cases be replaced by conclusions, but if the current adapter requires historical reasoning_content to be sent back[4], check the rules before deleting or replacing old assistant messages, to avoid the compressed request failing at the protocol layer.
+
+Tool output can be summarized, but key fields, numbers, units, and truncation flags must be retained. Compressing a 10 KB log into a single sentence "execution succeeded" loses the error codes and context needed to locate the failure; compressing "the last 12 months, 38,000 rows in total" into "recent data" leaves subsequent answers without a verifiable basis. Error messages are usually short but are key to retries and postmortems; keeping the original error text lets the model judge whether to change parameters or change tools. How many recent rounds of raw text to keep can reference the starting parameters in Section 2.2, then be adjusted by task type and per-round tokens; the summary covers the earlier portion and, following the findings of Lost in the Middle, is placed near the front, with recent raw text left at the end[7].
+
+The compression gain can be expressed with a recomputable parameter example. Suppose a task has S = 50 steps, each step has m = 4 messages, each message averages t = 500 tokens; tool output accounts for r = 0.60 of the total, c = 0.60 of old tool output is compressed away, and the summary itself is s = 2,000 tokens. The total before compression is T = S × m × t = 50 × 4 × 500 = 100,000 tokens; tool output is T × r = 60,000 tokens; the compressed-away portion is T × r × c = 60,000 × 0.60 = 36,000 tokens; the total after compression is T − T × r × c + s = 100,000 − 36,000 + 2,000 = 66,000 tokens. The net saving is 100,000 − 66,000 = 34,000 tokens, a 34% reduction relative to the original total; if the window is 128,000 tokens, the nominal capacity remaining after compression is 128,000 − 66,000 = 62,000 tokens, from which the fixed reservations must still be deducted per Section 5.1. This example assumes that average tokens per message are similar, the tool output share and compression ratio are stable, and the summary size is controllable; when any assumption changes, substitute back into the same formula, for example when the tool output share drops to 40%, the net saving falls to 100,000 × 0.40 × 0.60 − 2,000 = 22,000 tokens.
+
+### 5.3 Implementation of Compression
+
+Compression has two steps: first generate a structured summary by round, then replace older rounds with the summary. The summary contains step ids or round ranges, conclusions, artifacts and file references, errors, open questions, and the source seq range; it does not contain raw reasoning or random noise. Once the fields are fixed, two compressions can be compared to see what was lost, and the summary can be brought into regression testing; free-form natural-language summaries are hard to compare and hard to verify for missing key numbers.
+
+Replacement must be done in groups. An assistant call message and all of its tool results enter the replaced interval together; tool results must not be deleted individually, nor may orphaned tool_calls be left behind. The summary is injected as an independent record type or a controlled context note, not disguised as an assistant round with tool_calls, and does not participate in tool pairing; it carries the source seq range, and when details are needed, the original messages in cold storage can be looked up by range. After replacement, update the round index and reference relationships; subsequent summary references point to the summary record's id rather than to archived old seq values.
+
+Summary generation must remain replayable and comparable. The same batch of messages, the same model, and the same version of the summary prompt should produce structurally identical summaries; metadata such as generation time and request id must be kept outside the summary content, otherwise regression comparisons fail due to random fields. The summary must also record the model version and prompt version used at generation time, so that after changing models or prompts it can be determined whether regeneration is needed. If compression replaces old assistant messages and the current request carries tools, the adapter must confirm that the new history still satisfies the vendor's requirements for fields such as reasoning_content, retaining the original fields where necessary or treating compression as an adapter regression case[4].
+
+### 5.4 Validation After Compression
+
+Run four checks after every compression: pairing integrity, meaning each call and result still correspond one-to-one; reference resolvability, meaning the file ids, step ids, and seq ranges in the summary all resolve to targets; the summary contains no content from rolled-back branches, meaning the source range falls within the currently valid branch; and the token estimate is within the available budget. If any check fails, roll back to the pre-compression snapshot, keep the original history to continue running, and return an explicit compression failure status; discarding the original messages and retrying directly leaves the task unrecoverable after failure.
+
+Compression must be reversible: original messages remain in cold storage for a retention period, supporting retrieval by seq range for spot checks; keeping only the summary makes it impossible to trace, when the model answers incorrectly, whether the summary was distorted or the tool result itself was wrong. Compression effectiveness must be measured: record tokens before and after compression, request counts, task success rate or sampled accuracy, and retain the request bodies before and after compression; recording only the savings masks quality damage. Validation should be automated: run the same set of assertions after every compression, trigger alerting on failure, and use manual spot checks only to supplement semantic-level review.
+
+The table below places the handling, retained content, and main risks of different objects side by side, for item-by-item confirmation when implementing a compression strategy; the risk column corresponds to the scenarios that validation and lookups must cover.
+
+| Object                 | Handling                   | Retained                   | Main Risk                             |
+| ---------------------- | -------------------------- | -------------------------- | ------------------------------------- |
+| Old tool output        | Summary plus truncation    | Key fields, errors         | Loss of locating information          |
+| Old plans              | Keep conclusions           | Version and step id        | Missing decision basis                |
+| Intermediate reasoning | Delete                     | Final conclusion           | Inability to reproduce reasoning path |
+| Attachment bodies      | Convert to file references | File id and hash           | Path or signature invalidation        |
+| Recent rounds          | Keep raw text              | Complete calls and results | High occupancy                        |
+
+Compression shortens message content, but files, URLs, and attachments referenced in messages do not disappear as a result; if attachments have no independent lifecycle management, post-compression references may still point to destroyed sandboxes or expired links.
+
+---
+
+## 6. Attachments and File Synchronization
+
+Attachments in messages can be represented as bytes, URLs, or platform file ids; the three representations differ in cost across permissions, lifecycle, and size, and uploading, scanning, distribution, return, and cleanup are not one-time actions either. Below we first compare the three representations, then explain lifecycle, paths and hashes, and how to estimate the cost of large-file synchronization. The core goal is for messages to store stable references, isolating volatile paths, temporary sandboxes, and signed links in the storage layer.
+
+### 6.1 Three Representations of Attachments
+
+Attachments can be represented in three ways: inline bytes, remote URLs, and platform file ids. Inline suits small files, with content entering the request along with the message; URLs suit resources already in object storage or a CDN; file ids suit scenarios requiring permission checks, lifecycle management, and multi-round reuse, where the message stores only the id and the platform resolves it on read. The representation must match model capabilities: multimodal models can read image or document blocks directly, while text models need extracted text; stuffing an image's base64 into a plain-text field both consumes tokens and prevents the model from obtaining useful information.
+
+References must carry metadata. File name, MIME type, byte size, content hash, and source must be recorded with the attachment; both the model and auditing need this information to judge content type, size, and completeness; with only an id and no metadata, compression summaries and replay tools cannot confirm whether the attachment is still the same file. File ids must be bound to tenant and session, and the read interface must check both caller identity and file ownership; reading by id alone means cross-tenant id guessing can leak files. Remote URLs must be short-lived, with a signature validity period covering the task execution duration; long-term public links get forwarded and crawled.
+
+Inline representation has encoding overhead. Base64 encodes every 3 bytes as 4 characters, so ignoring line breaks and padding the size is about 4/3 of the original file, an increase of about 33.3%; a 20 MB file becomes about 20 × 4/3 = 26.7 MB when inlined. This inflation increases request body size, transfer time, and token occupancy simultaneously, so large files are better served by file ids or URLs; consider inline only for small files, used once, where the model needs to read the content directly.
+
+### 6.2 Lifecycle of Files
+
+A file's lifecycle includes at least upload, scanning, storage, distribution to the sandbox, artifact generation, return, and expiration cleanup. Each stage has independent states and failure handling; a single "uploaded" status cannot cover the whole process; files that fail scanning should not enter the distribution stage, files that fail distribution must be retryable or cleaned up, and failed artifact returns must preserve the scene for troubleshooting. States are maintained by the attachment table, and messages store only file ids, avoiding contradictory state descriptions within the same message.
+
+Sandbox paths are temporary views. The file's primary storage is object storage, and paths become invalid once the sandbox is destroyed; messages should store file ids, not sandbox absolute paths. Artifacts must be returned before the sandbox is destroyed; on return failure, keep the sandbox for a period to allow retries, then force destruction after the TTL and record a failure event; otherwise the model references a path that no longer exists in later rounds, and compression summaries also carry invalid references.
+
+Deletion must cover all copies. Object storage, sandbox directories, caches, and message references all need cleanup or invalidation; deleting only primary storage while keeping old references in messages can still expose the file's existence and content through old links. Each stage needs a compensating action: delete temporary shards on upload failure, delete the object on storage failure, clean the sandbox directory on distribution failure; marking failure without cleanup lets half-finished artifacts fill up storage. After cleanup completes, update reference counts and attachment states, and keep an audit record for a period to trace deletion time and reason.
+
+### 6.3 Paths, Hashes, and Deduplication
+
+Content hashes are used for deduplication and integrity checks. The same file uploaded multiple times is stored once, with multiple messages referencing the same file id; after download or sandbox distribution, recompute the hash, and a mismatch with the record indicates transmission corruption requiring re-upload. The hash must cover the content itself; a file name change should not change the hash or file id; renaming only updates display metadata, avoiding duplicate storage of the same content due to renaming.
+
+Paths must be normalized. The server rejects `..`, symbolic links, and absolute path escapes; relative paths, URL encodings, and case variants passed by the client are uniformly parsed before checking against the root directory; file names are for display only, and actual storage uses ids or controlled paths. Normalization belongs on the server and cannot rely on client discipline, since clients can construct various encodings to probe for escapes.
+
+Deduplication must be scoped. Sharing a hash index across tenants leaks the information that "the file already exists"; isolate hash indexes and storage namespaces by tenant, then deduplicate by content hash within a tenant. The hash algorithm must be fixed and versioned; when migrating or changing algorithms, keep the old hash field, otherwise attachment references in historical messages lose their verification basis. Deletion follows reference counts: when multiple sessions reference the same file, clean up primary storage only after the count reaches zero; count updates and deletion must be completed in a transaction or idempotent task, avoiding concurrent uploads and deletions overwriting each other.
+
+### 6.4 Large Files and Retries
+
+Large files use multipart upload, with each part recording its part number and checksum; resumable upload continues from missing parts rather than retransmitting from the start. Synchronization to the sandbox needs rate limiting and timeouts, with timeouts computed dynamically from file size and throughput; a fixed 30-second timeout looks generous for a 20 MB file at 5 MB/s, but misjudges failure for larger files or slow networks. Retries must be idempotent: repeated synchronization of the same file id returns already-exists, and multipart upload uses the part number as the idempotency key, avoiding duplicate parts written by retries.
+
+Transfer time can be estimated with a parameter example. Suppose file size F = 20 MB, steady throughput v = 5 MB/s, single transfer time t = F / v = 20 / 5 = 4 seconds; each attempt fails independently with probability p = 0.15, backoff after failure is b = 2 seconds, at most 3 attempts, and if all three fail the task fails and is handed to outer retries or manual handling; assume no queuing, checksum, or network jitter overhead. The distribution of attempt count N is P(N=1)=1−p=0.85, P(N=2)=p(1−p)=0.15×0.85=0.1275, P(N=3)=p²=0.0225 (covering both third-attempt success and all-three-fail). The expected number of attempts is E[N] = 1×0.85 + 2×0.1275 + 3×0.0225 = 1.1725 ≈ 1.17 attempts, which also equals 1 + p + p²; the expected transfer time is E[T] = 4 × 1.1725 = 4.69 seconds; the expected number of retries (that is, backoffs) is E[R] = E[N] − 1 = 0.1725, and the expected backoff time is 0.1725 × 2 = 0.345 seconds; the total expected elapsed time is about 4.69 + 0.345 = 5.035 ≈ 5.0 seconds. The slowest case of succeeding within three attempts is two failures followed by a third-attempt success, taking 3 × 4 + 2 × 2 = 16 seconds; the probability of all three failing is p³ = 0.15³ = 0.003375 ≈ 0.34%, in which case the same 16 seconds are consumed but the task enters the failure branch. Without the three-attempt cap, the geometric distribution gives E[N] = 1 / (1 − p) = 1 / 0.85 ≈ 1.18 attempts and about 5.1 seconds total; truncating at three lowers this to about 1.17 attempts and 5.0 seconds. If inline base64 is used instead, the file size is about 26.7 MB and single transfer time becomes 26.7 / 5 ≈ 5.3 seconds, not yet counting request body encoding and token overhead. The formula applies when each attempt is independent and identically distributed and retries stop on success; if the failure rate varies by part or network state, compute separately by part or time period.
+
+The table below summarizes common representations and main risks for different attachment types; when choosing a representation, check permissions, lifecycle, and bandwidth constraints item by item against the table.
+
+| Type         | Representation                   | Applicable Scenario         | Main Risk                             |
+| ------------ | -------------------------------- | --------------------------- | ------------------------------------- |
+| Small images | Inline base64                    | Under about 1 MB            | Size inflation, token occupancy       |
+| Documents    | File id                          | Needs permissions and reuse | Lifecycle and ownership checks        |
+| Media        | Signed URL                       | Existing CDN                | Signature expiration, link forwarding |
+| Structured   | Inline fields or file references | Few fields                  | Schema drift                          |
+| Artifacts    | Object storage reference         | Needs long-term retention   | Return failure, missed cleanup        |
+
+The attachment lifecycle ultimately lands on storage: messages store file ids and metadata references, the attachment table maintains states and reference counts, and object storage holds the content.
+
+---
+
+## 7. Persistence
+
+Messages, state, and attachment references all need reliable persistence and recovery. How relational tables carry messages ordered by seq, when appending and overwriting each apply, how concurrent writes to the same session are ordered, and how migration and replay work after a schema change—the answers to these questions determine whether the invariants from Chapter 1 continue to hold after a process restart. As with the attachment layer, the goal here is to make every state change locatable, recoverable, and auditable.
+
+### 7.1 Storage Model
+
+A straightforward relational model consists of three tables: a session table storing session id, tenant, state, and metadata; a message table storing message rows by seq, including session id, seq, role, content, turn id, round id, version, and soft-delete flag; and an attachment table storing file id, tenant, hash, lifecycle state, and reference count. The parts within message content can be stored as JSON or JSONB, avoiding the need to create a table for each kind of content block. The message table needs a unique constraint on (session_id, seq), with an index on session id and seq; queries for the most recent N messages and range-based replay both use this index. Content search gets its own search index, kept separate from the primary storage index.
+
+JSONB suits reading a whole message but not frequent partial updates. Updating a single field inside parts requires reading the whole row and writing it back, which easily overwrites concurrent modifications; frequently changing fields such as state, version, and soft-delete flag should live in separate columns, with content and metadata updated independently. The message table should also retain both the raw JSON and normalized fields: the raw JSON is used for replay and for reconstructing the original request, while normalized fields serve queries, indexing, and statistics. Storing only one of the two always leaves one side—troubleshooting or retrieval—inconvenient. Large messages need to be sharded: a single tool output may exceed the row size limit or degrade read/write performance, so the body is stored in chunks in the attachment table or object storage, while the message keeps a reference, a summary, and the length.
+
+LangGraph's persistence layer separates short-term memory from long-term data: the checkpointer saves graph state snapshots per thread for conversation continuity, human intervention, time travel, and failure recovery; the long-term store holds cross-thread application data, and the two are used together in most applications [6]. This division can be borrowed for message storage: the message table holds the raw sequence, the checkpoint table holds state snapshots that can be restored at a given round, and attachments or external objects hold large data blocks and cross-task assets. The troubleshooting section of the documentation also notes that checkpoints may grow without bound [6], so checkpoints need their own retention period and cleanup policy; state snapshots must not pile up permanently on the main path.
+
+### 7.2 Append and Overwrite
+
+Appending is the default write mode. Whole-record overwriting suits short sessions or drafts; using overwrite for long tasks loses history and amplifies write conflicts. Message sequences and event records should be appended, while summaries, plan versions, and task state can be overwritten by version or appended as new versions. Overwrites must carry a version number: read the version, pass expected_version on write-back, and have the storage layer return a conflict on mismatch; last-write-wins silently drops messages under concurrency, and afterward there is no way to tell at which step the loss occurred.
+
+Overwrites must retain an audit trail. Each overwrite writes a change record containing the operator, time, field diff, and associated request id; keeping only the final value makes it impossible to reconstruct who changed a summary or a sentence, and when. Audit records are stored separately from the main message path, so audit writes do not slow the main path and the main table is not bloated by a large number of historical versions. The scope of overwrites must be limited to specific fields: raw messages and tool results can only be appended as new versions or soft-deleted, never directly overwritten; summaries and plans are derived state and can be overwritten after validation passes.
+
+Version numbers must increase monotonically. Timestamps may be identical for two writes in the same millisecond and may be affected by clock rollback; database sequences, row versions, or monotonic counters are more reliable. A version conflict should not automatically retry and overwrite old content; instead, read the latest state first and decide whether to merge, reject, or regenerate the summary. Conflict handling results are likewise written to the event log, making it easy to spot duplicate frontend submissions or duplicate background consumption.
+
+### 7.3 Concurrent Saving
+
+Two writers may appear in the same session at once: a user inserting a message while a background task writes back its completion, or two retry requests arriving simultaneously. Use a session-level lock, a database row lock, or a single-writer queue to serialize writes to the same session, preventing interleaved writes from causing ordering and version conflicts; different sessions can proceed in parallel, so no global lock is needed. Write transactions must be short: first construct the complete message batch in memory or a temporary structure and finish validation, then write it in a single transaction; cross-network calls (object storage, model requests, external tools) go outside the transaction, avoiding long transactions that lock tables or hold connections.
+
+Concurrency control must extend beyond the process. Single-machine locks fail under multi-instance deployment, so use database row locks, advisory locks, distributed locks, or a queue partitioned by session; hashing by session id so that requests for the same session enter the same queue while different sessions spread across partitions balances ordering and throughput. The unique constraint on (session_id, seq) together with storage-layer seq generation is the last line of defense: even if the lock fails, duplicate seq values cannot be written, and the application layer catches the conflict, re-reads the state, and then decides whether to retry.
+
+Conflicts must be observable. Record conflict count, retry count, final winner, and conflicting fields; a rising conflict rate usually means duplicate frontend submissions, duplicate background consumption, or coarsened lock granularity. A retry must re-read the latest version and latest seq before merging or regenerating; replaying the old request directly will conflict again. Idempotency keys identify retries of the same business operation, while version numbers identify concurrent modifications by different writers; only together do they avoid both lost messages and duplicate writes.
+
+### 7.4 Migration and Replay
+
+The message schema will change. Adding a field must be backward compatible, filling in defaults when reading old messages; removing a field takes three steps: stop writing and reading the field, migrate historical data and verify, then clean up the column or key. Migration scripts must be re-entrant: re-running after an interruption must not insert duplicates or rename twice; use a migration version table to record executed steps, and on rollback execute them in reverse by version number. Keep the old table or old column for a while and delete it only after verifying the new read/write paths; directly changing a column type or rewriting in place leaves no way back.
+
+The replay tool must be able to export messages by seq range and normalize them to the current schema, for evaluation, incident review, and regression testing; the LangGraph documentation states that checkpoints can be used for failure recovery and time travel [6]. The application layer should also record a schema version on checkpoints, select the parser by version on restore, and migrate before replaying on mismatch (author's suggestion, not part of the [6] page content). Replay must be desensitized: before exporting to a test environment, delete or replace user content, attachment URLs, and signature parameters; changing names alone is not enough, since personal information, file paths, and business fields in the body will still leak. Desensitization rules are versioned together with the export script, so different replay batches do not use different standards.
+
+The table below compares four persistence approaches in terms of write amplification, concurrency handling, and applicable scenarios; "event sourcing" in the table means using immutable events as the source of truth and generating query views through projections, which suits scenarios requiring complete auditing but adds projection and replay complexity.
+
+| Approach              | Write amplification | Concurrency handling                  | Applicable scenarios               |
+| --------------------- | ------------------- | ------------------------------------- | ---------------------------------- |
+| Whole JSON overwrite  | High                | Prone to conflicts                    | Short sessions, drafts             |
+| Appended message rows | Low                 | Requires per-session serialization    | Long tasks, regular sessions       |
+| Event sourcing        | Medium              | Requires projection and deduplication | Requires complete auditing         |
+| Hybrid summary        | Medium              | Requires versioning and validation    | Long-task compression and recovery |
+
+Storage and concurrency mechanisms ensure that messages can be reliably written and replayed. Only by putting the first seven chapters into the same task can we see whether parameters, sequences, rollback, and compression fit together.
+
+---
+
+## 8. Complete Example
+
+Below we construct a task with explicit parameter assumptions: analyze a 20 MB CSV, insert a user constraint midway, and observe how the message sequence is written, rolled back, compressed, and validated under a fixed budget and window. The scenario, budget, and step counts are all artificially set for recomputation; a real task should replace the parameters with actual measured values.
+
+### 8.1 Scenario and Constraints
+
+Task setup: analyze a 20 MB CSV and produce three conclusions and one chart; after the task reaches step 2, the user inserts "only look at the last 12 months"; the wall-clock budget is 10 minutes, and the model window is 128,000 tokens. Constraints and assumptions are written in the task configuration, not just in the prompt: a single tool output does not exceed 8,000 tokens; attachments store only a file id and metadata in messages; rollback is in units of rounds; after each compression, pairing and reference validation must pass; the model supports tool calling; the tokenizer estimate is assumed to deviate from actual usage by ±15%, and threshold decisions are rechecked against the upper bound; sandbox paths become invalid after the task ends.
+
+Following the budget assumptions in Section 5.1: output reserve 8,000 tokens, system and tool schema 8,000 tokens, safety margin 16,000 tokens, available message budget 96,000 tokens, and the 70% trigger threshold 67,200 tokens. The input file puts only a first-20-row preview and statistics in the message; the full CSV lives in object storage and is queried by tools when statistics are needed, avoiding stuffing the whole file into the context. Success criteria include: the three conclusions cover the last 12 months, the chart can be downloaded, the message sequence passes the pairing check, and after compression the system can still answer "what date does the data go up to."
+
+### 8.2 Normal Sequence
+
+The table below lists the normal sequence at the start of the task with no insertion, to illustrate fields, pairing, and round structure. In the table, a "step" is defined as one tool round: 1 assistant tool-call message plus all the tool results it triggers; in this example each round has exactly 2 messages. The read_csv result keeps only column names, row count, a first-20-row preview, and a truncation flag, with the full content left in object storage; run_query returns aggregate values and a truncation flag, not full detail.
+
+| seq | Role      | Round/Step  | Content Summary                                              | Pairing and Validation                |
+| --- | --------- | ----------- | ------------------------------------------------------------ | ------------------------------------- |
+| 1   | user      | Initial     | Goal, constraints, CSV file id                               | First user message                    |
+| 2   | assistant | Initial     | Plan v1: read column structure, aggregate, generate chart    | Step ids s1, s2, s3                   |
+| 3   | assistant | r1 / Step 1 | tool_call read_csv, id=call_1                                | Parameter JSON valid                  |
+| 4   | tool      | r1 / Step 1 | call_1 result: columns, row count, first 20 rows, truncation | tool_call_id=call_1                   |
+| 5   | assistant | r2 / Step 2 | tool_call run_query, id=call_2 (full)                        | Call only, no natural-language answer |
+| 6   | tool      | r2 / Step 2 | call_2 result: aggregate values and truncation flag          | tool_call_id=call_2                   |
+| 7   | assistant | r3 / Step 3 | tool_call run_query, id=call_3 (grouped)                     | Parameter JSON valid                  |
+| 8   | tool      | r3 / Step 3 | call_3 result: grouped aggregate values and truncation flag  | tool_call_id=call_3                   |
+
+Unit conversions are shown in the table below. Each message averages 1,000 tokens, so each round (step) is 2 × 1,000 = 2,000 tokens; the initial user goal and assistant plan, 2 messages, are likewise counted at 1,000 tokens/message, for 2,000 tokens total.
+
+| Unit            | Definition                                   | Value in This Example        |
+| --------------- | -------------------------------------------- | ---------------------------- |
+| Message         | One user, assistant, or tool message         | Average 1,000 tokens/message |
+| Round           | 1 assistant tool call + all its tool results | 2 messages = 2,000 tokens    |
+| Step            | One-to-one with a tool round in this example | 1 round = 2,000 tokens       |
+| Initial context | seq 1–2: user goal + assistant plan          | 2 messages = 2,000 tokens    |
+
+Each message carries a turn id and a round id: turn identifies the user turn, round identifies the tool round, and insertion and rollback locate boundaries by id rather than guessing array indices. A checkpoint is written after each completed step, recording the plan version, step status, artifact id, and schema version; checkpoints do not enter model input and can be used for recovery and localization[6]; choosing a parser by the recorded schema version on recovery is an application-layer recommendation. The cumulative token formula is: initial 2 messages 2,000 tokens + completed steps N × 2,000 tokens per step. When the task completes step 32, the estimate is 2,000 + 32 × 2,000 = 66,000 tokens; at step 33 it is 2,000 + 33 × 2,000 = 68,000 tokens, crossing the 67,200 trigger threshold, so compression needs to be performed around the end of that step. Rechecked against the +15% upper bound, 68,000 × 1.15 = 78,200 tokens, so the trigger comes earlier; actual runs are calibrated with tokenizer measurements.
+
+### 8.3 Calls and Rollback
+
+The user inserts "only look at the last 12 months" after step 2. At this point the grouped run_query of step 3 is still executing; the platform first records the user message in a queue, preserving the original text, priority (constraint correction), and client message id; after waiting for the step 3 tool round to land or time out and writing its result into the sequence, the sequence contains exactly seq 1 through seq 8 from the table above. Then the boundary is located: the rollback target is the seq before step 3 (round id = r3), discarding seq 7 and seq 8 (call_3 and its result) and keeping seq 1 through seq 6, that is, the plan and conclusions of the first two steps. Next, the queued user message is appended as a new turn at the new boundary (seq 9), plan v2 is generated covering only the last 12 months, and replay starts from the new step 3; the truncated seq 7–8 are retained with soft-delete or archive markers, without backfilling seq numbers.
+
+Rollback handles only messages, not side effects. If a discarded round contains file writes or external API calls, the compensation table must record each item and execute compensation or require human confirmation; the read_csv and run_query in this example are both read-only operations, but the rollback event must still be recorded, noting the reason, target seq, round id, and discarded message ids. The function below truncates to before the given round by round id; it assumes the input is sorted ascending by seq and that all messages in the same round carry the same round field.
+
+```python
+def rollback_before_round(messages, round_id):
+    """Return the message prefix before the round matching round_id; side effects are handled separately by the compensation table."""
+    for index, message in enumerate(messages):
+        if message.get("round") == round_id:
+            return list(messages[:index])
+    return list(messages)
+```
+
+For the input seq 1–8, round_id = r3 first appears at seq 7 (index 6), and the function returns seq 1 through seq 6: the calls and results of the two completed rounds are kept, and the unfinished step 3 is cut off entirely. Three boundaries must be clear when using it: if round_id is not found, the function returns the full input, so the caller should first confirm the target exists or raise an error directly; it truncates only at round boundaries and does not repair pairing corruption at earlier positions, so the return value must still go through the pairing validation of Section 1.4; after truncation, the queued user message is appended as a new turn (seq 9), not placed into an old round, and tokens are recalculated. At an average of 1,000 tokens per message and 2 messages per round, removing seq 7–8 removes 2,000 tokens; the new user message is short, assumed to be about 100 tokens, so sequence usage drops by a net ~1,900 tokens; the content added by the new plan needs to be re-estimated. On replay, tool call ids are regenerated (for example call_4, call_5), the business idempotency key reuses the original task id, and the pairing check is rerun.
+
+### 8.4 Compression and Results
+
+Per the estimate in Section 8.2, when the task completes step 33 the cumulative total is 2,000 + 33 × 2,000 = 68,000 tokens, triggering compression. Keep the most recent 6 rounds verbatim, that is, rounds 28 through 33, for 6 × 2,000 = 12,000 tokens; the earlier rounds 1 through 27 total 27 × 2,000 = 54,000 tokens, plus the initial user goal and assistant plan, 2 messages at 2,000 tokens, for 56,000 tokens entering the summary. Following the parameter assumptions in Section 5.2: tool output accounts for 60% of old messages, that is, 56,000 × 0.60 = 33,600 tokens; compressing away 60% of that saves 33,600 × 0.60 = 20,160 tokens; the summary itself is counted at 2,000 tokens. After compression, message usage is 68,000 − 20,160 + 2,000 = 49,840 tokens, a drop of 18,160 tokens relative to before compression, a reduction of 18,160 ÷ 68,000 ≈ 26.7%; the available message budget has 96,000 − 49,840 = 46,160 tokens left, which at 2,000 tokens per step (round) supports about 23 more steps. If the tool output share or summary length differs, substitute into the same formula and recompute.
+
+The summary contains, in fixed fields, three conclusions, one failure record, two file references, and open questions, and records the source seq range; raw tool output is kept in object storage and cold storage and can be retrieved for spot checks by seq range. The post-compression pairing check confirms that every call id still corresponds one-to-one with a tool result, that file ids in the summary resolve, that the source range falls within the current active branch, and that the token estimate does not exceed the budget; only after all four pass is it written back to the message table. In the active sequence of the message table, the summary and the most recent 6 retained rounds share the seq space; the replaced old rounds are soft-deleted from the active sequence and archived to cold storage, retaining the original seq range and queryable by source_seq, and are not kept in process memory. After an API restart, the history the model sees remains consistent; the summary also carries the model version and prompt version, so after a model change it can be decided whether to regenerate. If summary generation times out, the format is invalid, or validation fails, keep the original history and return an explicit compression-failure status, letting the task continue running with the original context.
+
+The implementation of compression and validation can be written as a function that processes rounds: the input is a list of rounds sorted by seq, a number of rounds to keep, and a summary function; the output is a new list of rounds and a summary record. The function assumes each round object contains seq_start and seq_end; the caller runs pairing and reference validation after replacement and falls back to the pre-compression snapshot if validation fails.
+
+```python
+def compact(rounds, keep_recent, summarize):
+    if len(rounds) <= keep_recent:
+        return list(rounds), None
+    old = rounds[:-keep_recent]
+    recent = rounds[-keep_recent:]
+    summary = summarize(old)
+    summary["kind"] = "summary"
+    first = next(iter(old))
+    last = next(reversed(old))
+    summary["source_seq"] = [first["seq_start"], last["seq_end"]]
+    return [summary] + list(recent), summary
+```
+
+After the task completes, the final answer references file ids, and the platform converts file ids into download links; the links remain valid after the sandbox is destroyed, and sandbox paths are not stored in messages. The numbers and units in the three conclusions stay consistent between the summary and the final answer; for example, "the last 12 months" and the counted row count can both be found in the original query results; during replay or manual spot checks, retrieving the original messages by source seq range confirms that the summary did not alter the conclusions.
+
+---
+
+## 9. Failures and Acceptance
+
+The example in Chapter 8 strings the mechanisms together into one chain, but production anomalies usually show up as local symptoms: a single 400, one missing result, one duplicate call after recovery. Below, common symptoms are first organized into a searchable failure mode table, followed by a troubleshooting order, a pre-launch acceptance checklist, and the boundaries where the approach does not apply.
+
+### 9.1 Failure Mode Table
+
+The table below lists possible causes, inspection methods, and remediation actions by symptom, covering tool pairing, request validation, insertion and rollback, idempotency, compression, attachments, concurrency, reasoning passback, and token estimation. Each row corresponds to a mechanism described earlier; during troubleshooting, first map the symptom to a chapter and an assertion, then decide whether to change code or configuration.
+
+| Symptom                             | Possible Cause                                                        | Inspection Method                                             | Remediation                                                                 |
+| ----------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| tool call has no result             | Write-back failed, process crashed, compression deleted it by mistake | Scan every call id against result ids                         | Insert a placeholder result and record the event (do not fabricate success) |
+| Request returns 400                 | Role or field mismatch, missing pairing                               | Print and validate the full request body                      | Normalize messages per protocol and fill in missing call results            |
+| User message inserted in the middle | Insertion not queued or bypassed turn boundaries                      | Check seq, turn id, and turn boundaries                       | Roll back to before the turn, then append and replay                        |
+| Duplicate call after recovery       | Missing business idempotency key or side effects not checked          | Compare call parameters, call ids, and external state         | Add a business idempotency key and reconcile                                |
+| Irrelevant answer after compression | Necessary observations or numbers deleted, or summary distorted       | Compare summary against source messages, spot-check originals | Adjust retention policy, roll back to snapshot and recompress               |
+| Attachment path invalid             | Sandbox destroyed or signature expired                                | Check message reference type and attachment status            | Store file id in the message instead, reissue access link                   |
+| Concurrent save overwrites          | Overwrite write lacks version number or unique constraint             | Check version, write time, and duplicate seq                  | Optimistic locking, unique constraints, single-writer queue                 |
+| reasoning request 400               | Adapter does not pass back per tools rules                            | Inspect request body and tools parameters                     | Pass back reasoning_content per model rules[4]                              |
+| Large token estimation deviation    | Estimated by characters, tool schema reservation not counted          | Compare tokenizer estimate with actual usage                  | Calibrate with tokenizer and keep a safety margin                           |
+
+### 9.2 Troubleshooting Order
+
+Troubleshooting starts with the request body: first check whether the message array satisfies role and field constraints, then whether calls and results are paired, then the compressed summary and its references, and finally persistence writes and rollback records. Work from the outside in, and avoid changing the prompt first; if the request body is valid but the model answers incorrectly, turn to summary, retrieval, and tool result quality; if the request body is invalid, turn to write, compression replacement, and rollback logic. Logs must be able to reconstruct the complete message for a given seq, including role, id, parameters, and raw result text; recording only token counts and error codes cannot locate structural problems.
+
+Reproduction samples must be fixed. Export a failed session as a sample by seq range, keeping the raw tool return and one round of context before and after the failure, then replay and compare after changing the rules; saving only the failed round hides the antecedents of user insertion and rollback, and keeping only the summary hides the raw tool return. Change only one variable per troubleshooting pass: fix structure first, then the summary, then tune the prompt; keep the request body and validation results before and after each fix so you can tell which step took effect. Archive troubleshooting records in three categories: structure, content, and storage. Structural errors look at roles, ids, and pairing; content errors look at summaries, numbers, and tool observations; storage errors look at seq, version, unique constraints, and concurrent writes. Once categorized, the same class of problem can reuse the same set of check scripts and assertions.
+
+### 9.3 Acceptance Checklist
+
+NIST's 2024 generative AI profile, NIST AI 600-1, is a generative AI document under the AI Risk Management Framework[8]; at the single-task engineering level, risk management has to land on repeatable assertions. The checklist below is ordered by data flow, from writes, insertion and rollback, and compression to attachments and persistence; every item should be reproducible in a test environment and should not remain a verbal confirmation.
+
+- Every tool_call and result corresponds one-to-one by id, and passes the pairing check both at write time and after compression.
+- User messages land on turn boundaries; insertion has a queue, original text, priority, and client message id deduplication.
+- Rollback truncates by turn, side effects have compensation records, and repeated rollback returns the same result.
+- Compression replaces in groups by turn; the summary carries the source seq range and contains no content from rolled-back branches.
+- After compression, the four checks pass: pairing, references, summary source range, and token budget; on failure, fall back to the snapshot.
+- Messages and attachments store only file ids and metadata; sandbox absolute paths are never written into messages.
+- The message table has a (session_id, seq) unique constraint, and seq is generated by the storage layer.
+- Overwrite writes carry a monotonic version number; version conflicts are observable and trigger alerting.
+- The passback rules for reasoning_content are implemented explicitly by the adapter and tested against the model and tools configuration[4].
+- Every message carries a turn id and a round id; checkpoints can be used for recovery[6], and the application layer records their schema version and migrates by version.
+- Missing results are filled with an interrupted/error placeholder result, never a fabricated success; when side effects are involved, reconcile by idempotency key before recording.
+- Summaries retain numbers, units, raw error text, and the source seq range, so original messages can be looked up by range.
+- Redaction is completed before exporting a replay; user body text, attachment links, and signature parameters do not enter the test environment.
+- Keep one request body and token usage before and after compression for comparison and regression.
+- Every item in the failure mode table has a monitoring, drill, or manual inspection path.
+
+### 9.4 Applicable Boundaries
+
+Single-turn Q&A, tasks without tools, and tasks whose history stays below 30% of the available message budget for long periods usually do not need compression or rollback; 30% is a conservative empirical starting point (configurable), not a hard threshold, and concatenating history directly is simpler with a smaller failure surface. If user insertion is frequent, a single tool output may spike, or the number of task steps is uncertain, keep write validation and rollback capability even when current usage is below 30%. For short tasks with no side effects that can simply be rerun in full after failure, rollback yields less than it costs to implement, and keeping the whole history makes troubleshooting easier. When the model and tools are fixed and outputs are short, dual memory adds synchronization and validation overhead, and a single message array is enough.
+
+The scope of a message sequence ends at a single task; long-term memory across sessions handles writes, retrieval, and forgetting separately. Before deciding to introduce compression or rollback, measure three numbers: the ratio of history tokens to the available budget, the tokens added per step, and the average number of steps per task; when all three are low, compression only adds the risk of summary distortion and replacement errors. Rollback is similar: tasks with no user insertion, no tool failures, and no replanning do not need a rollback mechanism; even without enabling these two, role and pairing validation at write time is still cheap and can simply be kept.
+
+---
+
+## 10. Conclusion
+
+The output of context management is a verifiable sequence; shorter messages are merely a result of compression. Role and field constraints make messages parseable by the protocol, pairing calls and results by id makes the tool round trip complete, the division of labor between Planner and ReAct gives decision-making and execution each a clear carrier, rollback by turn and traceable summaries let long tasks continue after insertion and compression, and attachment file ids plus versioned persistence turn references and concurrent writes into recoverable state.
+
+In engineering terms, you can start by landing two validations: role and pairing validation at write time, and pairing, reference, source range, and token budget validation after compression. The former blocks most structural errors before the model request; the latter prevents summary replacement from quietly corrupting history; add unique constraints, monotonic version numbers, and per-model adapter tests, and the remaining failures have a stable starting point for diagnosis. These mechanisms all have implementation costs, and whether to enable them should return to the boundaries in Chapter 9: task length, tool side effects, user insertion frequency, and diagnostic needs jointly determine complexity.
+
+For cross-session memory write, retrieval, and forgetting strategies, continue with [Context and Memory: Writing, Retrieval, and Forgetting](/posts/agent-memory-and-planning).
+
+---
+
+## References
+
+1. Anthropic. Effective context engineering for AI agents. 2025-09-29. [Anthropic Engineering and Research page](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents)
+2. Anthropic. Tool use with Claude. Claude Platform Docs. [Tool use with Claude](https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview)
+3. Anthropic. Context windows. Claude Platform Docs. [Context windows](https://platform.claude.com/docs/en/build-with-claude/context-windows)
+4. DeepSeek. Thinking Mode. DeepSeek API Docs. [Thinking Mode](https://api-docs.deepseek.com/guides/thinking_mode)
+5. DeepSeek. Context Caching. DeepSeek API Docs. [Context Caching](https://api-docs.deepseek.com/guides/kv_cache)
+6. LangChain. Persistence. LangGraph Docs. [Persistence](https://docs.langchain.com/oss/python/langgraph/persistence)
+7. Liu, N. F., Lin, K., Hewitt, J., Paranjape, A., Bevilacqua, M., Petroni, F., Liang, P. Lost in the Middle: How Language Models Use Long Contexts. arXiv:2307.03172, 2023. [arXiv:2307.03172](https://arxiv.org/abs/2307.03172)
+8. NIST. Artificial Intelligence Risk Management Framework: Generative Artificial Intelligence Profile (NIST AI 600-1). 2024-07-26. [NIST publication page](https://www.nist.gov/publications/artificial-intelligence-risk-management-framework-generative-artificial-intelligence)
+
+---
+
+## Appendix: Core Glossary
+
+| Term             | Explanation                                        | Focus                                                 |
+| ---------------- | -------------------------------------------------- | ----------------------------------------------------- |
+| Message sequence | Conversation and tool records ordered by seq       | Baseline for context validity                         |
+| Invariant        | Structural constraints that must hold at all times | Determines whether a request passes validation        |
+| tool_call        | Tool call initiated by the assistant               | Must be paired with its result by id                  |
+| tool result      | Message returned by a tool                         | A missing one breaks subsequent requests              |
+| Dual memory      | State maintained separately by Planner and ReAct   | Decision-making and execution synchronized separately |
+| Turn             | One tool call and all of its results               | Smallest unit of rollback and compression             |
+| Rollback         | Truncating to a safe boundary                      | Repair mechanism after user insertion or failure      |
+| Compression      | Replacing old turns with a summary                 | Controls context usage in long tasks                  |
+| Summary anchor   | Source seq range corresponding to a summary        | Preserves traceability and lookup capability          |
+| Version number   | Concurrency control field for overwrite writes     | Prevents silent message loss                          |
+| Content hash     | Digest value of file content                       | Deduplication and integrity checking                  |
+| Idempotency key  | Makes repeated operations land on the same result  | Prevents replay from producing side effects           |

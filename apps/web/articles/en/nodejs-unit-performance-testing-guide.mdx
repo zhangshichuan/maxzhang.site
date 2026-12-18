@@ -1,0 +1,557 @@
+---
+title: 'Node.js Testing System: Unit Testing, Performance Testing, and CI'
+summary: 'Organize the test portfolio by failure cost and verification cost: explain the boundaries of unit, integration, end-to-end, and performance tests, the implementation of mocking and isolation, load-testing models, warm-up, thresholds, and coordinated omission, CI sharding, caching, coverage, and flaky test governance, and tie together the accounting for unit, integration, and load testing with a reproducible parameter worked example.'
+category: 'Backend'
+tags: ['Node.js', 'Unit Testing', 'Performance Testing', 'CI', 'Test Pyramid']
+author: 'Max Zhang'
+date: '2022-08-27'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+Once a Node.js service enters continuous iteration, its test suite tends to go through a similar evolution: first a few dozen unit tests, then interface tests, database tests, and a handful of end-to-end scripts, and later load testing scripts and mutation testing. The number of tests grows quickly, and CI wait times grow along with it. Developers start skipping some tests locally, relying on reruns at merge time, and pipelines occasionally fail without anyone able to say immediately why. At this point the truly scarce resources are engineer attention and CI machine time, and the tests themselves become an object that needs to be managed.
+
+The core question this system has to answer is: given limited CI time, which tests can block critical failures at an acceptable cost, and which tests cost a great deal yet provide no corresponding release signal. The test pyramid offers a common starting point. Mike Cohn proposed the concept in _Succeeding with Agile_, and Ham Vocke, in his article on test pyramid practice, summarized it as organizing unit tests, service tests, and user interface tests in layers from the bottom up, and discussed the limitations of this metaphor in naming and in real projects[9]. Keeping this perspective helps make the cost differences between test layers clear; treating it as a fixed ratio to be enforced, on the other hand, easily drifts away from the system's actual failure modes.
+
+The scope of this article is limited to test strategy and engineering mechanisms: how test layers are divided, which layer mocking and test isolation belong to, how performance testing defines metrics and concurrency models, how test data and environments stay reproducible, how CI shards, caches, and governs flaky tests, and how to troubleshoot when failures or test breakages occur. Syntax differences between test frameworks and price comparisons of cloud load testing services are not covered here. The whole article unfolds around the trade-off between failure cost and validation cost: Chapter 1 gives the framework for choosing test layers and setting budgets; Chapters 2 and 3 discuss unit test boundaries and integration testing respectively; Chapters 4 and 5 handle performance measurement conventions and test data and environments; Chapter 6 discusses the CI pipeline; Chapter 7 strings together a complete example using a refund interface; Chapters 8 and 9 give failure troubleshooting, an acceptance checklist, and scope and boundaries.
+
+The numbers in this article fall into three categories: values and facts from public documentation are marked with source numbers; numbers used for calculations state their assumptions, formulas, and scope of application; performance and CI result examples are all parameterized derivations and do not correspond to any specific team or production system. The body text cites the references at the end with bracketed numbers so that each source can be checked individually.
+
+---
+
+## 1. Failure Cost and Test Layers
+
+The return on test investment is not determined directly by the number of tests. The same set of cases might run in a few seconds at the unit layer and pinpoint a function precisely, or consume a dozen minutes at the end-to-end layer and report only a vague page error. Chapter 1 first compares the cost structures of four test layers, then examines the conditions under which the test pyramid applies and its counterexamples, then uses a matrix of failure cost and validation cost to set investment priorities, and finally turns these judgments into an executable test budget.
+
+### 1.1 Cost Structure of Test Layers
+
+<Layers
+  label="Division of labor and feedback characteristics of test layers"
+  caption="From top to bottom: unit, integration, end-to-end, and performance testing; moving from unit to end-to-end reflects a decline in feedback speed and localization precision, while performance testing independently handles capacity and regression validation."
+>
+  <Layer title="Unit" note="Pure logic, millisecond feedback" tone="mint" />
+  <Layer title="Integration" note="Interfaces, databases, transactions" />
+  <Layer title="End-to-end" note="Critical user paths" />
+  <Layer title="Performance" note="Latency, throughput, capacity" tone="amber" />
+</Layers>
+
+The four layers in the diagram are arranged in daily execution order; the numbering indicates reading order and does not imply a strict dependency relationship. The first three sit on the functional validation axis: unit tests are closest to code logic, run fast, and give precise failure information; integration tests cross module or storage boundaries, and their runtime and maintenance costs rise; end-to-end tests walk the complete user path and are closest to real usage, but on failure they usually localize only to a segment of a flow. Performance testing sits separately on one side: it examines capacity, latency, and resource consumption, and cannot replace functional correctness testing, just as functional tests cannot prove that the system remains stable at the target concurrency.
+
+| Test layer  | Typical duration order of magnitude | Failure localization capability     | Maintenance cost | Main problems blocked                          |
+| ----------- | ----------------------------------- | ----------------------------------- | ---------------- | ---------------------------------------------- |
+| Unit        | Milliseconds                        | Pinpoints the function              | Low              | Logic branches, boundary conditions            |
+| Integration | Hundreds of milliseconds to seconds | Localizes to interface or query     | Medium           | Serialization, SQL, transactions               |
+| End-to-end  | Seconds to minutes                  | Localizes to flow or page           | High             | Routing, authentication, page flows            |
+| Performance | Minutes, batch runs                 | Localizes to resource or bottleneck | High             | Capacity, performance regression, tail latency |
+
+This table gives orders of magnitude rather than fixed values, to explain why the marginal costs of different test layers differ so greatly. Even if unit tests pass for every pure function, they still cannot prove that SQL field names match the database, that transactions have rolled back on exception paths, or that route authentication rejects unauthorized access as expected; these problems surface only after connecting to real or near-real components. Integration tests cover the connection points, but browser rendering, frontend state, and gateway forwarding still need end-to-end tests to fill in. Performance testing answers a question on another dimension: for a functionally correct interface under fifty concurrent connections or a fixed arrival rate, do the latency distribution and error rate cross the threshold?
+
+Use a set of parameters to see the nonlinearity of cost. Suppose the average execution time of a unit test is 8 milliseconds, an integration test is 300 milliseconds, and an end-to-end test is 30 seconds, and that only test body execution time is counted here, excluding process startup, data preparation, and retry overhead. Increasing unit tests from 1,000 to 2,000 adds roughly 1,000 × 8 ms = 8,000 ms, or 8 seconds, serially; increasing end-to-end tests from 20 to 40 adds 20 × 30 s = 600 s, or 10 minutes, serially. The same increment differs by dozens of times between the two layers. Real CI also layers on scheduling and resource contention, so the test portfolio needs to allocate by marginal cost rather than requiring every layer to keep the same number of cases.
+
+### 1.2 The Test Pyramid and Its Counterexamples
+
+The test pyramid was proposed by Mike Cohn, and Ham Vocke, in his article, summarized its original three layers as unit tests at the bottom, service tests in the middle, and user interface tests at the top[9]. This metaphor contains two judgments: tests of different granularity should be organized in layers; and the closer a test is to the top layer, the slower it runs, the more expensive it is to maintain, and the coarser its failure localization, so there should be fewer of them. The value of the pyramid is that it reminds teams to check first whether the lower-layer tests are sufficient, avoiding piling all validation onto the expensive end-to-end layer.
+
+This metaphor encounters at least three kinds of counterexamples in real projects. Ham Vocke acknowledges in his article that the pyramid has shortcomings in naming and concept, and extends it to finer categories such as integration tests, contract tests, and UI tests[9]. The first kind of counterexample comes from frontend and componentized systems: the value of components often lies in the interaction and data flow after composition, and testing each subcomponent in isolation may yield a high unit test count while missing prop passing and state collaboration between components, so some teams make integration tests the main body and narrow both ends. The second kind comes from services dominated by CRUD and serialization: a large share of business rules is attached to database constraints, queries, and transaction boundaries, which unit tests struggle to simulate, so the relative return on integration tests is higher. The third kind comes from microservices built by multiple collaborating teams: no matter how thoroughly a service's internal logic is tested, it cannot prevent the other side from deleting an interface field or changing an enum value, so contract testing between consumer and provider becomes an independent layer[9].
+
+These counterexamples do not overturn the idea of layering; what they change is the proportion of investment in each layer. Compute-intensive modules with complex branching are suited to unit tests covering state transitions and boundaries; services oriented toward databases and interface contracts put more budget into integration tests and contract tests; only paths that must be observed as a whole, such as user journeys, page rendering, and cross-system authentication, are handled by end-to-end tests. Copying a particular shape without analyzing failure modes commonly results in plenty of tests while production failures still slip through the gaps between layers.
+
+### 1.3 Failure Cost Determines the Test Layer
+
+<Matrix
+  label="Positioning by failure cost and validation cost"
+  xLabel="Validation cost (writing, running, and maintaining)"
+  yLabel="Failure cost (financial, data, compliance, and user impact)"
+  caption="The higher on the vertical axis, the more reliable functional validation evidence is needed; the further right on the horizontal axis, the more you should prefer lower-cost validation means."
+>
+  <MatrixItem
+    x={0.34}
+    y={0.86}
+    title="Payments and permissions"
+    note="High failure cost: unit plus integration, end-to-end on critical paths"
+    tone="amber"
+  />
+  <MatrixItem
+    x={0.24}
+    y={0.6}
+    title="Order state machine"
+    note="Branch-intensive: unit tests cover state transitions"
+    tone="mint"
+  />
+  <MatrixItem
+    x={0.68}
+    y={0.74}
+    title="Third-party callbacks"
+    note="Unstable external contracts: contract testing and replay"
+  />
+  <MatrixItem
+    x={0.74}
+    y={0.34}
+    title="Admin console"
+    note="End-to-end is expensive: a few smoke tests plus manual acceptance"
+  />
+  <MatrixItem x={0.16} y={0.12} title="Static display" note="Low failure cost: build checks suffice" />
+</Matrix>
+
+The vertical axis of the matrix measures the consequences of a failure, and the horizontal axis measures the writing, running, environment, and maintenance cost of a validation. The coordinates are relative positions for illustration; specific positions should be estimated by the team according to business loss. Payments, refunds, and permission checks sit in the upper left: failure cost is high, while the logic itself can be covered by unit tests and integration tests against a real database, so the validation path is relatively mature and worth prioritizing. The order state machine sits near the upper left but has lower validation cost, and unit tests suffice to cover most transition branches. Third-party callbacks sit in the upper right: the consequences of failure are severe, but validation depends on external services, signature protocols, and retry behavior, and unit tests alone struggle to obtain real signals, so contract testing, record-and-replay, and controlled sandboxes are more effective than piling on end-to-end cases.
+
+The lower right and lower left correspond to modules with low failure cost. End-to-end tests for the admin console require browsers, accounts, and stable data, so the per-unit validation cost is high, and a few smoke cases plus manual acceptance are usually more appropriate; static display pages have limited impact when they fail, and build checks block most problems. The matrix does not push all tests toward high-cost layers; what it expresses is: look at the consequences of failure first, then choose the lowest-cost layer among those that can block that failure mode. Putting pure logic that unit tests can cover into the integration layer, or putting connection problems that integration tests can cover into the end-to-end layer, raises marginal cost while lowering localization capability.
+
+This yields three operational rules: write unit tests first for pure logic, state transitions, and boundary conditions; write integration tests or contract tests for interfaces and transactions that cross processes, storage, or services; keep a small number of end-to-end tests for user-visible critical paths and browser behavior. The proportions of the three layers adjust with failure cost, validation cost, and the team's maintenance capacity, and do not depend on fixed percentages from a textbook.
+
+### 1.4 Budget for the Test Portfolio
+
+A test portfolio needs budget constraints. The budget includes at least four parts: the CI wall-clock time acceptable per commit, the number of parallel machines available, the headcount for maintaining tests and test environments, and the troubleshooting time for handling flaky tests. Without budget constraints, tests keep accumulating: old cases are not deleted when interfaces change, long-skipped or repeatedly rerun cases appear in the suite, and it eventually turns into a historical asset that nobody dares to change or delete.
+
+The cap for each layer can be written as a checkable initial budget. For example: install 1 minute, static checks 2 minutes, unit tests 1 minute, integration tests 3 minutes, build 5 minutes, end-to-end tests capped at 15 minutes and triggered by the release pipeline, and performance tests run daily or per release. The five stage caps for the per-commit gate add up serially to 1 + 2 + 1 + 3 + 5 = 12 minutes, which falls within the 15-minute commit budget assumed in Chapter 7; these numbers are starting constraints rather than industry standards, and teams should adjust them according to product release frequency, acceptable wait time, and CI machine cost. When the cap is exceeded, the usual order of handling is to first find slow tests and eliminate needless waiting, then compress the critical path through sharding, parallelism, and caching, then delete duplicate coverage or long-invalid cases, and only then consider adding machines. Adding machines directly masks test design problems, and maintenance cost keeps rising.
+
+Test count is not suitable as a standalone metric. 2,000 unit tests and 200 integration tests may cover completely different failure modes; when reviewing test changes, asking "which kind of production failure can this test block, and which layer can it localize to on failure" reveals ineffective tests better than asking "how much did coverage increase." Maintenance budget also needs to be reserved explicitly: test code decays as interfaces change, and cleaning up long-skipped, weakly asserted, or duplicate-coverage cases every quarter often costs less than a full rewrite years later.
+
+---
+
+## 2. Unit Test Boundaries
+
+Chapter 1 placed unit testing in the position of lowest cost and fastest feedback, but that judgment has a precondition: the unit under test must have clear boundaries, and its inputs, outputs, and side effects must be directly observable. When boundaries are blurry, tests degenerate into a copy of the implementation steps, and every refactor requires rewriting the tests, so the advantage of fast feedback is offset by maintenance cost. Chapter 2 explains, from four angles—unit delineation, mock boundaries, isolation, and assertions—how to make unit tests reliably provide precise signals.
+
+### 2.1 Boundaries of a Unit
+
+A unit can be a function, a module, or a class; the basis for drawing the line is whether external dependencies are under control. Logic such as pure functions, state machines, amount calculations, permission checks, and pricing rules has its inputs and outputs within the same process and is suitable as a direct unit test target; logic that needs to read and write a database, call remote interfaces, or depend on the system clock or file system must first have those dependencies explicitly injected, or be moved to the integration test layer for verification. Forcing a function with network calls into a unit test usually leaves only two paths: mock out almost all external calls, or let the test become slow and unstable.
+
+Drawing units by behavior is more reliable than drawing them by file. The same file may contain both pure calculation functions and handlers that access the database; the former can be unit tested quickly, while the latter needs real storage and interface context. Test names should describe conditions and observable results, for example "refund is capped at the amount paid when the requested amount exceeds the amount paid," without describing which private function is called internally. Assert on the public contract and side effects, and avoid asserting how many times a private method was called or how the internal cache is organized; otherwise a single equivalent refactor will produce a large number of false failures.
+
+Coverage of failure paths determines whether unit tests can block boundary faults. Invalid parameters, zero and negative values, empty arrays, overly long strings, amount rounding, illegal state machine transitions, and version conflicts before concurrent modification—these branches accumulate defects more easily than the normal path. When only the normal path is verified, coverage can be high while boundary conditions still trigger exceptions in production. The responsibility of unit tests is to produce a precise failure before these branches enter the connection layer; whether the SQL or serialization corresponding to these branches is correct still needs to be confirmed by subsequent integration tests.
+
+### 2.2 Boundaries of Mocking
+
+In this article, mock is a general term for test doubles, including stubs that replace function implementations, spies that record calls, and mock objects that replace entire modules. Doubles should be placed at boundaries that the team can control and whose behavior is already stable. Database drivers, HTTP clients, clocks, and random sources are external boundaries suitable for isolation; functions inside business code, private methods, and collaborators within the same module generally should not be replaced, because after replacement the test verifies the double's configuration, while field spelling, branch order, and exception propagation in the real implementation are bypassed.
+
+| Dependency type              | Recommended handling         | Replacement approach                                                                                  | Main rationale and risks                                                                                      |
+| ---------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Pure functions               | Do not replace               | Call directly; inject strategy via parameters when needed                                             | Replacing internal logic hides real computation and binds tests to the implementation                         |
+| Database                     | Covered at integration layer | Real test database or container of the same version                                                   | Dialect, transaction isolation, constraints, and triggers are hard to simulate equivalently                   |
+| HTTP downstream              | Replace at boundary          | Local fake service, request interception, or preset responses                                         | Still passes through serialization, timeouts, and error handling; function-level mocks skip the network layer |
+| Time                         | Replace                      | Fake timers or injected clock                                                                         | Avoids real waiting and day-boundary fluctuations; real clock must be restored after the test                 |
+| Random numbers and UUIDs     | Inject                       | Fixed seed or preset sequence generator                                                               | Failures can be replayed with the same input                                                                  |
+| File system                  | Depends                      | Temporary directory with real IO; controlled double for permission errors                             | Real IO can catch path, permission, and encoding issues                                                       |
+| Third-party service contract | Verify separately            | Fake service simulates success, timeout, and exceptions; interface structure goes to contract testing | Covers both runtime error handling and field drift                                                            |
+
+The handling approaches in the table correspond to different verification goals. Time-related logic is suitable for control via fake timers: Node.js's `node:test` provides a top-level `mock` object that supports `mock.fn` for observing calls and also provides `mock.timers` to simulate time interfaces such as `setTimeout` and `Date`[1]; Vitest controls clock advancement through `vi.useFakeTimers`, `vi.advanceTimersByTime`, and `vi.useRealTimers`[4]. When using fake timers, restore the real clock after each test, otherwise asynchronous callbacks in subsequent tests may never execute. Random sources should likewise be injected via parameters, with a fixed sequence passed in tests and a cryptographic random source used in production code, so that failing inputs can be replayed as-is.
+
+The number of mocks is a structural signal. If a test needs to replace five collaborators before it can run, it often means the unit under test carries too many responsibilities or the boundary was not cut in the right place; splitting the module is more effective than continuing to add doubles. For HTTP downstream, a local fake service or request interceptor is preferable to directly replacing the request function in business code: the former passes through real URL assembly, request headers, JSON serialization, status code checks, and timeout handling, and can catch misspelled paths or missing error branches; the latter skips the network layer and easily leaves these problems for production. For databases, an in-memory database is not a simple substitute, because differences in SQL dialect, transaction isolation, and constraint triggers are exactly what integration tests need to verify.
+
+### 2.3 Test Isolation and Determinism
+
+The goal of isolation is to let any test run alone and also run in parallel with other tests in any order. Shared global state, singleton connections, modified environment variables, and fixed listening ports all undermine this goal. If a test changes `process.env.NODE_ENV` to a test value and does not restore it, subsequent tests may collectively take the wrong branch; Vitest provides `vi.stubEnv` and `vi.unstubAllEnvs` for temporarily replacing and restoring environment variables[4], and regardless of the framework used, environment variable changes should be restored at test end or in `afterEach`.
+
+Test frameworks provide some degree of process isolation, but the isolation levels need to be distinguished. When process-level isolation is enabled, the Node.js test runner runs each matched test file in a separate child process, with the maximum number of concurrently running child processes controlled by `--test-concurrency`[1]; Vitest by default runs test files in multiple processes via `node:child_process` and isolates each file's environment, and the documentation also notes that `--no-isolate` can be used to turn off isolation in exchange for speed, at the cost of increased correctness risk[3]. File-level isolation only prevents module state and environment variables from contaminating each other; if multiple tests still connect to the same database and modify the same rows, conflicts will still occur, so data isolation needs to be designed separately at the application layer.
+
+Determinism mainly comes from controlling three kinds of input. The first is time: logic involving expiration, retry intervals, timeouts, and scheduled tasks should use fake timers or an injected clock; the Node.js documentation notes that when `Date` and timers are simulated together, advancing time advances the same internal clock[1], so assertions need to account for the coupling between the two. The second is random numbers: verification codes, UUIDs, sampling, and bucketing logic need to be replayable. The third is execution order: starting from v26.1.0, Node.js provides `--test-randomize` to randomize the order of test files and the queue within a file, and prints the random seed used for the run; the documentation marks it as an early-development stability level[1]. Enabling it on supported versions can expose hidden order dependencies, but the random seed should be recorded in CI logs to make failures easy to reproduce.
+
+Database tests need independent transactions or namespaces. Within a single process, each test can execute in its own transaction and roll back at the end; when parallel workers share the same database, creating an independent schema per worker number or using a batch prefix within the same schema to avoid conflicts can reduce sporadic failures caused by unique indexes and row locks. The initialization cost brought by isolation should match the test scale, and database preparation itself should be copied from a template database as much as possible to avoid re-migrating for every test.
+
+### 2.4 Assertions and Readability
+
+One test focuses on one observable behavior. Stuffing all fields into a single assertion means that on failure you only know the result object is not equal, without being able to tell which business behavior was broken; after splitting into multiple named cases, the failure list itself is close to a list of problems. Assertions should point to specific fields and explicit types; for example, comparing `result.amount` and `result.capped` makes changes easier to locate than comparing the entire `result`. In amount and billing scenarios, performing calculations and comparisons with integers in the smallest currency unit avoids assertion instability caused by floating-point representation errors.
+
+Failure messages should explain the input and the expectation. When `expect(result).toBe(12000)` fails, it only shows two numbers, and the assertion semantics are not clear enough; writing `expect(result.amount).toBe(12000)` at least shows that the problem is in the amount field. Custom messages can include the key input that triggered the case, such as an order identifier or a boundary value; dumping the entire object bloats the logs and obscures the key fields. For interfaces that return collections, asserting on length, key elements, and sort conditions is easier to maintain than freezing the entire JSON response into a snapshot.
+
+Snapshot testing suits stable serialized output, not frequently changing component trees or whole blocks of HTML. A single style class name change in the UI structure can cause a large area of snapshot failures, and when updating snapshots it is easy to accept everything in passing, letting real semantic changes slip in. The Node.js test runner also provides snapshot capability[1], with the same usage principles as Jest and Vitest: review snapshot diffs line by line before committing, and confirm that every change is expected behavior; if a snapshot changes meaninglessly often, switch to field-specific assertions.
+
+Test code itself needs the same level of review as production code. Assertions that are always true, catching exceptions without checking their content, and shared variables that depend on execution order all create the illusion of "having coverage," which is more dangerous than having no tests. During review, check whether an assertion can fail, whether the failure message points to a specific behavior, and whether failure paths are covered; these checks are as important as naming and directory structure, because they determine whether the tests are still trustworthy six months later.
+
+---
+
+## 3. Integration Testing
+
+Chapter 2 confined unit tests within controllable boundaries, gaining fast feedback and clear localization at the cost of leaving the connections between modules unverified. Serialized fields, SQL statements, transaction commits, HTTP status codes, and abnormal responses from external services all occur between boundaries. Chapter 3 discusses what scope integration tests cover, how databases and transactions are isolated, how HTTP interfaces are asserted, and how external dependencies and contract testing divide the work.
+
+### 3.1 Integration Scope
+
+| Scope                | Includes                                         | Excludes                        | Main problems detected                                 |
+| -------------------- | ------------------------------------------------ | ------------------------------- | ------------------------------------------------------ |
+| Route integration    | HTTP layer, validation, controllers              | Real database                   | Status codes, response structure, and middleware order |
+| Database integration | Queries, transactions, constraints, migrations   | External services               | SQL dialect, indexes, isolation levels                 |
+| Service integration  | Multiple modules and real storage                | Browser                         | Business flows, permissions, and consistency           |
+| Contract testing     | Request and response structures between services | The other side's business logic | Field deletion, type changes, and enum drift           |
+
+Integration testing does not mean assembling all components into the same environment. Route integration can start only the HTTP layer and replace the database with controllable storage, to verify route matching, parameter validation, middleware order, authentication entry points, and response structure; with supertest, you can pass an Express or similar framework's app instance directly to the test client without actually listening on a port, avoiding port conflicts and speeding up startup. Database integration connects queries to a real database, covering transactions, constraints, indexes, and migrations; service integration then combines multiple modules with real storage to verify cross-module flows such as deducting inventory when placing an order or writing ledger entries on refund. Contract testing focuses on the request and response structures between consumer and provider; in his test pyramid practice, Ham Vocke splits contract testing into consumer tests and provider tests on two sides, to replace some fragile cross-service end-to-end tests[9].
+
+The division of scope determines what kinds of problems the tests can detect. If route integration uses an in-memory database double, it can quickly check status codes and serialization, but it cannot prove that query plans, unique index conflicts, or transaction rollbacks on real PostgreSQL behave as expected; paths involving SQL must ultimately run on a database of the same version as production. Service integration needs a real database and fake external services; it runs longer than route integration and shorter than a full end-to-end flow, and most business rules and permission checks are verified at this layer, where localization cost is still manageable.
+
+### 3.2 Databases and Transactions
+
+The most common way to isolate a single test is to execute it inside a transaction and roll back at the end. Required data is inserted before the test starts, the code under test uses the same transaction to execute queries and modifications, and after the test ends the transaction rolls back, returning the database to a clean state. This approach has low cleanup cost, but it has two preconditions: the code under test must accept the connection or transaction object passed in by the test, and the test must open the transaction on the same connection. If application code obtains a new connection from the connection pool on its own, the transaction rollback will not cover that operation, and data will remain for subsequent tests. In implementation, the transaction-scoped client can be injected into the repository or service, or dependency injection can be used to replace the connection factory with a test connection.
+
+Not all database operations can be placed in a transaction. Creating databases, modifying global configuration, certain maintenance commands, or background tasks that need independent commits cannot be rolled back; such tests should be marked separately and run serially, with cleanup by test batch afterward. Parallel tests also need to avoid name and data conflicts between workers: when multiple workers share the same schema, even if each uses its own transaction, unique indexes, serialization conflicts, and row locks can still cause blocking or sporadic failures. A common approach is to prepare an independent schema or test database per worker number, copy from a template database to reduce migration cost, and drop the corresponding schema after the tests finish.
+
+Migrations should run once before the test suite starts, not once per case. Business tests care about behavior under the current schema; scenarios such as migrating from an empty database to the latest version, upgrading from an old version, and rebuilding after rollback belong to tests of the migration itself and run in a separate group of cases. The test database structure is best cloned from a template database, keeping the template after migration completes, which can significantly reduce the time spent re-migrating in each CI job. Keep the database version on the same major version as production, and pin container images to an explicit minor version, to avoid base image updates quietly changing query plans or JSON function behavior.
+
+### 3.3 HTTP Interface Testing
+
+Interface tests cover authentication, authorization, input validation, and the normal path, and every status code needs a corresponding assertion. An unauthenticated request returns 401; a logged-in user whose role has no access returns 403, or uniformly returns 404 to avoid revealing whether the resource exists; missing or malformed parameters return 400; a nonexistent resource returns 404; successful creation returns 201, and successful queries return 200. Object-level authorization needs dedicated cases; for example, if an order belongs to user A, requesting the refund endpoint with user B's token should return 404 with the error code `not_found`, rather than 403 revealing that the order exists. Such branches are easily mocked away in unit tests and are only meaningful when verified at the interface layer.
+
+When supertest receives an app instance directly, requests pass through routing and middleware in-process without occupying a port, which suits most interface cases. Start a real server only when real network behavior needs to be verified, such as timeout settings, connection reuse, proxy forwarding headers, TLS termination, or large response streams. The HTTP client in the test environment should explicitly set a short timeout, for example 1 to 2 seconds, and record the request URL, elapsed time, and request identifier in failure messages, to avoid the whole suite waiting until the test runner times out when a fake service hangs.
+
+Response assertions focus on structure and key fields. Status codes, error codes, key business fields, and field types need explicit assertions, while the remaining fields can be validated with a schema. Freezing the entire response body into a snapshot causes frequent failures when the interface adds fields, has high maintenance cost, and also trains developers to accept snapshot updates habitually. Authentication tests need test data for different roles and account states, including administrators, regular users, disabled accounts, locked accounts, and expired tokens; if all test data is "normal users," permission branches and lockout branches will be missing for a long time.
+
+### 3.4 External Dependencies and Contracts
+
+When an external HTTP service is replaced with a local fake service or request interception layer, it must cover success, timeout, 4xx, 5xx, connection reset, and malformed responses. Business code usually performs retry, degradation, or compensation based on status codes or error types; if the fake service always returns 200, these branches are never exercised in tests, and problems surface the first time a timeout occurs after launch. The fake service should also verify whether request headers, signatures, or idempotency keys conform to the agreement, to avoid verifying only responses while letting request construction errors through. Setting a timeout for each call and checking retry counts and backoff intervals in assertions turns external failures into repeatable local scenarios.
+
+Contract testing verifies the structural agreement between services separately. The consumer defines the request structure it sends and the response structure it expects, and the provider runs the consumer contract in its own CI to confirm that fields, types, status codes, and enum values satisfy the agreement; the consumer side also runs tests to confirm that it can parse the provider's current version of the response[9]. Field deletion, type changes, new enum values, or error format changes can all break downstream, so contract changes need version management and review, and the provider's pipeline blocks release when the contract fails. Contract testing does not verify business logic and does not replace service integration testing; it addresses the high-frequency problem of cross-team interface drift.
+
+Up to this chapter, the two layers of functional verification have formed a division of labor: unit tests guard pure logic, and integration and contract tests guard the connection points. Next we examine another independent verification line—whether the system still meets latency, throughput, and error rate targets under concurrency, data volume, and a fixed traffic model—which requires first defining the conventions and measurement model of performance testing.
+
+---
+
+## 4. Performance Testing Conventions
+
+Chapter 3 discussed connections and contracts along functional paths. Performance testing addresses a different class of questions: under a specified concurrency or arrival rate, a specified data volume, and a specified environment, do an endpoint's latency distribution, throughput, and error rate meet their targets? When the conventions are not unified, the numbers reported by two teams cannot be compared, and even the same service on the same machine can yield opposite conclusions. Chapter 4 first defines latency, throughput, and error rate, then compares load testing tools and parameters, then discusses warm-up and coordinated omission, and finally lands on thresholds and regression comparison.
+
+### 4.1 Latency and Throughput
+
+Latency is described with percentiles; averages mask the tail. Suppose that among a set of requests, 90% take 50 ms and 10% take 550 ms. The average latency is 0.9 × 50 + 0.1 × 550 = 100 ms, P50 is 50 ms, P95 falls at 550 ms, and the maximum is also 550 ms. If only the average is reported, the service looks like a "hundred-millisecond-class" service, while in reality one in every ten requests waits about half a second. This worked example uses a two-point discrete distribution and ignores network jitter to show the conditions under which the average is distorted; real systems have continuous latency distributions, so P50, P95, P99, and the maximum must be recorded together, and thresholds set in light of the business's tolerance for tail latency.
+
+Throughput is the number of requests completed per unit time, and it must be reported together with error rate, concurrency, and resource usage. Reporting only queries per second without saying how many of those requests returned 5xx counts failures as capacity; reporting only throughput without recording CPU, connection pool occupancy, and downstream latency makes it impossible to tell whether the bottleneck is application computation, the database, or the network. The goal of capacity testing is to find the maximum throughput at which latency and error rate remain within thresholds; throughput numbers beyond the threshold are meaningless for capacity planning.
+
+Error rate must be classified before it is computed. Connection refused, connection reset, timeout, non-2xx status codes, and business errors mean different things, and lumping them together produces misleading conclusions: counting all 4xx as successes during load testing overestimates capacity, while counting client-initiated cancellations as failures underestimates it. The autocannon result object places connection errors (including timeouts), timeout counts, and non-2xx responses in the `errors`, `timeouts`, and `non2xx` fields respectively[5]; a report should state explicitly which fields enter the numerator of the error rate and whether the denominator is requests sent or requests completed. k6, by contrast, lets you express error rate and latency conditions as thresholds, with the tool reporting a pass or fail status at the end of the test[7].
+
+### 4.2 Load Testing Tools and Parameters
+
+| Tool       | Execution model and characteristics                                                          | Common controls                                                                | Use cases and caveats                                                                                      |
+| ---------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| autocannon | HTTP/1.1 load testing tool written in Node.js; controls load by connections and request rate | Connections, pipelining depth, duration, warm-up, rate cap, and worker threads | Quick load testing of Node services; single-threaded by default, so the client may saturate CPU first      |
+| k6         | Driven by JavaScript scripts; scenario executors distinguish closed and open models          | VU count, duration, arrival rate, thresholds, and abort conditions             | Scenario-based load testing and CI thresholds; open models suit fixed arrival rates                        |
+| wrk        | HTTP benchmarking tool, commonly used for throughput baseline comparison                     | Connections, run duration, etc.; see project documentation for specifics       | Pure throughput baseline comparison; threshold evaluation and result archiving must be configured yourself |
+| ab         | Simple concurrent request comparison tool                                                    | Concurrency, total request count                                               | Quick comparison of a single endpoint; limited scenario modeling, thresholds must be configured yourself   |
+
+The common autocannon parameters have explicit defaults and meanings in the documentation: `-c/--connections` controls the number of concurrent connections, default 10; `-p/--pipelining` controls the number of pipelined requests per connection, default 1; `-d/--duration` controls the run duration in seconds, default 10; `-W/--warmup` runs a warm-up period before formal sampling; `-R/--overallRate` caps the total requests per second across all connections; and `-w/--workers` uses multiple worker threads to send requests[5]. Its result object contains three histograms—`requests`, `latency`, and `throughput`—plus connection errors, timeouts, non-2xx responses, and status code statistics; the histograms provide `average` and percentile fields such as `p50`, `p75`, `p90`, `p97_5`, and `p99`[5]. When choosing percentile fields, go by the set listed in the documentation: for example, a script that needs to assert P99 can read `latency.p99` directly, but a script that needs P95 must not assume a `latency.p95` field exists.
+
+k6 load testing scripts are written in JavaScript, and its strength lies in scenario executors and threshold configuration. The documentation divides executors into different models: `constant-vus` and similar belong to the closed model, where a fixed number of VUs starts the next iteration after the previous one finishes; `constant-arrival-rate` and `ramping-arrival-rate` belong to the open model, starting iterations at a fixed or varying arrival rate without waiting for the previous iteration to complete[6]. k6 thresholds are user-defined pass or fail conditions; when they are not met, the test ends with a failed status, and `abortOnFail` can be configured to abort the test early[7]. The script itself is code and must be reviewed alongside the business code, so that the request paths, headers, or data types used in load testing do not diverge from those of real clients.
+
+The wrk and ab rows in the table are for selection reference only (author's judgment): they are typically used for simple throughput or single-endpoint comparisons and do not provide built-in pass/fail evaluation like k6 thresholds[7]. Integrating them into CI requires writing your own threshold comparison, exit code, and result archiving logic; for specific parameters and controls, consult their project documentation.
+
+Load testing parameters should come from production observations. If production averages 50 concurrent requests with a peak of 500, test levels can cover 50, 200, and 500, plus a 20% margin above the peak, that is, 500 × 1.2 = 600 concurrent requests, to confirm the capacity boundary rather than stopping at validating the current average. If load testing runs only one concurrency level chosen by gut feeling, the results cannot be mapped to real traffic. For open models, parameters should be expressed as arrival rates: for example, if the production peak is 300 requests per second, use that arrival rate as the test target, and use Little's Law to estimate the number of in-flight iterations so that enough VUs are configured.
+
+### 4.3 Warm-Up and Coordinated Omission
+
+Latency collected at the start of a load test usually includes startup costs. Just-in-time compilation in the JavaScript runtime, database connection pool establishment, HTTP client connection reuse, cache and file system caches, and autoscaling policies all need time to reach a steady state. autocannon provides the `-W/--warmup` option, which the documentation describes as letting the startup process finish and traffic stabilize before sampling[5]. k6 can schedule a low-load stage or a wait stage in the script to complete warm-up. The report should state the warm-up duration, measurement duration, sampling interval, concurrency model, and tool version; otherwise no one can reproduce the same measurement.
+
+Closed models suffer from coordinated omission. A closed model is one in which the client sends the next request only after receiving the previous response; when the server slows down, the client's send rate drops automatically, and the latency histogram under-samples the requests that should have been sent on schedule but were delayed in the queue, biasing the results optimistically. The k6 documentation describes the closed model as follows: the start of the next iteration depends on the end of the previous one, so the send rate is strongly coupled to iteration duration; the documentation also states explicitly that this problem is called coordinated omission in the testing literature, and that the open model decouples iteration start from completion, using arrival-rate executors to reduce the effect of server response time on the send rate[6]. The autocannon documentation likewise mentions that when a fixed request rate is set, it applies a coordinated omission correction to the latency data, and warns that if the target rate exceeds the throughput actually achievable by the server and client, the tool will send as many requests as it can, in which case the latency distribution may still be distorted[5].
+
+Little's Law can be used to check whether concurrency and throughput are self-consistent. The formula is L = λ × W, where L is the average number of in-flight requests in the system, λ is the number of requests completed per second, and W is the average response time in seconds. Using the formula requires assumptions such as steady state, request conservation, and consistent counting conventions, and it ignores client think time and retries. For example, with 50 concurrent connections, each sending one request at a time (`pipelining` of 1), if the average response time is 0.2 seconds, the throughput ceiling in an ideal steady state is about 50 ÷ 0.2 = 250 requests/s; if the target throughput is 1,000 requests/s and the average response time is still 0.2 seconds, the number of in-flight requests is about 1,000 × 0.2 = 200, so the client needs to provide about 200 concurrent in-flight requests to sustain that throughput. Applying the same estimate to the k6 open model, 1,000 requests/s with a single iteration taking 0.2 seconds means about 200 iterations in flight on average, and the preallocated VU count must cover that in-flight volume with some margin; whether it is actually sufficient still has to be verified against the executor configuration and the load test results.
+
+### 4.4 Thresholds and Regression
+
+Performance thresholds should be configuration items, not after-the-fact explanations. An API's latency, error rate, and throughput targets are written into the load test configuration or a separate evaluation script, which automatically compares them at the end of the test and reports pass or fail. The k6 documentation defines thresholds as user-set pass/fail criteria; when they are not met, the test result is marked as failed, and it supports conditions expressed as metric expressions as well as `abortOnFail`[7]. With autocannon, you typically read the result object in a Node script, compare thresholds yourself, and pass the exit code to CI. Thresholds can come from product experience requirements, service level objectives, or validated historical baselines; the basis must be recorded when they are set, so that thresholds are not modified after each run to match the results.
+
+Regression comparison must control variables. Two results are comparable only under the same Node.js version, the same database version and configuration, the same data scale, the same load testing script, the same concurrency model, and the same machine conditions. Development machines and CI machines differ in CPU, memory, and background tasks, so results cannot be compared directly across environments; performance jobs should run on dedicated runners of a fixed machine type, or at least ensure that no concurrent build jobs compete for CPU during the run. Each benchmark should be run at least three times, taking the median as the primary result while recording the spread; relative range can be defined as (maximum − minimum) ÷ median. For example, if three P99 values are 210, 218, and 225 ms, the median is 218 ms and the relative range is (225 − 210) ÷ 218 ≈ 0.0688, or about 6.9%; if the team agrees to investigate environment noise first when the range exceeds 10%, this set of results can proceed to threshold evaluation under that rule. The 10% figure is a team decision threshold, not a statistical law, and should be adjusted according to measurement variability.
+
+When a significant regression appears, the problem needs to be localized to a code or configuration change. Common approaches are comparing results by release tag, or doing a binary search through the commit history, then confirming the bottleneck with flame graphs, database slow query logs, connection pool metrics, and GC logs. If you only see total latency rise without knowing whether SQL got slower, serialization got heavier, or the connection pool is waiting, the fix is guesswork. Thresholds also drift with business scale, data volume, and dependency performance; periodically re-measure the baseline in the current environment, confirm that the thresholds still correspond to an experience users find acceptable, and then decide whether to adjust them.
+
+---
+
+## 5. Test Data and Environments
+
+Chapter 4 grounded performance conclusions in reproducible measurement conditions; functional testing likewise depends on consistency of data and environments. Test data determines whether failures can be reproduced and whether boundaries can be triggered, and environment differences determine whether test cases that pass locally still hold in CI or staging. Chapter 5 discusses sources of test data, the environment matrix, and cleanup and idempotency mechanisms.
+
+### 5.1 Sources of Test Data
+
+| Source                       | Realism | Controllability | Main risk                                    | Use cases                                 |
+| ---------------------------- | ------- | --------------- | -------------------------------------------- | ----------------------------------------- |
+| Hand-written fixed data      | Low     | High            | Does not cover real distributions            | Unit testing, boundary conditions         |
+| Factory-built data           | Medium  | High            | Construction logic needs ongoing maintenance | Integration testing, API testing          |
+| Desensitized production data | High    | Low             | Incomplete desensitization leaks information | Staging validation, performance baselines |
+| Randomly generated data      | Medium  | Medium          | Failures are hard to reproduce               | Fuzz testing, exploratory testing         |
+
+Unit testing suits hand-written fixed data: list boundary values, nulls, negative numbers, overly long strings, and invalid enums explicitly, so that every branch has a corresponding input. Factory construction suits integration testing and API testing: define default fields for objects such as users, orders, and payment records, and override only the fields the current test case cares about, which both reduces duplication and makes test intent clearer. Factories need to keep their defaults in step with schema changes, and constructors that have not been used for a long time should be cleaned up; otherwise data preparation itself becomes a new source of rot.
+
+Production data should not go directly into development and test environments even after desensitization. Masking a single field may preserve correlations between fields, and combinations of multiple fields can still re-identify individuals or expose sensitive business relationships. When real distributions are needed, you can extract aggregate statistical characteristics to generate synthetic data, or use only statistical summaries without copying detail records; the permitted scope of use for personal information and business data should be confirmed by the organization's data governance and compliance processes. Randomly generated data suits fuzz testing and exploratory testing, provided that the input and seed are recorded on failure so the run can be replayed with the same seed; inputs that trigger defects should be frozen into regression cases rather than disappearing when the test ends.
+
+### 5.2 Environment Matrix
+
+| Environment | Node version                                 | Database                                            | External services               | Purpose and trigger                                     |
+| ----------- | -------------------------------------------- | --------------------------------------------------- | ------------------------------- | ------------------------------------------------------- |
+| Local       | Development version supported by the project | Container database or test database                 | Local fake services             | Fast feedback, run by developers on demand              |
+| CI          | Multiple versions in the support matrix      | Container with the same major version as production | Fake services or contract stubs | Merge gate, triggered per commit                        |
+| Staging     | Consistent with production                   | Same major version as production                    | Sandbox environment             | Pre-release validation, triggered per candidate version |
+| Production  | Production runtime version                   | Production database                                 | Real external services          | Monitoring, regression, and capacity observation        |
+
+The Node version matrix should cover at least the version currently running in production and the next LTS version planned for upgrade, so that compatibility issues surface before the upgrade rather than all at once on the day of the switch. The database version should stay on the same major version as production, with test images pinned to an explicit minor version and validated separately on upgrade, so that base image drift does not change query plans or collation rules. Differences in time zone, locale, CPU architecture, and file system also affect date formatting, sorting, and performance; CI should set the time zone explicitly and record environment information.
+
+In the environment matrix, external services need to distinguish fake services from sandboxes. Sandboxes are closer to real protocols and fields but are subject to the other party's rate limits, availability, and data state; local fake services are controllable and repeatable but may gradually drift from real service behavior. External dependencies such as payments, SMS, and email usually use fake services in day-to-day testing with contract testing maintained alongside, and run one round of real integration against a sandbox before a staging release; if charges or real messages are involved, use sandbox credentials and test numbers so that test data does not enter real business systems.
+
+### 5.3 Cleanup and Idempotency
+
+Tests need to be repeatable. Fixed primary keys or unique keys trigger conflicts on the second run, causing tests to fail because of leftover state; the fix is to generate a unique identifier on each run, or to use idempotent upserts, and to have the cleanup phase cover all related tables, audit tables, and test files in object storage. Cleanup logic should not delete only the main table: when foreign key cascades are not enabled, leftover related records make the next run see dirty data.
+
+Transaction rollback suits isolation of integration tests within a single process, but not end-to-end tests that span processes or really commit. End-to-end tests and some service integration tests commit data for real, so each run should be assigned a uniform prefix or batch identifier—for example, writing the batch identifier into order notes, user email addresses, or a dedicated field—and deleted by batch identifier afterward, to avoid accidentally deleting data from other environments or concurrent jobs. Whether to preserve the scene on failure depends on debugging needs: locally, failed batches can be kept; in CI, they should be cleaned up according to policy after the batch identifier is recorded, and the batch identifier should be output in the report for reproduction.
+
+Cleanup failures must fail the test and must not be silently ignored. Once cleanup logic is silently skipped, the test database gradually accumulates data, which at best slows queries and at worst causes unique constraint conflicts, making subsequent failures hard to attribute. Cleanup code itself needs tests, especially to verify under parallel workers that two batches do not delete each other's data. Idempotency applies not only to writing test data but also to migration, seed, and cleanup scripts: running twice should produce the same result as running once, so that scripts can run safely during retries and recovery from interruption.
+
+---
+
+## 6. CI Pipeline
+
+Chapter 5 ensured that tests are repeatable in controlled data and environments; the CI pipeline determines in what order and within how much time those tests produce a merge signal. Pipeline design revolves around two constraints: surface the cheapest errors as early as possible, and keep the wait time per commit within budget. Chapter 6 discusses stage orchestration, caching and parallelism, coverage thresholds, and flaky test governance in turn.
+
+### 6.1 Pipeline Stages
+
+| Stage             | Content                                  | Stage limit (assumed budget) | Failure handling | Trigger scope            |
+| ----------------- | ---------------------------------------- | ---------------------------- | ---------------- | ------------------------ |
+| Install           | Install dependencies from the lockfile   | 1 minute                     | Stop             | Every commit             |
+| Static checks     | lint, type checking                      | 2 minutes                    | Stop             | Every commit             |
+| Unit tests        | Pure logic tests                         | 1 minute                     | Stop             | Every commit             |
+| Integration tests | Database and interface tests             | 3 minutes                    | Stop             | Every commit             |
+| Build             | Bundled artifacts and images             | 5 minutes                    | Stop             | Every commit             |
+| End-to-end        | Critical user paths                      | 15 minutes                   | Block release    | Release pipeline         |
+| Performance       | Baseline comparison and threshold checks | On demand                    | Block release    | Release or scheduled job |
+
+The "stage limits" in the table are a set of assumptions for budget arithmetic, not industry standards. Stages are ordered from lowest to highest cost of discovery: dependency installation and static checks usually fail within minutes, and placing them first lets developers immediately see lockfile conflicts, type errors, or lint issues; unit tests run fast and localize precisely, so they come next; integration tests need a database and migrations and take longer; build, end-to-end, and performance tests come in later stages, with end-to-end and performance triggered by the release pipeline or scheduled jobs so that every commit does not bear the most expensive validation cost. The five per-commit gate stage limits in the table add up serially to 1 + 2 + 1 + 3 + 5 = 12 minutes, below the 15-minute total budget; Section 7.1 separately gives average duration assumptions for each stage (unit tests 8 ms/test, integration tests 300 ms/test, 4 shards, and 60 seconds of environment preparation), and Section 7.4 checks the budget against stage limits and average durations respectively; the two accounting bases do not conflict.
+
+Parts of the stages that can run in parallel should run in parallel. Static checks and unit tests can run in parallel sharing the result of a single dependency installation, and integration tests and build can also run in parallel when they do not depend on each other; serial execution simply adds up the stage durations, whereas with parallelism the critical path is determined by the slowest dependency chain. Fail-fast is the default policy: when an earlier stage fails, later stages stop consuming resources and developers fix the known problem first; if some scenarios need to collect more diagnostic information, such as viewing the failure lists of unit tests and static checks together, those two can be run in limited parallel with merged reports.
+
+### 6.2 Caching and Parallelism
+
+The dependency cache key should include the lockfile hash, package manager version, operating system, and Node major version. When the lockfile is unchanged, the package manager's download cache or installation result can be reused; when the lockfile changes, the cache is automatically invalidated and falls back to a fresh install. Caching `node_modules` requires caution: dependencies containing native extensions are bound to the operating system, CPU architecture, and Node ABI, and reusing them across environments may load the wrong binary, causing tests to crash at startup. A safer approach is to cache the package manager's content-addressable store and relink from the frozen lockfile in each job.
+
+Test sharding distributes test files across multiple parallel jobs. Jest's `--shard` parameter has the format "shard index/total shards", where both index and total start at 1 and the index must not exceed the total[2]; Vitest's feature list likewise includes sharding support[3]; the Node.js test runner spawns child processes per file when process-level isolation is enabled, with concurrency controlled by `--test-concurrency`[1]. Sharding partitions by file, not by individual test case, which ensures that a file's setup hooks and module state are not split apart. The number of shards usually matches the number of available runners: 4 machines split into 3 shards leaves one idle, while 8 shards means each machine runs two shards and adds scheduling and aggregation overhead. Shards should be balanced by historical duration or file size, otherwise total duration is determined by the slowest shard, and wall-clock time can be approximated as environment preparation time plus the execution time of the slowest shard.
+
+Parallelism and isolation settings need to be considered together with machine resources. In Jest's single-run mode, `--maxWorkers` defaults to the number of available cores minus one, while `--runInBand` runs all tests serially in the current process, which the documentation mainly recommends for debugging[2]; Vitest runs test files in multiple processes by default and can switch to worker threads with `--pool=threads`, at the cost that some dependencies may be incompatible, and disabling file isolation with `--no-isolate` also trades correctness risk for speed[3]. CI runners have limited CPU, memory, and database connections; maxing out both worker count and shard count can cause resource contention and make tests take longer; parallel configuration should be validated against historical durations rather than assuming more is faster.
+
+### 6.3 Coverage Thresholds
+
+Coverage is usually divided into four categories: statements, branches, functions, and lines. High statement coverage with low branch coverage often means tests mainly exercise the happy path, while error handling and conditional branches never enter the execution path; a threshold that observes both statements and branches makes such gaps easier to spot. On tool support, Vitest's documentation states that coverage can be collected via native V8 or instrumented Istanbul[3]; the Node.js built-in test runner, in the Node.js v26.15.0 documentation, marks `--experimental-test-coverage` as stability 1 (Experimental), and by default excludes Node.js core modules and files under `node_modules`, which must be included explicitly[1]. When using built-in coverage in CI, pin the Node.js version and watch for experimental interface changes, or choose a coverage provider that matches the project's cadence.
+
+Coverage works well as an observational metric, not as a standalone target number. Adding a batch of tests without meaningful assertions to raise the percentage makes the number go up while validation capability stays the same; a more meaningful approach is to set diff coverage, requiring newly added or modified executable lines to meet a threshold while also watching that overall coverage does not decline. Suppose a legacy project has 10,000 executable statements at 60% coverage, i.e., 6,000 lines covered; this change adds 1,000 lines and covers 80% of the new code, i.e., 800 newly covered lines. Overall coverage is (6,000 + 800) ÷ (10,000 + 1,000) = 6,800 ÷ 11,000 ≈ 61.8%, an increase of only about 1.8 percentage points. This arithmetic example assumes the new code was previously entirely uncovered, the number of covered legacy lines is unchanged, and the calculation uses the statement basis; it illustrates that the overall percentage is diluted by legacy code: the 80% coverage requirement for new code needs its own threshold to be visible.
+
+Mutation testing deliberately modifies source code to check whether tests can detect the change, and is suitable for periodically evaluating test effectiveness. When tests execute code but do not assert key results, the mutation score is usually low; however, mutation testing must rerun relevant tests for each mutation, which takes far longer than ordinary tests, so it fits weekly jobs or targeted checks on critical modules rather than every commit. Teams can use mutation testing results to pick modules with weak assertions and then add specific assertions, avoiding treating the mutation score as a new coverage-style metric.
+
+### 6.4 Flaky Test Governance
+
+A flaky test is one that intermittently passes and fails with the same code and the same environment. It is more dangerous than a stable failure: teams gradually get used to rerunning once, and real regression failures get dismissed as noise. Identification requires tracking failure rates and failure patterns across multiple runs by test name, combined with environment information from failure logs, to distinguish occasional network jitter and resource contention from genuine race defects. The statistics should retain the commit, Node version, shard, and random seed at the time of failure to aid later reproduction.
+
+Isolation after identification is meant to stop flaky tests from continuously blocking others, not to remove them from view. Confirmed flaky cases can be moved to a separate suite that does not block the main merge pipeline, while retaining daily runs and failure-rate records; each isolated item needs an owner, a root-cause hypothesis, and a fix deadline, with automatic escalation if the deadline passes unfixed. Common root causes include dependence on real time, shared database data, fixed port conflicts, unawaited asynchronous operations, unstable external services, and test order dependence. When fixing, reproduce first and then change code: replace real waits with fake timers, generate unique identifiers for ports and data, explicitly await asynchronous completion, add contracts or fake services for external dependencies, and eliminate causes one by one using the isolation techniques from Section 2.3.
+
+Retries can only serve as a temporary mitigation. Retries mask real defects and also let the retry rate creep up; if retries are genuinely needed in CI, limit the count, record the number and reason for each retry, and put the retry rate under monitoring, failing the pipeline or triggering alerting when it exceeds a threshold. A rising retry rate usually indicates that environment or test stability is deteriorating, which is more worth investigating than a single red build. For order-dependence issues, use Node.js's `--test-randomize` together with the recorded random seed to rerun repeatedly in a troubleshooting environment and narrow the scope[1], and close the isolation item only after the fix is confirmed.
+
+---
+
+## 7. Complete Example
+
+The previous chapters separately covered test layer selection, mocking and isolation, integration strategy, performance models, and CI orchestration. Chapter 7 uses an order refund endpoint to string these rules together into a minimal example skeleton. The code snippets below assume that `calculateRefund`, `app`, and `loginAs` have been implemented against the corresponding interfaces; a full run also requires configuring Vitest, a test database, and routing code, and this article does not expand on those implementation files. The test counts, thresholds, durations, and load test results in the example are a set of explicitly labeled parameter assumptions used to demonstrate the calculation process; they do not correspond to any real team, incident, or production system.
+
+### 7.1 Scenario and Constraints
+
+Assume an order service runs on a Node.js LTS version supported by the project, the test database uses the same major version of PostgreSQL as production, and CI provides 4 parallel runners. The functional goals of the endpoint `POST /orders/:id/refund` include: cumulative refunds for the same order must not exceed the amount paid; negative or invalid amounts are rejected; users can only initiate refunds for their own orders; and after a successful refund, a ledger entry is written and the order status changes. The performance goals are set as P99 latency under 300 milliseconds, error rate under 0.5%, and throughput above 200 requests/second under the reference load. The reference load uses 50 concurrent connections in a closed-loop model where each connection sends one request at a time.
+
+The commit gate contains 2,400 test cases in total (1,800 unit tests + 600 integration tests): unit tests cover the refund amount cap, amount validation, order state transitions, and permission rules; integration tests cover routing, SQL, transaction commits, and object-level authorization. End-to-end tests retain another 20 critical paths, run in the release pipeline, and are not counted in the 15-minute budget for each commit. Four constraints run through the example: unit tests neither connect to the database nor send HTTP requests; integration tests use a real PostgreSQL; performance tests run on dedicated runners with fixed machine conditions; and flaky tests, once isolated, do not block the main pipeline but retain daily runs and an owner.
+
+The parameter assumptions need to stay consistent with the calculations later in the chapter. The average unit test duration is taken as 8 milliseconds, the average integration test duration as 300 milliseconds, integration environment setup as 60 seconds, and the 4 shards are estimated as ideally balanced. The performance test measurement duration is taken as 30 seconds, the load test script uses autocannon, and the observed results are assumed to be the three sets of values given later. Real projects should replace these with their own measurements; these parameters are used to show how to derive CI wall-clock time from the test composition, and how to judge from load test results whether thresholds are met.
+
+### 7.2 Unit and Integration Tests
+
+```js
+import { describe, expect, it } from 'vitest'
+import { calculateRefund } from '../src/refund.js'
+
+describe('calculateRefund', function () {
+  it('caps the refund at the paid amount', function () {
+    const result = calculateRefund({ paid: 12000, requested: 15000 })
+    expect(result.amount).toBe(12000)
+    expect(result.capped).toBe(true)
+  })
+
+  it('rejects a negative amount', function () {
+    expect(function () {
+      calculateRefund({ paid: 12000, requested: -1 })
+    }).toThrow('invalid_amount')
+  })
+})
+```
+
+The unit test covers only the single pure-logic path of amount calculation; it does not start a database or simulate HTTP. The inputs are the paid amount `paid` and the requested refund amount `requested`, and the outputs are the actual refund amount `amount` and whether it was capped `capped`. The boundary cases are a requested amount greater than the paid amount and a negative requested amount. Amounts are represented as integer cents to avoid floating-point comparison; primitive values use `toBe` assertions, and objects and arrays use deep-equality assertions. Test data is constructed within each test case and does not depend on records left behind by the previous case; if state machine rules are added later, the initial state can be constructed in `beforeEach`, but each test case must still be able to run independently.
+
+```js
+import request from 'supertest'
+import { app } from '../src/app.js'
+
+it('returns 404 for another user order', async function () {
+  const token = await loginAs('user-b')
+  const res = await request(app)
+    .post('/orders/A-1001/refund')
+    .set('authorization', 'Bearer ' + token)
+    .send({ amount: 100, reason: 'test' })
+  expect(res.status).toBe(404)
+  expect(res.body.error).toBe('not_found')
+})
+```
+
+The integration test uses real routing and a real PostgreSQL to verify object-level authorization. Order A-1001 belongs to user-a; when a refund is requested with user-b's token, the query condition includes both the order identifier and the user identifier, so no record is found and a 404 with the `not_found` error code is returned, thereby avoiding exposing whether the order exists via a 403. Order data is inserted by batch before the test starts and cleaned up by batch afterward; the test database is copied from a template database containing the latest migrations, and each worker uses an independent schema to avoid parallel conflicts. The main cost of integration tests comes from database setup and transaction overhead; the combination of a template database and independent schemas keeps setup time within a fixed cost, and on failure the batch identifier is retained to make reproduction easier.
+
+### 7.3 Load Testing Script
+
+```js
+const autocannon = require('autocannon')
+
+const target = process.env.TARGET_URL
+if (!target) throw new Error('TARGET_URL is required')
+
+const instance = autocannon(
+  {
+    url: target,
+    connections: 50,
+    duration: 30,
+    pipelining: 1,
+  },
+  function (err, result) {
+    if (err) throw err
+    const approxTotal = Math.round(result.requests.average * result.duration)
+    const failures = result.errors + result.non2xx
+    console.log({
+      p99: result.latency.p99,
+      rps: result.requests.average,
+      errors: result.errors,
+      timeouts: result.timeouts,
+      non2xx: result.non2xx,
+      errorRate: approxTotal > 0 ? failures / approxTotal : null,
+    })
+  },
+)
+
+autocannon.track(instance)
+```
+
+The script sets 50 concurrent connections, runs for 30 seconds, and sends only one request at a time per connection; the target address is provided at runtime via `TARGET_URL`, avoiding hard-coded environment addresses in the code. The results read `latency.p99`, `requests.average`, `errors`, `timeouts`, and `non2xx`; these fields all come from the result object defined in the autocannon documentation, where `errors` already includes connection timeouts and `non2xx` separately counts non-2xx responses, so `failures` uses `errors + non2xx` without adding `timeouts` again[5]. The approximate total request count is obtained by multiplying the average requests per second by the run duration in seconds, for a quick estimate of the error rate; formal judgment should rely on the load test report or raw counts. The default histogram percentiles listed in the autocannon documentation include `p50`, `p75`, `p90`, `p97_5`, and `p99`, but not `p95`[5], so this example states the service goal as P99 under 300 milliseconds to stay consistent with the field the script reads; if the requirement must assess P95, raw latencies need to be collected separately or a tool supporting that percentile chosen, and the definition noted in the report.
+
+Returning to Little's Law from Section 4.3 to check the capacity assumption of this example: with 50 connections, `pipelining` of 1, and an average response time of 0.2 seconds, the ideal steady-state throughput ceiling is about 50 ÷ 0.2 = 250 requests/second, covering this example's target of 200 requests/second; if the target is raised to 1,000 requests/second while the average latency remains 0.2 seconds, the number of in-flight requests is about 1,000 × 0.2 = 200, requiring more connections, or, per the model in Section 4.3, switching to an open model with a fixed arrival rate (for example k6's `constant-arrival-rate` executor[6]) to measure queueing latency. The closed-loop model's results correspond only to the steady-state behavior of 50 concurrent users; queueing behavior under a fixed arrival rate still needs to be verified using the method in Section 4.3.
+
+### 7.4 Results and Thresholds
+
+First check the CI time budget. With 1,800 unit tests at an average of 8 milliseconds, the serial execution time is 1,800 × 8 ms = 14,400 ms = 14.4 seconds, about 0.24 minutes. With 600 integration tests at an average of 300 milliseconds, the serial time is 600 × 300 ms = 180,000 ms = 180 seconds; under the assumption of 4 ideally balanced shards, each shard takes about 180 ÷ 4 = 45 seconds, plus 60 seconds of environment setup, for a total of about 105 seconds, or 1.75 minutes. The per-commit gate includes 1 minute for installation, 2 minutes for static checks, 0.24 minutes for unit tests, 1.75 minutes for integration tests, and 5 minutes for the build; summing the average durations serially gives 1 + 2 + 0.24 + 1.75 + 5 = 9.99 minutes; if instead the stage upper bounds from Section 6.1 are used, the serial sum is 1 + 2 + 1 + 3 + 5 = 12 minutes. Both accounting methods are below the 15-minute budget, and with actual parallel execution the critical path is even shorter. This calculation assumes each stage's duration is a fixed average with no queueing or retries; a real pipeline needs to be corrected using historical quantiles.
+
+Next check the performance results. Assume three independent runs yield P99 latencies of 210, 218, and 225 milliseconds, with a median of 218 milliseconds, below the 300-millisecond threshold; the throughput is 235 requests/second, above the 200 requests/second target; and the error rate is 0.2%, below the 0.5% threshold. Using the relative range (maximum − minimum) ÷ median, the fluctuation is (225 − 210) ÷ 218 ≈ 0.0688, or about 6.9%; under the earlier 10% fluctuation ceiling rule, this set of results can proceed to threshold judgment. The approximate total request count for 30 seconds at 235 requests/second is 235 × 30 = 7,050; an error rate of 0.2% corresponds to about 7,050 × 0.002 ≈ 14 failed requests, which needs to be understood together with the approximation `requests.average * duration`. A throughput of 235 requests/second is 94% of the ideal closed-loop ceiling of 250 requests/second, consistent with the assumption of an average response time of about 0.2 seconds; it does not prove the performance of any real server, only the consistency among the parameters.
+
+Thresholds and baselines need periodic review. Business volume growth, data scale expansion, slower dependency responses, or runtime upgrades will all change the baseline; only by re-measuring periodically and recording the environment, data volume, concurrency model, and tool versions at measurement time can you tell whether a threshold change comes from a requirement adjustment or from performance degradation. The same applies to the time budget: if the gate exceeds 15 minutes after the test count grows, prioritize optimizing slow tests, adjusting shards, or reducing duplicate coverage, rather than masking suite structure problems by adding runners without limit.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+The complete example in Chapter 7 built a test portfolio along the expected path. Problems in real projects usually show up in one of two states: all tests pass while production still fails, or tests fail frequently and nobody can fix them. Both states indicate a gap between the signal the test system provides and reality. Chapter 8 first organizes common failure modes by symptom, then gives a troubleshooting order, and finally discusses how postmortems and regression turn a single incident into a reusable test asset.
+
+### 8.1 Failure Mode Table
+
+| Symptom                                      | Possible Cause                                                                        | How to Check                                                            | Direction for Fix                                                            |
+| -------------------------------------------- | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| All tests green but production returns 500   | Mocks skip real serialization, SQL, or auth middleware                                | Compare mock boundaries against the real request path                   | Narrow mocks to external boundaries and add integration tests                |
+| Passes locally, fails in CI                  | Differences in Node, database, time zone, locale, or concurrency                      | Compare versions, environment variables, time zone, and parallelism     | Pin environment versions, set the time zone explicitly, isolate data         |
+| Same test fails intermittently               | Real time, random sources, shared state, ports, or async waits                        | Repeat runs to record failure rate, record random seeds                 | Fake timers, fixed seeds, unique data, explicit waits                        |
+| CI gets slower over time                     | Test growth, cache misses, slow tests, uneven sharding                                | Inspect per-stage duration, cache hit rate, and shard distribution      | Optimize slow tests, balance shards, remove duplicate or useless tests       |
+| High coverage but many defects               | Tests execute without asserting, only test happy paths, whole snapshots accepted      | Check assertion strength, branch coverage, and mutation testing results | Add key assertions and failure paths, run mutation testing periodically      |
+| Load test results far better than production | Coordinated omission in closed-loop model, insufficient warm-up, different data scale | Compare concurrency model, warm-up, sampling, and data scale            | Use an open model or document model limitations, measure after warm-up       |
+| Database tests block each other              | Shared test database, transactions not rolled back, parallel worker conflicts         | Inspect worker count, lock waits, transactions, and schema              | Per-test transactions or per-worker isolated schemas                         |
+| Quarantined flaky tests never fixed          | No owner or deadline, retries mask real problems                                      | Inspect quarantine list, failure rate, and retry rate                   | Assign owners and escalation on expiry, limit retries and monitor retry rate |
+
+This table is a diagnostic entry point, not a complete fault list. Rows 1–3 concern distorted test signals, environments, and stability: misplaced mocks, inconsistent environments, or uncontrolled time, random sources, and shared state let tests pass while defects exist, or make results irreproducible (see Sections 2.2, 2.3, 3.1, and 5.2). Row 4 points to pipeline efficiency and test asset bloat, corresponding to the staged, caching, and sharding governance in Sections 6.1 and 6.2. Rows 5–6 are metric misuse and distorted load models respectively: executing without asserting or testing only happy paths inflates coverage, while closed-loop models and insufficient warm-up make load test results overly optimistic (see Sections 2.4, 4.3, and 6.3). Rows 7–8 reflect insufficient governance of test assets and environments: database isolation and transaction boundary issues are covered in Section 3.2, and owners, deadlines, and retry-rate monitoring after flaky test quarantine are covered in Sections 6.4 and 9.3. When reading the table, first group the symptom into one of these four categories, then narrow the scope in the order of "the test itself, the real path, data and time, performance measurement conventions."
+
+### 8.2 Troubleshooting Order
+
+Step one is to confirm whether the failure comes from the test or the environment itself. Read the full failure message, reproduce locally or in the same container by commit and random seed, and check recent changes to Node.js, the database, dependencies, and environment variables. When the same commit passes locally but fails in CI, first compare runtime versions, time zones, file systems, concurrency, and data state; do not rush to modify the business implementation before locating a code difference. CI logs should retain the shard, random seed, and batch identifier at the time of failure, since this information determines whether the problem can be reliably replayed.
+
+Step two is to confirm whether the tests cover the real path. Too many mocks, weak assertions, or testing only happy paths all let tests pass while production fails. Take a real request and compare it segment by segment against the test path—routing, parameter parsing, authentication, business logic, database, and response serialization—marking the steps skipped by mocks or ignored by assertions; if the production error occurs at serialization, transaction commit, or error code mapping, the corresponding test layer is often the missing one. Before adding tests, determine the failing input and expected output, to avoid adding an assertion that can never fail.
+
+Step three is to check data, time, and randomness. Whether test data includes zero values, boundary values, concurrent modifications, and historical state; whether time is fixed; whether random sources are replayable; whether the database is isolated; whether cleanup is complete. Most intermittent failures can be traced back to these three kinds of input or to order dependencies; ruling them out one by one and verifying with repeated replays is more effective than clicking rerun repeatedly. For order dependencies, you can use `--test-randomize` on supported Node.js versions and record the seed, so hidden dependencies surface early[1].
+
+Step four is to confirm performance measurement conventions. Whether the load test model is closed or open, whether warm-up duration, sampling interval, concurrency, data volume, and error classification are consistent, and whether the client has already saturated CPU. The autocannon documentation notes that the default single-threaded implementation may saturate CPU before the service under test does, so use multiple worker threads or confirm machine load when necessary[5]; k6's closed and open models affect the latency distribution when the server slows down[6]. Compare numbers only after the conventions are aligned; otherwise there is no common basis for discussing whether a number is high or low.
+
+### 8.3 Postmortems and Regression
+
+A postmortem should answer four questions: which test layer could have caught this failure, why that layer did not catch it, what specific test cases to add, and how to prevent similar problems from recurring through process. The answer to the third question must land in a reviewable test file or test plan—for example, an integration test using a real database transaction, a contract test replaying an external callback, or a boundary case with a fixed random seed; writing "strengthen testing" or "raise awareness" cannot be accepted. The postmortem should also record the failing input, the missing test layer, and the location of the added cases; the next time the same module is modified, read this record first.
+
+The postmortem process can draw on Google SRE's blameless postmortem practice. Chapter 15 of Site Reliability Engineering defines a blameless postmortem as focusing on identifying the contributing causes of an incident without blaming individuals or teams for improper behavior, and assumes participants made reasonable judgments given the information they had at the time[8]. Blameless does not mean omitting facts; it makes participants more willing to fully disclose their actions, assumptions, and blind spots at the time, thereby exposing causes in process and system conditions; if telling the real reason invites blame, the most valuable part of the postmortem will be hidden. The same holds for test system postmortems: long-lived flaky tests are often tied to process, environment, and priorities, and attributing the cause to a single action does not prevent recurrence.
+
+Regression testing must be able to reproduce the failure. Save the failing production input, precondition state, dependency responses, and time conditions, and write them as integration tests, contract tests, or unit tests; fixing the code without adding tests means the next refactor may reintroduce the same defect. The tests themselves also need regression: after fixing a flaky test, run it repeatedly enough times (for example, 50 times) to confirm stability; after adjusting a performance threshold, replay historical results to confirm there are no false alarms; after modifying cleanup logic, verify in a parallel environment that tests do not interfere with each other. Therefore, after fixing a flaky test or adjusting a threshold, attach the repeat-run count, historical replay results, and cleanup verification records to the closing record before removing the quarantine.
+
+---
+
+## 9. Acceptance and Boundaries
+
+The previous eight chapters laid out methods for test layering, isolation, performance measurement, CI orchestration, and troubleshooting. Chapter 9 distills these methods into an actionable acceptance checklist, explains in which scenarios the test system should scale back investment and which problems lie beyond what testing can solve, and clarifies maintenance responsibilities by team role.
+
+### 9.1 Acceptance Checklist
+
+Acceptance is not scored by test count but by whether the test system can deliver a trustworthy release signal within a reasonable time. Each checklist item below can be matched to evidence in repository configuration, CI logs, or a test run, so reviewers can verify them one by one; items lacking evidence should be recorded as improvement items with an explicit owner.
+
+- Core business paths are covered by integration tests, including success, failure, and permission branches, with separate cases for object-level authorization.
+- Unit tests do not depend on the database, network, or real time, and can run standalone or in parallel in any order.
+- Integration tests use a database with the same major version as production, data is isolated between tests, and cleanup logic is repeatable.
+- CI stages are clearly ordered and fail fast; the critical path for each commit stays within budget, and end-to-end and performance tests are triggered by release.
+- Coverage thresholds observe both statements and branches, new code uses diff coverage, and overall coverage does not regress.
+- Flaky tests have identification records, a quarantine suite, owners, fix deadlines, and retry-rate monitoring.
+- Performance tests fix the environment, data scale, concurrency model, warm-up duration, and thresholds, and results can be measured repeatedly and archived.
+- Pre-release smoke tests cover critical paths such as login, payment, and order placement, and monitoring alerts and rollback steps are executable.
+
+Each checklist item points to a concrete mechanism rather than an abstract attitude. For example, "unit tests can run standalone" corresponds to the isolation and randomness control in Section 2.3, and "performance tests fix measurement conventions" corresponds to the model, warm-up, and thresholds in Sections 4.3 and 4.4. During review, the team can pick any test case or pipeline run and verify whether it satisfies the checklist, without relying on verbal descriptions.
+
+### 9.2 Boundary Notes
+
+Test investment should match system risk. Internal tools, one-off migration scripts, and early prototypes do not need a complete test pyramid; smoke tests plus manual acceptance are usually sufficient. For high-risk paths such as payment, permissions, and inventory deduction, test investment should be above the system average. The same checklist can take different forms in different projects; the basis for judgment is failure cost and validation cost, not whether every chapter has been implemented.
+
+Testing cannot replace monitoring and operations capability. Tests verify known inputs and expected behavior, while production encounters unknown traffic patterns, data distributions, third-party failures, and configuration errors; post-release metrics monitoring, alerting, log tracing, and rollback processes need to be built separately and drilled regularly. Putting the entire budget into testing while ignoring observability still leaves long detection and recovery times for production incidents; for concrete practices on logs, metrics, and alerting, continue reading [Node.js Logging and Monitoring](/posts/nodejs-logging-monitoring-guide).
+
+Coverage is not suitable for cross-project comparison. A payment service with 70% coverage and a static display site with 90% coverage carry completely different risks and test subjects; before comparing, compare failure cost, test layer coverage, and assertion quality. Performance thresholds likewise depend on business goals and environmental conditions; other teams' latency metrics can only serve as reference and cannot be copied directly as your own acceptance criteria.
+
+### 9.3 Maintenance Responsibilities
+
+Each part of the test system needs clear ownership. Typically, business teams own writing and maintaining unit and integration tests, platform or infrastructure teams own the CI pipeline, test environments, database templates, and performance baselines, and quality or engineering productivity teams own process, metrics, and cross-team improvement; small teams can merge roles, but each type of asset should still have a specific owner, to avoid flaky tests and broken environments becoming unclaimed public problems.
+
+Responsibilities should be written into repository configuration, not left in meeting minutes. Owners can be recorded in `CODEOWNERS` or an on-call schedule so the right contact can be found when CI fails; when a flaky test exceeds its fix deadline, it automatically escalates to the team lead, and performance baseline updates and environment version upgrades have explicit reviewers. Reviewing and refactoring test code alongside production code, and including necessary tests and validation evidence in the definition of done, reduces the rot that comes from "merge first, fix later."
+
+Test assets also need periodic cleanup. Each quarter, delete long-skipped, duplicate-coverage, and assertion-free cases, update performance baselines, review the flaky list and quarantine deadlines, and check whether CI wall-clock time is still within budget. During cleanup, confirm that the remaining tests still correspond to real failure modes, and record the reason and owner for deleted items; at the end of each quarter, produce an updated case list, performance baselines, and flaky quarantine list, and verify execution results in the next review.
+
+---
+
+## 10. Conclusion
+
+The organization of a Node.js test system can be summarized along one thread of cost and risk: failure cost determines which layer to invest in, and validation cost determines which means to use. Unit tests guard pure logic and boundary conditions, integration and contract tests guard routing, databases, transactions, and cross-service interfaces, end-to-end tests preserve critical user paths, and performance tests verify capacity and regression under an explicit concurrency model and measurement conventions. Each layer has failure modes it handles well and areas it cannot cover; the point of a test portfolio is to make layers complement each other rather than piling up numbers in one layer.
+
+The mechanisms that make test results trustworthy live in implementation details: mocks sit at controllable boundaries, time, random sources, and database state stay reproducible, data and environments stay consistent across environments, CI keeps feedback time within budget through stage orchestration, caching, sharding, and diff coverage, and flaky tests converge gradually through identification, quarantine, root-cause fixes, and retry-rate monitoring. The parameter example in Chapter 7 demonstrated how to derive CI time from the case mix, and how to check performance conclusions using Little's law, percentile latency, error rate, and fluctuation rules; these formulas and examples provide an accounting framework, and actual values need to be re-measured by each project in its own environment.
+
+The acceptance criterion for a test system is not the number of cases or the coverage figure, but whether failures can be located, results can be reproduced, and thresholds can be explained. Ownership, asset cleanup, and postmortem regression during maintenance determine whether the system keeps running over the long term; when business or environment changes make existing thresholds and budgets no longer applicable, re-deriving from failure cost, validation cost, and measurement conventions is more reliable than carrying over old numbers.
+
+---
+
+## References
+
+1. Node.js. Test runner. Node.js v26.15.0 Documentation. [nodejs.org/api/test.html](https://nodejs.org/api/test.html)
+2. Jest. Jest CLI Options. [jestjs.io/docs/cli](https://jestjs.io/docs/cli)
+3. Vitest. Features. [vitest.dev/guide/features](https://vitest.dev/guide/features)
+4. Vitest. Vi. [vitest.dev/api/vi.html](https://vitest.dev/api/vi.html)
+5. mcollina/autocannon. An HTTP/1.1 benchmarking tool written in Node.js. [GitHub repository and README](https://github.com/mcollina/autocannon)
+6. Grafana k6 documentation. Open and closed models. [grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/)
+7. Grafana k6 documentation. Thresholds. [grafana.com/docs/k6/latest/using-k6/thresholds/](https://grafana.com/docs/k6/latest/using-k6/thresholds/)
+8. Lunney, J., Lueder, S. Postmortem Culture: Learning from Failure. Site Reliability Engineering, Chapter 15, Google. [sre.google/sre-book/postmortem-culture/](https://sre.google/sre-book/postmortem-culture/)
+9. Vocke, H. The Practical Test Pyramid. martinfowler.com, 2018-02-26. [martinfowler.com/articles/practical-test-pyramid.html](https://martinfowler.com/articles/practical-test-pyramid.html)
+
+---
+
+## Appendix: Core Glossary
+
+| Term                 | Explanation                                                                                                                    | Role in the Testing System                                                                                |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| Test pyramid         | A metaphor for organizing unit, integration, and end-to-end tests in layers by granularity                                     | Reminds teams to pay attention to test layer costs and investment ratios                                  |
+| Integration testing  | Tests that verify connections, interfaces, databases, and transactions between modules                                         | Catches connection problems that are structurally invisible to unit tests                                 |
+| Contract testing     | Consumer tests and provider tests that verify the request and response structure between services                              | Prevents cross-team drift in interface fields, types, and status codes                                    |
+| mock                 | Test doubles that replace real dependencies, including stubs, spies, and mock modules                                          | Isolates external dependencies; used in the wrong place, it masks real behavior                           |
+| Test isolation       | Tests do not share state, data, or environment variables                                                                       | Ensures tests can run individually, in any order, and remain reproducible                                 |
+| flaky test           | A test that intermittently passes and fails under the same code and environment                                                | Undermines the credibility of release signals; requires identification, isolation, fixing, and monitoring |
+| Sharding             | Splitting test files across multiple parallel jobs                                                                             | Shortens CI wall-clock time; shard balance determines total duration                                      |
+| diff coverage        | Coverage that counts only newly added or modified code                                                                         | Prevents legacy code from diluting the threshold and directly constrains the current change               |
+| Mutation testing     | A testing method that deliberately modifies code to check whether tests can detect the change                                  | Evaluates assertion effectiveness; suitable as a periodic special check                                   |
+| Coordinated omission | The phenomenon in closed-loop load testing where fewer requests are recorded than should be queued when the service slows down | Makes latency results overly optimistic; corrected with an open model or a fixed arrival rate             |
+| Percentile latency   | Quantiles such as P50, P95, and P99 that describe the latency distribution                                                     | Reflects tail latency and user experience better than the average                                         |
+| Warm-up              | Letting the runtime, connection pool, and cache reach a steady state before formal load test timing begins                     | Prevents cold-start costs from contaminating capacity and latency results                                 |
+| Closed-loop model    | A load testing model in which the client sends the next request only after receiving a response                                | Suitable for simulating a fixed number of concurrent users; send rate is affected by response time        |
+| Open-loop model      | A load testing model that sends requests at a fixed or varying arrival rate                                                    | Suitable for simulating a fixed traffic arrival rate and reduces coordinated omission                     |

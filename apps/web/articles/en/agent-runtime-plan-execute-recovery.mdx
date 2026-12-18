@@ -1,0 +1,614 @@
+---
+title: 'Agent Runtime: Planning, Execution, and Recovery'
+summary: 'Decompose multi-step Agents into tasks, plan versions, and step contracts: compare the division of labor between ReAct and Plan-and-Execute, explain planning validation, the execution loop, state machine transitions, replanning, compensating rollback, and human waiting, and use recomputable cost and retry worked examples, a failure mode table, and a launch checklist to define the boundaries of recovery logic.'
+category: 'AI'
+tags: ['Agent', 'Plan-and-Execute', 'ReAct', 'State Machine', 'Task Recovery']
+author: 'Max Zhang'
+date: '2026-12-12'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+The difficulty of multi-step agents rarely stops at "which model to call next." Once a task spans more than a few rounds, the system runs into more concrete problems: where to resume after the process crashes at step three, whether a tool that timed out can be safely retried when its side effects may already have occurred, whether completed steps need to be redone after the user adds constraints midway, and how to replace the remaining part of an outdated plan without re-executing what has already run. Model capability and prompt style affect the quality of each step's judgment; the answers to these questions live in the runtime: how it represents plans, how it executes a single step, how it records state, and how it restores consistency after failures and interruptions.
+
+Around the runtime, public research has produced two common execution structures. ReAct alternates between generating reasoning and actions, letting the model update its next step based on observations[1]; methods like Plan-and-Solve first produce a plan of decomposed steps and then solve subtasks according to that plan[3]; Anthropic, in summarizing agent system practice, also emphasizes that more successful implementations tend to adopt simple, composable patterns[4]. These methods describe decision-making approaches. Turning them into operable services requires separating plans, steps, and state from conversation messages, and defining validation, transition, and recovery rules.
+
+The scope of this article is limited to runtime structure: the trade-offs and combination of the two kinds of loops, the three-layer objects of task, plan, and step, the planner's input and output contract, single-step execution and result determination, the state machine and concurrency control, replanning and stop conditions, rollback and waiting for humans, plus a complete task walkthrough and two worked calculations that can be recomputed. The planning capability of specific models and prompt templates are out of scope; where model mechanisms are involved, public papers and documentation are the reference, and engineering thresholds and defaults are marked as recommended configurations.
+
+The whole article follows one thread: runtime reliability comes from explicit state, decidable step contracts, idempotent tool boundaries, and executable recovery rules; prompt length cannot substitute for these mechanisms. The subsequent chapters roughly follow the task lifecycle: Chapter 1 compares loop structures, Chapters 2 and 3 define objects and the planning contract, Chapters 4 and 5 discuss execution and the state machine, Chapters 6 through 8 cover replanning, rollback, human intervention, and a comprehensive worked example, and Chapters 9 and 10 give acceptance, boundaries, and a summary.
+
+---
+
+## 1. Two Kinds of Loops
+
+Chapter 0 framed the problem in terms of the task lifecycle. The choice of execution structure first determines how objects are modeled and how far back a failure can be recovered; so start by looking at how the two basic loops work, then discuss the conditions for combining them and the signals for choosing between them.
+
+### 1.1 How the Single-Step Loop Works
+
+ReAct organizes a task into multiple rounds of alternating reasoning and action. Each round, the model reads the current context, generates a reasoning trace, then selects a tool and provides its arguments; the runtime executes the tool, appends the observation back to the context, and the model uses it to decide the next round. The paper describes this structure as interleaved generation of reasoning traces and task actions: reasoning traces help the model build, track, and update action plans and handle exceptions; actions let the model interact with a knowledge base or environment to obtain additional information[1].
+
+This loop suits tasks whose path needs to be explored. For example, when locating an error in an unfamiliar codebase, which file to read next depends on what was seen in the previous step; hard-coding the steps in advance would spend budget on dead-end branches. Because each round can read the latest observation, the single-step loop reacts quickly to local changes, and changes to the tool set do not require rewriting the plan.
+
+Its limitation is global structure. The model may discover in round eight that it has been heading the wrong way, after the first seven rounds of calls have already been paid for; the runtime has no remaining step list, so it is hard to report completion percentage or set stage budgets. Loop state lives mainly in the message sequence; recovering context after a process crash requires replaying the entire conversation, steps have no independent identifiers, and retries and localization lack a stable anchor. For short tasks these costs are acceptable; as tasks grow longer, the missing structure is amplified round by round.
+
+### 1.2 The Two-Stage Plan-Then-Execute Approach
+
+The Plan-and-Solve prompting method splits a multi-step task into two parts: first devise a plan that decomposes the whole task into smaller subtasks, then solve them one by one according to the plan; the paper uses it to reduce missing-step errors in zero-shot chain-of-thought reasoning[3]. Plan-and-Execute in a runtime follows this division of labor, separating the planner from the executor: the planner reads the goal, constraints, and tool list and outputs a list of steps with dependencies; the executor calls tools step by step and writes observations back to state.
+
+The plan thus becomes an explicit object. It can be persisted, validated, displayed, and compared across versions; each step carries an identifier, tool, dependencies, and acceptance criteria; failures can be pinned to a specific step, retries have boundaries, and users can see which step the task has reached. On recovery, the runtime reads the plan version and step states to continue, without having to infer progress from an entire natural-language conversation.
+
+The costs concentrate in the planning stage and plan freshness. Planning itself is a model call; the more steps there are, the more tokens generating the plan consumes. The plan is written based on the information available at planning time, so it goes stale when new situations arise during execution and needs replanning to correct. Tasks with predictable steps, a stable tool set, and a need to display progress or recover locally are better suited to this structure, such as fixed-process document organization, batch data cleaning, and report generation with approval stages.
+
+If a task has only two or three steps and involves a single tool, planning first adds an extra round trip for limited benefit; writing the process directly as fixed steps in code is often more stable than having a model generate a plan. The planning structure starts to pay off as task length, failure cost, and recovery needs rise; as a rule of thumb, explicit plans show clearer benefits when tasks exceed ten steps or need cross-process recovery.
+
+### 1.3 Combining the Two Layers of Loops
+
+Real systems often stack the two structures: the outer layer is the plan, managing step order, dependencies, budget, and terminal states; the inner layer is the single-step loop, handling multiple tool calls within one step. For example, the step "confirm API behavior" may need to read code, then run tests, then check logs; the order of these actions depends on each observation, so writing them into the outer plan in advance would be rigid.
+
+The key to combining them is a clear boundary. The inner layer can use only the tools and budget allowed for the current step, and on completion outputs a structured observation containing the evidence needed for the success criterion and an error classification, which the outer layer uses to judge whether the step is complete. The outer layer does not understand each message round trip of the inner layer, and the inner layer does not modify the plan; when the plan needs to change, the inner layer returns a status such as "incomplete / needs replanning," and the outer layer handles it uniformly.
+
+<Loop
+  label="Two-layer loop of planning and execution"
+  center="Task progression"
+  caption="The outer layer advances through plan steps; the execution node can call tools repeatedly inside, but is constrained by the current step's tool allowlist, call limit, and timeout. The observation and update nodes are executed by the outer layer, which decides whether to continue to the next step, replan, summarize, or stop."
+>
+  <LoopNode title="Plan" note="Decompose steps and dependencies" tone="mint" />
+  <LoopNode title="Execute" note="Inner-layer tool calls" />
+  <LoopNode title="Observe" note="Structured observation write-back" />
+  <LoopNode title="Update" note="Accept and deduct budget" />
+  <LoopNode title="Summarize" note="Assemble deliverables" tone="amber" />
+  <LoopNode title="Stop" note="Write terminal state" />
+</Loop>
+
+The six nodes in the diagram form the task-level loop, where the "Execute" node may contain a small step-level loop inside. The outer layer advances along "Execute—Observe—Update": the observation node stores evidence references and error classifications, and the update node judges the result against acceptance criteria, deducts budget, and selects the next executable step; once all steps are complete it moves to summarization, and when budget is exhausted, the task is canceled, or there is no need to continue, it writes the terminal state. The inner loop is not expanded separately in the diagram; each of its tool calls counts toward the current step's call limit and budget and is subject to the single-step timeout.
+
+Nesting depth needs to be limited. Putting another planner inside the inner layer creates double budgets, double state, and failure paths that are hard to reproduce; two layers are enough to cover most tasks. The inner layer also needs call-count and duration limits; once exceeded, it returns incomplete, and the outer layer decides whether to retry, replan, or hand off to a human, preventing a single step from exhausting the whole task's budget.
+
+### 1.4 Selection Criteria
+
+Comparing the two loops side by side, the differences concentrate on path determinism and recovery needs. The table below lists dimensions worth checking item by item during selection; all are empirical signals, and the "Empirical selection signal" column does not constitute a hard threshold.
+
+| Dimension           | Single-step ReAct                         | Plan-and-Execute                                               | Empirical selection signal                                          |
+| ------------------- | ----------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------- |
+| Task length         | Shorter, usually a few rounds             | Longer, steps can be listed in advance                         | Empirically, more than ten steps tends toward planning first        |
+| Path determinism    | Low, requires looking as you go           | Predictable, steps can be listed in advance                    | Step boundaries are clear and change little                         |
+| Failure cost        | Low, can restart as a whole               | Higher, requires local recovery                                | Involves writes, external delivery, or cost                         |
+| Progress display    | Only the current action and conversation  | Can display step status and completion percentage              | Need to show progress to users or approvers                         |
+| Recovery needs      | Weak, replaying the conversation suffices | Strong, needs checkpoints, versions, and idempotent boundaries | Tasks may be interrupted or span long periods                       |
+| Tool set            | Small and stable, allows gradual probing  | Can list schemas and permission scopes                         | Tools need trimming, auditing, or per-step authorization            |
+| Implementation cost | One loop plus a tool layer                | State machine, validation, and persistence                     | Choose single-step when shipping within two weeks with simple steps |
+
+Two concrete signals are useful during selection: whether the task needs to show step-by-step progress to a person, and whether the completed portion must be preserved after a failure. When both answers lean yes, an explicit plan is worth the investment; if the answers are no, a single-step loop plus a timeout and budget cap is usually more cost-effective. Anthropic's advice, based on agent system experience, to prefer simple, composable patterns[4] agrees with this judgment: structural complexity should be driven by task requirements and need not be introduced in advance.
+
+There is also a middle path: run a few single-step loops first, organize the observations into a draft plan, then hand it to the user for confirmation before switching to plan execution. The draft comes from actual execution and is closer to the task than planning out of thin air; the confirmation step also gives the user a chance to revise constraints and budget.
+
+---
+
+## 2. Tasks, Plans, and Steps
+
+Once the loop structure is settled, the runtime needs to decide what information to write to persistent storage. Conversation history alone is not enough for recovery: the system also needs to know what the goal and constraints are, how many versions the plan has gone through, how far each step has gotten, and which observation it is based on. The three-layer objects of task, plan, and step carry this memory respectively, and their field design directly determines whether the state machine and recovery logic can be implemented.
+
+### 2.1 The Task Object
+
+A task is a first-class entity in the runtime, containing at least a task ID, goal, deliverable, constraints, budget, status, termination reason, creation time, and owner. The goal is described in natural language and accompanied by a verifiable deliverable, such as a file path, a structured result, or an external system ID; the more concrete the deliverable definition, the less ambiguity in the acceptance and summarization stages.
+
+Constraints determine execution boundaries: allowed tools, accessible data scope, time limits, and whether approval is required. Constraints should be stored as structured fields and checked by code before every tool call; writing them in the prompt and trusting the model to comply cannot prevent unauthorized calls. Budget is likewise a task field, recording limits on model calls, tokens, and time, with the runtime deducting actual consumption.
+
+Tasks and conversations are modeled separately. A conversation is an input channel where users can add information, modify goals, or cancel tasks; a task is a stateful execution entity with its own lifecycle and state version. One conversation can trigger multiple tasks, and one task can reference multiple conversation messages; with separate modeling, canceling a task does not damage conversation history, and goal changes can be recorded as plan-change events.
+
+Tasks need to record a termination reason. Completion, failure, cancellation, and timeout are distinct terminal states, and both statistics and troubleshooting depend on this field; if the status field has only running and not-running values, it is impossible afterward to distinguish normal completion, tool failure, user cancellation, and lease timeout. The termination reason is written together with the last event ID, and recovery and postmortems start from these two items.
+
+### 2.2 Plan Versions
+
+A plan contains a plan ID, owning task, version number, step list, generation reason, and status. Each replanning produces a new version, old versions are kept as immutable records, and events and execution logs reference specific plan versions and step IDs. Version numbers increase monotonically within a task, and the references form a traceable chain.
+
+Versioning solves two problems. During troubleshooting, you can reconstruct the plan as it was seen at the time and judge whether the failure came from the plan itself or from execution deviation; during rollback, you can identify exactly which version to return to and which steps remain valid, avoiding mixing old and new steps. Overwriting the old plan leaves historical events pointing at nonexistent step IDs, producing dangling references in logs and forcing guesswork in postmortems; the storage cost of keeping versions is low, and the benefit far outweighs storing a few extra lines of JSON.
+
+Plan status is maintained separately, taking values such as draft, validated, executing, completed, and deprecated. A plan that is executing cannot be modified in place; when adjustments are needed, generate a new version, mark which steps are inherited from the old version, which steps are replaced, and why, then migrate the unfinished steps. The old version is marked deprecated, and its already-completed steps remain in the completed state.
+
+### 2.3 Step Fields
+
+A step is the smallest execution unit in a plan, and its fields serve the planner, the executor, and auditing at the same time. The table below lists a stable set of core fields, with the type and constraints column giving the basis for runtime validation.
+
+| Field           | Purpose                              | Type and constraints                                                      | Example                                       |
+| --------------- | ------------------------------------ | ------------------------------------------------------------------------- | --------------------------------------------- |
+| step_id         | Unique identifier within the plan    | String, unique within the plan version                                    | s3                                            |
+| intent          | What this step should achieve        | String, readable and acceptable                                           | Read the source and extract three conclusions |
+| tool            | Tool allowed for use                 | Name in the tool registry, or none                                        | fetch_page                                    |
+| args            | Tool argument template               | Satisfies the tool schema                                                 | Source URL, truncation length                 |
+| depends_on      | Preceding steps                      | Array of step_id, cycles forbidden                                        | s2                                            |
+| acceptance      | Condition for judging completion     | Expression or checker ID that code can verify                             | At least three excerpts, each with a source   |
+| status          | Step execution status                | Pending, executing, completed, failed, rolled back                        | pending                                       |
+| attempts        | Number of attempts made              | Non-negative integer, including the first, bounded by retry limit         | 1                                             |
+| evidence        | Output summary or file reference     | Summary plus object storage key or log line number                        | Object storage key obs/s3-01, log line number |
+| timeout         | Single-step timeout                  | Seconds, applies to the whole step or a single tool call                  | 30                                            |
+| max_tool_calls  | Call limit within the step           | Positive integer; once reached, one tool-free closing decision is allowed | 3                                             |
+| output_limit    | Single output limit                  | Bytes or token count; excess stored in object storage                     | 8 KB                                          |
+| idempotency_key | Idempotency key for write operations | Unique string, unchanged across retries                                   | task-812/s4/write-1                           |
+
+attempts records the number of attempts made, with the first call counted as attempt 1, so the retry count equals attempts minus 1; output_limit and max_tool_calls can be configured explicitly per step, and when unset take the defaults from the tool registry or runtime. Field names stay stable across versions, and extensions only add fields without changing existing ones. Renaming makes historical events unmappable to the new structure; when a change is truly necessary, keep the old field and document the migration rule. The fields in the table that most affect reliability are acceptance and evidence: without acceptance criteria, the executor treats "the tool returned success" as step success, and the step is done whenever the model says so, leaving quality unconstrained; evidence determines traceability, since tool output can be long, so put a summary and reference in the message and the full content in object storage, retrieving the original by reference during troubleshooting, which both controls context size and preserves evidence.
+
+### 2.4 Step Granularity
+
+If granularity is too coarse, one step contains multiple tools and judgments, failures cannot be localized, and retry costs are high; if granularity is too fine, every step triggers a model call, tokens and latency rise with the number of steps, and the plan itself becomes hard to read. A practical starting point is to make one step correspond to one verifiable result, usually containing one to three tool calls; if a step needs more than five calls, or the next action midway depends on the previous observation, it is worth splitting into multiple steps. These numbers are empirical recommendations and need adjustment based on tool response time and model call cost.
+
+A more reliable criterion is whether the step can be retried independently: after a step fails, can it be redone without affecting other steps? If so, the granularity is basically right; if not, it is coupled with other steps and needs to be redivided. Granularity should also match tool atomicity: search and write are two independent actions, and cramming both into one step means a failed write wastes the search as well, whereas splitting them means a failure affects only the latter half.
+
+After splitting, recheck the dependencies, distinguishing ordering constraints from data dependencies. When the output of a preceding step is not used by a following step, the two can run in parallel; if the runtime currently supports only serial execution, the plan can still retain the parallelism information, and the executor can serialize it in topological order, opening up parallel scheduling later.
+
+## 3. Planning Contract
+
+Chapter 2 defined which objects the runtime stores. The planner is responsible for turning natural-language goals into plans the executor can consume, and the handoff point is the planning contract: what information the input contains, what structure the output takes, which errors can be repaired automatically, and how to degrade when repair fails must all be written into the contract. Merely asking the prompt to "output JSON" cannot guarantee that the executor receives an executable plan.
+
+### 3.1 Planning Input
+
+The planning input contains five items: the goal and deliverables, hard constraints, the list of available tools, a history summary, and the budget. The goal must be specific enough to judge, for example "write an 800-word summary with three sources attached," rather than a description with no acceptance boundary such as "do some research"; the deliverable states the file format or structural requirements clearly, so that the acceptance criteria of later steps can reference them directly.
+
+The tool list provides the tools available for the current task, each with a name, purpose, parameter schema, and one call example. The more tools there are, the more context the schemas occupy and the more chances the planner has to pick the wrong tool; trimming the list per task is more reliable than injecting all of it, and tools with restricted permissions are intercepted again at the business validation layer.
+
+The history summary is length-limited. The planning stage needs to know what the user said earlier, what has already been attempted, and what negative constraints exist; the full messages can be left to the execution stage. Stuffing the entire conversation into the planning request will consume most of the budget on the first call. The summary is generated by the runtime and contains user constraints, completed attempts, and failure reasons, without bringing in explanations the model added on its own.
+
+The budget is passed in as an explicit input: maximum number of steps, maximum number of model calls, total Token limit, and deadline. The planner uses it to choose the granularity of decomposition, and the runtime uses it to reject over-budget plans; the budget is stored alongside the plan, and replanning recalculates the remaining allowance from what has been used.
+
+### 3.2 Output Structure
+
+The plan output uses structured JSON, with a top level containing a goal check, a step array, and a stop condition. Field names are fixed, and each step contains an ID, intent, tool, arguments, dependencies, and acceptance criteria; the planner may use natural language in the intent, but tool names, arguments, and dependencies must fall within the schema.
+
+```json
+{
+  "goal_check": "Deliver an 800-word summary with three public sources",
+  "steps": [
+    {
+      "id": "s1",
+      "intent": "Determine keywords and time range",
+      "tool": "none",
+      "args": {},
+      "depends_on": [],
+      "acceptance": "Provide three keywords and a start year"
+    },
+    {
+      "id": "s2",
+      "intent": "Search for candidate sources",
+      "tool": "search",
+      "args": { "query": "keywords", "limit": 8 },
+      "depends_on": ["s1"],
+      "acceptance": "Return at least five accessible URLs"
+    }
+  ],
+  "stop_condition": "Terminate if no usable sources remain after s2, or if the remaining budget is insufficient to complete the remaining steps"
+}
+```
+
+The example keeps a pure-reasoning step with tool set to none. The planner needs to determine keywords before calling search; making it a separate step lets the executor show progress and lets it redo this step when the reasoning result is unacceptable. A real plan usually also has read, write, and file-write steps, with the same structure. The stop condition must be written into the plan; otherwise the executor only learns it cannot continue when the steps run out. With an explicit condition, premise failures such as "no usable sources" can be recognized by code, terminating early and leaving the budget for other tasks.
+
+### 3.3 Structural and Semantic Validation
+
+Before the plan output is handed to the executor, it goes through three layers of validation. The structural layer checks whether the JSON parses, whether required fields are present, and whether types are correct; the semantic layer checks whether tools exist, whether arguments satisfy the schema, whether dependencies form a cycle, and whether the step count exceeds the upper limit allowed by the budget; the business layer checks whether forbidden tools are touched, whether the data scope is exceeded, or whether the operation requires approval.
+
+Dependency cycles are a common error. The planner may make s3 depend on s4 and s4 depend on s3; if the executor runs in array order, it will silently skip one of them. Semantic validation uses topological sorting to check the dependency graph; if it cannot produce a complete order, it rejects the plan and returns the IDs of the steps on the cycle. The status field in the plan is maintained by the executor and omitted from the planner's output, so that the two sides do not write the same field at the same time.
+
+Argument validation must distinguish missing from extra. When a required argument is missing, the error message states which field is missing and hands it back to the planner to fill in; extra arguments are rejected outright, because the tool layer may treat undeclared fields as an injection entry point. The validator and the tool registry share the same schema to avoid drift between two definitions; the step-count limit is set from the budget, for example a six-step task can be configured with a twelve-step limit to leave room for one replanning, and this ratio is a configuration example; when the limit is exceeded, the planner is asked to merge steps rather than truncating the array, since truncation breaks dependencies.
+
+### 3.4 Handling Invalid Output
+
+Invalid output falls into three categories: truncation, format errors, and semantic errors. Truncation is usually caused by the Token limit, with the JSON cut off in the middle; format errors are the model appending explanatory text or code fences before or after the JSON; semantic errors are structurally valid output with nonexistent tools, mismatched arguments, or dependency cycles. The three categories need different repair paths; a uniform retry only wastes budget.
+
+Truncation is handled by lowering the step limit or splitting the planning, changing "plan the whole task at once" into planning the first few steps, executing them, and then planning the rest; this segmented planning needs to record the remaining goal so that context is not lost during replanning. Format errors can be constrained through structured output mode, or code fences can be stripped before parsing; whichever approach is used, the raw output must be retained so that the most common format problems can be counted.
+
+For semantic errors, the validation errors and the list of available tools are passed back to the planner together, allowing one repair attempt; if the second validation still fails, degrade to the single-step loop, let the task run first, and record the failure sample. Repair requests count against the planning budget, so that back-and-forth during planning does not exhaust the allowance. The raw output, validation errors, and repaired output are all written to the event stream; when the same type of error occurs repeatedly, first check whether the contract description, tool schema, or examples contradict each other, and only then consider model capability.
+
+---
+
+## 4. Execution Loop
+
+Once the plan passes validation, the task enters the executor. On the surface the executor runs as "take a step, call a tool, look at the result, write state," and the difficulty lies in the judgment boundaries: whether a tool error means the operation did not happen, whether a timeout can be retried, whether the model saying it is done means acceptance passed. Fixing the single-step execution order, then defining result semantics and termination conditions, gives the recovery logic a definite input.
+
+### 4.1 Order of Single-Step Execution
+
+Single-step execution proceeds in a fixed order: select a step whose dependencies are satisfied, build the step context, let the model decide whether to call the current step's tool and with what arguments, execute the tool or obtain the model output within the call limit, then judge the result against the acceptance criteria and write back the observation and budget. Once the order is fixed, any failure can be located to a specific stage, and a retry only needs to redo the corresponding part.
+
+```text
+run_step(task, step):
+  ctx = build_context(task, step)       # goal, step intent, summary of prior observations, tool schema, remaining budget
+  if step.tool == "none":
+    decision = model.decide(ctx, [])    # no tool to call; produce text or a structured result only
+    result = { kind: "no_call", output: decision.output }
+  else:
+    result = { kind: "pending" }
+    for call in 1..step.max_tool_calls:
+      decision = model.decide(ctx, schema(step.tool))  # decide whether to call and with what arguments
+      if decision.kind == "no_call":
+        result = { kind: "no_call", output: decision.output }
+        break
+      result = execute(decision.name, decision.args, timeout=step.timeout,
+                       idempotency_key=step.idempotency_key,
+                       output_limit=step.output_limit)
+      if result.kind != "success":
+        break                           # failure or unknown result is classified by the outer layer
+      ctx = append(ctx, summarize(result))  # successful observation summary written back; may continue calling or finish
+    else:
+      # after exhausting the call limit, allow one final decision without tools to produce the final text
+      decision = model.decide(ctx, [])
+      if decision.kind == "no_call":
+        result = { kind: "no_call", output: decision.output }
+      else:
+        result = { kind: "limit_reached", calls: step.max_tool_calls }
+  return judge_by_code(step.acceptance, result)  # success / retryable / non-retryable / unknown result / incomplete
+```
+
+The context contains the necessary information: the task goal, the current step's intent, a summary of prior observations, the tool allowed for the current step (step.tool), and the remaining budget. Stuffing the entire plan into every step makes Tokens grow linearly with the number of steps and makes the model re-examine steps already completed. The pseudocode reflects the inner step loop from Section 1.3: the model can call step.tool multiple times and read summaries, and can also return no_call in any round to finish; the loop is bounded by max_tool_calls and the per-step timeout. After exhausting the call limit, the executor gives the model one more final decision without tools, letting it produce the final text based on the existing summaries; only if the model still asks to call a tool does it return incomplete, which the outer layer counts toward attempts and handles as a retryable failure per Section 4.2, or goes directly to replanning depending on configuration. This way max_tool_calls from Section 2.3 can be read literally as the upper limit on tool calls within a step, and a successful final call does not need to consume an extra tool call. For pure-reasoning steps where step.tool is none, the executor makes one model call without entering the tool loop, and acceptance is checked by judge_by_code against decision.output (for example the keyword count for s1, the word count and citation format for s5), sharing the same acceptance and write-back flow as other steps.
+
+Tool execution carries three protective parameters: a timeout to prevent a call from hanging, an idempotency key to make write operations safe to retry, and an output limit to prevent a single return of tens of megabytes from blowing up the context; the three parameters come from the step's timeout, idempotency_key, and output_limit, falling back to the tool schema or runtime defaults when not explicitly configured. The tool name given by the model is compared against step.tool before execution, and arguments are validated against the same schema before the call is made.
+
+Result judgment is done by code; the model is responsible for interpretation and choosing the next step. The checker reads exit codes, return structures, acceptance criteria, and evidence references, and returns success, retryable failure, non-retryable failure, or unknown result; the model may add "why it failed," but it cannot rewrite a code-judged failure as a success, otherwise records like "the model says success but the file does not exist" will appear. Each step's tool call must also re-check task constraints before it is issued; trimming at the planning stage cannot replace runtime permission checks.
+
+### 4.2 Semantics of Tool Results
+
+Tool results fall into four categories by their impact on the recovery strategy. Distinguishing retryable from non-retryable failures is the precondition for the executor to decide between backoff retry, triggering replanning, or handing off to a human; if all non-success results are lumped together, the retry strategy can only guess.
+
+| Category              | Typical basis for judgment                                      | Executor action                                                               |
+| --------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Success               | Clear output that satisfies the step's acceptance               | Write back the observation, proceed to the update node                        |
+| Retryable failure     | Timeout, rate limiting, connection dropped, transient 5xx       | Retry with backoff and jitter, record attempts                                |
+| Non-retryable failure | Invalid arguments, insufficient permissions, resource not found | Stop retrying, trigger replanning or hand off to a human                      |
+| Unknown result        | Request sent, no response received or response incomplete       | First confirm whether it was executed; do not directly retry write operations |
+
+Retryable failures usually come from transient faults. The Retry pattern from Azure Architecture Center targets transient faults that occur when a connection or service is temporarily unavailable, improving stability by retrying failed operations [8]; the precondition for retrying in practice is that the operation is idempotent or its state can be confirmed. Retries use exponential backoff with random jitter to avoid multiple workers retrying at the same moment; both the retry count and total duration must have upper limits, and exceeding them is treated as a non-retryable failure.
+
+Unknown results need separate handling. The request may already have been written to an external system, and blind retries duplicate side effects; the handling order is to first query the result corresponding to the idempotency key, then query the business-ID status endpoint, and if neither is available, mark the step as unknown result and hand it to a human for confirmation. Error codes must retain their original values, including HTTP status codes and business error codes; returning only "call failed" makes it impossible to distinguish rate limiting from invalid arguments, and impossible to count the failure distribution.
+
+### 4.3 Observation Write-Back and Budget
+
+Observation write-back controls two things: size and structure. When tool output exceeds the threshold, truncate the body while keeping the head and tail, write the full content to object storage, and put a summary and reference in the message; the model can read it again by reference when it needs details. Write-back content is best organized at step granularity, containing the step ID, completion time, judgment result, error category, and evidence references; when a step calls tools multiple times, writing back the final observation and key intermediate results is enough, since appending each one makes later steps read a large amount of duplicated content.
+
+Write-back content must distinguish facts from interpretation. Raw data returned by tools, status codes, and file summaries are facts; judgments and conjectures generated by the model are interpretation; later steps should prefer facts when citing, with interpretation as reference. This distinction is useful in troubleshooting: whether a failure comes from the data the tool returned or from the model's reading of that data can be checked directly along the evidence references.
+
+The budget is deducted after each model call and tool call, recording calls used, Tokens used, and time used. When the used allowance approaches the limit, the executor enters summarization early and organizes the completed portion into a deliverable result, avoiding a hard stop at the last step. Budget thresholds are task configuration and can differ between tasks; the condition for early summarization must also be written to the event stream, so that it can be explained why the remaining steps were not executed.
+
+### 4.4 Termination Conditions
+
+Normal termination has only one case: all steps are complete and acceptance passes, and the task enters summarization and produces the deliverable. Abnormal cases include budget exhaustion, consecutive failures, plan premise invalidation, user cancellation, timeout, and lease loss; among these, budget exhaustion and consecutive failures reaching the task-level limit must be written to a failure terminal state with a reason code, while plan premise invalidation triggers replanning first. When replanning reaches its stop condition or the problem requires a human decision, the task moves to waiting for a human; after the wait times out, the state transition configuration in Section 5.2 decides whether to continue with the default option or enter a failure terminal state.
+
+Consecutive failures need a counter, and the counter belongs in configuration. For example, if the same step accumulates three attempts (the first call plus two retries) without success, stop retrying and enter replanning; if the task replans three times in a row without executable progress, stop automatic recovery and move to waiting for a human. These numbers are initial policy, adjusted according to tool stability and task risk, and the model has no authority to change them. Plan premise invalidation means a condition that the remaining steps depend on no longer holds, for example the source site is offline or the target file has been deleted; when the executor detects premise invalidation, it replans directly without having to run the remaining steps to completion.
+
+Preserve the scene at termination: the last event, the current plan version, unfinished steps, used budget, and tool output references are all written to the task record. After a terminal state, no further state transitions are accepted; to continue, explicitly reopen the task, generating a new task ID and referencing the old task as a predecessor, with the history kept read-only. This way statistics can distinguish recovery within one task from continuation across tasks, and two executions are not mixed into the same lifecycle.
+
+---
+
+## 5. Flow State Machine
+
+Chapter 4 described how a single step completes. At the task level, a state machine is still needed to tie together steps, retries, replanning, aggregation, and waiting for humans. The state machine defines which states a task can enter and which events trigger transitions; frontend display, alerting, and recovery logic all read their meaning from the same transition table.
+
+### 5.1 State Set
+
+Task state takes nine values: idle, planning, executing, updating, aggregating, waiting for human, completed, failed, canceled. Idle means the task has been created but not yet started, usually appearing briefly after submission; planning means a plan is being generated or repaired; executing means a step is running; updating means a step has ended and the runtime is judging the result, writing back observations, and deciding the next move; aggregating means all steps are complete and deliverables are being assembled; waiting for human means the task is paused, awaiting confirmation, supplementary information, or takeover action; completed, failed, and canceled are terminal states.
+
+State records carry a version number, incremented by one on each transition. Updates use the version number as a condition; on a version mismatch, re-read, so that when two workers write the same task concurrently, the later write does not overwrite the earlier one. The number of states should not keep expanding: execution sub-phases such as "retrying" or "switching tools" are better expressed through step states and events. Splitting them into independent states makes the transition table balloon quickly and makes it hard for external queries to tell whether a task is still making progress.
+
+### 5.2 Legal Transitions
+
+State transitions use a whitelist: only the "current state—event—target state" combinations listed in the table below may execute. The precondition column is checked inside the database transaction, and the side-effect column stays atomic with the state write.
+
+| Current State          | Event                              | Target State      | Precondition                                                                                   | Side Effect                                                           |
+| ---------------------- | ---------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Idle                   | Submit                             | Planning          | Goal and budget validation pass                                                                | Create plan record, lock budget                                       |
+| Planning               | Plan approved                      | Executing         | Validation passes and plan version is written                                                  | Select the first executable step                                      |
+| Planning               | Plan failed                        | Failed            | Still invalid after repair                                                                     | Record validation errors and raw output                               |
+| Planning               | Human decision needed              | Waiting for human | Goal or constraint conflict, cannot auto-repair, and policy is to hand off to human            | Write question and options, set deadline, release lease               |
+| Executing              | Step completed                     | Updating          | Acceptance criteria pass                                                                       | Write observation, deduct budget                                      |
+| Executing              | Step failed                        | Updating          | Failure has been classified                                                                    | Record error, increment attempts                                      |
+| Executing              | Human needed                       | Waiting for human | Question and options have been generated                                                       | Write wait token, set deadline                                        |
+| Executing              | Early aggregation due to budget    | Aggregating       | Used quota reaches the early-aggregation threshold and there is a deliverable result           | Record budget reason, lock the completed portion                      |
+| Updating               | More steps remain                  | Executing         | Pending steps exist whose dependencies are satisfied                                           | Select the next step                                                  |
+| Updating               | Replanning needed                  | Planning          | Trigger condition holds and replanning count is within limit                                   | Freeze completed steps, increment plan version, record trigger reason |
+| Updating               | Human decision needed              | Waiting for human | Replanning stop condition reached or the question requires human decision                      | Write plan history, suggestions, and deadline; release lease          |
+| Updating               | All complete                       | Aggregating       | All steps complete and acceptance passes                                                       | Lock the deliverable list                                             |
+| Updating               | Early aggregation due to budget    | Aggregating       | Used quota reaches the early-aggregation threshold and there are accepted steps                | Record budget reason, assemble the accepted portion                   |
+| Waiting for human      | Reply received                     | Executing         | Version, plan version, and token all match                                                     | Validate reply, resume the relevant steps                             |
+| Waiting for human      | Reply requests plan change         | Planning          | Version, plan version, and token all match                                                     | Write new constraints, generate plan version                          |
+| Waiting for human      | Wait timed out                     | Failed            | Deadline exceeded and configured to fail                                                       | Write reason code human_timeout, clean up wait token                  |
+| Waiting for human      | Wait timed out, use default option | Executing         | Deadline exceeded and configured to resume with default option                                 | Record default option and reason code, resume the relevant steps      |
+| Aggregating            | Aggregation complete               | Completed         | Deliverables written successfully                                                              | Write deliverable references, release lease                           |
+| Any intermediate state | Budget exhausted                   | Failed            | No budget available and early-aggregation condition not met                                    | Write reason code budget_exhausted, release lease                     |
+| Any intermediate state | Terminate on failure               | Failed            | Consecutive failures reach task-level limit, approval rejected, or configured to fail directly | Record error and context, release lease                               |
+| Any intermediate state | Timeout or lease lost              | Failed            | Takeover grace period exceeded with no worker taking over                                      | Write reason code timeout or lease_lost, mark interrupted             |
+| Any intermediate state | Cancel                             | Canceled          | Caller has cancel permission                                                                   | Propagate cancellation to tools, release lease                        |
+
+The table has no "executing directly to completed" transition: completion goes through updating and aggregating, so every step completion leaves a judgment record. After waiting for human receives a reply, if the reply requests a plan change, the task transitions to planning rather than directly back to executing; continuing the current plan returns to executing. In the table, "early aggregation due to budget" corresponds to the low-threshold aggregation in Section 4.3, and "budget exhausted" and "terminate on failure" correspond to the abnormal terminations in Section 4.4 where execution cannot continue; plan premise invalidation enters planning via "replanning needed" in updating, and when replanning reaches its limit or the question requires human decision, it is handed off to a human via "human decision needed → waiting for human" rather than going directly to failed. The two timeout branches of waiting for human correspond respectively to "fail per configuration" and "continue with a preset default option" in Section 7.4: the former writes human_timeout and then fails, while the latter resumes execution with the default option; if the default option involves a plan change, a new plan version is first generated per "reply requests plan change." The timeout scanner first marks the task interrupted and attempts recovery; only when the takeover grace period is exceeded with no worker taking over does it write the terminal state and reason code per "timeout or lease lost → failed."
+
+### 5.3 Persistence and Concurrency
+
+Task state is stored in the database, events are written to an event table or event stream, and state and events are written in the same transaction or the same batch. If state is changed before events are written, a crash loses events; if events are written before state is changed, recovery may replay already-processed events, requiring deduplication by event number. Persistence granularity goes down to steps and events; on recovery, reading the task, plan version, step states, and event stream is enough to reconstruct the scene, without replaying earlier model requests.
+
+LangGraph's Checkpointers documentation explains that its checkpoint mechanism saves graph state at each step to support capabilities such as persistence and human-in-the-loop[5]. This kind of framework implementation provides a comparable reference: state snapshots are persisted per step, and recovery points are clear. For a self-built runtime, however, you still have to define transaction boundaries, event deduplication, and lease rules yourself; a framework's persistence semantics cannot replace business idempotency design.
+
+Concurrency control uses optimistic locking. Read the task to get the version number, include the version condition on update, and re-read on a version mismatch; failed retries have a limit, and exceeding it means another worker is operating, so the current worker exits. A worker binds to a task through a lease; the lease contains the worker ID, acquisition time, and expiry time, and is renewed periodically during execution. After the lease expires, another worker can take over, reading the event stream first to catch up on state. A failed renewal must stop immediately, because the current worker may already have been judged unreachable, and continuing would write data concurrently with the takeover worker; after stopping, mark the current step as interrupted and let the takeover worker decide whether to retry or replan.
+
+### 5.4 Illegal Transitions
+
+Illegal transitions are always rejected and recorded, returning the current state and the list of allowed events. Silently ignoring them would make the caller think the transition succeeded, and subsequent logic would keep running on a wrong state, which is hard to spot during troubleshooting. There are three common causes: duplicate events, out-of-order events, and a resurrected old worker; event numbers are used for deduplication, task versions for ordering, and leases plus version numbers block stale workers.
+
+Rejection messages must carry enough context: current state, requested target state, event number, task version, and allowed events. During troubleshooting, you can locate the call directly by event number instead of digging through logs to guess which request it was. The count of illegal transitions is itself worth monitoring; a sustained rise usually means an old-version worker has not been decommissioned, or a client is incorrectly retrying transition requests.
+
+The state machine needs a companion timeout scanner. When a task stays in planning, executing, or updating beyond a threshold, the scanner marks it interrupted and triggers recovery; if the takeover grace period is exceeded with no worker taking over, it then writes the failed terminal state and reason code per the "timeout or lease lost" row in the Section 5.2 table. Without a scanner, tasks left behind by a crashed process would show as running forever. Scan intervals are tiered by task duration: short tasks can be scanned once a minute and long tasks once every five minutes, with specific values left to configuration; the scan itself must be idempotent, and when the same task is marked multiple times, keep the earliest interruption time so the recovery timer is not repeatedly reset.
+
+---
+
+## 6. Replanning
+
+The state machine specifies when a task enters replanning, but not what replanning itself changes, how many rounds it runs, or when it stops. Replanning is the part where plan structure most easily gets out of control: replanning at every step drives up cost and makes the plan jitter; never replanning means any new situation can only end in failure. Trigger conditions, scope, and stop conditions need to be hard-coded in the runtime; the model is only responsible for proposing alternative steps under the new constraints.
+
+### 6.1 Trigger Conditions
+
+Situations that trigger replanning fall into five categories: tool unavailable, result deviates from acceptance criteria, the same step fails repeatedly, budget deviation exceeds a threshold, and new constraints appear. The table below gives detection points and initial thresholds; the threshold column contains suggested defaults, to be adjusted after launch based on tool and task distributions.
+
+| Trigger Condition | Detection Point                                          | Initial Threshold                               | Handling                                             |
+| ----------------- | -------------------------------------------------------- | ----------------------------------------------- | ---------------------------------------------------- |
+| Tool unavailable  | Consecutive returns of not-found or permission errors    | 2 consecutive times                             | Reselect tools and plan the remaining steps          |
+| Result deviation  | Tool succeeds but acceptance does not pass               | 1 time                                          | Replan after the current step based on the deviation |
+| Repeated failure  | Retryable failures of the same step reach the limit      | 3 cumulative attempts (including the first)     | Stop retrying, evaluate alternative paths            |
+| Budget deviation  | Used call count relative to planned estimated call count | Exceeds 60% and remaining steps not yet started | Compress remaining steps or aggregate early          |
+| New constraint    | User message or external event modifies boundaries       | Immediately                                     | Write task constraints, then replan                  |
+
+Tool unavailable means the tool list the plan was based on is out of date, for example a tool was decommissioned or its permission revoked; when replanning, pass in the new tool list along with the error code. Result deviation means the tool call succeeded but the content does not satisfy acceptance criteria, for example the page returns a paywall or search results are all duplicate sites; retrying this kind of failure will not change the result, so going straight to replanning is cheaper. Budget deviation is judged by ratio: the plan estimates ten model calls, and by the fifth step nine have already been used, so the remaining steps cannot be completed; at that point you need to compress steps or aggregate early.
+
+New constraints may come from user supplements, permission changes, or external approval results. The runtime first writes the new constraint into the task field and validates its legality, then triggers replanning; merely appending a message in the conversation without updating the task constraint means subsequent tool calls still execute under the old boundaries. Priorities among trigger conditions can be agreed in advance: new constraints and premise invalidation take precedence over repeated failure, avoiding continued execution of steps that are already invalid.
+
+### 6.2 Scope of Replanning
+
+Replanning modifies steps that have not started or have not completed; completed steps are frozen. The new plan references the old plan version and the trigger reason, and each step states its origin: which version it was inherited from, which step it replaced, and why it was added. Execution records can therefore show which steps were retained across versions and which actions are being executed for the first time.
+
+Frozen steps are retained together with their observations and evidence. When the new plan needs their output, it references them by step_id rather than re-executing them; otherwise side effects may repeat and cost doubles. step_id values can differ between plan versions, with the mapping written into the replanning event; if the user interface needs continuous numbering, the presentation layer maintains its own sequence numbers rather than relying on internal step_id values.
+
+When a completed step genuinely needs modification, go through a compensation flow: first execute a compensation action to undo the side effect, mark that step as rolled back, then generate a new plan. Compensation actions are recorded as separate events, not mixed into the replanning event; this way rollback cost can be counted separately and repeated execution can be detected. Replanning must also preserve user-visible continuity, letting users see that the task is progressing and know which steps were replaced, rather than suddenly facing an unfamiliar set of steps.
+
+### 6.3 Stop Conditions
+
+Replanning cannot go on indefinitely. Stop conditions include: budget exhausted, three consecutive replans with no executable progress, overly high step overlap between old and new plans, and a question that requires human decision. No progress needs a computable definition: two consecutive plan versions add no new executable steps, or the same error code appears repeatedly; meeting either one stops automatic replanning.
+
+Overlap serves as an auxiliary indicator. Match steps by tool and normalized intent; if identical steps between the old and new plans account for more than eighty percent of the union of steps, the planner is going in circles and cannot change the problem's premise; at that point hand the failure symptoms, existing plan versions, and tools already tried to a human together. Eighty percent is an initial threshold and can be adjusted per task. Except for budget exhaustion, which enters the failed terminal state per Section 5.2, the other stop conditions enter waiting for human, with plan history and suggestions attached; showing the differences among three plan versions helps human decision-making more than saying "task failed."
+
+Stop thresholds may be overridden by task type. Research tasks face higher information uncertainty and can be allowed multiple replans; tasks with write side effects should have a threshold lower than the default of three, for example allowing only one replan and handing off to a human once exceeded, with specific values written into task configuration. When the root cause of failure is policy choice rather than plan structure, methods like Reflexion store verbalized reflection text in episodic memory for decision-making in subsequent attempts[2]; if the runtime introduces a similar mechanism, store it separately from task state and count it toward attempts and budget, so reflection does not turn into unbounded self-conversation.
+
+### 6.4 Decision Path
+
+Faced with a step failure, the executor's handling order can be represented as a decision tree. First judge whether the failure is retryable, then check whether there is an alternative tool or path, then assess the impact on delivery and decide whether to hand off to a human; reversing the order escalates failures that could have been recovered automatically.
+
+<Tree
+  label="Handling path after a step failure"
+  root="Step failed"
+  caption="Classify by error semantics: retryable failures back off and retry within the limit; non-retryable failures evaluate alternative paths and replan; unknown results first confirm whether execution occurred, and hand off to a human if it cannot be confirmed. Every path writes an event."
+>
+  <TreeNode title="Retryable failure" note="Timeout / rate limiting / connection dropped" tone="mint">
+    <TreeNode title="Retry within limit" note="Exponential backoff with jitter, record attempts" />
+    <TreeNode title="Limit reached" note="Stop retrying, enter replanning" />
+  </TreeNode>
+  <TreeNode title="Non-retryable failure" note="Parameters / permissions / resource not found">
+    <TreeNode title="Alternative path exists" note="Replan remaining steps" />
+    <TreeNode title="No alternative path" note="Assess delivery impact, then hand off to human or fail" />
+  </TreeNode>
+  <TreeNode title="Unknown result" note="Request sent but result unconfirmed" tone="amber">
+    <TreeNode title="Confirmed executed" note="Continue with the successful result" />
+    <TreeNode title="Cannot confirm" note="Freeze side effects and hand off to human" />
+  </TreeNode>
+</Tree>
+
+In the tree, the "retryable failure" branch retries first by default: transient faults usually disappear on the next call, and immediate replanning wastes a planning cost instead. The "non-retryable failure" branch skips retries and directly judges whether an alternative tool or path exists; if an alternative path exists, generate a new plan version; if not, then assess whether it affects the final deliverable. The "unknown result" branch is independent of the first two: first query by idempotency key or query status; if execution is confirmed, treat it as success; if it cannot be confirmed, freeze the relevant side effects and hand off to a human.
+
+Every path must write back an event. Retries record the count and backoff duration, replanning records the version and trigger reason, and handoff to human records the problem description and wait token; without these records, statistics cannot distinguish system self-healing from human intervention, and you cannot review which threshold needs adjustment.
+
+---
+
+## 7. Rollback and Human Intervention
+
+Replanning handles deviations between the plan and reality; rollback and human intervention handle the execution process being interrupted by external events. Users add information or change goals, tasks get canceled or time out, and tools fail midway. The runtime must recover to a consistent state after an interruption so that the message sequence, plan state, and external side effects all line up.
+
+### 7.1 Three Types of Interruption
+
+User insertions include adding information, modifying goals, and requesting a pause. Insertion is safest between steps; when it happens in the middle of a tool call, you need to roll back to a complete turn first and then append the new message, otherwise the new message lands between the call and its result and breaks message pairing. Cancellation may come from the user, a timeout, or a system policy. Cancellation must persist state and propagate to the tool currently executing, killing the subprocess or closing the connection; merely flipping an in-memory cancellation flag leaves background writes running. Tool failures split into retryable and non-retryable failures. Retryable failures are retried according to the backoff strategy in Section 4.2; non-retryable failures trigger replanning or handoff to a human. Both types must write events.
+
+What the three types of interruption share is that they break the consistency of messages, state, and side effects. When an interruption occurs, freeze first—stop initiating new tool calls—and then check in order: whether the message sequence is complete, whether task and step states match, and whether external side effects match the records. Freezing prevents recovery logic from overwriting actions still in flight, and also prevents compensation actions from colliding with writes in progress.
+
+### 7.2 Message Sequence Repair
+
+The model interface requires tool call messages to be paired with tool result messages. A single assistant message can contain multiple tool calls, and each call must have a corresponding result; if one is missing, the next model request will be rejected by the interface. To repair, find the last assistant message whose calls all have results, delete the half-finished messages after it, set the affected steps back to pending or mark them as interrupted, and then append the user's inserted content.
+
+Keep the rollback scope as small as possible. Deleting the half-finished turn while keeping earlier complete observations lets the model still use that information after recovery; which messages were deleted, why, and which message you rolled back to must all be written to the event stream, so you can explain it when the user asks and assess the impact of insertions in statistics. Pairing repair must not fabricate tool results: a missing result corresponds to an unfinished call—mark it as interrupted and let the outer layer reschedule it, or query the actual result by idempotency key and then record it. Never generate a message that looks successful.
+
+Message rollback must be committed together with state rollback. If messages are deleted while steps are still marked as executing, they won't match after recovery; if steps are set back to pending while observations remain in the context, the model may mistakenly believe the action is complete. Put message repair, step state updates, and the repair event in the same transaction or the same batch, so a crash doesn't leave half a repair behind.
+
+### 7.3 Side-Effect Rollback
+
+Read operations need no compensation—just re-execute them; write operations need compensation actions: delete a created file, close a submitted merge request, retract a sent message, release an occupied lock or quota. The Azure Architecture Center's Compensating Transaction pattern describes compensation as: when a step fails within an eventually consistent operation composed of a series of steps, undo the work already completed by earlier steps so the system returns to a consistent state[9].
+
+Compensation actions must be idempotent and repeatable. Deleting an already-deleted file should return success, and closing an already-closed request should also return success; otherwise retries turn compensation itself into a new source of failure. Compensation runs in the reverse of execution order—undo what was done last first, and what was done first last; reversing the order can make a compensation depend on a resource that has already been deleted, causing failures that could have been avoided. Write compensation results as separate events, recording successful and failed compensations separately, and mark the task state as partially rolled back for human handling, so external systems don't end up with unexplained orphan data.
+
+Some operations cannot be compensated or are too costly to compensate, such as payments, sending email, and calling external approvals. Such operations must be marked irreversible and require confirmation before execution, and once executed, the fact that they happened must be recorded—you cannot assume the runtime can undo them. During plan design, irreversible operations should be placed as late as possible so that the steps they depend on pass acceptance first, reducing the need for rollback.
+
+### 7.4 Waiting for Human Input
+
+Waiting for a human should be managed as a formal state, not as a suspended function call. On entering the wait, write the question, the options, the deadline, and the resume token, and release the worker lease so the scheduler can handle other tasks; waiting tasks are managed by a separate query or timeout scan, avoiding long-term occupation of execution resources. Questions must be specific, for example "Source 2 requires login; should we switch to Source 3?", stating the context and options, and avoiding unanswerable prompts like "Please provide more information"; when approval is needed, list the approval target, the scope of impact, and the stop-loss method clearly.
+
+LangGraph's Interrupts documentation describes an interrupt as pausing graph execution at a specified point and continuing after waiting for external input[6], which corresponds to the waiting-for-human state here. On resume, verify three things: the task version, the plan version, and the wait token. Any mismatch means the task was modified by another operation during the wait, and the user's reply cannot be applied directly. Before human input enters the message sequence, validate role and order; the user's reply is appended as an ordinary user message and must not be disguised as a tool result; if the plan needs to change, generate a new plan version first and then continue execution.
+
+Waiting needs a deadline. On timeout, fail according to configuration, or continue with a preset default option; the specific policy is determined when the wait is created and communicated to the user. The two branches follow Section 5.2's "wait timeout → failed" and "wait timeout with default option → executing" respectively; if the default option involves modifying the plan, generate a new plan version first per "reply requests plan change". Waiting tasks that exceed a certain duration move to the human queue and notify the owner, so unattended tasks don't occupy storage and alert entries indefinitely. The deadline, timeout action, and resume token are all written to events, keeping the definition consistent when computing wait durations later.
+
+---
+
+## 8. Complete Example
+
+The first seven chapters each gave objects, contracts, the execution loop, the state machine, replanning, and recovery rules. Each rule holds on its own, but whether they are self-consistent when placed in the same task still needs a complete walkthrough. Below, a six-step research task strings together plan generation, failure retry, replanning, local repair, and cost accounting; all numeric assumptions are stated so they can be recomputed from the formulas.
+
+### 8.1 Scenario and Constraints
+
+The input is a single task description: "Research three deployment approaches for edge inference, write an 800-word summary, and attach three sources." The deliverables are a Markdown file and a source list. The task constraints are: at most six steps, at most thirty model calls, and a total budget of 60,000 tokens; the tools available are search, web page fetch, and file write; sources must be publicly accessible pages.
+
+Business rules enter the acceptance criteria as constraints: every conclusion in the summary must have a source, and when a source is missing, it is better to delete the conclusion than to fabricate a citation. The deliverable format is also written into the task: file name, character encoding, heading levels, and citation style are agreed in advance, reducing repeated formatting fixes in the wrap-up phase. Success criteria have two levels: the task level checks whether the file was generated and whether citations are complete, and the step level checks each step's acceptance criteria; keeping both levels is what lets you locate which step went wrong when something fails.
+
+### 8.2 Plan
+
+The planner outputs six steps, with the plan version recorded as v1. The table below lists each step's action, tool, dependencies, and acceptance criteria:
+
+| Step | Action                                       | Tool       | Depends on | Acceptance criteria                                                                         |
+| ---- | -------------------------------------------- | ---------- | ---------- | ------------------------------------------------------------------------------------------- |
+| s1   | Clarify keywords and time range              | none       | none       | Give three keywords and one start year                                                      |
+| s2   | Search for candidate sources                 | search     | s1         | Return at least five accessible URLs                                                        |
+| s3   | Fetch Source 1 and extract conclusions       | fetch_page | s2         | Three conclusions, each with a source and a quoted excerpt                                  |
+| s4   | Fetch Source 2 and extract conclusions       | fetch_page | s2         | Three conclusions, each with a source and a quoted excerpt                                  |
+| s5   | Synthesize excerpts into an 800-word summary | none       | s3, s4     | 700 to 900 words, at least three conclusions with sources                                   |
+| s6   | Verify citations and write the file          | write_file | s5         | Citation numbers are consecutive; file written successfully and path matches the convention |
+
+The dependency graph forks after s2: s3 and s4 both depend on s2, with no dependency between them, so they can run in parallel; s5 depends on s3 and s4, and s6 depends on s5. The example executes serially, for reproducibility: parallelism shortens total duration, but it makes both branches write observations back at the same time, making step order, evidence citations, and number alignment harder to troubleshoot; validate the serial path first, then optimize for parallelism. The 700-to-900-word range for s5 is an acceptance tolerance of ±100 words around the 800-word target, and is a task configuration.
+
+### 8.3 Execution and Replanning
+
+s1 and s2 complete normally. s3 times out while fetching Source 1; the executor classifies it as a retryable failure, backs off 2 seconds per configuration, and retries successfully, extracting three conclusions; attempts is recorded as 2 (one initial timeout plus one successful retry), and the model calls and tool calls of this retry count against the budget. s4 returns a paywall page when fetching Source 2; the tool call itself succeeds, but the content does not meet the acceptance criteria; retrying won't change the result, so the executor records the result deviation and triggers replanning.
+
+Replanning freezes the completed s1, s2, and s3 and replaces s4. The new plan v2 changes s4 to s4', whose content is "select Source 3 from the search results and fetch it", with the remaining steps inherited from v1; s5's dependency on s4 is changed to reference s4', its dependency on s3 is kept, and the execution record preserves the correspondence between v1's s4 and v2's s4'. After s5 finishes the summary, s6's code check finds one conclusion missing a source, and acceptance fails; the check policy allows one local repair, so the executor deletes that conclusion and re-verifies, and after it passes, moves to wrap-up and writes the file and source list. This local repair is an in-step repair and does not count toward the replanning count, but the calls it consumes count against the budget.
+
+Throughout the process, the event stream records plan versions, trigger reasons, step states, and budget changes; during troubleshooting you can look up the complete plans for v1 and v2 by task_id, see which steps were inherited and which were replaced, and see the tool error code and evidence citation corresponding to each failure.
+
+### 8.4 Cost Worked Example
+
+To compare the cost impact of replanning versus retrying, first set a group of explicit parameters. All values in the table below are hypothetical, used to demonstrate the calculation method, and do not represent measured results from any system or tool; replace them with monitoring data in actual use.
+
+| Parameter                          | Assumed value                 | Notes                                            |
+| ---------------------------------- | ----------------------------- | ------------------------------------------------ |
+| Number of plan steps               | 6                             | Plan v1                                          |
+| Model calls per step               | 2                             | Decision and result interpretation               |
+| Tool calls per step                | 1                             | Search or fetch                                  |
+| Duration per model call            | 2 seconds                     | Excludes queueing and network jitter             |
+| Duration per tool call             | 1 second                      | Excludes queueing and retries                    |
+| Tokens per model call              | 1,500                         | Input plus output                                |
+| Probability of replanning per step | 15%                           | Estimated independently per step                 |
+| Added by one replanning            | 1 model call plus 1 tool call | Generate a new plan and pick an alternative tool |
+
+Per the table, base duration is 6 × (2 × 2 + 1) = 30 seconds, and base tokens are 6 × 2 × 1,500 = 18,000. The expected number of replannings across six steps is 6 × 15% = 0.9; each adds 2 + 1 = 3 seconds and 1,500 tokens, so expected added duration is 0.9 × 3 = 2.7 seconds and expected added tokens are 0.9 × 1,500 = 1,350. Expected total duration is 30 + 2.7 = 32.7 seconds, and expected total tokens are 18,000 + 1,350 = 19,350. The 15% is the per-step probability of triggering replanning; under Section 9.3's definition of "tasks with replanning divided by total tasks", it is not equivalent to the task-level replanning rate; under the assumption of six independent steps, the probability that a task replans at least once is 1 − 0.85⁶ ≈ 62.3%. This model ignores queueing, retries, and concurrency jitter, and assumes replanning is independent across steps; if failures are correlated across steps, or replanning changes the number of remaining steps, recompute with actual conditions.
+
+The second worked example starts counting after a failure occurs and compares handling strategies for the same step failure, again with hypothetical parameters: Strategy A performs at most 3 retries, each taking 3 seconds and consuming 1,500 tokens, with per-attempt success estimated independently at 30%; Strategy B replans directly, taking 5 seconds and consuming 3,000 tokens, with the new plan's success estimated at 85%; Strategy C runs B after all three retries in A fail.
+
+| Strategy               | Cost parameters                                       | Success assumption                                   | Expected cost and success probability                                            |
+| ---------------------- | ----------------------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------- |
+| A: at most 3 retries   | 3 seconds, 1,500 tokens each; 30% independent success | Stop on success; terminate if all three fail         | At least one success 1 − 0.7³ = 65.7%; 2.19 attempts, 6.57 seconds, 3,285 tokens |
+| B: replan directly     | 5 seconds, 3,000 tokens                               | New plan succeeds 85%                                | 85%; 5 seconds, 3,000 tokens                                                     |
+| C: run B after A fails | A's cost plus one run of B                            | Run B after the first three fail (probability 0.343) | 1 − 0.343 × 0.15 = 0.94855 ≈ 94.9%; 8.285 seconds, 4,314 tokens                  |
+
+This worked example starts counting after the failure. For Strategy A, the probability that all 3 retries fail is 0.7³ = 0.343, and the probability of at least one success is 1 − 0.343 = 0.657. The expected number of retry attempts is the first retry plus the expected 0.7 retries after the first retry fails plus the expected 0.49 retries after the first two retries fail, totaling 2.19 attempts, corresponding to an expected duration of 2.19 × 3 = 6.57 seconds and expected tokens of 2.19 × 1,500 = 3,285. If Strategy C runs B after three retries fail, the success probability is 1 − 0.343 × (1 − 0.85) = 1 − 0.343 × 0.15 = 0.94855, about 94.9%; expected duration is 6.57 + 0.343 × 5 = 8.285 seconds, and expected tokens are 3,285 + 0.343 × 3,000 = 4,314.
+
+Under this set of assumptions, Strategy B's success rate is 19.3 percentage points higher than Strategy A's (85% versus 65.7%), with 1.57 seconds less expected duration and 285 fewer tokens; Strategy C has the highest success rate (94.9%), at the cost of 3.285 more seconds and 1,314 more tokens than B. This worked example supports a limited conclusion: when the failure is a structural mismatch and retry success is low, replanning earlier is more cost-effective; for transient faults like timeouts and rate limiting, retry success is usually higher, and replanning cannot change the external service's state, so retry first per Section 4.2's strategy. When the parameter assumptions don't hold, the conclusion must be recomputed with actual success rates and durations.
+
+---
+
+## 9. Acceptance and Boundaries
+
+A single complete walkthrough shows that the rules can work together along a particular path; it does not prove that the runtime is reliable under real failures. Before launch, you need to test recovery capability with a failure mode table, an executable self-check checklist, and monitoring metrics with a consistent definition, while also making clear which tasks are not suited to this structure.
+
+### 9.1 Failure Modes
+
+The failure mode table maps symptoms, causes, inspection methods, and fixes to one another, making it easy to reproduce issues in staging and to troubleshoot after launch. The table below covers eight common categories of runtime problems; when you add a tool or integrate a new external system, you should add the corresponding row.
+
+| Symptom                                                 | Possible Cause                                                                  | Inspection Method                                      | Fix and Prevention                                                                                    |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| Plan cannot be executed after generation                | Tool name or parameters do not conform to the schema                            | Replay the original plan with a validator              | Return the error to fix once; if it still fails, fall back to the single-step loop                    |
+| A single step produces no output for a long time        | Step is too coarse or the inner loop has no upper bound                         | Count tool calls and duration within the step          | Split the step, set an inner call limit and a timeout                                                 |
+| Completed steps are re-executed after replanning        | The new plan does not inherit the completed set                                 | Compare the step_id mapping of the two plan versions   | Freeze completed steps and replace only the unfinished part                                           |
+| Message format error after user insertion               | The user message lands between a call and its result                            | Check message pairing and complete turns               | Roll back to a complete turn before inserting, and record the repair event                            |
+| Still shows running or still writes after cancellation  | Cancellation only changes in-memory state and is not propagated to tools        | Check database state, leases, and background processes | Persist cancellation and terminate tools, releasing the lease                                         |
+| Tool reports an error but the step is marked successful | Judgment relies only on whether a response exists or on the model's own account | Spot-check step evidence and error codes               | Have code judge by acceptance criteria, with error codes listed separately                            |
+| Unknown result causes duplicate side effects            | Write operations lack an idempotency key or a status query                      | Compare business records with call logs                | Give write operations an idempotency key and provide a query interface; retry only after confirmation |
+| Task stuck in executing                                 | Exception paths lack a terminal state or a scan                                 | Check the last event, state version, and lease         | Add failure transitions and a timeout scan, and alert on stuck tasks                                  |
+
+The first four categories mostly relate to plan generation, step contracts, and message repair; the last four center on state persistence, judgment boundaries, and tool side effects. Put this table into the release regression check, and add a failure sample row whenever you change the state machine or the tool layer; the table must be updated as tools change—add failure rows for new tools and remove old rows for deleted tools—so the checklist does not drift out of sync with the system.
+
+### 9.2 Self-Check Checklist
+
+The self-check checklist needs to be reproducible item by item in staging, with each item corresponding to an API call, a script, or a verifiable log. Checks that cannot be reproduced will not be executed after launch, and there will be no way to tell whether they passed. The table below puts the check items and pass criteria together:
+
+| Category                     | Check Item                                                                                      | Pass Criteria                                                                                    |
+| ---------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Plan and versions            | Plans have version numbers, and events reference the plan version and step number               | Any historical event can be resolved to an existing plan and step                                |
+| Planning validation          | Planning output passes structural, semantic, and business validation                            | Illegal tools, cyclic dependencies, and unauthorized calls are all rejected                      |
+| Step contract                | Each step has acceptance criteria, and judgment is executed by code                             | When a failing output is constructed, the step is judged as failed and the evidence is traceable |
+| Tool calls                   | Calls carry timeouts, idempotency keys, and output limits                                       | Retrying a write operation produces no duplicate records, and overly long output is truncated    |
+| State transitions            | State transitions go through a whitelist; illegal transitions are rejected and recorded         | An illegal event returns an error with the current state and allowed events                      |
+| Terminal states and recovery | Cancellation, timeout, and crash all write a terminal state or enter scan-based recovery        | After simulating a worker crash, the task can be intercepted and recovered or terminated         |
+| Replanning                   | Replanning freezes completed steps and preserves the old version                                | The new plan references the old version, and completed steps are not re-executed                 |
+| Message repair               | Roll back to a complete turn before user insertion, with calls and results paired               | No message format error occurs after inserting in the middle of a tool call                      |
+| Budget control               | The budget is deducted after each call, and summarization is triggered early at a low threshold | Summarization begins before the budget is exhausted, and events record deduction details         |
+| Failure mode coverage        | Every failure category in Section 9.1 has a corresponding metric or check                       | Each row maps to at least one metric, alert, or staging test case                                |
+
+Run the checklist according to the release cadence: run it in full when you change the state machine, persistence, or transition logic; when you only change prompts or tool descriptions, run at least the plan and versions, planning validation, step contract, and failure mode items. A full check takes time, but it exposes problems better than adding records after an incident; keep execution records alongside the version so you can compare which checks passed between two releases.
+
+### 9.3 Monitoring Metrics
+
+The runtime should monitor at least seven metrics: plan validation failure rate, step success rate, average retry count, replanning rate, time waiting for humans, task completion rate, and tokens per task. Each metric needs to be grouped by tool, step type, and task type to reveal which kind of step is holding things back; once the definitions are unified, dashboards and alerts share the same definition.
+
+| Metric                       | Definition                                                                              | Main Use                                                                         |
+| ---------------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Plan validation failure rate | Number of plans failing validation divided by total planning requests                   | Determine whether the planning contract, tool list, or examples are outdated     |
+| Step success rate            | Number of steps passing acceptance divided by total finished steps                      | Locate changes in tools or external dependencies                                 |
+| Average retry count          | Sum of attempts − 1 across steps divided by number of executed steps                    | Assess whether transient failures and backoff strategy are appropriate           |
+| Replanning rate              | Number of tasks that replanned divided by total tasks                                   | Detect overly coarse plan granularity or insufficient premise information        |
+| Time waiting for humans      | Distribution of time from entering the wait to receiving a valid reply                  | Judge whether problem descriptions are clear and whether approvals are backed up |
+| Task completion rate         | Number of tasks reaching completed divided by number of tasks reaching a terminal state | Observe overall delivery capability; must be read together with failure reasons  |
+| Tokens per task              | Quantiles of cumulative model tokens per task                                           | Control cost and budget headroom, and identify abnormally long tasks             |
+
+Changes in these metrics need to be interpreted alongside the failure mode table. A rising plan validation failure rate usually indicates that the planning contract or tool list has changed; when the step success rate drops, first check tools and external dependencies, then check whether the acceptance criteria have been made too strict; when the replanning rate stays above the business baseline for a long time, go back to plan granularity and premise information to find the cause. Looking at time waiting for humans on its own, a rising duration often means the problem description is not specific enough and the user does not know how to answer. You can use a 30% replanning rate as an initial observation line; it is an engineering rule of thumb and needs to be adjusted by task type and step count: this definition counts by task, which is not equivalent to the 15% per-step assumption in Section 8.4; under the assumption of 6 independent steps at 15% each, the task-level probability is 1 − 0.85⁶ ≈ 62.3% (see Section 8.4), so you cannot treat the per-step probability directly as the task-level observation line.
+
+Dashboards and alerts share metric definitions to avoid diverging definitions. Metrics retain drill-down by task dimension: aggregate values show that something is wrong, but only the task ID, plan version, and step number can locate the specific failure; the alert body should include these three items plus the last event ID, so the on-call engineer can go straight into the event stream to troubleshoot.
+
+### 9.4 Applicability Boundaries
+
+In practice, when a task has fewer than three steps, tools are highly deterministic, and the cost of failure is low, single-step ReAct is simpler; adding a planning layer brings extra code and latency, and the benefit is concentrated in long tasks and scenarios that need recovery. For processes that require strong auditing and human approval, add an approval step to the plan and make the approval result a condition for continuing execution; relying on a prompt to remind the model to "ask the user first" is not reliable, because the model may skip the step and call the tool directly.
+
+Real-time tasks with a single-response budget under one second are also not suited to this structure (here "under one second" is an empirical boundary example), because planning and validation overhead takes up too large a share; such tasks are better served by predefined flows or rule engines, with the Agent handling the language understanding part. When the task goal itself cannot be accepted, solve the acceptance problem first: the runtime is not responsible for judging "whether the summary is well written," it only executes, judges, and records; if the acceptance criteria are vague, even a complete state machine produces undeliverable results.
+
+A risk governance framework can add another side to the applicability boundaries. NIST AI 600-1 is the generative AI profile of the AI Risk Management Framework 1.0, published in July 2024 for voluntary adoption by organizations, to incorporate trustworthiness considerations into the design, development, use, and evaluation of AI products and services[7]. Plan versions, approval records, event streams, and failure samples are the engineering evidence for implementing these governance requirements, but the framework itself provides risk management reference and does not constitute legal or compliance certification advice; compliance requirements for specific industries still need to be reviewed by appropriately qualified personnel.
+
+---
+
+## 10. Conclusion
+
+The core job of an Agent runtime is to turn an invisible progression into a structure that can be inspected and recovered. The two kinds of loops determine whether a plan has an explicit carrier; task, plan, and step objects give recovery stable references; the planning contract constrains natural-language goals into executable steps; the execution loop and state machine record each step's result, budget, and transitions; replanning, compensation, and waiting for humans handle plan invalidation and external interruptions. Put these mechanisms together, and only after a failure can you say clearly which step went wrong, what the judgment was based on, and how much cost was incurred.
+
+The thresholds, parameter tables, and cost worked examples in this article are all engineering models or suggested configurations; their purpose is to show the relationships between variables: how the number of replans varies with step count and trigger probability, at what success rates retrying versus replanning is more cost-effective, and which state machine paths amplify cost. Actual parameters need to be replaced according to tool response times, model prices, failure distributions, and business risk; when the assumptions do not hold, the conclusions must change accordingly, and the numbers in the worked examples must not be treated as universal constants.
+
+If you continue to extend the runtime, see [Agent Capability Layers: Tool Calling, Protocols, and Subagents](/posts/function-call-mcp-skills-subagent-guide) for Agent capability layering and subagent boundaries, and [Long-Running Agents: Architectural Differences Between Coding Agents and Living Agents](/posts/from-coding-agent-to-living-agent) for state and recovery design in long-running operation.
+
+---
+
+## References
+
+All sources below are public pages, verified on 2026-12-17; the numbers in the body text correspond one-to-one with the entries below.
+
+1. Yao, S., Zhao, J., Yu, D., Du, N., Shafran, I., Narasimhan, K., Cao, Y. ReAct: Synergizing Reasoning and Acting in Language Models. arXiv:2210.03629, 2022. [arxiv.org/abs/2210.03629](https://arxiv.org/abs/2210.03629)
+2. Shinn, N., Cassano, F., Berman, E., Gopinath, A., Narasimhan, K., Yao, S. Reflexion: Language Agents with Verbal Reinforcement Learning. arXiv:2303.11366, 2023. [arxiv.org/abs/2303.11366](https://arxiv.org/abs/2303.11366)
+3. Wang, L., Xu, W., Lan, Y., Hu, Z., Lan, Y., Lee, R. K.-W., Lim, E.-P. Plan-and-Solve Prompting: Improving Zero-Shot Chain-of-Thought Reasoning by Large Language Models. arXiv:2305.04091, 2023. [arxiv.org/abs/2305.04091](https://arxiv.org/abs/2305.04091)
+4. Anthropic. Building effective agents. 2024-12-19. [Anthropic article page](https://www.anthropic.com/research/building-effective-agents)
+5. LangChain. Checkpointers. LangGraph Documentation. [LangGraph documentation: Checkpointers](https://docs.langchain.com/oss/python/langgraph/checkpointers)
+6. LangChain. Interrupts. LangGraph Documentation. [LangGraph documentation: Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts)
+7. NIST. Artificial Intelligence Risk Management Framework: Generative Artificial Intelligence Profile (NIST AI 600-1). 2024-07-26. [NIST publication page](https://www.nist.gov/publications/artificial-intelligence-risk-management-framework-generative-artificial-intelligence)
+8. Microsoft. Retry Pattern. Azure Architecture Center. [Azure Architecture Center: Retry pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/retry)
+9. Microsoft. Compensating Transaction Pattern. Azure Architecture Center. [Azure Architecture Center: Compensating Transaction pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/compensating-transaction)
+
+---
+
+## Appendix: Core Glossary
+
+The table below summarizes the terms used throughout the article for easy cross-reference with code fields, event names, and troubleshooting records; the explanation column gives a one-sentence definition, and the role column states which part of the runtime logic the term corresponds to.
+
+| Term                | Explanation                                                                           | Role in the Runtime                                                  |
+| ------------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| ReAct               | A single-step loop that alternates reasoning, calling, and observation                | Determines whether a task needs an explicit plan                     |
+| Plan version        | An immutable snapshot of one planning output                                          | Troubleshooting, inheritance, and rollback all depend on it          |
+| Step contract       | A step's intent, tools, dependencies, acceptance criteria, and idempotency boundary   | Without a contract, success and retry cannot be judged reliably      |
+| Acceptance criteria | The conditions for step completion, checked by code                                   | Prevents a successful tool return from being treated as task success |
+| State machine       | The set of task states and legal transitions                                          | The common basis for the frontend, alerting, and recovery logic      |
+| Unknown result      | An intermediate state where a request has been sent but no response has been received | Avoids blindly retrying duplicate write operations                   |
+| Replanning          | The process of keeping completed steps and replacing unfinished ones                  | Controls cost and plan churn                                         |
+| Compensating action | An idempotent operation that undoes side effects already produced                     | Rolls back write operations and handles partial failures             |
+| Waiting for human   | A state in which the task pauses and waits for confirmation or additional information | Long tasks need timeouts, recovery tokens, and lease release         |
+| Lease               | A time-limited claim by a worker on a task                                            | Prevents duplicate execution across multiple instances               |
+| Timeout scan        | A mechanism that periodically finds tasks stuck in intermediate states                | Ensures no task remains permanently running after a crash            |
+| Budget              | Upper limits on model calls, tokens, and time                                         | Determines when to retry, summarize, or terminate                    |

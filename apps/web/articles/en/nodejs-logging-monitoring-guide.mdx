@@ -1,0 +1,620 @@
+---
+title: 'Node.js Logging Architecture: Structured Logging, Collection, and Visualization'
+summary: 'Design logs as event data: from purpose-based layering, field dictionaries, and redaction, to levels, sampling, and request context, then to collection backpressure, the indexing models of Loki and Elasticsearch, a complete example, failure troubleshooting, and cost boundaries, with reproducible parameter worked examples and public sources.'
+category: 'Backend'
+tags: ['Node.js', 'Logging', 'Structured Logging', 'Observability', 'Loki']
+author: 'Max Zhang'
+date: '2022-02-19'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+An online incident often starts with one specific request: an order was not persisted, a payment callback was duplicated, or the latency of an endpoint suddenly rose. The on-call engineer opens the logs, expecting to see what happened at the time, but is confronted with a mass of text-concatenated records: request identifiers scattered in different places, error objects displayed as empty objects, and no correlatable fields among the several log lines of the same flow. The larger the log volume, the more such retrieval depends on memory and guesswork.
+
+The cost of logging is not limited to disk usage. Every record must be serialized, written to stdout, parsed by a collector, queued in a buffer, sent to storage, and indexed; queries must also scan the corresponding data blocks. Field design determines what conditions can be used for retrieval later, levels and sampling determine write volume, collection and buffering determine whether data is lost during an incident, and the storage and indexing model determines query latency and retention cost. Making these decisions before writing the first log line means that business code is affected far less when the backend is replaced or the scale grows later. This article discusses Node.js server-side logging along this chain: first determining fields, format, and redaction; then handling levels, sampling, and request context; then discussing collection and transport, storage and retrieval, a complete example, failure troubleshooting, and cost boundaries.
+
+In this article, "logs" refers to discrete event records actively emitted by the application, including access logs, application logs, and audit logs; "signals" collectively refers to metrics, traces, and logs; "log stream" refers to a collection of logs sharing the same set of labels, and "cardinality" refers to the number of combinations of label values. These terms keep the same meaning throughout the following chapters. Log library performance benchmarks and horizontal comparisons of logging platforms are out of scope. The parameter examples in this article all give variables, formulas, and assumptions, so they can be recalculated after substituting your own traffic and storage unit prices; where external standards, documentation, and product behavior are involved, public sources are cited for verification.
+
+The article unfolds along one pipeline: Chapter 1 distinguishes log purposes and explains the division of labor among logs, metrics, and traces; Chapter 2 determines structured fields, format, and redaction rules; Chapter 3 discusses levels, sampling, and dynamic level adjustment; Chapter 4 addresses how request context is propagated across asynchronous and cross-service calls; Chapter 5 discusses collection, buffering, and rotation after logs leave the process; Chapter 6 compares the indexing models, queries, dashboards, and archiving of Loki and Elasticsearch; Chapter 7 ties together the configurations from the first six chapters with an order service; Chapter 8 gives failure modes and a troubleshooting order; Chapter 9 discusses cost and scope and boundaries; Chapter 10 closes the article.
+
+---
+
+## 1. Purpose-Based Layering of Logs
+
+The first decision about logs is classification. Access logs, application logs, and audit logs differ greatly in fields, write volume, query frequency, and retention requirements. Covering all logs with one policy usually leaves audit logs under-retained, or keeps high-volume access logs in the most expensive way for a long time. This chapter first gives the economics of the three categories, then explains what questions logs, metrics, and traces are each suited to answer, and finally gives a migration path from console.log.
+
+### 1.1 The Economics of Three Log Categories
+
+Access logs record entry information for each request: time, method, route, status code, latency, client address, and request identifier. Their structure is stable, individual records are short, and write volume is the largest; they are suitable for analyzing traffic changes, computing endpoint error rates, and reconstructing request timelines. Fields such as client IP may contain personal data, so they must be redacted or given a shorter retention period before writing, according to the rules in Section 2.5.
+
+Application logs record business actions and exceptions: order creation, payment callbacks, inventory deduction, third-party API timeouts. Their fields vary by event, and a single record may contain business parameters and error stacks, giving them the highest information density. When troubleshooting "why did this order fail," these logs are the main source; access logs can show that the request failed, but rarely show which business branch the failure occurred in or what the input was at the time.
+
+Audit logs record who did what and when: successful and failed logins, permission changes, fund operations, sensitive data exports. The OWASP logging guide lists authentication success and failure, authorization failure, session management failure, application errors, and configuration changes as security events that should be logged [7]. These logs are usually fewer than access logs, but their retention period is longer, they must not be proportionally sampled, writes and storage must be tamper-proof, and access must be traceable. The specific retention years depend on the jurisdiction and industry requirements and must be confirmed by compliance personnel; this section gives an engineering layering method.
+
+| Dimension                | Access logs                                             | Application logs                                                         | Audit logs                                                                       |
+| ------------------------ | ------------------------------------------------------- | ------------------------------------------------------------------------ | -------------------------------------------------------------------------------- |
+| Recorded object          | Request entry and response summary                      | Business actions, state changes, and exceptions                          | Security-related operations and responsible parties                              |
+| Typical fields           | Method, route, status code, latency, request ID         | Event name, business parameters, error object, request ID                | Actor, action, object, result, source, time                                      |
+| Volume and variability   | Large volume, stable fields                             | Medium volume, fields vary by event                                      | Relatively small volume, controlled event types                                  |
+| Sampling and degradation | Can be downsampled by route or ratio                    | Can be filtered by level, sampled by event                               | No sampling, no arbitrary deletion                                               |
+| Retention and protection | Per troubleshooting and traffic analysis needs          | Per troubleshooting needs, sensitive fields redacted                     | Per compliance requirements, tamper-proof, access traceable, encrypted archiving |
+| Main uses                | Traffic analysis, error rates, entry-point localization | Explaining causes, reconstructing parameters, locating business branches | Accountability, security auditing, compliance checks                             |
+
+This table compares the three log categories under the same set of dimensions to show that retention and sampling policies should be set separately by purpose. Access logs carry traffic and error-rate statistics, so their retention can be shorter than that of application error logs; debug details in application logs can be kept for only a few days; audit logs need separate storage so they are not mixed into the same index as ordinary application logs and deleted together by the same cleanup job. Cost accounting must also be separated by category; otherwise the average unit price masks the true retention cost of audit logs.
+
+### 1.2 Division of Labor with Metrics and Traces
+
+Metrics, traces, and logs answer different questions. Metrics are aggregated numeric time series, good at answering "how many, is it over the threshold, what is the trend," with relatively low storage and query cost; traces record the spans and parent-child relationships along a call chain, good at answering "which segment is slow, which services were traversed"; logs are events with context, good at answering "what happened at the time, what were the parameters and errors." In discussing distributed system monitoring, Google SRE summarizes the signals dashboards usually need to watch as the four golden signals of latency, traffic, errors, and saturation [8]; these signals are mainly aggregated metrics, suitable for detecting anomalies and driving alerting, while logs are used to reconstruct the scene of a specific request after the fact.
+
+| Signal  | Good at answering                        | Data form                          | Relative cost                 | Position in troubleshooting                       |
+| ------- | ---------------------------------------- | ---------------------------------- | ----------------------------- | ------------------------------------------------- |
+| Metrics | How many, is it over the threshold       | Aggregated values and time series  | Low                           | First detect anomalies, narrow the time range     |
+| Traces  | Which segment is slow, who was traversed | Call trees and spans               | High, often requires sampling | Locate the specific request and slow span         |
+| Logs    | What happened at the time                | Discrete events and context fields | Medium to high                | Explain causes, reconstruct parameters and errors |
+
+"Relative cost" in the table refers to the storage, indexing, and scanning overhead required to complete common queries, not the price quote of any product. The troubleshooting paths of the three can be connected: metrics show that an endpoint's error rate has risen, traces locate an anomalous latency and status in a downstream span, and then the logs of the same request are found by trace_id or request_id to inspect the downstream error code, request parameters, and retry count. Without trace_id, traces and logs can only be matched by guessing from timestamps and endpoint names, which noticeably slows cross-service troubleshooting.
+
+Logs are not suitable for real-time aggregation. Per-minute error rates, per-endpoint P95 latency, and success rates should all be provided by metrics or pre-aggregated results. Using the example parameters from Chapter 3, the daily raw log volume is about 41.5 GB, or about 290.5 GB for 7 days; if every dashboard refresh scans this range in full, the scanning cost grows linearly with the number of refreshes, and as data volume grows further, a single panel can slow down queries. Logs also have their own advantages: the complete context of a single request, exception stacks, business parameters, and error codes usually appear only in logs; this information has already been aggregated away in metrics and may not be fully recorded in traces.
+
+### 1.3 Migration Path from console.log
+
+The main problem with console.log is not the performance of a single call, but that its output is not searchable. It concatenates arguments into free text, field positions are not fixed, levels cannot be filtered on demand, and request context cannot be carried along; when volume is small, grep can cope temporarily, but as volume grows, queries across services and time ranges can only rely on keyword guessing, and a slight change in string format invalidates existing queries.
+
+Migration can start with three things: give each event a stable name, such as order_created or payment_failed, where the name describes the action type rather than a specific order number; change variables from string concatenation to independent fields, for example writing "Order A-1001 created successfully" as event=order_created, order_id=A-1001; and add the service name, environment, version, and request identifier to every log line. Once these three things are done, logs can already be filtered by field and aggregated by event, and whether or not the log library is replaced does not affect business code.
+
+The second step is to unify the output. In production, output JSON Lines to stdout; only in development use human-readable formatted output, switched by environment variable at startup rather than relying on developers to remember to change it. Writing logs simultaneously to files, stdout, and a remote service produces three unsynchronized copies with inconsistent formats and failure behavior, making it hard to tell which copy is missing during troubleshooting. Structured logging libraries such as pino output JSON by default, and locally you can view it with tools like pino-pretty; in production, keep the raw JSON and let the collector parse it.
+
+The third step is choosing the collector and storage backend. Once fields, output, and format are stable, the collector handles transport and basic processing, and switching to Loki or Elasticsearch does not require modifying business modules one by one. Conversely, if you choose the platform first and add fields later, the changes to field naming, error serialization, and context propagation will be scattered across every business file, increasing migration cost and regression risk. The next chapter starts with the fields themselves and determines what a log line should contain.
+
+---
+
+## 2. Structured Fields
+
+Chapter 1 divided logs into three categories—access, application, and audit—and gave a migration order: define fields first, then choose a platform. This chapter addresses the first layer of the pipeline: fields and format. Whether a log entry can be searched, correlated to a specific request, and safely stored long-term depends on the field design, serialization method, and redaction rules in place before it is written; collectors and storage can only process what has already been written down.
+
+### 2.1 The JSON Lines Format
+
+JSON Lines requires each line to be a complete JSON object, with lines separated by newline characters. Records can contain nested objects and arrays, but each record must fit on a single line and cannot span lines. Tools such as jq, Fluent Bit, Vector, and Loki can read and parse this format line by line without a custom delimiter; common fields go at the top level of the object to make filtering, indexing, and field extraction easier, while deep nesting increases query-writing cost and parsing overhead.
+
+<Layers
+  label="The four layers a log entry passes through from process to query"
+  caption="Fields determine what can be queried, format determines who can parse it, transport determines whether it gets lost, and storage and indexing determine how fast queries run and how expensive retention is."
+>
+  <Layer title="Fields" note="Event name, context, errors, business parameters" tone="mint" />
+  <Layer title="Format" note="JSON Lines, unified time and types" />
+  <Layer title="Transport" note="stdout, collectors, buffering and dropping" />
+  <Layer title="Storage" note="Label streams, inverted indexes, retention periods" tone="amber" />
+</Layers>
+
+Of these four layers, the field layer is controlled directly by application code and determines which dimensions can later be filtered and aggregated on; the format layer lets collectors split records without understanding the business logic; the transport layer delivers records to the backend, and its buffer limits, retry, and drop policies determine whether logs are lost during failures; the storage layer narrows the query scope through label streams or inverted indexes and controls long-term cost with retention policies. Once an earlier layer is set incorrectly, there is limited room to fix it later: if the fields contain no request_id, no amount of extra storage can stitch together the logs of a single request; if the format is written as multi-line text, the collector will lose fields when reading line by line.
+
+Multi-line stack traces are escaped into newline characters inside a string in JSON, so the whole record still occupies one line. This solves a common problem: traditional text logs split an exception stack trace across dozens of lines, and a line-by-line collector only gets the first line, with subsequent lines treated as separate events or dropped outright. After structuring, the stack trace is part of the error field and does not break line boundaries; parsing that field at query time restores it.
+
+The cost of JSON is that field names repeat on every line. Using a reproducible example: suppose a log entry totals 800 bytes, of which 10 field names plus quotes and colons come to about 150 bytes, so key-name overhead is roughly 150 ÷ 800 = 18.8%; the longer the field names, the higher this overhead. Compression can eliminate most of the storage overhead from repeated key names, but serialization at write time and parsing at query time still process the full JSON, so field names should be short and clear—for example, use event rather than event_type_description. Production must not output indented JSON: indented JSON spans multiple lines, fails line-by-line parsing, and noticeably increases size. Human-readable format is used only in local development and switched via startup configuration.
+
+### 2.2 Field Dictionary
+
+The field dictionary is the contract among services, collectors, query statements, and dashboards. Without a unified dictionary, the same meaning evolves into three spellings—requestId, request_id, and reqId—queries need three conditions, dashboards maintain three sets of field mappings, and cross-service analysis suffers field-merging errors. The dictionary does not need to be thick: fix the name, type, meaning, and unit of common fields, have new services copy it when onboarding, and put new fields through a brief review.
+
+| Field       | Type   | Required | Purpose and Convention                                           |
+| ----------- | ------ | -------- | ---------------------------------------------------------------- |
+| timestamp   | string | Yes      | ISO 8601, unified time zone, millisecond precision               |
+| level       | number | Yes      | Numeric level, convenient for range filtering                    |
+| service     | string | Yes      | Stable service name, not hostname or instance ID                 |
+| env         | string | Yes      | production, staging, development, etc.                           |
+| version     | string | No       | Release version or commit; recommended                           |
+| event       | string | Yes      | Stable, low-cardinality event name                               |
+| request_id  | string | No       | Single-request identifier, used to correlate logs of one request |
+| trace_id    | string | No       | Distributed tracing identifier, linked to the tracing system     |
+| duration_ms | number | No       | Duration in milliseconds; field name carries the unit            |
+| error       | object | No       | Type, message, stack, error code, and nested causes              |
+
+The table keeps required fields to five: timestamp, level, service, env, and event; the rest are added according to event type. Requiring too many fields burdens business code with constructing objects, which in the end is easily bypassed with string concatenation; too few fields make filtering and correlation impossible. service and env distinguish sources and isolate environments, and version is very useful for release regression and canary troubleshooting, so it is recommended to bind them in the base logger. Event names must stay low-cardinality: order_created is fine, order_12345_created is not, because the latter makes every order a separate event name and fragments aggregation results into a long tail; high-cardinality information such as order numbers and user IDs belongs in fields, not in event names. Fields with units state the unit in the name, such as duration_ms and size_bytes, to avoid mixing milliseconds and seconds.
+
+### 2.3 Time, Level, and Error Serialization
+
+Time uses a time-zone-aware format consistently. There are two options: an ISO 8601 UTC string, such as 2022-02-19T08:30:00.000Z, or a Unix millisecond timestamp. Local time misleads during cross-time-zone troubleshooting and cross-system alignment; collectors and storage can convert the display format as needed. pino outputs millisecond timestamps by default and also provides pino.stdTimeFunctions.isoTime to generate ISO strings; the pino documentation warns that formatting time inside the process noticeably affects logging performance[1]. At high write throughput, keeping millisecond timestamps and converting at the query or display layer pays off; when log volume is small and people read raw output directly, ISO strings are more convenient. Once the team picks a format, all services should stay consistent so collectors do not have to maintain parsing rules for two formats.
+
+Log levels use numbers. pino's default levels are trace 10, debug 20, info 30, warn 40, error 50, fatal 60[1]. Numbers make range filtering easy—for example, level >= 40 selects warn and above; string levels also work, but comparison and filtering depend on case conventions, and mixing Error with error splits them into two categories. pino's level configuration sets the minimum output level: set to info, info, warn, error, and fatal are output while debug and trace are suppressed[1]. Level semantics and alerting rules are covered in Chapter 3.
+
+Error objects need explicit serialization. In JavaScript, the message and stack of an Error instance are non-enumerable properties, so running `JSON.stringify(new Error('boom'))` directly yields `{}`; putting it in an object field, such as `{ err: new Error('boom') }`, still yields `{"err":{}}`. Running these two commands in a Node.js environment reproduces it; in production this shows up as an empty object in the log with the stack and error message entirely lost. pino's default serializers include err: pino.stdSerializers.err, which serializes a property whose top-level key is err[1]; writing serializers out explicitly in the configuration improves readability and makes it easy to swap in custom serializers. If a custom error class carries business properties such as code or statusCode, either define them as enumerable properties or extract them explicitly in a custom serializer; underlying errors linked via cause likewise need recursive handling in the serializer, or the root cause remains invisible.
+
+### 2.4 Field Types and Size Limits
+
+Field types must stay stable. If the same field is a number one time and a string the next, storage that maps by field such as Elasticsearch will hit mapping conflicts or split data across types, breaking range queries and aggregation results; in line-filtered queries, the comparison rules for numbers and strings also differ. Amounts use integers in the smallest currency unit—for example, 12800 for 128.00 CNY—to avoid floating-point error; order numbers and transaction numbers use strings, because JavaScript's Number can only represent integers within ±(2^53 − 1), that is, 9,007,199,254,740,991, and identifiers beyond that range lose precision. Booleans use true/false consistently, never mixing 0/1 or "true"/"false"; missing values are represented uniformly by omitting the field, never mixing empty strings with null.
+
+A single log entry needs a size limit. Request bodies, response bodies, large arrays, and file contents are unsuitable for full inclusion: first, serialization and transport are expensive; second, collectors and storage incur extra overhead processing oversized records; third, query results get bloated by very long fields. When the scene needs to be reconstructed, record the field name, byte length, hash, or a truncated snippet, and put the full content in dedicated storage with access control. Using the parameters from Chapter 3: the baseline is 600 entries per second at 800 bytes each, totaling 480 KB/s; if 1% of logs carry a 100 KB request body, the extra write is 600 × 1% × 100 KB = 600 KB/s, bringing total writes to 1,080 KB/s, 2.25 times the original. This example shows that "sampling request bodies" also requires calculating the ratio and field size, not setting it by feel.
+
+Circular references make JSON.stringify throw outright. Node.js request objects contain socket, connection, and stream references; casually putting the whole req or res into a log field can fail at serialization and lose the entire entry; in a reproducible experiment, a self-referencing object throws TypeError: Converting circular structure to JSON. The fix is to pick only the fields you need, or use serializers for known structures; third-party library objects should not be logged as-is. BigInt also cannot be handled directly by JSON.stringify; convert it to a string or number first and agree on its type in the field dictionary.
+
+### 2.5 Redaction and Compliance
+
+Common sensitive fields in logs include the Authorization request header, Cookie, passwords, access tokens, session IDs, national ID numbers, phone numbers, bank card numbers, and precise addresses. The OWASP logging guide lists passwords, session identifiers, personally identifiable information, and similar data as sensitive data that should not be written to logs, and emphasizes access control and integrity protection for log storage[7]. Sensitive fields must be handled before writing, because once a log entry is written it spreads to collector buffers, message queues, object storage, index replicas, snapshots, and backups; deleting it afterward requires checking each location, and missing a snapshot or cache leaves plaintext behind.
+
+The first line of defense is collecting less: fields business code does not need to record stay out of the log object, and the whole request body or user object should not be passed straight to the logger. The second is redaction at serialization time. pino's redact option replaces or removes sensitive fields by path, and the documentation states it is based on fast-redact[2]; path syntax follows ECMAScript dot and bracket notation, supports the `*` wildcard and bracket notation for hyphenated keys (for example `a.b.c`, `a.b.*`, `a[*].b`, `a["b-c"].d`), and is case-sensitive. fast-redact's wildcard matches only one segment of the path: `a.b.*` matches all keys under the b object, `*.password` matches password in any child object one level below the root, and neither matches recursively at deeper levels. censor can be a fixed string or a function, or remove can be used to delete the key-value pair outright[2]. For example, cover the paths `req.headers.authorization`, `req.headers.cookie`, `*.password`, and `*.token`; if business objects have deeper sensitive fields, write out the paths level by level (such as `order.customer.password`) or use multi-segment wildcards (such as `*.*.password`), and verify the replacement coverage before release with sample logs containing deep nesting. When configuring, check nested objects and array positions; missing one path can leak through another entry point.
+
+Redaction configuration also has performance and security boundaries. The pino documentation states that redact is based on fast-redact, and that explicit path patterns cost about 2% relative to JSON.stringify; wildcard paths cost more, and one example in the documentation is about 50% overhead when redacting four keys across two objects[2]. Real projects should benchmark with production-shaped log objects and use explicit paths on hot paths where possible. redact is initialization-time configuration, and path strings must not come from user input[2]. The collector side can add another check, but application-side handling is the main line of defense, because what the collector receives may already be plaintext copies that have spread.
+
+User IDs can be hashed before logging, reducing direct identification risk while preserving correlation. Hashing must use a server-held secret, with the salt or key kept out of the code repository; low-entropy identifiers such as phone numbers and email addresses can be enumerated and compared even when salted and hashed, so highly sensitive scenarios should use keyed HMAC or tokenization schemes and keep the mapping table in a permission-controlled business system. Once personal data enters logs, it is likewise subject to access control, deletion, and retention-period requirements; the longer the retention period, the larger the scope of indexes, replicas, and snapshots a deletion request must cover. When designing fields, first judge whether the log entry contains personal data; if so, redact it or shorten retention. Specific legal and industry compliance obligations need review by legal or compliance staff; the rules in this section are engineering practice recommendations.
+
+---
+
+## 3. Levels and Sampling
+
+Chapter 2 established the fields, format, and redaction rules; next we need to control write volume. Log volume is governed by two independent knobs: the level determines from which tier output begins, and sampling determines how many of the records allowed through are retained. Both affect the completeness of the information available during troubleshooting, and both directly affect collection, transport, and storage costs, so they need to be designed together.
+
+### 3.1 Semantics of Levels
+
+Levels describe the severity of an event, but severity and whether an alert is needed are two different things. A user entering the wrong password, insufficient inventory, and parameter validation failures are all results expected within the business; writing them as error inflates the error rate and causes frequent false alarms for on-call staff. Such events are better logged at info or warn with a stable business error code, for example event=login_rejected, reason=bad_password, so queries can filter by event name and error code. Reserve error for system anomalies that need human attention, such as failed requests, unavailable dependencies, and data inconsistency; alerting rules should bind to metrics such as SLOs, error rates, and critical dependency status rather than simply alerting on every error log.
+
+| Level | Value | Typical use                                                        | Direct alerting              |
+| ----- | ----: | ------------------------------------------------------------------ | ---------------------------- |
+| trace |    10 | Frame-by-frame debugging, details inside loops                     | No                           |
+| debug |    20 | Development diagnostics, variable snapshots and branch information | No                           |
+| info  |    30 | Normal business events and state changes                           | No                           |
+| warn  |    40 | Recoverable anomalies, degradation, and retries                    | Depends on the scenario      |
+| error |    50 | Failed requests, dependency anomalies, data anomalies              | Per SLO and alerting rules   |
+| fatal |    60 | The process cannot continue running                                | Yes, requires human response |
+
+The values in the table use pino's default level mapping[1], which is close to the convention of many structured logging libraries; with numeric values, filter expressions can be written directly as level >= 40 without enumerating every string. Level thresholds are set per environment at startup: info by default in production, debug in staging, trace for local development; log volume varies widely across services, and a single global level will either let a high-traffic service overwhelm the collection pipeline or mistakenly turn off debugging information for a low-traffic service. A more robust approach is to configure an independent level per service and print the effective level and its configuration source in the process startup log for easy verification.
+
+fatal means the process is about to exit, for example when a port cannot be bound or required configuration is missing. After writing fatal the process may terminate immediately, so buffered content in asynchronous output targets needs to be flushed first; if process.exit() is called directly, the last few logs sitting in the buffer may be lost. Waiting for logs to flush, reading the necessary state, and recording the exit reason before exiting is the key to preserving the failure scene.
+
+### 3.2 Sampling Strategies
+
+Level filtering is the most basic way to reduce volume, but it does not address high-frequency events within the same level. Sampling decides, within the range allowed through, which records to retain according to some rule; the common strategies each carry their own costs.
+
+| Strategy             | How it works                                                     | Advantages                                       | Risks and costs                                              |
+| -------------------- | ---------------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------ |
+| Level filtering      | Output only logs above the threshold                             | Simple to implement, lowest cost                 | Debugging details are missing during failures                |
+| Per-event sampling   | Configure a retention ratio per event name                       | Preserves trends for high-frequency events       | Low-frequency error events may be sampled away               |
+| Per-request sampling | Decided once at the entry point, shared across the whole request | Complete context, no gaps                        | Dropped requests lack all logs                               |
+| Tail sampling        | Buffer first, then decide to keep or drop based on the outcome   | Errors and slow requests can be retained in full | Requires a buffer window, complex to implement, adds latency |
+
+Level filtering reduces debug and trace output directly through thresholds. Its problem is that debugging information is usually wanted only after a failure occurs, and logs that were turned off are not automatically restored; dynamic level adjustment can mitigate this, but it needs automatic recovery, as discussed in Section 3.3.
+
+Per-event sampling suits high-frequency, low-value events with comparable outcomes, such as health checks, cache hits, and polling heartbeats. Sampling rates are configured per event name, and error and audit events are excluded from sampling; the sampled log count cannot be used directly as the true count and must be multiplied by the reciprocal of the sampling rate in queries, or a counter metric must be emitted alongside on the collection side. If the sampling rate is not recorded in the logs, counts cannot be compared across time periods.
+
+Per-request sampling requires all logs produced by the same request to share one retention decision. The entry point decides whether to sample by ratio and writes the decision into the context, and subsequent child loggers carry the same marker; otherwise you get gaps where the entry log exists but downstream logs are missing. Per-request sampling usually shares its marker with trace sampling so that logs, traces, and metrics can be aligned, but this increases the complexity of the entry-point decision.
+
+Tail sampling defers the decision until the request or trace has finished. The collection pipeline first buffers logs or traces within a window, then, once the outcome is known, retains records for errors, slow requests, or specific users and discards normal requests. Its advantage is a complete failure scene; the cost is extra memory and a waiting window, and logs within the window cannot be queried immediately before the decision. For logging systems, tail sampling is generally implemented in the stream-processing layer or the tracing pipeline; the application side and ordinary collectors handle head sampling and level filtering.
+
+### 3.3 Dynamic Level Adjustment
+
+When investigating intermittent problems in production, temporarily turning on debug is much faster than redeploying. Dynamic level adjustment lets operations staff change the log level without restarting the process; there are three common implementations: listening for operating system signals, exposing a protected management endpoint, and pushing configuration through a configuration center.
+
+The signal approach is the simplest: for example, the process switches to debug when it receives an agreed signal and switches back to info when it receives it again. Its limitations are obvious in container and multi-instance environments: the signal must be sent to a specific process, so under container orchestration it has to be executed instance by instance, and the state is not preserved after a process restart. A management endpoint is more controllable and can return the current level, remaining time, and caller information, but the endpoint itself needs authentication, authorization, network isolation, and auditing, and must not be exposed to the public internet. A configuration center suits scenarios with many instances, but it needs to handle configuration versions, push latency, and rollback.
+
+Automatic expiration matters more than the adjustment action itself. Using the parameters from Section 3.4: with production writing only info, daily write volume is about 41.5 GB; turning on debug raises it to 165.9 GB, four times as much, adding 124.4 GB of raw logs per day, which at 8x compression, 2 replicas, and 1.2x overhead comes to roughly 37.3 GB of extra storage per day. Forgetting to turn it off keeps consuming disk and collection bandwidth. The management endpoint should require a duration to be passed in and enforce a maximum duration; the signal and configuration center approaches should pair with a timer for automatic recovery, for example returning to info after 30 minutes. Level adjustment operations should be written to an audit log recording who, when, on which service or instance, turned on which level, and for how long. Without an audit record, a log flood caused by a mistaken operation is hard to distinguish from genuine traffic growth.
+
+### 3.4 Sampling Rate Worked Example
+
+Let's calculate the impact of levels and sampling using a set of explicitly stated assumptions. Assume the service cluster handles an average of 300 requests per second, each request produces 2 info logs and 6 debug logs, and each log averages 800 bytes. Daily write volume is calculated in decimal GB (1 GB = 10^9 bytes):
+
+Daily raw log volume = request rate × logs per request × bytes per log × 86,400
+
+With everything written:
+
+300 × (2 + 6) × 800 × 86,400 = 165,888,000,000 bytes ≈ 165.9 GB/day
+
+Of which debug logs account for:
+
+300 × 6 × 800 × 86,400 = 124,416,000,000 bytes ≈ 124.4 GB/day
+
+6 ÷ (2 + 6) = 75%, consistent with the absolute figure above. With debug off by default in production, keeping only info:
+
+300 × 2 × 800 × 86,400 = 41,472,000,000 bytes ≈ 41.5 GB/day
+
+Applying 20% sampling to info logs as well brings the daily raw volume down to 41.472 × 0.2 ≈ 8.3 GB. Estimating storage with 30-day retention, 8x compression, 2 replicas, and 20% index and metadata overhead:
+
+8.2944 × 30 ÷ 8 × 2 = 62.2 GB (before extra overhead)
+62.2 × 1.2 ≈ 74.6 GB (including 20% overhead)
+
+A lower sampling rate is not automatically easier. Suppose a certain class of error occurs an average of 10 times per day; if error logs were also included in 20% sampling and each sampling decision were independent, the number retained follows a binomial distribution: the expected number retained is 10 × 0.2 = 2; the probability of retaining none is 0.8^10 ≈ 0.107, or 10.7%; the probability of retaining no more than 1 is 0.8^10 + 10 × 0.2 × 0.8^9 ≈ 10.7% + 26.8% = 37.6%. In other words, on nearly four days out of ten there would be no more than one usable error sample. Error logs and audit logs should be retained in full separately, with sampling applied only to the normal path, and the rule should be hard-coded in the collection configuration rather than left to business code to decide.
+
+The 800 bytes in this example is an assumed value. When logs with richer fields reach 1.5 KB, write volume scales linearly with byte count to 1.5 ÷ 0.8 = 1.875 times the original, and the daily volume with only info retained rises from 41.5 GB to about 77.8 GB, so the budget needs to be recalculated from real samples. Compression ratios likewise vary with field repetition and content type; in actual planning, sample and measure from real logs rather than adopting a single rule-of-thumb value.
+
+---
+
+## 4. Request Context
+
+Chapter 3 controlled how many logs are written; even with the right volume, if the logs produced by a single request are isolated from one another, troubleshooting still means stitching them together one by one. The purpose of request context is to string together the logs produced by the entry point, business processing, downstream calls, and asynchronous tasks into a readable timeline, and to carry the same thread across services. This chapter discusses how identifiers are generated and propagated, how context is stored in Node.js, and how to handle cross-service and background tasks.
+
+### 4.1 request_id and trace_id
+
+request_id identifies a specific request, and trace_id identifies a distributed call chain. A single-service application can use request_id alone to connect the entry point with internal processing; when services call each other, trace_id needs to propagate along the call chain so that logs and trace spans from multiple services can be placed on the same chain. Recording both fields is the safest: use request_id when investigating a single request, and trace_id when analyzing across services and systems.
+
+| Field      | Identifies                         | Generation and propagation                                                                                  | Main use                                                      |
+| ---------- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| request_id | A single request or task execution | Generated at the entry point or reused from a valid request header, written to the response header and logs | Connects all logs of the same request within a single service |
+| trace_id   | A distributed call chain           | Parsed from traceparent per W3C Trace Context and passed through                                            | Correlates logs and trace spans across multiple services      |
+
+request_id can be generated with crypto.randomUUID(). The entry middleware checks whether the request header already contains X-Request-Id; if so, it validates the length and character set and reuses it, otherwise it generates a new value; the same value is returned in the response header so users can provide it directly when reporting a problem, and on-call staff no longer have to ask for the time and user ID. Request headers come from external input, so their length must be limited and control characters stripped to avoid log injection or oversized fields; they are used only for correlation and must not serve as a basis for identity or authorization. Auto-incrementing numbers expose business volume and are easy to guess, pure timestamps collide under concurrency, and UUIDs have a fixed length and low collision probability, making them suitable as a search field.
+
+trace_id follows the W3C Trace Context specification. The specification defines the fields of the HTTP header traceparent: version, trace-id, parent-id, and trace-flags, where the sampled bit of trace-flags indicates the sampling marker[4]. When a request enters a service, trace-id and parent-id are parsed from traceparent; when calling downstream, the same trace-id, a new parent-id, and the service's trace-flags are written into traceparent and passed through. Even without a tracing system in place, you can reserve the trace_id field and generate a 32-character hexadecimal identifier to pass through, so that field names and query statements need not change when OpenTelemetry or another tracing implementation is added later. A service should not generate a new trace_id for the same request internally, or downstream logs will land on a different chain.
+
+### 4.2 AsyncLocalStorage and Child Loggers
+
+There are two common ways to pass context through asynchronous code. A child logger binds fields such as request_id and route to a logger instance, and subsequent code uses that instance through a parameter or module variable; pino's child method inherits the parent logger's configuration and bound fields[1]. This approach is intuitive, but the drawback is that passing the logger across modules requires threading it through as a parameter, and missing it in one function or one callback layer loses the fields.
+
+Node.js's AsyncLocalStorage stores state along an asynchronous call chain, and asynchronous callbacks at any depth can read the same context through getStore(). The Node.js documentation states that the store created by AsyncLocalStorage remains consistent across asynchronous operations, that it became stable as of v16.4.0, and that the documentation's example uses it precisely to assign an ID to incoming HTTP requests and build a logger[3]. It is suitable for holding lightweight objects such as request identifiers and child loggers, but not for large objects such as request bodies and response bodies, because the store lives as long as the asynchronous chain and increases memory usage. The Node.js documentation also gives a way to troubleshoot lost context: print the contents of getStore() after the call suspected of causing the loss; when undefined appears, the last callback is usually where the context was lost[3].
+
+```js
+const { AsyncLocalStorage } = require('node:async_hooks')
+const { randomUUID } = require('node:crypto')
+const pino = require('pino')
+
+const store = new AsyncLocalStorage()
+const logger = pino({ base: { service: 'order-service' } })
+
+function requestLogger(req, res, next) {
+  const incoming = req.headers['x-request-id']
+  const valid = typeof incoming === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(incoming)
+  const requestId = valid ? incoming : randomUUID()
+  const child = logger.child({ request_id: requestId, route: req.route && req.route.path })
+  res.setHeader('x-request-id', requestId)
+  store.run({ logger: child }, () => next())
+}
+
+function logEvent(level, event, fields = {}) {
+  const ctx = store.getStore()
+  const target = ctx ? ctx.logger : logger
+  target[level]({ ...fields, event })
+}
+```
+
+This code does three things at the entry point: it reuses a valid request identifier or generates a new one, creates a child logger once for this request, and puts the child logger into the asynchronous context. When business code writes logs through logEvent, it takes the logger from the current context; code without a request context, such as scheduled tasks and startup scripts, falls back to the root logger and does not error out for lack of a request object. The child logger only needs to be created once per request; there is no need to call child for every log, which would repeatedly construct bound objects and add serialization overhead; keep bound fields to stable, low-cardinality values such as request_id, route, and user_id. The key names of bound fields come from program constants and must not accept user-controlled key names, to avoid colliding with reserved fields such as level, time, and event.
+
+### 4.3 Cross-Service and Asynchronous Tasks
+
+Cross-service propagation relies on the metadata locations built into communication protocols. HTTP calls carry X-Request-Id and traceparent in downstream request headers; message queues write the same values into message properties or headers, and consumers read them into the local context, generating new identifiers when they cannot be read. Identifiers are generated once at the entry to the chain and reused by subsequent services, which is what guarantees that one chain is connected by the same trace_id. Queues are usually handled as at-least-once delivery, so the same message may be consumed more than once; logs should record both message_id and the attempt count to avoid mistaking retry logs for different requests.
+
+Scheduled tasks have no upstream request, so a context needs to be created at the start of the task, writing the task name, scheduled time, this execution's ID, and attempt count into the logs. When a task processes multiple objects concurrently, each branch creates its own child logger so that logs from different tasks do not get mixed together. Worker threads and child processes do not automatically inherit the parent thread's AsyncLocalStorage. When creating a worker, pass the request identifier through workerData; child processes receive it through startup arguments or environment variables and re-establish the context at the entry point with store.run; process boundaries cut off the in-memory asynchronous context, so approaches that rely on global variables fail here.
+
+When context is lost, the troubleshooting path is to place markers segment by segment from the entry point downstream: write request_id in the entry log, then write a log with the same identifier at each key step, and observe after which step the field becomes empty. Breakpoints commonly occur in third-party library callbacks, event listeners, and queue consumption entry points. Understanding the mechanism helps locate them: AsyncLocalStorage associates asynchronous resources created inside the store.run callback; if a listener is registered outside run, or timers and connections are created before the context is established, the callback reads the outer context when it executes. Putting store.run at the outermost layer of the request handling chain and confirming that third-party middleware does not create asynchronous resources early usually avoids most breakpoints.
+
+---
+
+## 5. Collection and Transport
+
+Chapter 4 addressed how logs carry context inside the process; only after logs leave the process do they enter collection, buffering, transport, and storage. This segment of the pipeline determines whether logs are lost during failures, how much latency they incur, and whether node disks get filled up. This chapter proceeds through four stages: stdout and files, collector selection, backpressure and dropping, and container log rotation.
+
+### 5.1 stdout and Files
+
+<Flow
+  label="The path logs travel from process to query"
+  caption="The application writes JSON Lines to stdout; the runtime and collector handle persistence, parsing, tagging, and buffering, while the storage and query layers bear the cost of indexing and scanning."
+>
+  <FlowStep title="Process" note="pino writes to stdout" />
+  <FlowStep title="Runtime" note="container log file" />
+  <FlowStep title="Collector" note="parse / tag / buffer" tone="mint" />
+  <FlowStep title="Storage" note="Loki / Elasticsearch" />
+  <FlowStep title="Query" note="LogQL / query statements" tone="amber" />
+</Flow>
+
+The five stages in the diagram correspond to five classes of failure points. The process stage can suffer serialization exceptions, misconfigured levels, or unflushed buffers at exit; the runtime stage persists stdout to files and performs rotation, and a full disk directly affects containers and nodes; the collector stage parses JSON, attaches labels, and buffers in memory or on disk, and parsing failures and backpressure occur here; the storage stage may reject data due to write rate limiting, mapping conflicts, or disk watermarks; the query stage is affected by time range, label selection, and filter conditions. When troubleshooting missing logs, checking each segment along this path is more effective than suspecting storage first.
+
+The convention for container deployments is that applications write to stdout and stderr, and the container runtime collects and writes them to node files, so the application does not need to care about the final path or rotation. In Node.js, pino's default JSON output is sufficient; production processes should not attach formatters like pino-pretty: formatting turns one record into multi-line text, breaks line-by-line parsing, and adds in-process CPU consumption. Traditional deployments without a container runtime can write files directly, but must configure rotation by size or time and limit the number of retained files; having the application and logrotate rotate the same file at the same time easily causes conflicts, resulting in truncated files, duplicated logs, or lost segments.
+
+stdout write behavior depends on the connected object and the runtime platform. When connected to a terminal, pipe, or file, whether writes block, the buffer size, and the flush timing all differ, so you cannot assume every call lands on disk immediately. When using an asynchronous output target, the exit sequence after the process receives SIGTERM should be: stop accepting new requests, wait for in-flight requests to finish, flush the log buffer (for example, call logger.flush()), then exit the process. The pino API provides logger.flush() to wait for buffered writes to complete[1]. Set a timeout cap in the exit flow so the process does not hang forever when downstream is unavailable.
+
+### 5.2 Collector Selection
+
+After logs leave the process, a separate collector usually reads them, parses them, attaches labels, and sends them to the backend. The positioning of common collectors is shown in the table below; all of them can perform basic log transport, and the differences lie mainly in resource usage, transformation capability, degree of coupling with storage, and the scope of unified pipeline support.
+
+| Collector               | Common deployment form           | Main advantages                                            | What to confirm during selection                                                     |
+| ----------------------- | -------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Fluent Bit              | Node DaemonSet / sidecar         | Low resource usage, many plugins and outputs               | Filter configuration complexity, buffering and retry semantics                       |
+| Vector                  | Standalone process / sidecar     | Strong transformation and routing, good observability      | Team familiarity with the configuration language and operations                      |
+| Loki ecosystem agents   | Deployed with Loki or standalone | Direct integration with Loki's labels and push protocol    | Switching storage backends usually requires switching collectors                     |
+| OpenTelemetry Collector | Node agent / gateway             | Metrics, traces, and logs can be processed in one pipeline | Configuration and deployment complexity, component maturity to be verified as needed |
+
+When selecting a collector, confirm three things first: whether it can parse JSON line by line and preserve fields, whether it can promote low-cardinality fields to labels or indexed fields, and how it retries, rate-limits, and drops when the buffer is full. These three things determine whether fields can be queried, whether indexing costs are high, and whether data is lost during failures, and they affect daily use more than "how many outputs are supported." The collector should also limit the read size and memory usage of individual records, so that one abnormally large object does not slow down the entire pipeline.
+
+Collectors are suited to field renaming, time format normalization, label extraction, basic redaction, and routing, but not to carrying business logic. Once order status checks, user permission validation, or field enrichment that depends on business databases are placed in the collection pipeline, any change to business rules requires modifying infrastructure configuration, and during troubleshooting it becomes hard to tell whether the problem is in the application or the collector. Performing basic redaction again in the collector is defense in depth, but the application side remains the primary line of defense; what the collector receives may already be a plaintext copy.
+
+### 5.3 Backpressure and Dropping
+
+When the log generation rate exceeds downstream processing capacity, the collector enters a backpressure state: the buffer keeps growing until it hits the memory or disk limit. Once the limit is reached, there are usually only three choices: block upstream, drop newly arriving logs, or drop older buffered logs. Blocking upstream propagates pressure back to the application process, potentially slowing request handling or even making the process unavailable; dropping new logs loses the scene of the failure that is currently happening; dropping old logs loses the most critical context from before the failure began.
+
+Buffer size can be estimated from the gap rate and duration:
+
+Required buffer ≈ (peak input rate − downstream processing rate) × duration
+
+Suppose normal writes are 10 MB per second, rising to 100 MB/s during a failure, while downstream can process at most 20 MB/s, lasting 30 seconds. The increment that must be accommodated is (100 − 20) × 30 = 2,400 MB, about 2.4 GB; if downstream is completely unavailable, estimate by 100 × 30 = 3,000 MB, about 3 GB. These parameters are hypothetical values used to show the order of magnitude: node memory is limited, so setting the buffer cap too high risks OOM termination, while setting it too low triggers dropping quickly during failures. A common practice is to limit record size, read rate per second, memory buffer cap, and disk buffer cap simultaneously, and to alert when the buffer approaches its cap.
+
+Dropping needs to be designed by priority. trace and debug are dropped first, then info, while warn, error, fatal, and audit logs are retained; this order is consistent with the purpose-based layering in Section 1.1 and the sampling principles in Section 3.2. Drop actions should be counted by level, service, and reason and exposed as metrics, so on-call staff can know which segment of logs is missing. Without drop counts, teams mistakenly believe the logs are complete and are misled by missing samples during postmortems.
+
+After downstream recovers, buffered data must not be replayed immediately at maximum speed. The backlog creates a secondary flood peak that can fill the just-recovered storage again, triggering new rate limiting and retries. Collectors should configure send rate limits and exponential backoff, catch up gradually at a steady rate, and prioritize high-priority logs while a backlog exists. Disk buffering can buy a longer tolerance window, but it consumes node disk, so it needs to be considered together with the rotation and disk watermarks in Section 5.4.
+
+### 5.4 Log Rotation in Containers
+
+The container runtime collects a container's stdout and stderr and writes them to node files; without limits on file size and retention count, long-running containers keep consuming node disk. Docker's json-file logging driver provides max-size and max-file options to control individual file size and file count; when no limit is set, individual file size is unbounded and logs grow with runtime. Setting the individual file to 10 MB and retaining 3 files gives a per-container log cap of 10 × 3 = 30 MB, and the sum of caps across all containers on a node should be less than the available disk space.
+
+On Kubernetes nodes, kubelet handles container log rotation, with rotation parameters set through kubelet configuration (such as containerLogMaxSize and containerLogMaxFiles), and all containers on the node share the disk. Even with rotation configured, a single container writing too fast can still fill the node disk, so the application side must still control log volume and individual record size. During rotation, files are renamed or truncated, and tail-based collectors detect the switch by tracking file identity; with improper configuration, logs at the moment of rotation may be missed or duplicated. Performing a forced rotation before launch and verifying log continuity is more reliable than only checking configuration files.
+
+Node disk watermarks need independent alerting. Two threshold levels can usually be set, for example 80% warning and 90% critical, and the log directory should be mounted separately from the system disk so that logs filling up do not prevent the container runtime itself from working. Before a disk fills up there is often no obvious business anomaly, so alert thresholds should leave time for cleanup and capacity expansion; also monitor log bytes per second, since a sudden multiple-fold increase usually exposes problems earlier than disk percentage.
+
+---
+
+## 6. Storage, Search, and Visualization
+
+Chapter 5 delivered logs from the process to the backend entry point; next we need to answer where logs are stored, how they are queried, and how long they are kept. The core of storage selection is the index model: what gets indexed determines which queries are fast and which are slow, and also determines write amplification, storage cost, and retention capability. This chapter uses two common models, Loki and Elasticsearch, to discuss the difference between label streams and inverted indexes, how queries and dashboards are organized, and the boundaries of retention and archiving.
+
+### 6.1 Loki's Label Model
+
+Loki indexes timestamps and labels; log bodies do not enter the index[6]. Each log belongs to a log stream, a stream is uniquely identified by a set of label values, and each stream needs at least one label to be stored and queried[5]. Labels divide logs into manageable chunks, which are compressed and written to object storage; at query time, streams are first selected by labels, and then log lines are scanned within the selected chunks and filtered. This model keeps indexing costs very low, at the price of scanning for body filtering; query speed depends on the number of selected streams, the time range, and the log volume.
+
+Label cardinality determines the number of streams. Cardinality refers to the number of combinations of label values; high cardinality creates a large number of streams, and Loki must maintain a huge index and continuously flush many small data chunks[5]. Dimensions suited to labels are low-cardinality, enumerable ones such as service, env, level, and namespace; high-cardinality fields such as request_id, user_id, and order_id are not suited to labels. If request_id is made a label, every distinct request_id produces a new stream; using the Chapter 7 worked example of 600 logs per second, where each log could carry a new request_id, the upper-bound estimate is about 51.84 million potential new streams per day (about 25.92 million by request), and index and chunk management quickly spiral out of control; keeping the same field in the body and filtering at query time only adds scan time without amplifying the index.
+
+The query structure of LogQL is "stream selector + log pipeline":
+
+`{ stream selector } | log pipeline`
+
+The stream selector is required, and the log pipeline is optional[6]. The stream selector narrows the stream range by label equality or matching, and the pipeline supports line filters, parsers, and label filters; line filter operators include |= (contains string), != (does not contain string), |~ (matches regex), and !~ (does not match regex)[6]. For example, to query payment failure logs for the order service in production, you can write:
+
+`{service="order-service", env="production"} |= "payment_failed"`
+
+This query first uses the service and env labels to select streams from the index, then searches the log lines of those streams for payment_failed. The more specific the filter conditions and the shorter the time range, the fewer chunks are scanned; querying the last 5 minutes versus the last 30 days often differs in scan volume by orders of magnitude, so dashboards should default to a short time range, leaving long-range analysis to aggregate queries, metrics, or offline jobs. When filtering by JSON fields is needed, a parser can extract fields after the stream selector and then filter by field value; parsers add CPU overhead, and field names and types need to match the dictionary in Section 2.2.
+
+Loki is suited to troubleshooting queries by service, environment, time range, and body keywords, but not to complex aggregation after parsing large amounts of high-cardinality bodies. When you need grouped statistics by arbitrary fields, multi-table joins, or long-term trend analysis, Elasticsearch or a data warehouse is more suitable; forcing high-cardinality aggregation on Loki easily leads to query timeouts, and caching cannot make up for the cost of scan volume.
+
+### 6.2 Elasticsearch's Index Model
+
+Elasticsearch builds inverted indexes for fields, so full-text search, exact matching, and aggregation can all leverage the index, at the cost of higher write, storage, and mapping maintenance costs. Field mappings must be defined in advance in index templates: the keyword type suits exact matching, sorting, and aggregation, for example service, env, level, event, and request_id; the text type is tokenized and suits full-text search fields like message; timestamp uses the date type and is written in a unified time format. If message needs both tokenized search and exact matching of the whole value, you can evaluate adding a keyword subfield, but it consumes extra index space, so decide based on query requirements.
+
+Dynamic mapping easily leads to type drift. A field that first appears as a number is mapped as a numeric type, and subsequent writes as strings may be rejected or split aggregation results; after a mapping change, the index often needs to be rebuilt, leaving old and new data with inconsistent field capabilities. Index templates should unify field types, time formats, and shard settings, and when a new service is onboarded, verify that the fields actually written match the template. Logs are usually partitioned by day or by data stream; time partitioning lets queries skip irrelevant time ranges and turns retention-based deletion into whole-block operations; there is no universal shard size, so it needs to be tuned after load testing based on query latency, write throughput, cluster node count, and recovery time.
+
+Lifecycle management migrates indexes across stages. Elasticsearch's ILM manages indexes or data streams across stages such as hot, warm, cold, frozen, and delete, and indexes transition between stages as policy conditions are met[9]. The hot stage handles writes and recent queries and usually needs more resources; the warm stage stops writes, reduces replicas, and merges segments; the cold stage lowers resource usage for infrequent queries; the frozen stage is for lower-cost searchable retention; after the retention period, the index enters the delete stage. Stage transitions are triggered by conditions such as time, size, or document count and are asynchronous background operations, so disk headroom must be reserved beforehand; otherwise merging, replication, or migration will add pressure to the cluster.
+
+### 6.3 Queries and Dashboards
+
+The two storage systems support the same kinds of queries in different ways; understanding the index differences helps avoid writing queries onto the slowest path.
+
+| Query need                  | Loki approach                                                                            | Elasticsearch approach                                        |
+| --------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Errors by service           | Select streams by label, then filter body and event name by string or regex              | keyword exact match plus time range                           |
+| Grouped statistics by field | Extract fields with a parser, then do limited aggregation within a controlled time range | terms aggregation and date histogram                          |
+| Single request trace        | Filter body by request_id within selected streams                                        | Exact term query when request_id is keyword                   |
+| Long-term trends            | Lower sampling, shorten range, or switch to metrics and pre-aggregation                  | Time partitioning plus date histogram, downsampling if needed |
+
+This table reflects the differences brought by the index model: Loki's label selection quickly narrows candidate streams, while body conditions rely on scanning; Elasticsearch's keyword fields can directly locate high-cardinality identifiers, but indexing every field adds write and storage cost. When tracing a single request, request_id must be mapped as keyword in Elasticsearch; if it is tokenized into text, exact matching becomes slower or produces false matches.
+
+Dashboards should be organized around the troubleshooting path, not stuffed with every metric that can be drawn. The first screen usually shows error rate, log write rate, and collector drop counts to judge whether something is abnormal; the second screen shows Top N and trends by service, event name, and status code to narrow the scope; the third screen shows filtered raw logs to reconstruct the scene. Every panel should carry the time range and filter conditions that jump to raw logs, not just a total-count chart; otherwise on-call staff see an anomaly and still have to rewrite the query by hand. Common queries should be named by problem and saved, for example "payment callback failure" or "downstream connection timeout"; the query statement can be complex, but the entry point should be simple, so on-call staff do not have to compose LogQL or query DSL on the spot. Set the default time range to the last 1 hour, and explicitly change it when a longer range is needed while watching scan cost.
+
+Log volume itself also needs monitoring. Count writes per second and bytes per second by service and compare them with request rate: a sudden rise in write rate while request volume is steady is commonly caused by an infinite loop, a retry storm, or debug level not being turned off; a sudden drop in write rate, even to zero, may indicate a collector or output pipeline failure, see the postmortem and regression in Section 8.3. These are anomalies in opposite directions, and looking only at absolute volume makes them hard to spot; a ratio against request volume is more sensitive.
+
+### 6.4 Retention and Archiving
+
+Retention policies should be layered by log purpose, rather than using the same number of days for all indexes. An adjustable starting point is: hot storage retains 7 days for fast queries; warm storage retains up to 30 days with slightly slower but cheaper queries; data older than 30 days goes to cold storage or object archiving, retained for 90 days to 1 year and restored only for audits or incident postmortems. The 7 days, 30 days, and 90 days to 1 year here are operational examples; actual durations are determined jointly by troubleshooting needs, budget, and compliance requirements. Audit logs are handled separately per the rules in Section 1.1, their retention period may differ from ordinary application logs, and they must not be sampled.
+
+Compression ratios should be measured against real logs. JSON logs have highly repetitive field names, and text content usually achieves high compression ratios; per the worked examples in Chapter 3 and Chapter 9, 8x compression and 20% index metadata overhead are planning assumptions, and actual compression ratios will deviate when using different field structures or including binary fragments. Before launch, measure the compressed size of a one-day sample of real logs, then multiply by retention days, replica count, and overhead factor; this is more reliable than applying a fixed multiplier. Archiving also has costs: besides storage media, you must account for restore time and drill costs.
+
+Archiving does not end with copying a file. Archived data needs checksums, time partitioning, and location information kept in the index or metadata so that a corresponding archive object can be found from a record's time and service; the restore process must be actually drilled to confirm the archive format is compatible with current tools. Archiving audit logs also requires considering encryption and access auditing so that read behavior is traceable. Deletion operations must cover primary indexes, replicas, snapshots, and caches: deleting only the primary index leaves data in replicas and snapshots, so space is not freed and it still counts as retained for compliance purposes. Deletion operations should leave a record stating the operator, the deleted time range, and the basis, and should be executed by automated lifecycle policies to reduce manual omissions.
+
+---
+
+## 7. Complete Example
+
+The previous six chapters discussed purpose, fields, levels and sampling, context, collection and transport, and storage and search separately. This chapter strings these pieces together into a runnable configuration using an order service: first the scenario and constraints, then the logger and collection configuration, and finally verification of capacity, queries, and security requirements. The traffic, byte counts, and budgets in the example are explicitly labeled assumptions used to demonstrate the calculation process; they can be re-derived after substituting actual data.
+
+### 7.1 Scenario and Constraints
+
+Assume an order service deployed on 8 instances, with a cluster average of about 300 requests/second, peaks calculated separately as a multiple, each request writing 2 application logs averaging 800 bytes each; logs are retained for 30 days with a storage budget of 500 GB; queries require error logs from the last 7 days to return within 5 seconds. There are three engineering constraints: production writes only JSON Lines to stdout; error logs and audit events are not sampled; personally sensitive information in request headers and business fields is redacted before writing. The collector is Fluent Bit, storage is Loki, and labels use three low-cardinality fields: service, env, and level.
+
+First, calculate the write volume. The cluster log count is 300 × 2 = 600 entries/second, and the byte count is 600 × 800 = 480,000 bytes/second, about 480 KB/s; the daily write volume is 480,000 × 86,400 = 41,472,000,000 bytes, about 41.5 GB/day. Assuming requests are evenly distributed across 8 instances, each instance handles 300 ÷ 8 = 37.5 requests/second, corresponding to 75 entries/second and 60 KB/s. If the collector must absorb a 5x burst and buffer for 60 seconds, the worst-case estimate for the per-instance buffer ceiling is 5 × 60 KB/s × 60 s = 18,000 KB, about 18 MB; this is an upper-bound estimate, and the value will be lower when the downstream consumes continuously.
+
+Next, work backward to the retention capacity the budget supports. With 8x compression, 2 replicas, and 1.2x index metadata overhead, the raw log volume that a 500 GB budget can hold is approximately:
+
+500 × 8 ÷ (2 × 1.2) ≈ 1,666.7 GB
+
+Using the exact daily raw volume of 41.472 GB/day, this retains about 1,666.7 ÷ 41.472 ≈ 40.2 days. The actual usage when planning for 30 days of retention, and the impact of doubled peak traffic sustained for 30 days, are calculated in Section 7.4; at doubled peak traffic the usage exceeds the 500 GB budget, so capacity planning must leave headroom based on peak traffic or an explicit burst ratio, and must not treat the average as the ceiling.
+
+### 7.2 Logger Implementation
+
+```js
+const pino = require('pino')
+
+const logger = pino({
+  level: process.env.LOG_LEVEL || 'info',
+  base: {
+    service: 'order-service',
+    env: process.env.NODE_ENV,
+    version: process.env.APP_VERSION,
+  },
+  timestamp: pino.stdTimeFunctions.isoTime,
+  messageKey: 'event',
+  redact: {
+    paths: ['req.headers.authorization', 'req.headers.cookie', '*.password', '*.token'],
+    censor: '[redacted]',
+  },
+  serializers: { err: pino.stdSerializers.err },
+})
+
+logger.info({ order_id: 'A-1001', amount: 12800, currency: 'CNY' }, 'order_created')
+logger.error({ err: new Error('payment timeout'), provider: 'pay-a' }, 'payment_failed')
+```
+
+The base configuration makes every log automatically carry the service name, environment, and version, corresponding to the required and recommended fields in the field dictionary in Section 2.2. messageKey changes the default message key msg to event[1], so the event name passed as the second argument lands directly in the event field, allowing aggregation by event at query time; level is still output as a number, which makes range filtering easy[1]. timestamp uses isoTime to generate an ISO 8601 string, which is convenient to read; the pino documentation notes that formatting time in-process affects performance[1], so if load testing shows serialization consuming too much CPU, you can switch back to the default millisecond timestamp and convert it at the collection or query layer.
+
+The redact configuration in the example covers authorization and cookie in the request object's headers, as well as password and token in any child object one level below the log object, replacing them with `[redacted]`[2]. Here `*.password` matches only one segment of the path, corresponding to password in a child object one level below the root object; it does not cover password on the root object itself, nor does it span more levels. Deeper fields require writing out the path level by level (such as `order.customer.password`) or using a multi-segment wildcard (such as `*.*.password`). The paths must match the object structure actually written to the log: if the log records custom redacted fields, configure the custom field paths; if it records the request object, the path prefixes must line up. Wildcard paths cost more than explicit paths; in the comparison given in the pino documentation, wildcards show a marked increase in overhead in certain scenarios[2]. Before release, verify the replacement scope with sample logs containing top-level fields, deep nesting, and arrays, confirming that all sensitive fields are replaced and that serialization time is within an acceptable range.
+
+serializers explicitly declares err: pino.stdSerializers.err, writing the Error's type, message, stack, and other properties into the log[1]; pino includes this serializer by default, but writing it explicitly makes the behavior clear to the team and provides a place to add serialization logic for custom error classes. amount uses the integer 12800 in the smallest currency unit to avoid floating-point error; order_id uses a string to avoid exceeding the safe integer range; event names use low-cardinality action names such as order_created and payment_failed. At startup, validate that LOG_LEVEL belongs to the allowed set of levels and output the effective service name, environment, version, and level once, making it easy to verify the deployment configuration.
+
+### 7.3 Collection Configuration
+
+```ini
+[INPUT]
+    Name              tail
+    Path              /var/log/containers/*.log
+    Parser            docker
+    Tag               kube.*
+    Refresh_Interval  5
+    Mem_Buf_Limit     32MB
+
+[FILTER]
+    Name              parser
+    Match             kube.*
+    Key_Name          log
+    Parser            json
+    Reserve_Data      On
+
+[OUTPUT]
+    Name              loki
+    Match             kube.*
+    Host              loki
+    Port              3100
+    Label_Keys        $service,$env,$level
+    Line_Format       json
+    Retry_Limit       5
+```
+
+This configuration has three sections. The input section uses the tail plugin to read the log files that the container runtime writes to the node; the example sets Parser to docker for the Docker json-file log format. If the node uses a CRI runtime, switch to the CRI parser for that runtime. The refresh interval is set to 5 seconds and the memory buffer limit to 32MB, above the 18 MB burst buffer estimated in Section 7.1, while still constrained by node memory.
+
+The filter section parses log lines as JSON, and Reserve_Data keeps the parsed original fields so that fields not explicitly referenced are not lost. Parse failure counts need monitoring: if a release changes JSON output to prefixed text, or production accidentally enables multi-line formatted output, parse failures will rise immediately. Field renames must also be reflected in the collection configuration and query statements.
+
+The output section pushes logs to Loki; Label_Keys extracts the service, env, and level fields from each record as labels, while the remaining fields stay in the JSON body. Labels use only three low-cardinality fields: assuming 20 values for service name, 3 for environment, and 6 for level, the upper bound on stream count is about 20 × 3 × 6 = 360, which is manageable; if request_id were added as a label, at 600 logs/second with each log potentially carrying a new request_id, the upper-bound estimate is about 51.84 million potential new streams per day (about 25.92 million by request), which would quickly trigger high-cardinality problems[5]. The output section configures retry count and backoff, and drops after retries are exhausted must be counted by level; different collector versions may differ in option names and default behavior, so verify against the documentation for the version in use when implementing.
+
+### 7.4 Result Verification
+
+Verify capacity using the parameters from Section 7.1, substituting the exact daily raw volume of 41.472 GB/day (that is, 41,472,000,000 bytes): dividing by 8x compression gives about 5.184 GB/day; 30 days gives 5.184 × 30 = 155.52 GB; multiplying by 2 replicas and 1.2x index metadata overhead gives 155.52 × 2 × 1.2 = 373.248 GB, about 373.2 GB. This is below the 500 GB budget, leaving about 126.8 GB of headroom, a utilization of about 74.6%. If retention is shortened to 7 days, usage is 5.184 × 7 × 2 × 1.2 = 87.0912 GB, about 87.1 GB; if info logs are sampled at 20% and error logs are retained separately, per the calculation in Section 3.4, the main volume is about 74.6 GB, but the error log increment must be added separately based on actual volume. If peak-period traffic doubles to 82.944 GB/day, 30-day usage under the same assumptions is 82.944 × 30 ÷ 8 × 2 × 1.2 = 746.496 GB, about 746.5 GB, exceeding the 500 GB budget. If a 30% safety margin is a hard requirement, the usable budget is only 350 GB, and 373.2 GB already exceeds that line; in that case, make an explicit trade-off among adjusting retention, increasing the sampling rate, or increasing the budget.
+
+Query performance cannot be inferred from capacity. Returning error logs from the last 7 days within 5 seconds is an acceptance criterion that must be tested on a real index: select streams by service and level, then filter by event, record response times for 1-day and 7-day time ranges, and observe stream count and bytes scanned. If the target is exceeded, first check whether label selection is too broad, whether the time range is too large, and whether filter conditions let large numbers of irrelevant lines reach the parser, before considering adding storage resources; common slow queries come from query range and stream selection, and scaling usually only provides short-term relief. Online availability verification should also include: sending a test request with a unique marker and confirming the log can be found within the agreed time limit, that request_id links entry and downstream logs, that the error stack is complete, and that Authorization and Cookie appear as [redacted]; periodically sampling to check that error logs are complete, temporarily enabling debug and confirming it automatically reverts to info; and performing a forced rotation to confirm there is no gap in logs during rotation.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+Chapter 7 strung fields, library, collection, and storage configuration into a complete example, but a correct configuration does not mean nothing goes wrong at runtime. Logging system failures are often discovered only when the logs are needed: error logs written as empty objects, the collector silently failing due to a format change, data dropped after storage rate limiting, or queries timing out because labels were selected too broadly. This chapter organizes common symptoms into a table, gives a troubleshooting order that checks the pipeline segment by segment, and describes how to turn failures into regression checks.
+
+### 8.1 Failure Mode Table
+
+| Symptom                        | Possible Cause                                                          | How to Check                                         | Fix Direction                                                     |
+| ------------------------------ | ----------------------------------------------------------------------- | ---------------------------------------------------- | ----------------------------------------------------------------- |
+| Error log is an empty object   | Error properties are non-enumerable, serializer missing                 | Check whether the raw log contains message and stack | Configure err or a custom serializer[1]                           |
+| A request cannot be found      | request_id not injected or lost across async boundaries                 | Check context at the entry point and each step       | Add middleware, AsyncLocalStorage, or message attributes          |
+| The same log appears twice     | Writing to both stdout and a file, or the collector reads two copies    | Check output sinks and collection offsets            | Keep a single sink, deduplicate at the consumer by identifier     |
+| Log latency is very high       | Collector backlog, downstream rate limiting, retry storm                | Look at buffer usage, retry and drop counts          | Rate limiting, backoff, scaling, downsampling                     |
+| Log volume suddenly rises      | Debug level not turned off, infinite loop, retry storm                  | Compare write rate with request rate                 | Auto-expiring dynamic levels, rate limiting, fix retries          |
+| Disk fills up                  | Rotation not configured, oversized single entries, cleanup task failing | Check container logs and index disk watermark        | Configure rotation, limit entry size, verify retention policy     |
+| Query times out                | High label cardinality, large time range, excessive body parsing        | Look at stream count, query time range, and parser   | Remove high-cardinality labels, shorten range, pre-aggregate      |
+| Sensitive fields leak          | redact paths do not cover deep nesting or arrays                        | Spot-check raw logs and nested fields                | Add paths, verify with samples before release, restrict access[2] |
+| Stack trace split across lines | Human-readable or multi-line format enabled in production               | Check collector parse failure count                  | Switch production to JSON Lines                                   |
+| Logs completely missing        | Wrong level threshold, no flush on exit, collector not started          | Check process stdout, flush, and collector input     | Fix configuration, graceful exit, add pipeline monitoring         |
+
+This table lists entry points by symptom, but fixes must go back to the corresponding layer: empty objects are a field serialization problem, duplicates and missing logs are an output or collection pipeline problem, and query timeouts are an index or query-writing problem. pino's default serializer already includes err, but custom error classes, nested cause, or non-top-level fields can still lose information[1]; redaction leaks usually come from paths that do not cover nested structures or arrays[2]. Treat each row as a starting point for investigation, confirm the cause before changing configuration, and avoid patching only the surface symptom.
+
+### 8.2 Troubleshooting Order
+
+First confirm whether the application is writing logs at all. Look directly at stdout in the container, or run the same request locally and capture the output, checking the effective level, whether serialization throws, and whether logs land in the expected fields. If the application itself produces no output, there is no need to check the collector or storage; common causes include a level threshold higher than the event level, dynamic level adjustment not taking effect, async output not flushed before process exit, and middleware not creating a child logger for the request.
+
+Next confirm whether the collector received and parsed the logs successfully. Check the collector's input rate, parse failure count, buffer usage, and drop count: an input rate of zero points to a problem with the log file path, runtime format, or collector process; rising parse failures usually come from format changes, such as multi-line formatting accidentally enabled in production, a non-JSON prefix added to logs, or the wrong parser chosen for Docker versus CRI runtimes. Tail-based collectors must be able to follow new files after rotation; check whether collection offsets and file identifiers are updated when necessary.
+
+Then confirm whether storage accepted the writes. On the Loki side, check stream count, write rejections, and rate limiting information; on the Elasticsearch side, check indexing rate, rejected threads, mapping conflicts, and disk watermark. Storage rejections usually come from high-cardinality labels causing stream count to spiral, shard or disk watermarks being too high, or field type mapping conflicts; handle them according to the error message and do not suspect the query statement for now. If writes are normal but data within the retention period is missing, check whether the retention policy and deletion tasks cleaned it up early.
+
+Troubleshoot the query side separately. The most common errors are a wrong time range, inconsistent time zones, or mismatched label value case; next is putting high-cardinality conditions into the label selector, or writing the body filter incorrectly. Simplify the query to select a single stream, confirm that the stream has data in that time range, then add back filters and parsing conditions step by step; this quickly locates which condition fails to match. For Elasticsearch queries, check whether fields are mapped as keyword and whether the query uses term or match.
+
+### 8.3 Postmortem and Regression
+
+Missing or incorrect logs often persist for a while before being noticed; they are chronic problems, unlike a single request failure with a clear error page. The postmortem needs to answer: when did logs start going missing or becoming distorted, why did monitoring not catch it earlier, which query or ratio could have detected it, and how do we confirm after the fix that it will not recur. Fixes should land in configuration and tests, not stop at changing a level or adding a serializer.
+
+Supporting monitoring can start with two ratios: the ratio of log write rate to request rate per service, and the ratio of collector drop count to input count. A sudden drop in the write-rate-to-request-rate ratio suggests a problem in one of application output, collector parsing, or storage writes; a sudden rise suggests debug level left on, a retry storm, or a loop. Ratios are more stable than absolute volumes, but changes in sampling strategy or traffic composition also shift the ratio, so monitoring should record the sampling rate and deployment version alongside it to avoid mistaking normal changes for failures.
+
+For regression checks, use a fixed script to send a batch of requests with unique markers, then verify three things: logs are queryable within the time limit agreed by the system (for example, 1 minute); request_id or trace_id links the entry point, internal steps, and downstream calls; and Authorization, Cookie, password, and token in the samples are all replaced. Run this after every change to the field dictionary, logger configuration, collector configuration, or retention policy, plus an automated recovery check for forced rotation and temporary level changes. Writing these checks as scripts or pipeline steps costs very little and can catch most pipeline configuration regressions before release.
+
+---
+
+## 9. Cost and Boundaries
+
+Chapter 8 dealt with troubleshooting when logs are incomplete or incorrect; beyond troubleshooting, a logging system also faces continuous cost pressure. Cost is determined jointly by write volume, compression ratio, retention period, replica count, indexing and metadata overhead, and query frequency; looking only at the storage unit price easily leads to wrong conclusions. This chapter gives a reproducible cost model, the trade-off boundaries between self-hosting and managed services, and an acceptance checklist that can be verified before release.
+
+### 9.1 Cost Worked Example
+
+Storage usage can be estimated with the following relationship:
+
+Storage volume = daily raw log volume × retention days ÷ compression ratio × replica count × (1 + metadata and index overhead ratio)
+
+Using the parameters from Chapters 3 and 7: 41.472 GB of raw logs per day (that is, 41,472,000,000 bytes), 30 days of retention, a compression ratio of 8, 2 replicas, and 20% index and metadata overhead; the following examples all substitute the exact daily raw volume:
+
+41.472 × 30 ÷ 8 × 2 × 1.2 = 373.248 ≈ 373.2 GB
+
+When retention drops from 30 days to 7 days, usage is 41.472 × 7 ÷ 8 × 2 × 1.2 = 87.0912 ≈ 87.1 GB, which is 7 ÷ 30 ≈ 23.3% of the 30-day plan. The compression ratio has an equally clear effect on the result: if the measured compression ratio is only 5 rather than 8, 30-day usage becomes 41.472 × 30 ÷ 5 × 2 × 1.2 = 597.1968 ≈ 597.2 GB, exceeding the 500 GB budget; if daily write volume doubles during peak periods to 82.944 GB, 30-day usage at 8x compression is 82.944 × 30 ÷ 8 × 2 × 1.2 = 746.496 ≈ 746.5 GB. Both the compression ratio and the peak factor need to be measured from real logs; when using planning assumptions, run a sensitivity analysis to confirm whether the budget still holds.
+
+Query frequency does not directly increase storage volume, but it consumes CPU, memory, and cache. Queries with long time ranges, wide label selectors, and full parsing of message bodies accumulate cost by refresh count if dashboards refresh them frequently. Cost optimization starts by ranking by query value: audit logs cannot be deleted or sampled; error logs retain the complete scene; access logs can be downsampled by route; debug logs get a shorter retention period; high-frequency info logs on the normal path can be sampled while counter metrics are kept alongside. Then compare tiered storage, archiving, and compression; no matter how high the compression ratio, it cannot make up for writing excessive data that nobody queries. Budget and retention period are best determined together: if 30 days of retention is required with a 30% safety margin reserved, the usable portion of a 500 GB budget is 350 GB; working backward with 8x compression, 2 replicas, and 1.2x overhead, the raw log volume it can hold is 350 × 8 ÷ (2 × 1.2) ≈ 1,166.7 GB, and at 41.472 GB/day, 1,166.7 ÷ 41.472 ≈ 28.1 days, so retaining 30 days requires adjusting one of retention period, sampling rate, or budget.
+
+### 9.2 Boundary Notes
+
+The trade-off between a self-hosted logging system and a managed service does not depend only on daily write volume. Self-hosting requires taking on collectors, storage clusters, index maintenance, version upgrades, capacity expansion, and on-call response, and its fixed costs include engineering labor; when log volume is very small, the usage-based fees of a managed service are often lower than the fixed investment of self-hosting, but the exact crossover depends on pricing and team structure. A simplified model can be used to judge this: let the self-hosted monthly fixed cost be F_s and unit variable cost be v_s, the managed monthly fixed cost be F_m and unit variable cost be v_m, and the monthly processed volume be V; then self-hosted and managed costs are equal when:
+
+V = (F_m − F_s) ÷ (v_s − v_m)
+
+Assume a set of purely illustrative quotes: F_s = 2,000 CNY/month, v_s = 0.10 CNY/GB, F_m = 1,000 CNY/month, v_m = 0.50 CNY/GB; then V = (1,000 − 2,000) ÷ (0.10 − 0.50) = 2,500 GB/month, about 83.3 GB/day; below that monthly volume the managed cost is lower, and only above it does the variable-cost advantage of self-hosting show. Real decisions must substitute labor cost, compliance requirements, and failure responsibility into the parameters; the formula only provides a basis for comparison.
+
+Serverless and short-lived tasks are not suited to relying on local file buffering. A function instance may be reclaimed after going idle, and when logs are written to local files and uploaded in batches, the last batch not yet uploaded disappears with the instance; a more reliable approach is to write directly to stdout and let the platform collect it, or send synchronously to a remote logging service and confirm the write succeeded before returning. Decoupling log writing from the business response can reduce latency, but it requires accepting a small risk of loss, or waiting for the write to complete on critical events.
+
+Scenarios with high compliance requirements should separate audit logs from ordinary application logs. Audit logs are stored separately in a controlled index or storage, do not participate in sampling or automatic degradation, have a tamper-resistant write path (for example append-only writes, object locking, or hash chains), leave access audit records for read behavior, and follow applicable regulations and industry standards for retention, confirmed by compliance personnel. Deletion operations must cover primary storage, replicas, snapshots, and archived copies, and retain the deletion basis and execution records. The content of this section is engineering practice advice and does not constitute legal or compliance professional opinion.
+
+### 9.3 Acceptance Checklist
+
+The checklist is ordered by verifiability; each item can be confirmed before release with a single command, a single query, or a single drill:
+
+- Required fields complete: spot-check raw logs to confirm every record contains timestamp, level, service, env, and event, with field types matching the dictionary.
+- Error objects serializable: write a plain Error and a custom error with code and cause separately, and confirm type, message, stack, code, and the cause chain are complete, with no empty objects.
+- Context correlatable: send a test request with a unique marker and use request_id or trace_id to find the entry point, internal steps, and downstream logs.
+- Output and format stable: production outputs only JSON Lines to stdout, the captured raw output can be parsed as JSON, and human-readable format has not entered the production configuration.
+- Levels and sampling controllable: errors and audit events do not participate in sampling, and the sampling rate is written to records or metrics; temporary level changes have access control, auditing, and automatic recovery.
+- Collection pipeline observable: the collector is configured with buffer limits, retry backoff, and priority-based dropping, and parse failures and drop counts have metrics and alerting.
+- Rotation and disk safety: the container runtime or kubelet is configured for log rotation, logs have no gaps after forced rotation, and node disk watermarks have tiered alerting.
+- Retention and deletion complete: retention policies are tiered by purpose, deletion covers replicas, snapshots, and caches, and deletion operations leave records.
+- Redaction effective: verify replacement results with sample logs containing Authorization, Cookie, password, and token, spot-check production logs for no plaintext sensitive fields, and confirm secrets have not entered the code repository.
+- Queries and dashboards usable: common queries have saved entry points and a default short time range, error log queries for the last 7 days meet the agreed time limit, and both abnormal log volume and query timeouts are monitored.
+
+---
+
+## 10. Conclusion
+
+Returning to the question at the start: before a log is written, you need to determine what event it is, which category of purpose it belongs to, and which fields it carries, and then decide whether to sample it, where to send it, and how long to keep it. The order of transforming a Node.js logging system follows from this: purpose-based layering determines retention and sampling policies, fields, format, and redaction determine what can be queried later, levels and sampling determine write volume, request context strings together a single invocation, collection and buffering determine whether data is lost during failures, and storage indexing and retention policies determine query cost and data lifetime.
+
+The formulas and parameter examples in this book illustrate structure rather than replace real measurement. The 800 bytes, 8x compression, 2 replicas, 20% overhead, and 500 GB budget should all be replaced with observed values from your own service; when traffic peaks, field structure, or query patterns change, capacity and cost must be recalculated. The same applies to the troubleshooting table and acceptance checklist: they fix common failure points and verification actions, while specific thresholds need to be adjusted to the risk the business is willing to accept.
+
+The scope and boundaries should also be stated clearly. When log volume is small and the team has no dedicated operations staff, a managed service may be less trouble than self-hosting; short-lived tasks cannot rely on local file buffering; audit logs and high-compliance scenarios need separate storage, access auditing, and regulatory confirmation. Making trade-offs around these constraints is more useful than pursuing some "best logging stack." For the system design of metrics, traces, and alerting, continue with [APM and Observability: Metrics, Traces, and Alerting Design](/posts/apm-performance-monitoring-guide); for log-related access control, secret management, and input boundaries, see [Node.js Application Security: Input, Dependencies, and Runtime Protection](/posts/nodejs-security-guide).
+
+---
+
+## References
+
+1. pino. API. [pino API documentation](https://getpino.io/#/docs/api)
+2. pino. Redaction. [pino Redaction documentation](https://getpino.io/#/docs/redaction)
+3. Node.js. Asynchronous context tracking. [Node.js Asynchronous context tracking](https://nodejs.org/api/async_context.html)
+4. W3C. Trace Context. [W3C Trace Context](https://www.w3.org/TR/trace-context/)
+5. Grafana Labs. Understand labels. [Grafana Loki: Understand labels](https://grafana.com/docs/loki/latest/get-started/labels/)
+6. Grafana Labs. Query Loki. [Grafana Loki: Query Loki](https://grafana.com/docs/loki/latest/query/)
+7. OWASP. Logging Cheat Sheet. [OWASP Logging Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html)
+8. Google SRE. Monitoring Distributed Systems. [Google SRE Book: Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/)
+9. Elastic. Index lifecycle management (ILM). [Elasticsearch ILM documentation](https://www.elastic.co/docs/manage-data/lifecycle/index-lifecycle-management)
+
+---
+
+## Appendix: Core Glossary
+
+The table below summarizes terms that recur throughout the article, ordered by their position in the logging pipeline for easy reference; the mechanisms and worked examples for each term are developed in the corresponding chapters.
+
+| Term               | Explanation                                                                                              | Role in the logging system                                                            |
+| ------------------ | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Structured logging | A logging form that records events with fixed fields                                                     | Lets logs be filtered, aggregated, and correlated by field                            |
+| JSON Lines         | A text format with one complete JSON object per line                                                     | The basis for line-by-line parsing by collectors and query tools                      |
+| Log level          | An enum and numeric value indicating event severity                                                      | Controls output thresholds, filtering scope, and alerting boundaries                  |
+| Sampling           | Retaining a portion of logs by ratio or rule                                                             | The main means of controlling write and storage cost                                  |
+| Tail sampling      | Buffering first, then deciding to keep or drop based on request outcome                                  | Preserves the scene of errors and slow requests, at the cost of latency and buffering |
+| request_id         | An identifier for a single request or task execution                                                     | Strings together the complete processing within one service                           |
+| trace_id           | An identifier for a distributed call chain                                                               | Correlates logs and trace spans across services                                       |
+| traceparent        | The HTTP propagation header defined by W3C Trace Context                                                 | Carries trace-id, parent-id, and sampling flags                                       |
+| AsyncLocalStorage  | Node.js's asynchronous context storage mechanism                                                         | Preserves request identifiers and child loggers across async boundaries               |
+| Backpressure       | Pressure that accumulates in the collection pipeline when downstream processing capacity is insufficient | Determines buffer size, drop policy, and recovery speed                               |
+| Label cardinality  | The number of combinations of label values                                                               | Affects Loki's stream count, index size, and query cost                               |
+| Log stream         | A set of logs sharing the same set of labels                                                             | The basic unit of storage and querying in Loki                                        |
+| Inverted index     | A mapping from terms or field values to documents                                                        | Determines Elasticsearch's search and aggregation speed                               |
+| Retention period   | How long logs are kept before deletion                                                                   | Affects storage cost, troubleshooting capability, and compliance requirements         |
+| Redaction          | Replacing or removing sensitive fields before writing                                                    | Reduces the scope of leakage and compliance risk                                      |
+| ILM                | Elasticsearch index lifecycle management, migrating and deleting by phase                                | Controls storage cost, replica count, and query performance                           |

@@ -1,0 +1,918 @@
+---
+title: 'Frontend Containerization: Docker, Compose, and k3d in Practice'
+summary: 'Bring frontend build, preview, integration testing, and deployment into a single environment contract: explain the responsibility layering and caching mechanism of multi-stage Dockerfiles, service orchestration with Compose, image import and routing configuration for a local k3d cluster, and provide build cache, image pull, and cost models with explicit assumptions and recomputation formulas, a failure troubleshooting table, and applicability boundaries.'
+category: 'DevOps'
+tags: ['Docker', 'Compose', 'k3d', 'Frontend Deployment', 'Local Cluster']
+author: 'Max Zhang'
+date: '2022-05-21'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+When the same frontend source code produces different results on a developer's laptop, a CI build machine, and a local cluster, the cause is usually not a single instruction in the Dockerfile. Rather, the responsibilities of the build stage and the runtime stage have not been clearly separated, and environment-related conventions are scattered across multiple files. The developer's machine has global tools installed, CI uses a different Node version, and the static directory and routing rules in the cluster differ from local preview. All of these differences ultimately show up as "it works here but not there."
+
+The direct product of containerization is the image, an immutable artifact containing the files and configuration the application needs to run; a container is a running process instance of an image. When packaging a frontend as an image, the work that truly determines maintainability happens in the division of labor inside the image: source code, dependency installation, build tools, and local caches stay in the build stage, while the runtime stage receives the compiled static files or server-side process, paired with a minimal HTTP server. Image layer count, image size, and startup time are all constrained by this boundary.
+
+Around this boundary, you need an environment contract that can be checked. The contract records the listening port, health check path, static file directory, frontend and backend path prefixes, required environment variable names, time zone and encoding, and exit signal handling. Compose and Kubernetes manifests are filled in according to this contract, and image tags and repository documentation point to the same set of values. Once the contract changes, the related configuration must be updated together; otherwise the container can start, but traffic will not reach the right place.
+
+The scope of this article covers frontend build artifacts and the runtime environment, multi-stage Dockerfiles, local Compose orchestration, the k3d local cluster, configuration and secrets, Ingress and caching, a complete example, failure troubleshooting, and cost and scope boundaries. k3s is a lightweight Kubernetes distribution, and k3d runs k3s nodes inside Docker containers with a load balancer in front[5][6]; the two are suitable for local validation and CI and do not take on the high availability responsibilities of a production cluster. The article proceeds in the order of build, orchestration, cluster, configuration, networking, example, troubleshooting, and cost. All timing, size, and traffic figures in the article state their parameter assumptions and are used to demonstrate calculation relationships; readers can substitute measurements from their own projects. Web sources are listed with numbered references at the end of the article.
+
+---
+
+## 1. Build Artifacts and Runtime Environment
+
+Starting from the environment contract, the first step is to recognize the deliverable itself. A frontend project may produce pure static files, a service that needs a Node process for rendering, or pre-rendered pages generated at build time; different artifacts have different runtime dependencies and caching strategies, and what should be kept in the image changes accordingly. These distinctions then flow into the configuration of the static runtime, the way the three environments are aligned, and a checkable environment contract.
+
+### 1.1 What Kinds of Build Artifacts Exist
+
+By where rendering happens, frontend artifacts fall roughly into three categories: single-page applications, server-side rendering, and static generation. This classification affects build output, runtime processes, and caching units, and also determines where the container boundary is drawn.
+
+| Artifact type | Build output                          | Runtime environment   | Caching focus                                          | Image boundary                                                 |
+| ------------- | ------------------------------------- | --------------------- | ------------------------------------------------------ | -------------------------------------------------------------- |
+| SPA           | Entry HTML, hashed assets, and images | Static HTTP service   | Entry HTML revalidated, hashed assets cached long-term | Only build artifacts and the HTTP server                       |
+| SSR           | Node service code, static assets      | Node runtime          | Pages cached differently by data and user state        | Node process, dependencies, and static assets must all be kept |
+| SSG           | Pre-rendered HTML and static assets   | Static service or CDN | HTML updated on regeneration, assets cached by hash    | Can reuse a static image or upload directly to a CDN           |
+
+Single-page application routing happens in the browser; when the server receives an unknown path, it needs to return the entry HTML so the frontend router can take over. The build output includes the entry HTML plus content-hashed JavaScript, CSS, fonts, and images; the entry file references the current version's hashed filenames, so the cache lifetimes of the HTML and the asset files must be set separately.
+
+Server-side rendering starts a Node process at runtime and returns HTML, while static assets can still be served by the same process or a separate static server. Each instance bears rendering computation and memory usage, so scaling assessments need to include rendering time in the capacity model; the image cannot contain only Nginx, but must also keep the runtime code and its production dependencies.
+
+Static generation produces complete HTML at build time and is usually handled as static files at runtime. Data updates require regenerating and publishing pages, and the refresh strategy depends on how often pages update and on the CDN's caching rules. The choice among the three forms depends on first-screen requirements, data freshness, and operational capability, and is not directly related to whether containers are used.
+
+### 1.2 What the Runtime Needs
+
+Once the artifact type is determined, the runtime task reduces to providing file serving that is reachable, probeable, and cacheable. A static site typically needs a stable HTTP server, correct MIME type mapping, single-page application fallback rules, a health check endpoint, and explicit caching and compression policies.
+
+MIME type errors cause browsers to refuse to execute module scripts or misjudge resource types. Extensions such as `.mjs`, `.woff2`, and `.webp` are easy to miss in a minimal configuration; the symptom may be a blank screen, fonts not taking effect, or images failing to load, while the server access log still records 200. After the build completes, checking the `Content-Type` in response headers with a real browser or `curl` is more reliable than merely checking whether files exist.
+
+Deep routes in a single-page application cannot map directly to disk files, so unknown paths need to fall back to the entry HTML. Nginx's `try_files` checks in order whether a file or directory exists and continues processing once the first existing target is hit; when none of the candidates exist, it internally redirects to the final URI[13]. The fallback rule applies only to page paths; the static asset directory should handle missing files separately so that script requests do not mistakenly receive HTML.
+
+The health check endpoint distinguishes "the process has started" from "the service can accept traffic." Nginx can directly return a fixed 200 response, for example at `/healthz`, letting container orchestration and Kubernetes probes determine whether the process can still respond; whether API dependencies are available is the responsibility of the call chain or a separate dependency check, and a static server should not be judged dead because a database is briefly unavailable.
+
+Directory listing should remain disabled, to avoid returning a file listing when an unknown directory is accessed and leaking the build structure. The compression policy needs to be validated together with the caching policy: text resources can be compressed at response time or have compressed copies generated at build time; when pre-compressed files are used, the response headers must carry the correct encoding marker, since without it the browser may treat compressed bytes as plaintext.
+
+### 1.3 Consistency Across Three Environments
+
+Differences among local, CI, and the cluster usually come from four places: the Node version, the package manager and lockfile, the base image's OS libraries, and environment variable naming. If these inputs are not aligned, the build result lacks reproducibility.
+
+The Node version needs to be written both into the version file and into the Dockerfile, and CI reuses the same base image tag or digest. If Node is upgraded only locally while CI still uses an old version, the build artifact may expose syntax or API differences only at runtime, and troubleshooting costs more than failing directly at build time. The package manager must likewise be pinned to a version, to avoid differences in how different major versions handle peer dependencies changing the dependency tree; teams can write the package manager version into the version field of `package.json` and check it in CI.
+
+Dependency installation should prefer a command that installs strictly according to the lockfile, such as `npm ci`, and the lockfile itself must be committed to version control. `npm install` may update dependency resolution when the lockfile is missing or the manifest and lockfile are inconsistent, so image builds end up passing today and failing tomorrow. When switching to pnpm or Yarn, follow the same principle: the lockfile, install command, and package manager version form a fixed combination.
+
+Differences in the base image's libc are also a build input. Alpine uses musl, and some dependencies with native extensions have no prebuilt packages and must be compiled on the spot, making builds slower or failing; Debian slim is usually compatible with the prebuilt artifacts of common native dependencies. Which side to choose should be based on actual testing of the project's dependencies, and the build stage and runtime stage do not have to use the same distribution.
+
+Environment variables are more prone to silent drift. The local `.env`, CI repository variables, and the cluster's ConfigMap or Secret use the same set of variable names, and the application explicitly validates missing entries at startup; when a variable name is misspelled, the process may still start and only discover an empty value when a request arrives. Variable types and default values go into the environment contract, and example values and real values are managed separately.
+
+### 1.4 Environment Contract
+
+The environment contract is a checklist of conventions inside the repository that describes the interface through which the image exchanges information with the external environment. It does not need a complex format; the key is that the Dockerfile, Compose file, Nginx configuration, Kubernetes manifests, and CI scripts reference the same set of values.
+
+| Contract item       | Example                                   | Where used                                                   | Linked changes when modified                            |
+| ------------------- | ----------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------- |
+| Listening port      | 80 inside the container                   | Nginx `listen`, Dockerfile `EXPOSE`, Service port            | Compose port mapping, probe port, Ingress backend port  |
+| Health path         | `/healthz`                                | Nginx configuration, Compose health check, Kubernetes probes | Probe parameters and load balancer health check         |
+| Static directory    | `/usr/share/nginx/html`                   | Dockerfile copy target, Nginx `root`                         | Build artifact output path and file permissions         |
+| API prefix          | `/api`                                    | Nginx proxy location, Ingress path, frontend request path    | CORS or same-domain proxy strategy                      |
+| Variable names      | `APP_ENV`, `API_PROXY_ORIGIN`             | Runtime configuration, ConfigMap, Secret                     | Templates, startup scripts, and deployment environments |
+| Process and signals | Foreground process, responds to `SIGTERM` | Container entry command, application graceful shutdown logic | Rolling updates and termination grace period            |
+
+Each item in the table has clear consumers. When the port changes from 80 to 8080, the Nginx listen directive, the Dockerfile expose declaration, the Compose port mapping, the Kubernetes container port, the Service target port, and the probe port need to be adjusted in sync; miss any one of them and the container ends up "started but unreachable" or "readiness probe keeps failing."
+
+Time zone and character encoding also go into the contract. Containers usually default to UTC; when the frontend formats time according to the user's time zone, server-generated timestamps and log time zones need to align; when Chinese filenames or specific locale formats are needed, set UTF-8 encoding in the image or deployment and verify it in the startup check. Exit signals need to be handled correctly by the entry process: Nginx enters a graceful shutdown flow upon receiving `SIGTERM`, and a Node process listens for the signal itself and stops accepting new requests; when the container entry is not a foreground process, the signal may not reach the application, and rolling updates will directly cut off in-flight requests.
+
+Resource baselines can also go into the contract, such as idle memory, single-instance startup time, and total static directory size. The values are used to trigger review rather than to serve as capacity commitments: when build artifacts grow significantly, image size, node pulls, and caching strategy all need to be re-evaluated.
+
+---
+
+## 2. Dockerfile Layering
+
+Chapter 1 explained what should be kept in the runtime stage. Translating that boundary into a Dockerfile requires multi-stage builds to isolate the build environment from the runtime environment, and then, through instruction ordering, cache mounts, build context exclusions, and base image selection, letting everyday changes reuse existing layers as much as possible while keeping the final image auditable.
+
+Dockerfile instructions form layers, and the builder reuses an existing layer when the instruction and its input files have not changed[2]. A cache hit depends on whether an instruction and all the layers before it remain consistent, so the order in which files are copied often matters more than how any single instruction is written. Putting infrequently changing dependencies first and frequently changing source code later is the basic ordering for layering; multi-stage builds, cache mounts, and `.dockerignore` are the concrete ways this ordering is applied at different points.
+
+### 2.1 Multi-Stage Builds
+
+A multi-stage build uses multiple `FROM` instructions in the same Dockerfile. Each `FROM` starts a new stage, stages can be based on different base images, and files needed from a previous stage are copied with `COPY --from`[1]. A typical frontend project is split into three stages: dependency installation, build, and runtime, with the runtime stage receiving only the build artifacts and runtime configuration.
+
+The build stage keeps Node, the package manager, source code, development dependencies, and temporary files, none of which enter the final image. The final image is based on Nginx or another static server and contains the runtime configuration and the `dist/` artifacts; build tools, source code, and `node_modules` are left behind in earlier stages[1]. Fewer executable tools and files in the image narrows the attack surface, but security still depends on base image patches, process permissions, and configuration; multi-stage builds must not be treated as a complete security solution.
+
+The number of stages only needs to follow responsibilities; splitting too finely increases the complexity of maintenance and cache relationships. The three stages of dependency installation, source build, and runtime already cover common frontend projects; if a project needs to generate internationalization resources or precompressed files separately, you can add a step in the build stage rather than creating an independent stage for every command. To check whether build content has leaked into the final image, use `docker image ls` to observe the size, then `docker history` to inspect where layers come from; once you find an abnormally large layer, go back to the Dockerfile and verify the copy scope.
+
+The build stage can reuse the same base image tag so that the dependency layer and build layer share the download cache; the runtime stage instead chooses an image that provides static serving. Separating the two has another benefit: the runtime image is updated less frequently than the build tool image, so small frontend changes do not require redistributing the full build environment.
+
+### 2.2 Dependency Layer and Source Layer
+
+The dependency layer can be reused only if the manifest files have not changed. Copy `package.json` and the lockfile first, then install dependencies, then copy the business source code; when a line of business code changes, the dependency manifest is unchanged, the dependency installation layer hits the cache, and the build only needs to rerun the bundling step.
+
+The caching rule given in the Docker documentation is that the builder reuses an existing layer when the instruction and the files it depends on have not changed[2]. Therefore, copying source code before installing dependencies causes every code change to invalidate the dependency layer and rerun the full download and installation. Splitting manifest copying and dependency installation into two steps lets the cache boundary stop where the lockfile changes; when the lockfile changes the dependency layer is invalidated, and when source code changes only the source and bundling layers are invalidated.
+
+BuildKit cache mounts further reuse the package manager's download cache. Mounting the npm cache directory into the build process with `RUN --mount=type=cache,target=/root/.npm npm ci` means that even if the dependency layer is rebuilt because the manifest changed, already downloaded packages can still be reused from the cache directory[2]. This mechanism requires the builder to support BuildKit and the corresponding Dockerfile syntax; the legacy builder does not parse `--mount`, so the build errors out or ignores the expected behavior, and teams should confirm in CI which builder is actually in use.
+
+Layer caching and cache mounts solve different problems. Layer caching reuses the entire result of an instruction and requires the instruction and input files to stay consistent; cache mounts preserve the package manager's download directory and reduce network downloads when the dependency layer is invalidated. Both share the precondition that the cache storage has not been cleaned or isolated; remote and local caches in CI need to be configured and verified separately.
+
+| Stage                   | Typical Input                              | Invalidation Condition                      | Reused Content                                |
+| ----------------------- | ------------------------------------------ | ------------------------------------------- | --------------------------------------------- |
+| Base image              | Pinned Node or Nginx tag                   | Base image tag or digest changed            | System libraries and runtime                  |
+| Dependency manifest     | `package.json`, lockfile                   | Dependency declarations or lockfile changed | Manifest file layer                           |
+| Dependency installation | Manifest and package manager cache         | Manifest changed or cache mount invalidated | `node_modules` or download cache              |
+| Source and build        | `src/`, build configuration, static assets | Source or configuration changed             | Earlier layers that hit the cache             |
+| Build artifacts         | `dist/`                                    | Bundling step executed or artifacts changed | Used only for copying into the next stage     |
+| Runtime image           | Nginx configuration and artifact layer     | Artifacts or runtime configuration changed  | Unchanged base image and configuration layers |
+
+This table lists the inputs that affect caching by logical responsibility and does not correspond to a fixed number of layers in `docker history`; a single stage may contain multiple layers from the base image, or fewer layers because instructions were merged. When investigating cache issues, focusing on which column's input changed is more effective than memorizing specific layer numbers.
+
+### 2.3 .dockerignore
+
+The build context is the set of files that `docker build` collects and hands to the builder, by default including everything under the build directory. If the project directory contains `node_modules`, `.git`, local build artifacts, coverage reports, and logs, those files are scanned and transferred first, so time and disk cost are paid before the build even executes its first instruction.
+
+Placing a `.dockerignore` at the root of the build context excludes files and directories using rules similar to `.gitignore`[2]. A typical exclusion list for a frontend project includes:
+
+```
+node_modules
+.git
+dist
+coverage
+*.log
+.env
+.env.*
+```
+
+The exclusion list reduces transfer volume and also reduces the chance of sensitive files entering the build context. Files that are not `COPY`ed usually do not enter the final image, but excluding secret files from the context lowers the risk of mistakes and cache residue. `.dockerignore` and `.gitignore` are two independent rule sets, so newly appearing local cache directories, test artifacts, or editor temporary files need to be checked in both; checking the context transfer size in the build log before committing tells you whether the exclusion rules are still effective.
+
+Changes to the build context are sometimes overlooked: a project adds an archive, a database file, or design assets, transfer time suddenly increases, yet no code change was triggered. Making context size part of the build check, or periodically comparing the exclusion list, lets this kind of problem surface during CI.
+
+### 2.4 Base Images and Size
+
+The base image determines the runtime environment and the available system libraries. The build stage can use a Node image with the full toolchain, or choose Debian slim or Alpine depending on native extension compatibility; the runtime stage chooses an Nginx image responsible for serving static files. Tags should be pinned to a specific version or digest to avoid `latest` changing the build result of the same Dockerfile after an upstream release; submit base image upgrades as a separate change and run the build, preview, and security scan.
+
+Alpine is smaller, but musl libc is incompatible with precompiled binaries of some native dependencies; when installation fails or runtime behaves abnormally, switching to the slim variant is often more controllable than temporarily adding compilation tools in the build stage. The runtime stage can use a non-root Nginx variant listening on port 8080, with the container port, Service port, and probes updated accordingly; these values all belong to the environment contract from Chapter 1, so changing one requires checking every consumer.
+
+Whether the size is reasonable should be judged from actual build results rather than fixed numbers. Use `docker image ls` to record the runtime image size, `docker history` to find abnormally large layers, and then evaluate, together with the fonts, images, and prerendered pages the business needs, whether further compression is worthwhile.
+
+<Layers
+  label="Logical layers from build stage to runtime image"
+  caption="The diagram divides the build and runtime boundary by responsibility to help locate cache and size issues; the actual number of image layers is determined jointly by the base image and the Dockerfile instructions."
+>
+  <Layer title="Build base image" note="Node runtime and package manager, present only during the build" tone="mint" />
+  <Layer
+    title="Dependency manifest and installation"
+    note="Dependency layer and download cache can be reused while the lockfile is unchanged"
+  />
+  <Layer
+    title="Source and bundling"
+    note="Copies source and generates dist/; everyday changes mainly trigger this layer"
+    tone="amber"
+  />
+  <Layer
+    title="Runtime base image"
+    note="Nginx and runtime configuration, providing the foreground process and health endpoint"
+    tone="mint"
+  />
+  <Layer title="Artifact layer" note="Copies only dist/, carrying no source, npm, or node_modules" />
+  <Layer
+    title="Cluster runtime layer"
+    note="Deployment, Service, Ingress, and probes connect under the same contract"
+    tone="amber"
+  />
+</Layers>
+
+The diagram shows, from top to bottom, the relationships among the build environment, dependencies and artifacts, the runtime environment, and cluster integration. The first two layers and the source layer sit in the build stage and do not enter the final image even if they are large; the runtime base image and the artifact layer make up the image delivered to the cluster; the bottom layer represents runtime constraints attached at deployment time and is not part of the image itself. Comparing this diagram with the cache table in Section 2.2 lets you determine which segment a change will affect: changing business code usually reruns only source and bundling, changing the lockfile triggers dependency installation, and changing the base image causes subsequent related layers to be recomputed.
+
+---
+
+## 3. Compose Orchestration
+
+Chapter 2 translated the boundary of build artifacts into a Dockerfile. Once the image can be built independently, the next step is to wire the frontend, API, and database together on a single machine according to the contract; Compose describes services, networks, volumes, and dependencies in a single YAML file and provides internal DNS, health checks, and configuration injection. Putting these pieces into one Compose file requires handling service discovery, startup order, data volumes, and environment variables, as well as switching between development and preview modes; these configurations also serve as a reference for the cluster manifests in Chapter 4.
+
+Compose targets single-machine multi-container orchestration and suits local integration testing, automated testing, and lightweight preview environments. Production requirements such as rolling updates, cluster scheduling, secret management, and multi-node fault tolerance exceed Compose's responsibilities and are not handled by it; keeping in mind that Compose field names differ from Kubernetes manifests, the two can still share the same environment contract.
+
+### 3.1 Services and Networks
+
+A Compose file can define multiple services, each coming from an image or a local build. Compose creates a bridge network named `<project-name>_default` by default, attaches the current project's services to the same network, and registers each service in internal DNS under its service name, so other containers can reach it directly by service name without recording container IPs[4].
+
+Container IPs change when containers are recreated, while service names stay stable, so configuration should use service names. Inside a frontend container, `localhost` points to the container itself, not the host; to reach the API, use the Compose service name and container port, for example `api:9000`. Only when the host accesses a container through a published port do you use the host's address and mapped port.
+
+| Service | Image or Build          | Container Port | Host Port     | Responsibility                         |
+| ------- | ----------------------- | -------------- | ------------- | -------------------------------------- |
+| web     | Build current directory | 80             | `8080:80`     | Static assets and `/api` reverse proxy |
+| api     | `site-api:local`        | 9000           | Not published | Business API and health check          |
+| db      | `postgres:16-alpine`    | 5432           | Not published | Local development data                 |
+
+In the table, only the web service publishes a port to the host, while api and db stay on the Compose internal network. This way the browser sees only one entry point, and the API and database are not exposed to the host for the sake of development convenience; when a temporary database connection is needed, handle it through port forwarding or a one-off mapping. Service names appear in network DNS, proxy configuration, and later Kubernetes manifests alike, so renaming one affects every place that references it; verify with a repository search before committing.
+
+Frontend code sends requests to the relative path `/api`, which locally is forwarded by Nginx inside the web container to `api:9000`, and in the cluster is handled by the same prefix rule and Service name. Because the request path does not hardcode an environment domain, the frontend build artifacts can reuse the same image across environments.
+
+### 3.2 Health Checks and Dependency Order
+
+`depends_on` controls the order in which services are created and started; by default it only waits for the dependency container to enter the running state, not for the application process to actually become ready[3]. When the database process has started but is still initializing its data directory or running migrations, the API container can already start running, and its first connection may still fail. The Docker documentation distinguishes a container being "running" from being "able to handle requests" and provides conditional dependency syntax[3].
+
+With `condition: service_healthy`, Compose waits for the dependency service's `healthcheck` to pass before creating or starting the dependent service[3]. An API that depends on the database can run a database client readiness command in its health check, and the frontend service then waits for the API to be healthy; scenarios that need to run a migration once can use `service_completed_successfully` to wait for a one-off task to exit successfully before starting subsequent services[3].
+
+Health check commands must be lightweight and must actually exist in the image. Use tools bundled with BusyBox or the application's own probe endpoint, rather than installing a whole client just for probing; if the command does not exist, the health check keeps failing and the container stays in the not-ready state. `interval`, `timeout`, `retries`, and `start_period` together determine the timing of the verdict; when the application needs to run migrations or warm up, leave a startup window in `start_period` so that failures in the initial phase do not immediately exhaust the retry count.
+
+Health checks should only check whether the service itself can do its work, avoiding using external dependency status directly as a liveness criterion. If the database slows down and the health checks of all frontend containers fail together, traffic is removed from all of them at once, and the failure spreads from the data layer to the access layer. A static frontend checks whether its own Nginx can return `/healthz`; the API checks whether the process can respond and whether required dependencies are available, and whether a given check belongs in readiness or liveness depends on the recovery action.
+
+`depends_on` guarantees startup order and is not responsible for connection recovery during runtime. After the database restarts or the connection drops, the application still needs connection pool retry and reconnection logic; when a dependency is restarted through a Compose operation, adding `restart: true` lets the dependent service restart along with it and re-establish connections[3], and whether to enable it depends on the application's own recovery capability. Restart policies such as `restart: unless-stopped` handle process exit and do not fix configuration errors; when restarts repeat, check the logs first to locate the cause of failure.
+
+### 3.3 Volumes and Environment Variables
+
+During development, a bind mount can mount the source directory into the container and, together with a development server, provide hot reload; during preview, the build artifacts in the image are used without mounting source code, so what is verified is exactly the files to be released. A bind mount overrides the contents at the corresponding path inside the container; when the whole project directory is mounted, local files on the host also appear in the container, so the permissions and visibility of environment variable files and cache directories must be checked as well.
+
+Database data goes into a named volume, whose path is managed by Docker and which is easier to migrate across machines than a bind mount. `docker compose down` keeps named volumes by default, while `docker compose down -v` deletes them along with the volumes; teams should write the commands for resetting data and loading seed data into the repository documentation so that new members know how to restore the development state when they get an empty database. When the container process runs as a non-root user, host permissions on the bind-mounted directory may block writes; `permission denied` in the database startup log usually comes from this layer, and you need to adjust directory permissions or switch to a named volume.
+
+Compose uses the name of the directory containing the Compose file as the project name by default and uses it to isolate networks and named volumes across environments. When copying the project directory or starting multiple environments in parallel on one machine, specify the project name explicitly with `-p` or the top-level `name` to avoid networks and volumes colliding.
+
+Environment variables come in two kinds: example files in the repository and real files filled in per environment. `.env.example` keeps key names, types, and placeholder values, while the real `.env` is filled in by local developers and excluded from version control; Compose injects them via `env_file` or `environment`, CI uses repository variables, and the cluster uses ConfigMap or Secret. At every layer, variable names stay consistent with the environment contract, and the application validates missing keys at startup so that an empty configuration is not discovered only when some endpoint is called.
+
+`environment` suits fixed development values written into version control, while `env_file` suits per-machine configuration. Both pass variables into the container environment, and changing them requires recreating the container; a Compose file committed to the repository should not carry secret files, and the database password in the example is only for local development and must not be reused as credentials for shared or production environments.
+
+### 3.4 Development and Preview Modes
+
+Development mode runs a development server, such as Vite's `:5173`, mounts the source code, and enables module hot reload, so the browser refreshes almost immediately after a style or component change. Preview mode runs Nginx, listening on 80 inside the container and mapped to 8080 on the host, using the `dist/` artifacts in the image, so route fallback, cache headers, compression, and MIME behavior all match the image delivery path.
+
+The two modes can be layered with two Compose files: `compose.yaml` defines the shared structure and default images for web, api, and db, while `compose.dev.yaml` overrides only the web service's build target, start command, source mount, and development port. Pass multiple `-f` files in order at startup, and later files override same-named fields in earlier files; the override file contains only the changed items, keeping the base file auditable. Copying the whole configuration lets the two files drift apart over time, and changes to the base file easily miss stale values in the development file.
+
+Preview mode should be brought into the daily workflow as early as possible. The development server serves source modules directly and handles unknown paths, cache headers, compression, and missing static files differently from production Nginx; if the preview container is first opened only before launch, problems get pushed to the release stage. Running the development server and the preview container in parallel day to day is also fine, as long as the ports are separated; Compose errors out immediately when a host port is occupied, and a startup script or a manual port check can locate the conflict before you look at the logs. Start development mode with a combined command such as `-f compose.yaml -f compose.dev.yaml up`, and preview mode with the base file only.
+
+---
+
+## 4. k3d Local Cluster
+
+Compose puts multiple containers on the internal network of a single machine. To verify Kubernetes Deployment, Service, Ingress, and probe behavior, you need a layer of cluster objects on top of those containers; k3d places the nodes and load balancer of the lightweight Kubernetes distribution k3s into Docker containers, which makes it suitable for reproducing cluster-side rules locally. The division of labor between k3d and k3s, cluster creation and port mapping, the two ways to get images into the cluster, and how Deployment, Service, and probes fit together make up this local validation path.
+
+The key to understanding k3d is distinguishing two storage boundaries: the Docker engine holds the images built locally, while the k3s nodes created by k3d run in their own containers, and each node's container runtime has its own view of images. Running `docker build` on the host does not automatically make the new image visible to cluster nodes; getting an image into the cluster requires `k3d image import` or pulling it through a registry[6][7]. This boundary explains many of the later "it runs locally, but the cluster can't pull the image" problems.
+
+### 4.1 Relationship Between k3d and k3s
+
+k3s is a lightweight Kubernetes distribution designed for resource-constrained environments, packaging control plane and node components into a smaller runtime; k3d is a command-line tool for creating and managing k3s clusters, starting k3s node containers in Docker and usually attaching a load balancer container as the cluster entry point[5][6]. In this combination, k3s provides the Kubernetes API and node capabilities, while k3d handles container lifecycle, port mapping, and kubeconfig management.
+
+When k3d creates a cluster, it merges the context into the default kubeconfig so that `kubectl` can access it directly[5]. When multiple clusters exist on the same machine, `kubectl` only uses the current context; before making changes, verify the target with `kubectl config current-context`, and point `KUBECONFIG` at a separate file when necessary. If the context points at the wrong cluster, the manifest names may happen to exist, but the error lands in another environment; during troubleshooting, checking the context comes before inspecting the YAML.
+
+A k3d cluster runs on a single host, so the control plane, nodes, and load balancer share that machine's CPU, memory, and disk, and also share the host's failure domain[5][6]. Increasing the number of agents lets you observe multi-node scheduling, rolling updates, and probe-driven traffic draining, but it cannot verify host power loss, cross-machine network partitions, or high-availability failover as in real production. k3d is better suited to development, automated testing, and pre-staging rule validation; leave production to clusters with multi-node fault tolerance.
+
+### 4.2 Creating a Cluster and Port Mapping
+
+A local cluster with two agents can be created with the following command:
+
+```bash
+k3d cluster create site --agents 2 -p "8080:80@loadbalancer"
+```
+
+`--agents 2` adds two agent nodes beyond the default server[5]; `-p "8080:80@loadbalancer"` maps host port 8080 to port 80 of the serverlb container matching `loadbalancer`, and serverlb then forwards traffic to the cluster nodes[5]. k3d port mapping supports specifying the target through a node filter expression: `@loadbalancer` corresponds to the load balancer in front of the cluster, while forms like `@agent:0` map directly to a specific node[5]. The example uses the load balancer entry point, so Ingress requests do not need to know which node the Pod was scheduled to.
+
+After creation, k3d merges the new cluster's context into kubeconfig by default, and `kubectl get nodes` shows the server and agent nodes[5]. The actual context name is whatever `kubectl config get-contexts` outputs, usually with a `k3d-` prefix; delete the cluster with `k3d cluster delete site`. Before creating the cluster, check whether the host port is already in use; if 8080 is occupied by a local development server, change the mapped port or stop the conflicting process first, to avoid cluster creation failing at port binding or requests never reaching serverlb.
+
+k3s deploys Traefik as the Ingress controller by default[5]. Before installing a custom Ingress controller, confirm that the existing controller matches the Ingress `ingressClassName` or annotation rules, so that two controllers do not contend for the same entry point; when validating Ingress locally, check whether the controller is ready before investigating the rules themselves.
+
+### 4.3 Image Import and Local Registry
+
+There are two common paths for getting images into a k3d cluster. The first is direct import: once Docker has built `site-web:local` locally, run `k3d image import site-web:local -c site`, and the command loads the image from Docker into the nodes of the specified cluster[7]. Import requires no registry to maintain and suits one-off validation and small images; after every code change you must import again, and the larger the image and the more nodes, the more noticeable the cost of repeated transfer. The import mode can be selected with a command option, where `auto`, `direct`, and `tools` correspond to different transfer mechanisms[7].
+
+The second is to use a local registry. First create the registry container:
+
+```bash
+k3d registry create registry.localhost --port 5000
+```
+
+This command prefixes the container name managed by k3d with `k3d-`, so the actual registry name is `k3d-registry.localhost`, accessed from the host on port 5000[6]. After building the image, you can push it from the host to `localhost:5000/site-web:local`, then connect the registry to the cluster:
+
+```bash
+docker tag site-web:local localhost:5000/site-web:local
+docker push localhost:5000/site-web:local
+k3d cluster create site --agents 2 \
+  --registry-use k3d-registry.localhost:5000 \
+  -p "8080:80@loadbalancer"
+```
+
+The registry address differs between the host side and the cluster side. Pushing from the host uses `localhost:5000` mapped to the local machine, while k3s nodes access `k3d-registry.localhost:5000` on the cluster network; the image address in Kubernetes manifests must use the cluster-side name and cannot reuse the host's `localhost`[6]. This difference is one of the most common problems with a local registry: a successful push does not mean nodes can pull the image at the address in the manifest.
+
+If the registry container is deleted, the image data inside it is lost as well. If you need to keep layer caches, mount a persistent directory for the registry, or accept re-pushing and recreating the cluster after a rebuild. The registry itself only handles storage and distribution; image tagging strategy, cleanup of old versions, and access control still need to be managed according to project scale.
+
+| Object     | Purpose                                   | Common Operations                              |
+| ---------- | ----------------------------------------- | ---------------------------------------------- |
+| Cluster    | A set of k3s nodes and a load balancer    | `k3d cluster create`, `delete`, `list`         |
+| Registry   | Local image registry                      | `k3d registry create`, `delete`                |
+| Image      | Loads a Docker image into the cluster     | `k3d image import -c site`                     |
+| Deployment | Manages Pod replicas and updates          | `kubectl apply`, `kubectl rollout status`      |
+| Service    | Provides a stable in-cluster access entry | `kubectl get service`, `kubectl get endpoints` |
+| Ingress    | Routes requests by Host and path          | `kubectl get ingress`, `kubectl describe`      |
+
+The first three objects in the table are managed by k3d, and the last three by the Kubernetes API. After the cluster is created, day-to-day iteration usually only updates images and Deployments; when changing registry or cluster parameters, first confirm whether existing images need to be kept, then decide whether to delete and recreate the cluster.
+
+### 4.4 Deployment and Service
+
+A Deployment describes the desired Pod template, replica count, and update strategy. The labels in the template must match the Deployment's selector, and the Service then matches that set of labels through its own selector; if labels or ports do not match, the Service is still created, but the EndpointSlice has no available backends, and requests fail at the routing layer. Setting the Deployment replica count to 2 lets you observe locally how old and new Pods alternate during a rolling update and how the readiness probe drains traffic.
+
+Pod IPs change after recreation, while a Service provides a stable virtual IP and DNS name and continuously maintains the backend set through its selector[9]. A Service provides a stable abstraction layer between Ingress and Pods, and Ingress references the Service name and port[8]; during debugging, first confirm that the Service's EndpointSlice contains the expected Pod IPs, then check the Ingress rules, which narrows the problem to a specific layer.
+
+Probes come in three types: readiness, liveness, and startup. When the readiness check fails, the EndpointSlice controller removes the Pod IP from the backends matching the Service, and traffic is no longer forwarded to that Pod; when the liveness check fails, kubelet restarts the corresponding container[10]. A static frontend can use Nginx's `/healthz` to serve both probe types, and a server-side rendering process with slow startup can first use a startup probe to cover the startup window, then hand over to the liveness probe. Probe parameters should be tuned to startup time and request handling characteristics; thresholds that are too tight cause normally starting Pods to restart repeatedly, while thresholds that are too loose extend failure detection time.
+
+Resource requests and limits are worth filling in locally as well. Requests tell the scheduler the Pod's resource needs, and limits cap what the container may use; exceeding the memory limit may trigger OOM termination, and exceeding the CPU limit causes throttling. The values in the example are starting parameters and need to be adjusted based on actual container monitoring or load test results. Placing the site objects in a dedicated namespace, such as `site`, lets you view related objects with `kubectl get all -n site` and makes cleanup easier before deleting the cluster.
+
+<Flow
+  label="Release path from local build to cluster access"
+  caption="After images enter the nodes via a registry or import, the Deployment brings up Pods, the Service maintains stable backends, and Ingress forwards by Host and path; when using image import, the Push and Pull steps are replaced by a local import."
+>
+  <FlowStep title="Build" note="Multi-stage build, producing dist and the runtime image" />
+  <FlowStep title="Push" note="Push to the local registry" tone="mint" />
+  <FlowStep title="Pull" note="Each node pulls image layers" />
+  <FlowStep title="Deploy" note="Deployment with two replicas, probes, and resource limits" tone="amber" />
+  <FlowStep title="Service" note="Stable ClusterIP and EndpointSlice" />
+  <FlowStep title="Ingress" note="Enters via serverlb, routed by Host and path" tone="amber" />
+</Flow>
+
+The diagram splits image delivery and in-cluster access into two segments. The first half addresses "how the image reaches the nodes," and the second half addresses "how requests reach the Pod"; when switching to `k3d image import` in Section 4.3, the Push and Pull steps are replaced by a local import, while the subsequent Deployment, Service, and Ingress relationships remain unchanged. A break in either segment shows up as an access failure, but at different points: if the image has not entered the nodes, the Pod fails to pull; if the Service has no backends, it returns 502 or 503; if the Ingress Host does not match, it returns 404 or falls through to the default backend.
+
+---
+
+## 5. Configuration and Secrets
+
+Chapter 4 placed the services into a local cluster. Next we need to handle the inputs that live outside the image: environment addresses, switches, certificates, and keys. An image stays unchanged once built, but the runtime environment changes; splitting configuration into three categories—build-time, runtime, and server-side secrets—avoids rebuilding the image every time the environment changes, and avoids writing sensitive information into frontend artifacts. Before configuration enters the runtime environment, we first need to determine when a variable takes effect, who reads it, and how changes take effect; variable timing, the update behavior of ConfigMap and Secret, and the operational boundaries for keeping secrets out of images form the main thread of this chapter.
+
+### 5.1 Build-Time Variables and Runtime Variables
+
+Build-time variables are substituted into the artifact during the bundling stage, so the final JavaScript file holds the literal value from that moment. Changing such a variable requires rebuilding the image and redeploying it, which suits stable public information such as a public analytics identifier, a version number, or a default theme. If the API address uses the relative path `/api`, a same-origin proxy can stay consistent across Compose and the cluster, so there is no need to hard-code the environment domain into the artifact.
+
+Runtime variables are read when the container starts or when the application loads its configuration, so the same image can be deployed to different environments. A purely static page can generate a default configuration at build time, then have `config.json` replaced or mounted during deployment, with the application requesting that file first on startup; a server-side rendered application reads the service port, database address, and keys through environment variables, mounted files, or Secrets. Frontend runtime configuration eventually reaches the browser, so any value placed in it should be treated as public; sensitive keys stay on the server and are used by the API proxy or the backend process.
+
+| Type                  | Injection Timing          | Typical Content                                              | Cost of Change                           | Boundaries                                                         |
+| --------------------- | ------------------------- | ------------------------------------------------------------ | ---------------------------------------- | ------------------------------------------------------------------ |
+| Build-time variables  | Bundling and build        | Public analytics identifiers, version numbers, default theme | Rebuild and redeploy the image           | Enter the frontend artifact; cannot hold keys                      |
+| Runtime configuration | Container startup or load | Environment name, announcement switch, API path prefix       | Restart or rolling update                | Static pages need a separate config file; visible to the browser   |
+| Server-side secrets   | Injected at runtime       | Database passwords, signing keys, tokens                     | Rotate and restart the affected services | Read only by the server; cannot enter the image or frontend bundle |
+
+Taking the example Vite project, variables in `import.meta.env` are statically replaced at build time, and only variables with the `VITE_` prefix are exposed to client source code; variables with other prefixes do not automatically enter browser code. After changing an environment variable, merely restarting the container will not change the already-built JavaScript. Configuration that needs to be switched without rebuilding the image belongs in a separate configuration file read at runtime; which kind of variable to choose depends on whether the same image must be reused across environments: when sharing an image, move the variable items to runtime; when there is a single environment and the values are public, injecting at build time is simpler.
+
+### 5.2 ConfigMap and Secret
+
+A ConfigMap stores non-sensitive key-value pairs and can be injected into a Pod as environment variables or mounted as a configuration file for the process to read; it suits public configuration such as environment names, log levels, and proxy paths[11]. A Secret stores sensitive data such as passwords, tokens, and private keys, and is used in a similar way, but with higher requirements for access permissions and data protection[12].
+
+The update behavior of the data in these two objects depends on the injection method. When injected as environment variables, the contents of a ConfigMap or Secret do not automatically update the process environment of a running container; the Pod must be recreated to read the new values[11]. When mounted as files through a volume, kubelet synchronizes the file contents after some time, and the application must watch or re-read the files itself, while files mounted with subPath do not receive ConfigMap updates[11]. Secret volume files also need the application to reload them, and modifying them does not necessarily restart the Pod automatically; to write configuration updates into the release process, you can choose a rolling restart with `kubectl rollout restart deployment/site-web -n site`, or explicitly have the application hot-reload the files.
+
+The `data` field of a Secret stores values in Base64 encoding[12]; encoding is not encryption and does not constitute access control. The Kubernetes documentation recommends enabling encryption at rest for Secrets, configuring least-privilege RBAC, and restricting which containers and ServiceAccounts can read Secrets[12]; a principal that obtains an etcd backup or has read access in the same namespace may still read the plaintext. Secrets should be managed as controlled configuration; merely writing a key into YAML is not enough to protect it.
+
+A ConfigMap likewise provides no confidentiality or encryption capability; confidential data should be passed through a Secret and not placed in a ConfigMap[11]. Map configuration items to the variable names in the environment contract, and validate required items when the application starts; after changing a ConfigMap or Secret, use `kubectl get pods`, `kubectl describe pod`, and the actual response to confirm that the new configuration has taken effect, rather than assuming the release is complete just because the object was updated.
+
+### 5.3 Secrets Do Not Enter the Image
+
+Secrets should not be written into the build stage through a Dockerfile's `ENV`, `ARG`, or `COPY`. Build arguments appear near the build command, build records, or CI logs, and a file copied into the image may remain in an earlier layer even if it is deleted in a later instruction; multi-stage builds reduce the files in the final image, but build caches and logs may still retain a record of the inputs. Leaving secrets to be injected at runtime is the direct way to reduce the exposure surface.
+
+Local development with Compose injects them through `.env` or `env_file`, the cluster injects them through a Secret as environment variables or file mounts, and CI injects them through protected repository variables; the files from these sources should all be excluded from the version repository and the build context. Frontend build artifacts hold only public configuration, API keys are held by the server, and requests initiated by the browser are authenticated through a same-origin proxy or a protected session, avoiding writing tokens into the JavaScript bundle.
+
+When rotating a key, keep both the old and new versions at the same time, select between them by key identifier or version number, gradually shift traffic to the new value, and then let the old value expire. Replacing it directly invalidates sessions or instances using the old credential all at once, which shows up as a sudden drop in logins and batch errors from the API. Record the rotation time, the old value's expiry time, and the services that were restarted in the release record; manage image registry pull credentials separately from runtime keys, since access to a private registry does not mean production keys can be read. Logs and error reporting need the same check, to avoid printing the full configuration or request headers in debug output.
+
+---
+
+## 6. Networking and Domains
+
+The previous chapters explained how images are built, how configuration is injected, and how services run in Compose and the local cluster. When a request enters from the browser, it still has to pass through domain resolution, host port mapping, Ingress rules, the Service backend, and the Pod's listening port in turn. A common problem in local environments is that every layer of configuration looks reasonable on its own, yet the combination returns 404, 502, or a timeout. How Ingress matches Host, how Nginx's SPA fallback and cache headers are set, how to choose between same-origin and cross-origin policies, and how local domains resolve all need to be checked one by one along this request path.
+
+Once the request path is layered, troubleshooting can proceed layer by layer. The browser first resolves the domain, then connects to the host port; the request reaches serverlb and is matched by the Ingress controller to a Service by Host and Path, and the Service then forwards the request to a ready Pod through its selector. If any layer is missing, the page may look similar, so locating the problem with each layer's own inspection target is more reliable than changing several configurations at once.
+
+### 6.1 Ingress and Host
+
+Ingress is the Kubernetes API object that describes HTTP and HTTPS routing rules; it maps requests from outside the cluster to in-cluster services by Host, path, and backend Service[8]. The Ingress object itself does not forward traffic; actual forwarding is done by the Ingress controller. k3s deploys Traefik as the controller by default[5], so after creating a local cluster you can create Ingress resources directly, but you need to confirm the controller is ready and that the correct annotations or class name are used.
+
+A rule usually contains `host`, `http.paths`, and, for each path, `pathType` and a backend Service[8]. `pathType: Prefix` matches by path prefix, and `/` covers all page paths; when multiple services share a domain, you can split traffic with longer prefixes, for example pointing `/api` at the API Service and `/` at the static frontend Service. Longer path prefixes match first, and whether a path ultimately lands on the intended backend still depends on whether the Service name, port, and selector are consistent.
+
+The `host` field holds a DNS hostname without a port; the port belongs to the access address and the load balancer mapping. When a request comes in, Host and path are matched together: `host` is written as a domain without a port, while the browser accesses it in a form like `app.localhost:8080` that includes the host port. When Ingress has no matching rule, the behavior is determined by the controller or `defaultBackend`[8]; preparing a recognizable default backend for unmatched requests, or at least distinguishing "connection refused" from "reached the controller and got a 404," lets you quickly tell whether the problem is at the network layer or the routing layer.
+
+| Layer             | Example and responsibility                                   | Common symptom                                      | How to check                                |
+| ----------------- | ------------------------------------------------------------ | --------------------------------------------------- | ------------------------------------------- |
+| Domain resolution | `app.localhost` points to the host running the load balancer | Cannot resolve, connection refused, or timeout      | `getent hosts app.localhost`, `curl -v`     |
+| Host port mapping | 8080 maps to port 80 of serverlb                             | Connection refused or timeout                       | `ss -ltnp`, `k3d cluster list`              |
+| Ingress rule      | Host is `app.localhost`, path is `/`, type Prefix            | 404 or falls through to the default backend         | `kubectl describe ingress site-web -n site` |
+| Service backend   | Service selector matches Pod labels, target port 80          | 502, 503, or empty backend                          | `kubectl get endpoints site-web -n site`    |
+| Pod listener      | Nginx listens on container port 80                           | Connection refused, container restarting repeatedly | `kubectl logs`, `kubectl port-forward`      |
+
+Each row in the table is a precondition for the next one; problems higher up block the request earlier. When checking, first confirm the host port is reachable, then verify the Ingress rule with a request carrying a Host header, then check whether the Service's EndpointSlice has Pod IPs, and finally check Nginx inside the container. Ingress annotations are controller-specific: Traefik and nginx-ingress use different annotation prefixes. Copying the wrong annotation usually does not raise an error at creation time; it only shows up as behavior that fails to take effect.
+
+### 6.2 SPA Fallback and Cache Headers
+
+A static frontend needs to handle page routes and asset requests separately. Nginx's `try_files` checks files or directories in the order declared, continues processing once it finds the first existing target, and internally redirects to the last item when nothing is found[13]. The page location uses `try_files $uri $uri/ /index.html` so deep routes fall back to the entry HTML; the asset directory uses `try_files $uri =404` so a missing script request does not mistakenly receive HTML.
+
+The caching strategy and the filename strategy need to go together. The entry HTML references the current version's hashed assets and may change on every release, so set it to `no-cache` to make the browser revalidate before each use; `/assets/` filenames with content hashes correspond one-to-one with content, so they can be given long caching and `immutable`; API responses contain user state or real-time data, so set them to `no-store`. `no-cache` means revalidation is required, not that caching is forbidden; the two have different meanings in response headers.
+
+The Nginx configuration below covers static fallback, cache headers, health checks, and same-origin API proxying. The example assumes an upstream service named `api` listening on port 9000; if you are deploying only a static site, you can remove the `upstream` and `/api/` sections. The proxy protocol is placed in the variable `$upstream_proto`, so if the upstream switches to internal TLS you only need to adjust that one place; the service name in upstream is resolved when Nginx starts, so dependent services should be ready first or provide a stable Service name.
+
+```nginx
+upstream api_upstream {
+    server api:9000;
+}
+
+server {
+    listen 80;
+    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    set $upstream_proto http;
+
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok";
+    }
+
+    location /assets/ {
+        try_files $uri =404;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+    }
+
+    location /api/ {
+        proxy_pass $upstream_proto://api_upstream$request_uri;
+        proxy_set_header Host $host;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        add_header Cache-Control "no-store" always;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+        add_header Cache-Control "no-cache";
+    }
+}
+```
+
+In the configuration, `location = /healthz` matches only the exact path `/healthz` and returns lightweight text for probes; `location /assets/` and `location /` are separate, so missing static assets return 404 directly while page paths fall back to the entry HTML. `proxy_pass` uses a variable and `$request_uri` to preserve the original request path, and `X-Request-ID` passes Nginx's request identifier to the API so that, when something goes wrong, the same request can be correlated between gateway logs and API logs. After changing the configuration, check the syntax with `nginx -t`, then verify the caching strategy through response headers. The `no-store` on `/api/` carries `always`, so responses also carry the no-cache directive when the upstream returns 4xx or 5xx; the long cache on static assets keeps the default status code range and applies only to normal file responses.
+
+| Path          | Recommended Cache-Control             | Mechanism and applicable conditions                                                        | How to verify                                                             |
+| ------------- | ------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------- |
+| `/index.html` | `no-cache`                            | Revalidate the entry file after a release to get new asset references                      | `curl -sSI 127.0.0.1:8080/` (Compose preview) to inspect response headers |
+| `/assets/*`   | `public, max-age=31536000, immutable` | Filenames carry content hashes; changed content produces a new filename                    | Request a hashed asset and inspect `Cache-Control`                        |
+| `/api/*`      | `no-store`                            | With `always`, neither success nor error responses are cached                              | Request the API path and inspect response headers                         |
+| `/healthz`    | No caching, access log off            | Probe requests are frequent; the response only needs to reflect that the process can serve | Check the response body and whether logs produce noise                    |
+
+Cache durations and filename generation rules must be changed together. Only when asset names carry content hashes can you set a one-year `immutable`; if filenames are fixed but long caching is set, users keep getting old files until they manually refresh or the cache expires. Compression likewise needs to be verified together with caching: after enabling compression for text assets, check `Content-Encoding` and `Vary`; if you use `.gz` files generated at build time, also confirm the server has the corresponding module and response header configuration enabled. Without the encoding header, the client treats compressed bytes as ordinary content. The curl examples in the table target the Compose preview container in Section 7.3, accessing `127.0.0.1:8080` directly; the k3d environment in Section 7.4 is matched by Ingress on `Host: app.localhost`, so requests need to carry that Host header, or you can use the `app.localhost` domain that resolves to the local machine.
+
+### 6.3 Same Domain for Frontend and Backend and CORS
+
+Putting the frontend and API under the same domain and distinguishing them by path prefix makes the browser treat requests as same-origin: cookies are sent under same-site rules, and simple requests do not trigger cross-origin resource sharing preflight. The frontend code in the example requests the relative path `/api`, which locally is proxied by Nginx to `api:9000`; in the cluster you can either have Nginx proxy to the `api` Service in the same namespace or split `/api` to the API Service in Ingress; in both cases the browser sees the same origin.
+
+Same-origin still requires handling session security. When using cookie authentication, state-changing endpoints need CSRF protection, and you should check the cookie's `SameSite`, `Secure`, and domain attributes; setting `Secure` locally without TLS enabled causes the cookie not to be sent, so when the preview environment uses HTTPS or attributes are temporarily adjusted, keep the difference confined to local configuration and avoid carrying insecure settings into production. User data returned by the API should have appropriate cache control, and public caches should be prohibited from storing personal responses.
+
+When cross-origin access is genuinely needed, configure `Access-Control-Allow-Origin` on the server with exact origins, avoiding a wildcard in place of an allowlist. Cross-origin requests carrying credentials do not allow `*` in the response header, and the browser will block them; preflight `OPTIONS` requests need to return the allowed methods and request headers, and `Access-Control-Max-Age` can reduce repeated preflights. Write the allowed origin list into environment configuration, check the development, preview, and production origins separately, and avoid carrying local addresses into production when copying environments.
+
+### 6.4 Local Domain Resolution
+
+When accessing `app.localhost` locally, first confirm where this domain resolves on the current system and tools. Some browsers and environments resolve `*.localhost` to the loopback address, but the result is affected by the browser, operating system, and proxy settings; when resolution fails or connections time out, you can point `app.localhost` in the system hosts file to the host address running the load balancer, such as `127.0.0.1`, avoiding pointing it at a Pod's IP.
+
+k3d's port mapping is bound between the host port and the load balancer, so the hosts file only needs to point to the host address; if you use a service like `nip.io` that encodes the address into the domain, the IP in the domain should point to the host entry point, and note that it depends on external DNS and may fail in offline or restricted networks. Domain resolution inside containers is managed by the cluster, and the `/etc/hosts` in a Pod is not suitable for manual modification; when accessing other services, use Service names or `hostAliases`, and when debugging DNS, first check whether the Service name resolves.
+
+When both IPv4 and IPv6 exist on the local machine, `localhost` may resolve to `::1` first while the service listens only on IPv4, showing up as connection refused or as inconsistent behavior between tools and the browser. Verify separately with `curl -4` and `curl -6`, or inspect the resolution order with `getent ahosts`, then decide whether to have Nginx listen on IPv6 as well or pin the address in hosts. For request path problems, first use `curl -v -H 'Host: app.localhost' 127.0.0.1:8080/` to observe the connection target and response status, and rule out browser caching and proxy settings separately.
+
+---
+
+## 7. Complete Example
+
+The previous chapters discussed build, orchestration, cluster, configuration, and networking separately. Now put these parts into an example that can be verified step by step: a Vite single-page application plus a Node API, running a preview environment locally with Compose, and validating Deployment, Service, Ingress, and probes in a k3d cluster. The example parameters are used for demonstration calculations; readers should replace the timings and sizes with measurements from their own projects.
+
+### 7.1 Inputs and Constraints
+
+The example project's build output goes to `dist/`, the API listens on port 9000 and uses PostgreSQL; the build stage uses Node, and the runtime stage uses Nginx. Write the constraints as checkable conditions so they can be verified item by item in the Dockerfile, Compose, and Kubernetes manifests:
+
+- The runtime image contains Nginx, the Nginx configuration, and `dist/`, and does not contain source code or `node_modules`.
+- Changing business source code does not re-run dependency installation; when the dependency manifest changes, the dependency layer is correctly invalidated.
+- Local preview accesses the page through host port 8080; the frontend uses the same-origin `/api` path, and the API and database are not exposed directly to the host.
+- The k3d cluster is created with two agent nodes; web is deployed with two replicas, readiness and liveness probes, and resource requests and limits.
+- Images are distributed through a local registry, and you can also switch to `k3d image import` to verify the import path.
+- Public configuration is separated into build-time and runtime; secrets are injected only at runtime and do not enter the image or the frontend bundle.
+
+To make the later calculations reproducible, first fix a set of parameter assumptions. They are not industry statistics, nor do they claim to apply to all projects; their purpose is to keep the same set of formulas consistent across the example, Section 7.5, and Chapter 9:
+
+| Parameter                | Value   | Meaning and Assumption                                                  |
+| ------------------------ | ------- | ----------------------------------------------------------------------- |
+| `T_dep`                  | 90 s    | Time to install dependencies, incurred when the dependency layer misses |
+| `T_build`                | 30 s    | Time to bundle, incurred when source code changes                       |
+| `T_copy`                 | 5 s     | Time to copy artifacts and finish up                                    |
+| `S_runtime`              | 25 MB   | Transfer size of the multi-stage runtime image, in decimal MB           |
+| `S_delta`                | 2 MB    | Size of the artifact layer that changes with each release               |
+| `S_single`               | 1200 MB | Parameter value for a single-stage runtime image, used for comparison   |
+| Node count `N`           | 3       | One server plus two agents                                              |
+| Daily releases `R`       | 20      | Assumes all nodes update on every release                               |
+| Daily builds             | 40      | Total builds for the example team, used in the calculation              |
+| Monthly working days `D` | 22 days | Used for monthly conversion                                             |
+
+These parameters feed into build time, image pull, and cost calculations respectively. In practice, first measure with `docker image ls`, build logs, and CI records, then replace the values in the table; if the cache hit rate, node count, or release frequency differs, the conclusions will change too.
+
+### 7.2 Dockerfile
+
+The example uses three explicitly named stages. The dependency layer first copies the manifest and installs dependencies, the build layer reuses the dependencies and then bundles, and the runtime layer takes only Nginx, the configuration, and the static artifacts:
+
+```dockerfile
+# syntax=docker/dockerfile:1
+FROM node:24-alpine AS deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
+
+FROM node:24-alpine AS build
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY . .
+RUN npm run build
+
+FROM nginx:1.30-alpine AS runtime
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist /usr/share/nginx/html
+EXPOSE 80
+```
+
+Run the following command in the project root to build and tag the image locally:
+
+```bash
+docker build -t site-web:local .
+```
+
+The `deps` stage handles only the dependency manifest, so this layer can be reused when the lockfile is unchanged; `RUN --mount=type=cache` reuses the npm download cache and requires a builder that supports BuildKit and the corresponding syntax[2]. `npm ci` installs `devDependencies` by default when `NODE_ENV` is not `production`, and bundling tools are usually among them; `--no-audit --no-fund` respectively disable the audit report during installation and the sponsorship message at the end, without changing dependency resolution. The `build` stage copies `node_modules` and the source code to bundle, so source changes affect only this layer and subsequent layers. The `runtime` stage is based on Nginx and copies only the configuration and `dist/`, leaving build tools and source code in the earlier stages[1]; the Nginx base image already defines a foreground start command, so the example does not override `CMD`. If you rewrite the start command yourself, keep the process running in the foreground, for example with `nginx -g 'daemon off;'`.
+
+Use `.dockerignore` to exclude `node_modules`, `.git`, `dist`, coverage, logs, and `.env*` from the build context, so these files are not sent to the builder[2]. The example tags use `node:24-alpine` and `nginx:1.30-alpine`, corresponding to the Node 24 LTS and Nginx 1.30 stable branches respectively; the tags are for demonstration only, and before releasing a real project you should verify against the support window that the tags are still available, and record the upgrade cadence or pin to a digest. Avoid overwriting an old version with the same mutable tag, or node-side caching and rollback decisions become difficult.
+
+### 7.3 Compose and Local Integration Testing
+
+The local Compose file defines three services, web, api, and db: db passes its health check first, then api waits for the database, then web waits for api to be healthy. The example's api image comes from the `./api` directory; the API listens on 9000 and provides `/health`. If that image has not been built yet, save the minimal Dockerfile below as `api/Dockerfile` and run the build command; the health check uses `wget`, so if the chosen base image does not include that command, replace it with a probe tool already present in the image. The database password and port in the configuration are local development example values and must not be copied to shared environments:
+
+```dockerfile
+FROM node:24-alpine
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund
+COPY . .
+EXPOSE 9000
+CMD ["node", "server.js"]
+```
+
+```bash
+docker build -t site-api:local ./api
+```
+
+The Compose configuration is as follows:
+
+```yaml
+services:
+  web:
+    build: .
+    image: site-web:local
+    ports:
+      - '8080:80'
+    depends_on:
+      api:
+        condition: service_healthy
+  api:
+    image: site-api:local
+    environment:
+      DATABASE_URL: postgresql://app:app@db:5432/app
+      HEALTHCHECK_PROTO: http
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- "$$HEALTHCHECK_PROTO://localhost:9000/health" >/dev/null']
+      interval: 10s
+      timeout: 2s
+      retries: 5
+      start_period: 10s
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U app -d app']
+      interval: 5s
+      timeout: 2s
+      retries: 5
+      start_period: 10s
+volumes:
+  pg-data:
+```
+
+`web` publishes only host port 8080 to port 80, and api and db reach each other by service name on the default network[4]. The `api` health check uses `wget` inside the container to request `/health`, with the protocol assembled from `HEALTHCHECK_PROTO`; if the actual API image does not include `wget`, replace it with a probe tool present in the image or a command built into the application. `depends_on` uses `service_healthy` to wait for dependencies to be healthy, preventing web from starting while api has not yet connected to the database[3]; the database and api still need connection retry logic, because startup order cannot replace failure recovery. The example sets `start_period: 10s` on both the `db` and `api` health checks to reserve a window for first-time initialization; on slower machines or with more data initialization, increase this value according to the actual startup time.
+
+Running `docker compose up --build` without an override file starts Nginx preview mode, and accessing 8080 verifies the `dist/` inside the image. For development debugging, you can use `compose.dev.yaml` to override web's image, start command, source mount, and port 5173, and run `docker compose -f compose.yaml -f compose.dev.yaml up`; the override file keeps only the differing fields, avoiding maintaining a full copy of the configuration alongside the base file. After startup, verify at least three things: the page entry returns 200, deep routes fall back to the entry, and `/api/health` is reachable through the web proxy.
+
+### 7.4 Deploying to k3d
+
+Before entering the cluster, first confirm the local image has been built with `docker build -t site-web:local .` as in Section 7.2, then choose the registry or import path. The Compose preview in Section 7.3 occupies host port 8080, so stop the preview before creating the k3d cluster (the command below starts with `docker compose down`); if you want to keep the Compose preview, change the host port in `-p` to 8081 and update the port in the curl commands in Section 7.5 accordingly. The following uses a local registry so you can observe nodes pulling images and subsequent rolling updates; first save the web manifest below and the minimal `api` Service manifest as `k8s/web.yaml` and `k8s/api-service.yaml` respectively:
+
+```bash
+# Free port 8080 occupied by the 7.3 preview
+docker compose down
+k3d registry create registry.localhost --port 5000
+docker tag site-web:local localhost:5000/site-web:local
+docker push localhost:5000/site-web:local
+k3d cluster create site --agents 2 \
+  --registry-use k3d-registry.localhost:5000 \
+  -p "8080:80@loadbalancer"
+kubectl config use-context k3d-site
+kubectl create namespace site
+kubectl apply -n site -f k8s/api-service.yaml
+kubectl apply -n site -f k8s/web.yaml
+kubectl rollout status deployment/site-web -n site
+```
+
+When creating the registry, k3d adds the `k3d-` prefix, so host pushes use `localhost:5000/site-web:local`, while the in-cluster manifest uses `k3d-registry.localhost:5000/site-web:local`[6]. The context name should follow the actual output of `kubectl config current-context`; `k3d-site` in the example is the default naming. The manifest assumes the API is already deployed in the same namespace: the API Pod carries the label `app: site-api` and listens on 9000; the API image can first be pushed to the local registry and deployed the same way. Save the Deployment, Service, and Ingress manifest below as `k8s/web.yaml`, and save the minimal Service manifest immediately after it as `k8s/api-service.yaml`; if the cluster already has an `api` Service with the same name, simply skip `k8s/api-service.yaml` when applying.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: site-web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: site-web
+  template:
+    metadata:
+      labels:
+        app: site-web
+    spec:
+      containers:
+        - name: web
+          image: k3d-registry.localhost:5000/site-web:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 80
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: site-web
+spec:
+  selector:
+    app: site-web
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: site-web
+spec:
+  rules:
+    - host: app.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: site-web
+                port:
+                  number: 80
+```
+
+The manifest above expands only web's Deployment, Service, and Ingress; Nginx's `proxy_pass` points to `api:9000`, so the `api` Service below is also needed. The selector requires the API Pod to carry the `app: site-api` label, and Service port 9000 maps to the Pod's port 9000. If the API Deployment has not been created yet, deploy it in the same namespace first and apply that label.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+spec:
+  selector:
+    app: site-api
+  ports:
+    - port: 9000
+      targetPort: 9000
+```
+
+In the web manifest, the Deployment's two replicas are selected by the Service through the label `app: site-web`, and Service port 80 corresponds to the Pod's port 80[9]; the Ingress forwards requests with Host `app.localhost` and path `/` to the `site-web` Service[8]. Both the readiness and liveness probes request Nginx's `/healthz`; the probe thresholds and resource values are starting parameters, to be adjusted according to actual load and startup time[10]. `imagePullPolicy: IfNotPresent` suits local verification with a fixed tag; if you reuse the same mutable tag, nodes may keep using the old cache, so change the tag or image digest on release.
+
+If you switch to the import path, first run `k3d image import site-web:local -c site`, then change the image field in the manifest to `site-web:local`; the two approaches should not let the same tag point to different addresses[7]. A successful return from `kubectl apply` only means the API accepted the object; `kubectl rollout status` is what waits for the Deployment update to reach the desired state. Release scripts should check both, and after the update confirm Pod readiness and the EndpointSlice.
+
+### 7.5 Outputs and Worked Example
+
+The following checks target the k3d cluster from Section 7.4, with host port 8080 mapped to serverlb; the Ingress matches on `Host: app.localhost`, so curl uniformly includes that Host header. After completing the example, you should have the following checkable outputs:
+
+```bash
+docker image ls site-web:local
+kubectl get pods -n site -l app=site-web
+kubectl get endpoints site-web -n site
+curl -sSI -H 'Host: app.localhost' 127.0.0.1:8080/
+curl -sS -H 'Host: app.localhost' 127.0.0.1:8080/healthz
+curl -sS -H 'Host: app.localhost' 127.0.0.1:8080/api/health
+```
+
+The page entry returns 200, the entry HTML's `Cache-Control` is `no-cache`, and hashed assets carry long-lived caching; `/healthz` returns `ok`, both Pods are ready and the Service endpoints contain the corresponding IPs; `/api/health` returns the API status through the web proxy. The image size should follow the actual value from `docker image ls`; the 25 MB assumed in the example is used only for the calculation below and is not the image's real size.
+
+The build-time calculation uses the parameters from Section 7.1. When the dependency layer misses:
+
+`T_miss = T_dep + T_build + T_copy = 90 + 30 + 5 = 125` seconds.
+
+When source code changes but the dependency manifest does not, and the dependency layer hits:
+
+`T_hit = T_build + T_copy = 30 + 5 = 35` seconds.
+
+Each source change saves `125 - 35 = 90` seconds. If there are 40 builds per day in total and each one hits the dependency layer, the time saved is `40 × 90 = 3,600` seconds, or 1 hour per day; converted over 22 working days, that is `3,600 × 22 = 79,200` seconds, or 22 hours. This assumes builds wait serially for installation to finish, and excludes CI queuing, network jitter, and build-machine cache eviction; if the lockfile changes frequently or the cache is cleared, the number of hits drops and the time saved decreases accordingly.
+
+The cluster pull calculation also uses the parameters from Section 7.1. When all nodes pull the full image on every release, the daily traffic is:
+
+`Q_full = S_runtime × N × R = 25 MB × 3 × 20 = 1,500 MB`, or 1.5 GB/day.
+
+If the registry retains layer caching, each node only needs to pull the changed artifact layer, so:
+
+`Q_delta = S_delta × N × R = 2 MB × 3 × 20 = 120 MB`, or 0.12 GB/day, which is `120 ÷ 1,500 = 8%` of the full pull.
+
+This ratio depends on several conditions: each release changes only about 2 MB of artifact layer, the base image and other layers are unchanged, and the nodes or registry still retain reusable layers. When using `k3d image import`, the full image is imported, so daily transfer should be estimated with `Q_full`; when the base image is upgraded or the artifact build method changes, the changed layer may grow and the 8% result no longer holds. The actual time for network transfer is also affected by bandwidth, concurrent downloads, and image unpacking; Section 9.1 gives a model for ideal transfer time and its applicable conditions.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+Once the example works end to end, failures usually appear at the boundaries between layers: the builder does not see the right files, the process does not stay in the foreground, Ingress cannot find the backend, or a probe sends a Pod that is not yet ready into the traffic pool. Putting symptoms, causes, checks, and fixes in one table, then fixing a troubleshooting order that runs from build to routing, lets people with different levels of experience follow the same path to locate problems. Common failure modes are grouped by build, startup, routing, and cluster configuration, and the troubleshooting order and the way to read events and logs follow from that grouping.
+
+### 8.1 Failure Mode Table
+
+The symptoms in the table are grouped by build, startup, routing, and cluster configuration for easy lookup by layer; the grouping does not represent a statistical ranking by frequency. The check column in each row gives a minimal verification action; after fixing, return to the same checkpoint to confirm the result.
+
+| Symptom                                                    | Possible cause                                                      | How to check                                                                    | How to fix                                                                                        |
+| ---------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Build log stalls at transferring context                   | `.dockerignore` not configured, or a large directory omitted        | Check the context transfer size in `docker build --progress=plain`              | Complete the exclusion rules; exclude `node_modules`, `.git`, `dist`                              |
+| Changing one line of business code reinstalls dependencies | `COPY` order reversed: source copied before dependency manifests    | Observe which layers show `CACHED` in the build log                             | Copy manifests and install dependencies first, then copy source                                   |
+| Runtime image size is abnormally large                     | Single-stage build, or the entire project directory copied          | `docker image ls` and `docker history`                                          | Use a multi-stage build; copy only `dist/` into the runtime stage                                 |
+| Container exits immediately after starting                 | Entry process not in the foreground, or `CMD` rewritten to detach   | `docker logs` to view the last few lines and the exit code                      | Keep the base image entrypoint, or use `nginx -g 'daemon off;'`                                   |
+| Refreshing a deep route returns 404                        | Missing single-page application fallback rule                       | Access the deep path directly, or inspect the Nginx response                    | Use `try_files $uri $uri/ /index.html` in the page location                                       |
+| Old assets still referenced after a release                | Entry HTML cached for a long time, or cache headers set incorrectly | `curl -sSI -H 'Host: app.localhost' 127.0.0.1:8080/` to inspect `Cache-Control` | Set `no-cache` for entry HTML; keep long cache for hashed assets                                  |
+| Pod in ImagePullBackOff                                    | Image not imported or pushed, or manifest uses a host-side address  | Events from `kubectl describe pod -n site <pod-name>`                           | Import the image or push to the registry; use the cluster-side repository address in the manifest |
+| Accessing the domain returns 404                           | Ingress Host or path mismatch, or controller did not select it      | `kubectl describe ingress -n site site-web`                                     | Fix host, path, pathType, class name, or annotations                                              |
+| Ingress returns 502 or 503                                 | Service selector mismatch, or wrong targetPort or port              | `kubectl get endpoints site-web -n site`                                        | Align Pod labels, Service selector, and listening port                                            |
+| Readiness probe keeps failing; Pod receives no traffic     | Probe path, port, or initial delay unsuitable                       | `kubectl describe pod`, and request `/healthz` inside the container             | Adjust path, port, and startup delay; confirm the endpoint returns 200                            |
+| Container exit code 137 or OOMKilled appears               | Memory limits too small, or the process has a memory leak           | `kubectl describe pod` to view Last State and Events                            | Adjust memory requests and limits, or investigate the leak                                        |
+| k3d cluster creation fails to bind ports                   | Host port already in use, or mapping expression written incorrectly | `ss -ltnp`, `k3d cluster list`, and verify the `-p` arguments                   | Free or change the port; confirm the load balancer mapping is used                                |
+
+When reading this table, first determine which stage the current failure belongs to: a failed build log points to the first two rows, a container that fails to start points to logs and the entry process, a routing failure points to Ingress, Service, and the network layer, and cluster behavior points to the image source and object state. The image size in the third row and the memory limit in the eleventh row are both measurable items; obtain actual values with `docker image ls`, `docker history`, and `kubectl describe pod` before adjusting. Exit code 137 means the process received `SIGKILL`, commonly from exceeding memory limits but possibly from external termination; confirm with `OOMKilled` or the termination reason in Events.
+
+### 8.2 Troubleshooting Order
+
+You can locate problems from the outside in or from the inside out; the key is to eliminate layers one at a time in a fixed order. In practice, troubleshooting usually checks the build first, then container startup, then routing, and then cluster objects and node state; change only one variable at a time and observe how the result changes.
+
+For a build failure, find the first error in the log; later errors are often a chain reaction caused by the first one. When an image cannot be built, check the dependency manifests, build context, and base image tag first; when a container has started but exits, check the exit code and the last few lines of the log. Exit code 0 commonly means the entrypoint script finished and exited or the foreground process is missing; exit code 1 is mostly related to configuration or script errors; 137 and 143 correspond to `SIGKILL` and `SIGTERM` respectively, and you need to judge from the actual environment whether it was a memory limit, a rolling update, or a manual termination.
+
+Verify routing problems with layered requests. First check on the host whether the port is open, then access the Pod directly or check the container through port forwarding; next access the Service through port forwarding, and then access the Ingress entry with a `Host` header:
+
+```bash
+# Terminal A: check the Pod
+kubectl port-forward -n site pod/<pod-name> 9000:80
+# Terminal B: check the Service
+kubectl port-forward -n site svc/site-web 9001:80
+# Another terminal: send verification requests
+curl -sSI 127.0.0.1:9000/
+curl -sSI 127.0.0.1:9001/
+curl -sS -H 'Host: app.localhost' 127.0.0.1:8080/healthz
+```
+
+Whichever layer breaks, the problem lies between that layer and the one above it. For an image pull failure, check the Events from `kubectl describe pod` first; when the image has not been pulled, the container process does not exist and the container logs have nothing readable. Before modifying a manifest, preview with `kubectl diff -f k8s/web.yaml` or `kubectl apply --dry-run=server -f k8s/web.yaml` to catch field spelling, API version, or immutable field conflicts in advance; client-side dry-run only parses locally, while server-side dry-run also goes through API validation. For probe-related problems, first use `kubectl describe pod` to locate the failure type, then temporarily verify the endpoint through port forwarding, avoiding repeated threshold changes to guess at the cause[10].
+
+During troubleshooting, avoid changing the image, probe, Ingress, and Service at the same time. Keep only one variable changing at a time, and record the response status before and after the change; when the problem disappears you can tell exactly which change took effect, and the next time it reproduces you can check along the same path. After a change, confirm the result with `kubectl rollout status` and an end-to-end request, rather than treating a 0 return from `kubectl apply` as the success criterion.
+
+### 8.3 Events and Logs
+
+Kubernetes Events record object-level events such as scheduling, image pulls, probe failures, and volume mounts, and they indicate the stage where a problem occurred earlier than a single container's logs. Use `kubectl describe pod` to view the Events at the bottom, or `kubectl get events -n site --sort-by=.lastTimestamp` to observe the chronological order; image pull failures, probe failures, and insufficient node resources usually appear here first.
+
+Logs enter the runtime from the container's standard output and standard error, and are then read with `kubectl logs`. After a Pod is recreated, the old container logs are not retained in the current instance; to view the previous exit, use `kubectl logs -n site deployment/site-web --previous`. Long-term log retention requires cluster log collection; do not rely on local files inside the container, since those files disappear when the container is deleted. The application should write logs to standard output, and error reporting and access logs should both carry a request identifier so they can be correlated with gateway-side records.
+
+Nginx access logs can add the request identifier, upstream address, upstream status, and duration. The following snippet shows a custom log format, used in Nginx's `http` context:
+
+```nginx
+log_format access_log '$remote_addr "$request" $status '
+                      'request_id=$request_id upstream=$upstream_addr '
+                      'upstream_status=$upstream_status '
+                      'upstream_time=$upstream_response_time';
+access_log /var/log/nginx/access.log access_log;
+```
+
+`$request_id` is generated by Nginx for each request, and the proxy configuration in Section 6.2 passes it to the upstream via `X-Request-ID`; when troubleshooting API errors, searching the gateway logs and API logs by the same identifier reconstructs the full path. `$upstream_addr`, `$upstream_status`, and `$upstream_response_time` distinguish whether the request reached the upstream, what status the upstream returned, and which segment the time was spent in; when there are many log fields, output fixed fields or JSON format so the collector can parse them easily.
+
+Adjust error log levels temporarily as needed for debugging. Setting `error_log` to `warn` or `info` adds routing and upstream exception information; `debug` produces a large volume of output and consumes disk and I/O, so restore the default level after resolving the problem. For problems that cannot be reproduced locally, you can start the same services in CI with the same Compose configuration and replay the requests; once environment variables, image tags, and proxy configuration are aligned, the remaining differences are more likely to come from code or external dependencies.
+
+---
+
+## 9. Cost and Boundaries
+
+Once the example runs and failures can be investigated, whether to keep investing depends on cost and scope and boundaries. Containerization adds build, image storage, distribution, and version maintenance work, while also reducing rework and release friction caused by environment inconsistency; writing these accounts as a parameterized model is clearer than judging by tool preference. The impact of image size on transfer and storage, the time benefit of build caching, and which scenarios are suitable for continuing to use containers and k3d are the three accounts you cannot avoid when judging whether the investment pays off.
+
+### 9.1 Image Size and Pull Cost
+
+Image size affects three kinds of cost: the layers that must be transferred during build and push, node pull and unpack time, and storage occupancy on node disks. First consider ideal network transfer time: let the image size be `S` (in MB, decimal), and the available bandwidth be `B` (in Mbit/s). Ignoring protocol handshakes, authentication, concurrent downloads, and disk unpacking, the transfer time is:
+
+`t = 8 × S ÷ B` (in seconds).
+
+In addition to the parameters in Section 7.1, add bandwidth `B = 1,000 Mbit/s` and comparison sizes `S = 1,000 MB`: when `S = 25 MB`, `t = 8 × 25 ÷ 1,000 = 0.2` seconds; when `S = 1,000 MB`, `t = 8` seconds; for the single-stage example with `S = 1,200 MB`, `t = 9.6` seconds. This is ideal transfer time; real elapsed time also includes TLS setup, image layer requests, decompression, and disk writes, and the deviation is larger under network congestion or registry rate limiting. It is suitable for comparing orders of magnitude of size, not for use as a release duration commitment.
+
+The total cluster pull volume in a day is estimated as `Q = S × N × R`, where `N` is the number of nodes and `R` is the number of releases per day. Using `N = 3` and `R = 20` from Section 7.1, different sizes and changed layers give the following results:
+
+| Scenario                                   | Transfer per node per pull | Daily total formula and result               | Applicable condition                                       |
+| ------------------------------------------ | -------------------------- | -------------------------------------------- | ---------------------------------------------------------- |
+| Single-stage full image                    | 1,200 MB                   | `1,200 × 3 × 20 = 72,000 MB`, i.e. 72 GB/day | Every release re-pulls the full image on all nodes         |
+| Multi-stage full image or import each time | 25 MB                      | `25 × 3 × 20 = 1,500 MB`, i.e. 1.5 GB/day    | Layers not reused, or imported with image import each time |
+| Registry reuses layers, pulls changed only | 2 MB                       | `2 × 3 × 20 = 120 MB`, i.e. 0.12 GB/day      | Changed layer is about 2 MB, other layers already on nodes |
+
+The differences in the table are determined by the transfer unit, not by total image size. A single-stage image packs build tools and source code into the runtime artifact; estimated at 1,200 MB, its transfer volume is 48 times that of a 25 MB runtime image. But in the comparison between full pulls and per-layer reuse, a 25 MB image still transfers 1.5 GB/day each time, dropping to 0.12 GB/day after layer reuse; this gap comes from layer reuse, and shaving a few more MB cannot achieve the same effect. Real registries can also compress image layers and pull in parallel, but nodes still need to unpack and write to disk; too many layers increase request and metadata overhead, and merging unrelated commands into one large `RUN` reduces layer count but makes the cache invalidate more frequently. Size and caching need to be weighed together; you cannot pursue a smaller number in isolation.
+
+Node storage is estimated by retained versions: assuming each node retains `V` versions and each version has size `S`, the rough occupancy is `C = S × V × N`. Taking `S = 1,000 MB`, `V = 5`, and `N = 3` gives `C = 1,000 × 5 × 3 = 15,000 MB`, i.e. 15 GB. This formula assumes each node retains all versions with no shared-layer deduplication; actual occupancy varies with base layer sharing, image cleanup policies, and compression. Periodic cleanup requires careful selection of the retention window: first confirm that rollback versions and images needed for troubleshooting are still present, then perform cleanup.
+
+### 9.2 Build Cache Benefit Worked Example
+
+The benefit of build caching comes from reducing repeated waiting; it does not directly change how the image runs. Using the parameters from Section 7.1, let dependency installation be `T_dep = 90` seconds, and source bundling plus finishing total `T_build + T_copy = 30 + 5 = 35` seconds; when the dependency layer misses, the build takes 125 seconds, and when it hits, it drops to 35 seconds, saving 90 seconds each time. It must be emphasized that 90 seconds is the difference from a dependency layer hit, not a guarantee that every build saves 90 seconds; the benefit holds only if the dependency manifest is unchanged and the cache is available.
+
+Assuming a team of 8 people, each building 5 times a day, that is 40 builds per day in total; if the dependency layer hits every time, the daily saving is `8 × 5 × 90 = 3,600` seconds, i.e. 1 hour. Converting time at an internal cost parameter of 100 CNY per hour, the time value under this set of parameters is `1 × 100 = 100` CNY per day, or `100 × 22 = 2,200` CNY per month over 22 working days. 100 CNY/hour is an assumed parameter, not a market salary statistic; if builds run in parallel and developers do other tasks while waiting, the saved wall-clock time and convertible cost will be lower than this upper bound.
+
+The CI time account uses the same difference. Assuming 40 CI builds per day, each dropping from 125 seconds to 35 seconds, the daily saving is `40 × 90 = 3,600` seconds, i.e. 1 hour; over 22 days that is `3,600 × 22 = 79,200` seconds, i.e. 22 hours. The wall-clock saving on shared runners depends on concurrency and queueing, and hosted CI fees still need to be multiplied by the actual per-minute price; this article does not assume a price. If the dependency lock file changes frequently, the cache is cleared, or remote cache is unavailable, the hit rate drops and the time saved decreases proportionally.
+
+| Approach                                            | Dependency layer hit | Single build (source change) | Assumed runtime image | Assumed daily cluster transfer | Main cost                                                  |
+| --------------------------------------------------- | -------------------- | ---------------------------- | --------------------- | ------------------------------ | ---------------------------------------------------------- |
+| Single-stage, no cache, image import                | No                   | 125 s                        | 1,200 MB              | 72 GB                          | Large image, high distribution and storage load            |
+| Multi-stage, no cache, image import                 | No                   | 125 s                        | 25 MB                 | 1.5 GB                         | Build still reinstalls dependencies repeatedly             |
+| Multi-stage, dependency layer cache, image import   | Yes                  | 35 s                         | 25 MB                 | 1.5 GB                         | Build is faster, but import still transfers the full image |
+| Multi-stage, dependency layer cache, local registry | Yes                  | 35 s                         | 25 MB                 | 0.12 GB (changed layer 2 MB)   | Requires maintaining the registry and cleaning layer cache |
+
+This table separates two kinds of optimization: dependency layer caching acts on build time, and registry layer reuse acts on cluster distribution; only when both are combined do you get both shorter builds and smaller daily transfer. The daily transfer for both image import and registry is estimated using the node count, release count, and changed-layer parameters from Section 7.1; if a project releases only once a day and has few nodes, the maintenance cost of a registry may exceed the transfer it saves, so it is safer to replace the parameters with your own measurements before judging.
+
+### 9.3 Boundaries
+
+When a pure static site is deployed on a hosted CDN or object storage, with low traffic and no need for multi-environment integration testing, the extra image, runtime, and maintenance work of adopting containers is hard to offset with benefits. When a project has only one maintainer, a low release frequency, and no backend dependencies or multi-person collaboration, using a hosted platform's static hosting is usually simpler; conversely, if the project needs frequent preview environments, backend APIs, a unified runtime, or a reproducible release pipeline, the contract benefits of containers are worth the investment. The basis for judgment can rest on three verifiable accounts: whether build and troubleshooting hours decrease, whether rework caused by environment inconsistency decreases, and whether release and rollback become more stable; when none of the three shows a change, do not introduce additional infrastructure yet.
+
+Compose can cover single-machine multi-service integration testing and previews. When a team does not run a Kubernetes production cluster and does not need to verify Ingress, Service, probes, resource limits, or Helm manifests, introducing k3d adds maintenance surface such as Docker, cluster lifecycle, registry, kubectl, and controllers, with limited benefit. k3d shows its value more when you are preparing to migrate services to Kubernetes, need to verify manifests and probe behavior in advance, or need CI to test under cluster semantics; even then, you should designate a maintainer, regularly upgrade k3d, k3s, kubectl, and base images, and check compatibility.
+
+k3d is not suitable as a production environment. It puts all nodes and the control plane inside Docker on a single host, so nodes, the load balancer, and the host share a failure domain[5][6]; even if multiple agents are started, a host failure affects the entire cluster at once, and you cannot verify real multi-node failover or cross-machine high availability. Treating k3d as a development and CI environment makes this boundary acceptable; when you need high availability and capacity elasticity, use a production Kubernetes cluster or a managed service.
+
+Maintenance cost is easily underestimated. Security updates for base images, image registry storage and cleanup, Compose and Kubernetes version upgrades, and certificate and domain renewal all need a designated owner; if versions go unupdated for a long time, images accumulate known vulnerabilities, and upgrades then face multiple incompatible changes at once. The parameters in the cost examples should be re-measured periodically using actual build logs, registry statistics, and CI records; when the network environment, team size, or release frequency changes, a previously worthwhile approach may need to be chosen again.
+
+---
+
+## 10. Conclusion
+
+The main thread of frontend containerization is separating the build stage from the runtime stage and writing the interface between them as a verifiable environment contract. Multi-stage builds keep source code, dependencies, and build tools in the build environment, while the runtime image receives only static artifacts or a server process; the order of Dockerfile instructions, BuildKit cache mounts, and `.dockerignore` determine whether daily builds can reuse existing layers; Compose wires local services together through internal DNS, health checks, and dependency conditions; k3d brings image distribution, Service, Ingress, and probes into the local cluster environment, exposing routing and orchestration problems during development.
+
+Each of these mechanisms has its own boundaries. Image layers still change, base images need upgrading, cache hit rates depend on how the project changes, and both registries and k3d carry maintenance costs; the local cluster shares a single host and cannot replace production high availability. The parameter model in Chapter 9 is for comparing build, distribution, and maintenance investment; actual decisions should substitute your own measurements and be re-evaluated when the environment changes. Keeping a reviewable contract, a set of repeatable build commands, and a layer-by-layer troubleshooting path has more long-term value than memorizing a particular checklist.
+
+For production failure domains, failover paths, and capacity planning, see [Production Middleware High Availability: Topology, Failover, and Capacity](/posts/production-middleware-ha-guide); for a complete case of multi-service Compose orchestration, gateways, and troubleshooting, see [Agent Platform Deployment: Compose, Gateway, and Troubleshooting](/posts/agent-platform-deploy-compose-gateway).
+
+---
+
+## References
+
+1. Docker Docs. Multi-stage builds. [Docker Docs](https://docs.docker.com/build/building/multi-stage/)
+2. Docker Docs. Optimize cache usage in builds. [Docker Docs](https://docs.docker.com/build/cache/optimize/)
+3. Docker Docs. Control startup and shutdown order in Compose. [Docker Docs](https://docs.docker.com/compose/how-tos/startup-order/)
+4. Docker Docs. Networking in Compose. [Docker Docs](https://docs.docker.com/compose/how-tos/networking/)
+5. k3d. Exposing Services. [k3d documentation](https://k3d.io/stable/usage/exposing_services/)
+6. k3d. Using Image Registries. [k3d documentation](https://k3d.io/stable/usage/registries/)
+7. k3d. K3d image import. [k3d documentation](https://k3d.io/stable/usage/commands/k3d_image_import/)
+8. Kubernetes. Ingress. [Kubernetes documentation](https://kubernetes.io/docs/concepts/services-networking/ingress/)
+9. Kubernetes. Service. [Kubernetes documentation](https://kubernetes.io/docs/concepts/services-networking/service/)
+10. Kubernetes. Liveness, Readiness, and Startup Probes. [Kubernetes documentation](https://kubernetes.io/docs/concepts/workloads/pods/probes/)
+11. Kubernetes. ConfigMaps. [Kubernetes documentation](https://kubernetes.io/docs/concepts/configuration/configmap/)
+12. Kubernetes. Secrets. [Kubernetes documentation](https://kubernetes.io/docs/concepts/configuration/secret/)
+13. Nginx. Module ngx_http_core_module. [nginx.org documentation](https://nginx.org/en/docs/http/ngx_http_core_module.html)
+
+---
+
+## Appendix: Core Glossary
+
+The following table standardizes the core terms used earlier across the image layer, orchestration layer, and cluster layer, so that the same concept can be mapped to different configuration locations.
+
+| Term                 | Explanation                                                                                     | Role in the containerization workflow                                                          |
+| -------------------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Multi-stage build    | Copies artifacts between multiple `FROM` stages; the runtime stage does not inherit build tools | Shrinks the runtime image and isolates the build and runtime boundaries                        |
+| Build context        | The set of files `docker build` sends to the builder                                            | Affects transfer time and the exposure scope of sensitive files                                |
+| Layer cache          | Reuses existing layers when an instruction and its inputs are unchanged                         | Determines build speed when source code changes                                                |
+| Cache mount          | A persistent directory BuildKit keeps for package managers                                      | Reuses downloaded content even when the dependency layer is invalidated                        |
+| `.dockerignore`      | Rules that exclude files from the build context                                                 | Reduces context size and prevents files from being included by mistake                         |
+| Environment contract | A unified agreement on ports, paths, directories, variables, and signals                        | Aligns Compose, Ingress, probes, and proxy configuration                                       |
+| Compose              | A single-host multi-container orchestration tool                                                | Local integration testing, testing, and lightweight preview                                    |
+| k3d                  | A command-line tool that creates and manages k3s clusters in Docker                             | Locally validates Kubernetes objects and routing                                               |
+| k3s                  | A lightweight Kubernetes distribution                                                           | Provides the cluster API and the node container runtime foundation                             |
+| registry             | A repository for storing and distributing images                                                | Nodes pull images by layer, reducing duplicate transfers                                       |
+| Ingress              | An object that routes external requests to Services by Host and path                            | A unified domain entry point for local and cluster environments                                |
+| readinessProbe       | A probe that determines whether a container can receive traffic                                 | On failure, removes the Pod IP from the EndpointSlice                                          |
+| livenessProbe        | A probe that determines whether a container is alive                                            | On failure, kubelet restarts the container                                                     |
+| SPA fallback         | Falls back to the entry HTML for unknown page paths                                             | Lets frontend routing work on refresh and direct navigation                                    |
+| ConfigMap            | A Kubernetes object that stores non-sensitive configuration                                     | Injects configuration; the environment variable approach requires a Pod restart to take effect |
+| Secret               | A Kubernetes object that stores sensitive data                                                  | Injects secrets at runtime; Base64 encoding is not encryption                                  |

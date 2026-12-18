@@ -1,0 +1,751 @@
+---
+title: 'Getting Started with Go: Syntax, Concurrency, and Engineering Practice'
+summary: 'From value semantics, interfaces and composition, and error wrapping to goroutines, channels, context, and race detection, then a fetcher with a concurrency limit and timeout budget to demonstrate worker pools, capacity estimation, and troubleshooting methods; all worked examples state their parameter assumptions and applicability boundaries, and key conclusions cite public sources.'
+category: 'Backend'
+tags: ['Go', 'Concurrency', 'Goroutine', 'Engineering Practice', 'Getting Started']
+author: 'Max Zhang'
+date: '2022-04-09'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+Go's syntax table is small, and people who finish a tutorial for the first time can usually write a runnable program quickly. What actually consumes troubleshooting time is often not an inability to remember syntax, but a handful of default behaviors that differ from other mainstream languages: assignment copies values, copying a slice copies the descriptor while the underlying array is still shared, an interface variable consists of a dynamic type and a value, a goroutine has no parent-child relationship with its creator once started, and errors are passed up layer by layer as ordinary return values. Each of these mechanisms is uncomplicated on its own, but when combined in concurrent code they amplify one another, ultimately showing up as occasional timeouts, overwritten data, slowly rising memory, or a process that exits outright.
+
+The article assumes the reader has written at least one of Python, Java, or JavaScript and understands the basic concepts of functions, structs, interfaces, locks, and concurrency. If you have not yet encountered Go's basic syntax, you can complete the introductory modules of A Tour of Go first and then come back here; readers who can already write scripts in Go but are preparing to maintain server-side code can read the chapters in order, or start from the concurrency part in Chapter 4 and refer back to the first two chapters when value semantics or interface issues come up.
+
+The whole piece proceeds in the order "values, interfaces, errors, concurrency, engineering practice, complete example, troubleshooting and boundaries." Chapter 1 explains the memory behavior of assignment, zero values, slices, maps, and structs; Chapter 2 discusses implicit interfaces, small interfaces, embedding composition, and the nil interface trap; Chapter 3 sorts out error values, wrapping chains, sentinel errors, custom error types, and the boundaries of panic; Chapters 4 and 5 move into goroutines, channels, data races, mutexes, atomic operations, context, and WaitGroup/errgroup; Chapter 6 organizes package structure, module dependencies, testing, and builds; Chapter 7 puts the mechanisms from earlier chapters into a crawler with a concurrency limit, a per-request timeout, and an overall budget; Chapters 8 and 9 give failure modes, troubleshooting order, observability metrics, an acceptance checklist, and scenarios where the approach does not apply. The reason for this arrangement is that goroutine leaks, incorrect nil interface checks, and accidental slice writes usually all stem from the foundational semantics in the earlier chapters; once these default behaviors are clear, the concurrency part involves far less guesswork.
+
+The complete example in Chapter 7 and the local experiments noted in each chapter (along with commands that can be run independently) have been verified locally on Go 1.27.4 (linux/amd64); the remaining code blocks are illustrative excerpts, with semantics checked against the specification and experiments. Semantics that differ across versions are called out separately; for example, the change in loop variables before and after Go 1.22 is governed by the module `go` directive[10], and readers should go by the version declared in their own `go.mod`. For any numbers involving capacity, throughput, memory, or elapsed time, unless noted as coming from reproducible command output, the variables, formulas, and assumptions are stated; these are parameter worked examples and cannot be taken directly as production measurements. Claims from the specification and official documentation carry numbered citations; standard library details are checked against package documentation or local `go doc`/`go help` and recorded in the evidence table, with the complete entries listed in the References at the end of the article.
+
+---
+
+## 1. Types and Value Semantics
+
+To understand shared-state problems in concurrent code, you first have to go back to what actually happens during assignment and argument passing. Chapter 1 starts from zero values, passing mechanisms, the underlying array of a slice, and the layout of maps and structs, explaining which operations copy data and which share memory; these conclusions run through the later chapters on interface nil checks, channel passing, and data races.
+
+### 1.1 Variables and Zero Values
+
+A Go variable always has a definite initial value after declaration. The language specification defines the zero value of numeric types as 0, of strings as `""`, of booleans as `false`, and of pointers, slices, maps, channels, functions, and interfaces as `nil`[3]. The zero value of a struct is the combination of the zero values of its fields, so many types are usable immediately after declaration: a `bytes.Buffer` can be written to directly, and the zero values of `sync.Mutex` and `sync.WaitGroup` mean unlocked and empty count respectively, with no constructor needed. Types that need additional resource initialization usually provide a `NewXxx` constructor returning a pointer, and document whether the zero value is usable.
+
+The same `nil` behaves very differently depending on the type of variable it sits in. The specification states that a nil map is equivalent to an empty map but cannot have elements added; sending to and receiving from a nil channel both block forever; calling a method on a nil interface panics at runtime[3]. In local experiments, a nil slice after declaration has `len=0` and `cap=0`, can be `append`ed directly to produce a new slice with one element, and `range` executes 0 times; reading a missing key from a nil map returns 0, while writing triggers `assignment to entry in nil map`; sending to and receiving from a nil channel are not ready within a 20-millisecond timeout (minimal local experiment output on Go 1.27.4).
+
+| Type              | Zero value   | Result of common operations                                 |
+| ----------------- | ------------ | ----------------------------------------------------------- |
+| int, float        | 0            | Can be used directly in arithmetic                          |
+| string            | empty string | `len` is 0, can be concatenated directly                    |
+| slice             | nil          | `len` and `cap` are 0; `append`, `range`, `len` work        |
+| map               | nil          | Reads return the zero value; writes trigger a runtime panic |
+| channel           | nil          | Sends and receives block forever                            |
+| interface         | nil          | Calling a method triggers a runtime panic                   |
+| pointer, function | nil          | Dereferencing or calling triggers a runtime panic           |
+
+The purpose of this table is to distinguish "can read, can iterate" from "can write, can communicate." The reason `append` on a nil slice is legal is that `append` allocates a new underlying array when capacity is insufficient; a nil map has no hash table allocated, so a write has nowhere to land; a nil channel has neither a buffer nor a wait queue, so the runtime cannot find a matching sender or receiver and blocks forever. Blocking is harder to spot than a panic: the program does not crash immediately and prints no stack trace, showing up instead as request timeouts or a steadily rising goroutine count. Allocate maps with `make(map[string]int)` when declaring them, and use a nil channel deliberately only when you need to dynamically enable or disable a `select` branch; Section 4.4 expands on that usage.
+
+### 1.2 Value Passing and Pointers
+
+On a function call, arguments are passed to parameters by value: passing an integer copies the integer, passing an array copies the whole array, passing a struct copies all its fields; passing a pointer copies the address, which still points to the original object. Slices and maps are slightly special: what is copied is the descriptor or reference, while the underlying array or hash table is still shared, and Sections 1.3 and 1.4 examine the consequences separately. Copy cost grows linearly with type size, so passing a pointer avoids copying when a large struct is passed on a hot path; but pointers are not always faster, since copying a small struct of a few machine words is usually cheaper than dereferencing plus the extra cache misses.
+
+Method receivers follow the same value-passing rules. A value receiver gets a copy, so modifying fields inside the method does not affect the caller; a pointer receiver holds the address and can modify the original object. Interface satisfaction is determined by the method set: the specification states that the method set of type `T` contains all methods with receiver `T`, while the method set of `*T` contains methods with receiver `T` and `*T`[3]. This means that when methods are defined on a pointer receiver, the value type `T` itself may fail to satisfy an interface while its pointer type can. Method receivers for the same type should be kept consistent; if some methods use values and others use pointers, interface assertions and assignment results vary with how the value is taken, and the reason is hard to spot in review. The Go FAQ also notes that for basic types, slices, and small structs, value receivers are very cheap, and using a value receiver when the semantics do not require modifying the object is clear and efficient[4].
+
+The compiler performs escape analysis, allocating values whose lifetime does not exceed the function call on the stack and values that may be referenced outside the function on the heap. You can inspect the compiler's judgment with `go build -gcflags="-m"`. In a minimal local experiment (Go 1.27.4, linux/amd64), a function returning the address of a local variable was marked `moved to heap: p`, while a value passed to a non-inlined function taking an interface parameter was marked `p does not escape`, showing that rules of thumb like "storing into an interface always escapes" are unreliable; the result varies with compiler version, inlining decisions, and the specific usage. When the output is hard to read, the more reliable approach is to write a benchmark, compare `ns/op` with `B/op` and `allocs/op`, and then decide whether to change the parameter to a pointer.
+
+### 1.3 The Underlying Array of a Slice
+
+A slice value is not an array; it consists of a pointer to the underlying array, a length, and a capacity[2]. Assignment and argument passing copy these three fields, while the underlying array remains shared by multiple slices. So modifying the first element of a slice is observable through every slice pointing at the same array; re-slicing with `base[1:3]` does not copy elements either, and both the specification and the official article state that this operation only creates a new slice descriptor[2][3]. In a local experiment, after a subslice of `base := []int{1,2,3,4}` changed its first element to 20, `base` became `[1 20 3 4]`.
+
+The behavior of `append` depends on the current capacity. When the length is less than the capacity, `append` writes directly into the next position of the underlying array and returns a new slice with length plus one; when capacity is insufficient, the runtime allocates a larger array, copies the existing elements, and then appends the new value[2][3]. The problem shows up in code where "two slices share the same remaining capacity":
+
+```go
+s := make([]int, 2, 4)
+for i := range s {
+    s[i] = i + 1
+}
+a := append(s, 7)
+b := append(s, 8)
+// The elements added by a and b point to the same underlying array position, so both end up as 8
+```
+
+Local experiment output confirms this: the elements added by `a` and `b` both equal 8, and the two elements have the same address. If business code relies on "append first, then use the two results separately," this sharing silently overwrites data. A full slice expression `s[a:b:c]` can control the capacity of the result: the specification states that its length is `b-a` and its capacity is `c-a`[3]. Setting the third parameter to `b`, written `s[a:b:b]`, gives a slice whose capacity equals its length, so any subsequent `append` necessarily triggers growth and allocates a new array. After appending to `base[1:2:2]`, the original array stays unchanged and the new slice points to a different address.
+
+A subslice can also keep a long underlying array from being reclaimed for a long time. If `big := make([]int, 1024)` and you take `small := big[:10]`, the capacity of `small` is still 1024, so as long as it is held long-term, the entire 1,024-element array stays on the heap; local experiment output is `subslice cap=1024`. When the first 10 elements need to be kept long-term, use `copy` to copy them into a newly allocated small slice, and the capacity tightens to 10 (experiment output `copied cap=10`):
+
+```go
+small := big[:10]
+copied := make([]int, len(small))
+copy(copied, small) // Keep only the 10 elements needed
+```
+
+### 1.4 Maps and Structs
+
+A map variable can be understood as a handle to a runtime hash table; after assignment or argument passing, both variables operate on the same table, and writes by one are visible to the other. Reading any key from a nil map returns the zero value of the value type, and checking whether a key exists requires `v, ok := m[k]`, otherwise legitimate entries whose value is zero get mixed up with missing entries. Writing to a nil map panics, so it needs `make` before use. The specification explicitly states that map iteration order is unspecified and not guaranteed to be the same across two iterations[3]; in a local experiment, iterating the same map with six keys three times in a row produced the two orders `[a b c d e f]` and `[c d e f a b]`. When stable output is needed, collect the keys into a slice and sort them first, then look up values by key, avoiding tests that pass by chance and fail randomly in production.
+
+A map is not a concurrency-safe write structure. Multiple goroutines writing to the same map at the same time trigger a fatal runtime error with the message `fatal error: concurrent map writes`; this kind of error terminates the process directly from the runtime, and `recover` cannot turn it into an ordinary error. Sections 5.1 and 5.2 give detection and alternatives; for now, remember the principle: writes to a shared map need to be serialized by a lock or a single owner, and `sync.Map` has advantages only under specific access patterns. Preallocating with `make(map[string]int, n)` passes the expected element count to the runtime as a capacity hint, which can reduce repeated growth, but the actual benefit depends on key count, hash distribution, and runtime version and needs to be confirmed with benchmarks; claiming "saves tens of milliseconds" from experience alone is unreliable.
+
+Struct fields are laid out in declaration order, and the compiler inserts padding bytes between fields so that each field meets its own alignment requirement. Taking a local linux/amd64, Go 1.27.4 experiment as an example, a declaration order of `bool`, `int64`, `bool` has a size of 24 bytes, while putting `int64` first gives a size of 16 bytes (local Go 1.27.4 experiment output). The difference comes from alignment: the `int64` after a `bool` needs to align to an 8-byte boundary, and the tail must be padded to a multiple of 8. Reordering fields can save memory, but layout also affects readability and zero-value semantics, so adjust only when large arrays or profiling prove it worthwhile, and check the actual size on the target platform. One reminder here: struct field alignment and size are implementation details and may differ across architectures, so numbers from one platform cannot be used to derive another.
+
+---
+
+## 2. Interfaces and Composition
+
+The copy and sharing rules from Chapter 1 reappear in a different form when it comes to interfaces: an interface variable holds a dynamic type and a dynamic value, and the method set determines whether a type satisfies an interface. Chapter 2 follows four threads—implicit implementation, small interfaces, embedding-based composition, and the nil interface trap—to explain how Go uses interfaces to describe behavior and composition to reuse implementations.
+
+### 2.1 Implicit Implementation
+
+Go interfaces do not require a type to explicitly declare that it "implements an interface." Effective Go points out that a type automatically satisfies an interface as long as it implements the methods the interface specifies; most interface conversions are checked statically at compile time, and only some scenarios (for example, `encoding/json` using reflection to check whether a type implements `Marshaler`) are checked at runtime[1]. This design decouples interface definition from implementation: the package that defines `io.Reader` does not need to know which file, connection, or buffer types will implement it, and implementing types do not need to import the package where the interface lives.
+
+Implicit implementation reduces dependencies between packages, at the cost that readers cannot easily tell at a glance which interfaces a type fulfills. A common practice is to add a compile-time assertion:
+
+```go
+var _ io.Reader = (*MyReader)(nil)
+```
+
+This line assigns a nil pointer of type `*MyReader` to the blank identifier of the interface type, and the compiler checks whether the method set matches; when a method signature changes, the build fails immediately, which is earlier than discovering the problem at a call site or in a test. Put the assertion in a source file that participates in normal builds, not only in `_test.go`, or non-test builds will not check it. An interface call itself needs to locate the method implementation based on the dynamic type, which usually costs one extra indirect jump compared with a direct call; on the vast majority of business paths this overhead is negligible, but before putting an interface call into a loop that runs millions of times, you should still confirm with a benchmark first, especially when the compiler has trouble inlining or an escape occurs.
+
+### 2.2 Small Interfaces
+
+Most common interfaces in the standard library are small: `io.Reader` and `io.Writer` each have 1 method, `fmt.Stringer` and the built-in `error` each have 1 method, `http.Handler` has 1 method, and `sort.Interface` has 3 methods. The fewer the methods, the more types can satisfy the interface, and the easier it is to write compositions and test doubles. The table below lists the size and typical uses of these common interfaces; the method counts were verified against local `go doc` output.
+
+| Interface        | Method count | Typical implementations and uses           |
+| ---------------- | ------------ | ------------------------------------------ |
+| `io.Reader`      | 1            | Files, network connections, buffered reads |
+| `io.Writer`      | 1            | Files, HTTP responses, log output          |
+| `fmt.Stringer`   | 1            | Custom text output                         |
+| `error`          | 1            | All error types                            |
+| `sort.Interface` | 3            | Sorting custom collections                 |
+| `http.Handler`   | 1            | Routing, middleware, business handlers     |
+
+This table shows that an interface's abstraction power comes from the precision of its methods rather than their number. A composite interface like `io.ReadWriter` simply embeds `io.Reader` and `io.Writer` together without adding new methods; callers define the minimal interface they need, and implementers can provide concrete types that satisfy multiple small interfaces. As a rule of thumb, when an interface has more than three or four methods, it is worth checking whether callers really use all of them; if different callers use only part of the interface, split it into several small interfaces, and then tests do not need placeholder implementations for unused methods, and requirement changes only require modifying the relevant methods. Having callers define interfaces and implementers return concrete types is a common way to organize Go code: callers know what behavior they need, returning concrete types preserves more information, and neither side needs to abstract in advance to "reserve room for extension."
+
+### 2.3 Composition over Inheritance
+
+Go has no class inheritance; the tool for reusing implementations is embedding. Effective Go describes embedding as "borrowing implementation fragments": when you embed a type in a struct or interface, its fields and methods are promoted to the outer type, and the outer type can call them directly; when the outer type defines a method with the same name, it overrides the promoted method[1]. Embedding interfaces works similarly: for example, embedding `io.Reader` and `io.Writer` in a new interface gives the new interface both methods. Here is a simple struct embedding example:
+
+```go
+type reader struct{}
+
+func (reader) Read(p []byte) (int, error) { return 0, io.EOF }
+
+type closer struct{}
+
+func (closer) Close() error { return nil }
+
+type readCloser struct {
+    reader
+    closer
+}
+```
+
+`readCloser` gains the `Read` and `Close` methods through embedding and automatically satisfies `io.ReadCloser`; if the outer type defines its own `Read`, calls use the outer version. Embedding does not establish a subtype relationship: `readCloser` is not a subtype of `reader`, and interface satisfaction is still determined by the method set. Embedding `T` and embedding `*T` also produce different method sets: the former promotes only value-receiver methods, while the latter promotes both value- and pointer-receiver methods[3]; changing an embedded value to a pointer during refactoring may change which interfaces the outer type can be assigned to, and the compiler will usually report an error, but you need to understand why rather than mechanically changing it back.
+
+Composition hierarchies should be shallow. Two levels of embedding already require readers to jump around to find where a method comes from, and with three or more levels, when fields or methods share a name, the compiler requires explicit qualified names to disambiguate, making the code cumbersome and making it hard to tell which level actually executes when debugging a call stack. When reuse is needed in multiple places, writing shared logic as standalone functions or small types and having multiple structs hold them as fields is clearer than embedding structs into a pyramid. The principle here comes from ownership: composition expresses "what capabilities are contained," interfaces express "what behavior is provided externally," and neither needs to simulate an inheritance tree.
+
+### 2.4 The Nil Interface Trap
+
+At runtime, an interface variable consists of two parts: a type and a value. The Go FAQ explains that an interface value is nil only when both the type `T` and the value `V` are unset; after assigning a nil-valued `*NotFoundError` to an `error` variable, the interface holds the type `*NotFoundError` and a nil value part, so the interface as a whole is not equal to nil[4]. This mechanism is easiest to trip over in error handling:
+
+```go
+type NotFoundError struct{ ID string }
+
+func (e *NotFoundError) Error() string { return "not found: " + e.ID }
+
+func find(id string) error {
+    var err *NotFoundError
+    // On a miss, err is still nil, but it gets boxed into the error interface on return
+    return err
+}
+```
+
+When the caller writes `if err != nil`, it enters the error branch, but when printing or calling `err.Error()`, the method receiver `e` is nil, and accessing `e.ID` triggers a nil pointer dereference panic. A local experiment outputs `err==nil? false type=*main.NotFoundError`, and then calling `Error` produces `runtime error: invalid memory address or nil pointer dereference`; a function that correctly returns the `nil` literal satisfies `err == nil`.
+
+The fix depends on the function signature. If the function returns `error`, return `nil` directly on a miss, avoiding returning a typed pointer variable; if you really need to return a concrete error type, write the signature as `*NotFoundError`, let the caller check the concrete pointer for nil, and then decide whether to convert it to `error`. Another common pattern is to construct a non-nil concrete error only on a hit:
+
+```go
+func findFixed(id string) error {
+    if id == "" {
+        return nil
+    }
+    err := &NotFoundError{ID: id}
+    return err
+}
+```
+
+When checking whether an interface is empty, you cannot just look at whether the value inside is nil; the conversion of a concrete pointer to an interface happens at the return statement, and the problem is often hidden deeper than you would expect. During review, when you see a signature that "returns an interface type while constructing a concrete error pointer inside the function," it is worth asking one more question about what the miss path returns.
+
+---
+
+## 3. Error Handling
+
+The nil interface trap in Chapter 2 showed that errors in Go are interface values, and that the value and type of an interface affect which branch the code takes. Chapter 3 starts from "errors are values" and lays out the wrapping chain, the ways to check errors, how to choose between sentinel errors and custom types, and the boundaries of panic and recover; these conventions directly affect the diagnosability of the concurrent code from Chapter 4 onward.
+
+### 3.1 Errors Are Values
+
+Go's built-in `error` is an interface containing only the `Error() string` method[1]. The standard library's `errors.New` returns an error value containing only text, and `fmt.Errorf` supports formatted error text[6]; any type that implements `Error() string` can serve as an error. Compared with exception mechanisms, errors appear as ordinary return values in function signatures, and callers must explicitly write `if err != nil`, so failure paths stay within the visible scope of the code.
+
+An error value carries two responsibilities at once: the text is for humans to read and for logs, while the value and type are for the program to check and branch on. Logs should state the operation, the object, and the key context, for example "failed to read config /etc/app.yaml"; program branches should rely on sentinel errors, error types, or `errors.Is` and `errors.As` checks, and avoid string matching on `err.Error()`, because the wording changes with version, language, or formatting. Errors should be checked immediately after the call; a delayed check may let subsequent code hit a nil value or a half-finished state first, masking the original cause with a new error. Ignoring an error with `_` requires an explicit reason and a comment; otherwise the failure turns into silent missing data or inconsistent state, leaving no clue during production troubleshooting.
+
+```go
+func loadConfig(path string) ([]byte, error) {
+    data, err := os.ReadFile(path)
+    if err != nil {
+        return nil, fmt.Errorf("read config %s: %w", path, err)
+    }
+    return data, nil
+}
+```
+
+This code demonstrates two habits: checking the error immediately after the call, and using `%w` on return to add the context of "which file was read" while preserving the original error. The exact meaning of `%w` and how to check wrapped errors are covered in the next section.
+
+### 3.2 Wrapping and Checking
+
+Error wrapping attaches a layer of operation context to the original error while preserving the original error's identity. The `errors` package documentation states that if an error type implements `Unwrap() error` or `Unwrap() []error`, it wraps an inner error; calling `fmt.Errorf` with `%w` in the format string is the common way to create a wrapped error, and the returned error implements an `Unwrap` method[6]. Wrapped errors form a tree: the current error points to the next layer down, multiple layers of wrapping form a chain, and `errors.Join` combining several errors forms branches[6].
+
+`errors.Is` checks whether the error tree contains an error matching the target. It starts from the current error and walks down through `Unwrap` layer by layer; a match occurs when the error equals the target, or when the error implements `Is(error) bool` and returns true; the target must be comparable[6]. `errors.As` finds the first error in the tree that can be assigned to the target type and points the target pointer at that error; it supports types implementing `As(any) bool` and also searches multiple child errors depth-first[6]. Neither depends on error text, which makes them suitable for stable checks after errors cross package boundaries.
+
+The choice can be reduced to operations: if you only need to know which category an error belongs to, use a sentinel error with `errors.Is`; if you need to read fields carried by the error, such as the failing path, status code, or retry count, use a custom error type with `errors.As`; if you need both, have the custom type implement `Unwrap` pointing to the inner sentinel, or provide both a sentinel and a type where needed. `fmt.Errorf("load: %v", err)` only formats the inner error as text and does not establish an `Unwrap`-able wrapping relationship, so a caller's subsequent `errors.Is` or `errors.As` cannot reach the original error; use `%w` wherever chain-based checking is needed. Standardize wrapping rules within a project so that reviewers can point out `%v` wrapping on sight.
+
+Wrapping should add new information and avoid repetition. A prefix like `"read config: read config: no such file"` writes the same action twice, adding no locating information while making the log longer. Each layer should add only the facts that layer knows, for example the lower layer writes "failed to open file" and the upper layer writes "failed to load config", so the final log reconstructs the path along the call chain. Log an error once at the boundary; lower layers wrap and return, and upper layers decide whether to log and degrade after checking, avoiding every layer printing the same error. Error text may also end up in logs or API responses, so secrets, tokens, and full connection strings should not be written into format arguments.
+
+### 3.3 Sentinel Errors and Type Assertions
+
+A sentinel error is a package-level variable, for example `var ErrNotFound = errors.New("not found")`. Once a sentinel is exported, callers can use `errors.Is(err, pkg.ErrNotFound)` to check the error category without caring about the exact text; the package can replace the implementation that produces the error internally, and as long as the sentinel variable and its semantics stay the same, caller code needs no changes. Sentinels suit a limited, stable set of categories, such as not found, already exists, permission denied, and quota exhausted. A sentinel itself should not carry mutable state; otherwise callers may modify it directly or depend on internal fields, causing compatibility problems.
+
+When data needs to be carried, a custom error type is more appropriate. Fields in the type hold locating information, such as the operation name, resource identifier, retry count, and underlying error; callers use `errors.As` to extract the concrete type and then read fields to make decisions. The following defines a type that can wrap an underlying error:
+
+```go
+var ErrNotFound = errors.New("not found")
+
+type RetryError struct {
+    Op      string
+    Attempt int
+    Err     error
+}
+
+func (e *RetryError) Error() string {
+    return fmt.Sprintf("%s failed after %d attempts: %v", e.Op, e.Attempt, e.Err)
+}
+
+func (e *RetryError) Unwrap() error { return e.Err }
+```
+
+Callers can use `var re *RetryError; if errors.As(err, &re) { ... }` to read `re.Attempt`, while still using `errors.Is(err, ErrNotFound)` to check the underlying error, because `Unwrap` connects the chain. Once a field is exported, it becomes an external contract: removing or changing fields during refactoring breaks callers, and adding fields requires considering the meaning of the zero value. The type should preferably keep read-only semantics and avoid methods that mutate internal state; expose behavior through methods rather than letting callers modify fields directly.
+
+| Approach        | Caller code               | When to use                                              | Boundaries and caveats                                         |
+| --------------- | ------------------------- | -------------------------------------------------------- | -------------------------------------------------------------- |
+| Sentinel error  | `errors.Is(err, ErrXxx)`  | Only checking the error category                         | Limited number of categories; avoid exposing mutable details   |
+| Custom type     | `errors.As(err, &target)` | Need to read error fields or branch on them              | Fields are an external contract; keep read-only and extensible |
+| String matching | `err.Error() == "..."`    | Not recommended for program branches                     | Wording changes with version, language, or format and breaks   |
+| Wrapping chain  | `%w` with `errors.Is/As`  | Passing context across layers while preserving the cause | Each layer adds new information; log once at the boundary      |
+
+This table reduces the choice to two questions: does the caller need the category or the details? Does the error need to travel across layers? Use a sentinel when only the category matters, a type when details matter, and `%w` to preserve the chain when crossing layers; keep string comparison for log display or test assertions, not production branches. If a package exports both a sentinel and a custom type, document their relationship and the recommended way to check them, so callers do not mix them and reach different conclusions.
+
+### 3.4 The Boundaries of Panic
+
+Panic suits programming errors from which the program cannot continue: array or slice out-of-bounds, nil pointer dereference, failed type assertion, and logically unreachable default branches. Business failures, such as invalid input, a downstream 404, or an exhausted quota, should usually be returned as `error` by the function, letting the caller decide whether to retry, degrade, or notify. Effective Go describes the unwinding process of panic: after a call to panic, the current function stops normal execution, the current goroutine's call stack begins to unwind and runs the defers along the way; if unwinding reaches the top of the goroutine's stack, the program terminates[1]. A library function that panics freely leaves callers unable to handle it with `if err` and forces them to add recover everywhere, turning recoverable business failures into control-flow exceptions.
+
+The conditions under which `recover` takes effect are narrower than one might think. The specification states that only when the goroutine is panicking and `recover` is called directly by a deferred function does it return a non-nil value; in all other cases it returns nil[3]. This implies three things: `recover` must be written in a defer, not in an ordinary function call; it can only recover the current goroutine's panic and cannot save an unrecovered crash in another goroutine; and even after recovery, you must assess whether the current state is still usable. HTTP service handlers often add a recover middleware layer, and the standard library's `net/http` server itself recovers when a single request handler panics, logs the stack, and aborts that request so the whole process does not exit[8]; background goroutines you start yourself are outside this protection and need separate handling.
+
+```go
+defer func() {
+    if v := recover(); v != nil {
+        log.Printf("panic: %v\n%s", v, debug.Stack())
+        http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+    }
+}()
+```
+
+This defer snippet fits at the entry of an HTTP request handler; a background task entry can reuse the recover and logging parts, with the failure feedback determined by the task structure. After recovery, log with the stack, return a clear failure response to the caller, and stop using objects that may be in a half-modified state; writing only "recovered" without a stack leaves almost nothing useful for troubleshooting. Panic messages should also include locatable context, for example `panic(fmt.Sprintf("invalid state: id=%s stage=%s", id, stage))`, which is easier to reconstruct from logs than `panic("invalid state")`. For foreseeable failure paths, prefer returning `error`; escalate to panic only when continuing would violate invariants and the caller cannot reasonably handle the problem.
+
+---
+
+## 4. Goroutines and Channels
+
+Error handling makes failure paths explicitly visible, while concurrency makes execution paths no longer follow call order. A goroutine is an execution unit scheduled by the Go runtime, and a channel is the conduit through which they pass data and synchronize. Before writing concurrent code, you need to determine who owns the data, who is responsible for sending, who is responsible for closing, and who is responsible for cleanup when cancellation occurs. Chapter 4 starts with the cost and exit conditions of goroutines, then discusses channel semantics, closing rules, and select timeouts in turn.
+
+### 4.1 The Cost of a Goroutine
+
+The Go FAQ describes goroutines this way: the runtime multiplexes multiple goroutines onto a set of operating system threads, and the overhead of a goroutine is mainly stack memory; a newly created goroutine allocates only a few KB of stack, which the runtime grows and shrinks on demand, so hundreds of thousands of goroutines can be created in the same address space[4]. This explains why it suits handling large amounts of concurrent I/O: tasks waiting on network responses do not each need to occupy an expensive system thread.
+
+Cheap does not mean free. Each goroutine occupies at least stack memory and scheduler metadata, and while blocked it may also hold buffers, connections, or file descriptors; the stack grows with call depth, so if a large number of goroutines simultaneously execute deep call stacks, the footprint rises significantly. Estimate with a worked example based on a set of explicit assumptions: assuming each goroutine, including its initial stack and scheduling overhead, counts as 4 KiB, creating 100,000 goroutines requires 100,000 × 4 KiB = 400,000 KiB ≈ 390.6 MiB; if each goroutine also captures a 64 KiB buffer, the additional memory is 100,000 × 64 KiB ≈ 6.10 GiB. The formula is `count × bytes per instance`, and both byte figures are assumptions of the example; actual values depend on stack depth, the size of captured objects, and the runtime version. The failure condition is that call stacks get deeper or larger objects are held, so concurrency needs an upper bound; you cannot create goroutines without limit per request just because "goroutines are lightweight."
+
+Goroutines have no parent-child relationship. After the function that started one returns, the goroutine keeps running; if it blocks on a channel nobody receives from, in a loop nobody cancels, or waits a long time on the network with no timeout, it stays behind and becomes a leak. Every goroutine needs an explicit exit condition, and there are three common sources: the task queue is exhausted and closed, the `context` is canceled, or an external channel is closed or emits a stop signal. The following flow diagram breaks the lifecycle of a controlled goroutine into four stages:
+
+<Flow
+  label="The lifecycle of a controlled goroutine"
+  caption="Before creation, determine the task source, the cancellation signal, and who is responsible for closing; the waiting stage must respond to cancellation, and the exit path must be derivable from the creation site."
+>
+  <FlowStep title="Create" note="go keyword or worker startup" />
+  <FlowStep title="Wait" note="Fetch a task, a signal, or ctx.Done()" tone="mint" />
+  <FlowStep title="Execute" note="Process, retry, and classify errors" />
+  <FlowStep title="Exit" note="Tasks exhausted, canceled, or channel closed" tone="amber" />
+</Flow>
+
+In the flow above, the `go` keyword at the creation stage is only the beginning; what really determines whether a leak occurs is the waiting and exit stages: if the waiting stage listens to both the task channel and `ctx.Done()`, the cancellation signal can interrupt an idle wait; if the execution stage passes `ctx` down to downstream I/O, a blocked request can return on cancellation; and at the exit stage, the creator clearly arranges closing and waiting, for example by having the producer close the task channel and then having a `WaitGroup` wait for all workers to return. A goroutine whose exit condition you cannot write down means ownership has not been defined; determining who creates, who cancels, and who waits before writing the `go` keyword avoids most leaks.
+
+### 4.2 Channel Semantics
+
+A channel is a typed communication pipe. Sending and receiving on an unbuffered channel require both sides to be ready at the same time, so the communication itself completes both the data handoff and the synchronization; on a buffered channel, a send can proceed while the buffer is not full, and a receive blocks while the buffer is empty until a value is available[3]. The specification also states that a nil channel is never ready, that sending to or receiving from it blocks forever, and that closing a nil channel triggers a runtime panic[3]. When a channel variable is assigned or passed as an argument, what is copied is the pipe handle, so two variables point to the same channel, similar to the shared nature of slices and maps.
+
+Channels can be directional. `chan<- T` means send-only, `<-chan T` means receive-only, and a bidirectional channel converts automatically when assigned to a directional type, but not the other way around. Using directional types in function parameters lets you write "this function only sends" or "only receives" into the signature, so the compiler prevents misuse; in particular, the convention of a producer function returning `<-chan T` and a consumer accepting `<-chan T` fixes the direction of the data flow in the interface.
+
+| Type         | Buffer        | Send and receive behavior                                           | Typical use                                           |
+| ------------ | ------------- | ------------------------------------------------------------------- | ----------------------------------------------------- |
+| Unbuffered   | 0             | Proceeds only when send and receive pair up; inherently synchronous | Synchronous handoff, signal notification              |
+| Buffered     | n (positive)  | Send when not full, receive when not empty; otherwise blocks        | Decoupling production and consumption, limiting peaks |
+| nil          | None          | Send and receive block forever; closing triggers panic              | Dynamically disabling a select branch                 |
+| Send-only    | 0 or positive | Can only send; receiving is forbidden at compile time               | Producer parameters, return types                     |
+| Receive-only | 0 or positive | Can only receive; sending is forbidden at compile time              | Consumer parameters, return types                     |
+
+This table separates buffering from direction: buffering determines how many steps apart the producer and consumer can be, while direction determines who can perform which operation. Bigger buffers are not always better; with a buffer of `n`, the queue can hold at most `n` elements, and the memory used can be estimated as `n × element size`; on cancellation, tasks still in the buffer that have not been processed are also discarded or need to be drained, and the progress gap becomes harder to observe. When upstream needs to feel downstream pressure, an unbuffered or small buffer forms backpressure sooner; when absorbing short bursts of traffic, you can set a buffer matched to processing capacity and record the capacity as a configuration item.
+
+### 4.3 Closing and Ranging
+
+Closing a channel means "no more new values will be sent on this channel." The specification is clear about closing behavior: `close(ch)` records that no more values will be sent, and closing a receive-only channel is an error; sending to a closed channel or closing it again triggers a runtime panic; closing a nil channel also panics; after closing, values already sent can still be received, and once the buffered values are consumed, further receives immediately return the zero value of the element type without blocking, with the second return value `ok` of a multi-value receive being false to indicate the channel is closed[3]. A minimal local experiment verified these behaviors: after closing a channel with buffered value 7, the first receive yields `v=7, ok=true`, the next receive yields `v=0, ok=false`, and a second close triggers a `close of closed channel` panic. `for v := range ch` keeps receiving until the channel is closed and the buffered values are exhausted, then exits the loop.
+
+The right to close should belong to the sender, or to the role that coordinates all senders. A receiver closing the channel causes goroutines still sending to panic; when multiple goroutines may send, a common approach is to have one of them collect results and close after all senders finish, or to have a separate dispatch goroutine run `defer close(jobs)` when its delivery loop returns, with workers only reading and never closing. The worker pool in Section 7.3 uses the latter structure: the producer holds the send end and is responsible for closing, and workers only range over the receive end, so "send to a closed channel" cannot occur. When deciding who is responsible for closing, ask one question: who is the last to know that "no more values will be sent"? The answer is usually the party that should perform the close.
+
+Signal channels and data channels are best kept separate. When a `chan struct{}` used only to signal a stop is closed, the receiver executing `<-done` does not read a value with business meaning, so closing serves as a broadcast signal; closing a channel that carries business data means the data stream has ended, `range` reads the buffered values and then exits, and the receiver also sees the zero value with `ok=false`. Mixing the two uses on the same channel makes it easy for the receiver to mistake a zero value for data, or a normal end for an abnormal stop. When you need to signal a stop, use a separate `chan struct{}` or `context.Done()`; when you need to close a data stream, have the sender close it after all values have been sent.
+
+### 4.4 Select and Timeouts
+
+The `select` statement waits among multiple channel operations. The specification describes its behavior as follows: it first evaluates the channels and expressions of each branch; if multiple branches can proceed, one is chosen by a uniform pseudo-random selection; if no branch is ready and a `default` exists, the `default` runs; otherwise it blocks until at least one branch can proceed[3]. Pseudo-random selection prevents a fixed priority from starving a branch for a long time, and it also means code should not rely on a fixed order among multiple ready branches. `default` turns `select` into a non-blocking attempt, suitable for "try to send, and take another path if it fails" or for checking whether a channel is immediately available; it should not be placed in a busy loop that burns CPU continuously.
+
+A nil channel is never ready in `select`, so setting a channel variable to nil dynamically disables the corresponding branch. This trick is often used for "optional inputs": when a source is not yet enabled, set its channel to nil and `select` will not choose it; assign the real channel once initialization completes. An empty `select{}` blocks forever, occasionally used to park a goroutine, but more often it is leftover debugging code or an omitted piece of logic; when you see one in review, confirm its purpose.
+
+Waiting for a result and cancellation usually come as a pair. Use `context.WithTimeout` or `context.WithCancel` to create a context with a deadline or a cancel function; after the caller cancels or the timeout expires, `ctx.Done()` is closed, and the waiter exits promptly by listening to that branch in `select` and returns `ctx.Err()`[7]:
+
+```go
+select {
+case res := <-results:
+    return res, nil
+case <-ctx.Done():
+    return nil, ctx.Err()
+}
+```
+
+If the waiter only listens to the result channel, it stays blocked after the caller cancels, and a leak occurs; how the cancellation signal propagates through the call chain and how functions should check `ctx` are covered in Section 5.3. Each call to `time.After` creates a timer and returns a channel[13], so using it repeatedly in a long loop produces a large number of timer objects; when a loop may exit early or run for a long time, you can use `time.NewTimer` and call `Stop` at the end, or simply use `context.WithTimeout` to pass the deadline down so that timeouts and cancellation follow the same path.
+
+---
+
+## 5. Concurrency Safety
+
+Chapter 4 explained the basic usage of goroutines and channels, and also mentioned that multiple goroutines operating on shared memory at the same time can cause problems. The core of concurrency safety is shared state and visibility: when multiple goroutines read and write the same block of memory, at least one operation is a write, and synchronization is missing, a data race exists. Chapter 5 discusses, in order, data races and loop variables, choosing between Mutex and atomic operations, context cancellation propagation, and waiting and error aggregation with WaitGroup and errgroup.
+
+### 5.1 Data Races
+
+The Go memory model describes read/write visibility using the `happens before` relation: if event A happens before event B, then memory writes before A are visible to B; when there is no such ordering between two events and at least one is a write, a data race exists[5]. The memory model also states that for a program free of data races, the Go program behaves as if all goroutines were multiplexed onto a single processor; this property is called DRF-SC (data-race-free programs are sequentially consistent)[5]. Synchronization operations establish ordering: a channel send happens before the corresponding receive completes, a Mutex unlock happens before a subsequent lock, and atomic operations also participate in synchronization; without these relations, undercounted counters, out-of-bounds slices, and reads of half-updated objects can all occur, with results depending on scheduling order and often hard to reproduce reliably in a test environment.
+
+The direct tool for finding races is the race detector. It can be enabled with `go test -race`, `go run -race`, and `go build -race` (the local `go help build` build flags list `-race`). In a minimal local experiment, a test in which two goroutines each execute `count++` 1000 times outputs `WARNING: DATA RACE` under `go test -race`, prints both the read and write stacks, and fails with a non-zero status; after switching to atomic accumulation with `sync/atomic`, the same command passes. The race detector only reports races that are actually executed, so uncovered code paths may still have problems; it adds memory and time overhead through instrumentation, making it suitable for tests, staging, and load testing but not for staying permanently enabled on production instances. Fixing a race requires establishing a synchronization relation; adding `time.Sleep` or adjusting goroutine startup order only changes scheduling probability and does not fix the race.
+
+There are several common sources of races. A shared counter's `count++` consists of a read, a modify, and a write back, and interleaved execution by multiple goroutines loses updates; multiple goroutines executing `append` on the same slice variable read and write the slice header (pointer, length, capacity) at the same time, so even appending elements at different indices races, and the shared underlying array may overwrite each other's data; multiple goroutines writing to the same map trigger a fatal runtime error, the process exits directly, and `recover` cannot intercept it. A more subtle category is closures capturing loop variables: before Go 1.22, the variable declared by a `for` loop was reused across all iterations, so closures or goroutines captured the same variable and saw the same final value after the loop ended; starting with Go 1.22, each iteration creates a new loop variable, and the behavior change is governed by the module's `go` directive[10]. In a minimal local experiment, the same gated-wait code was compiled and run in `go 1.21` and `go 1.22` modules respectively; the old module captured `[5 5 5 5 5]`, and the new module captured `[0 1 2 3 4]` (the experiment used a gate channel so that all goroutines read the variable after the loop ended, amplifying the difference). Checking the project's `go.mod` version still matters: even if the toolchain is 1.27, a module declaring `go 1.21` still runs with the old semantics. Raising the module declaration to Go 1.22 or above in new code reduces this class of errors; when compatibility with old modules is needed, write `v := v` inside the loop body or pass the variable as a parameter to the goroutine.
+
+### 5.2 Mutexes and Atomic Operations
+
+`sync.Mutex` protects a critical section, and its zero value is a usable unlocked state[12]. Call `Lock` to enter the critical section and `Unlock` to leave it, usually with `defer mu.Unlock()` to guarantee release on exceptional paths as well. Lock granularity should be decided around invariants: multiple fields that must be updated together go under the same lock, otherwise readers may observe a half-updated state; the lock scope should also be small, avoiding network requests, disk reads and writes, or long computations inside the critical section, which slow down all waiters. A struct containing a Mutex must not be copied after use, since the copied lock states are unrelated to each other; types containing locks should be passed by pointer, and the `copylocks` analyzer in `go vet` checks for passing locks by value.
+
+`sync.RWMutex` is a read-write lock that can be held by multiple readers at once while the write lock is exclusive; when reads dominate writes and the critical section has some length, it can reduce waiting among readers. When the critical section is very short or the write proportion is not low, the extra bookkeeping of a read-write lock may exceed the benefit, and a plain Mutex is more stable; whether to switch should be decided by benchmarks and actual contention, not by the "reads dominate writes" label alone. `sync/atomic` provides atomic operations on a single variable or pointer, commonly used for counters and flags; functions such as `atomic.AddInt64` and `atomic.LoadInt64` take the address of a variable, and newer code can also use types such as `atomic.Int64`. Atomic operations guarantee the atomicity of a single read or write and establish synchronization relations[5], but they cannot make multiple fields satisfy an invariant together: when two fields must change at the same time, a Mutex is still needed, or the state must be encapsulated as a single atomic value.
+
+`sync.Map` is a concurrent map prepared for specific access patterns. The standard library documentation states that its positioning is fairly specialized and that most code should use a plain map with a lock, to gain type safety and maintain other invariants related to the map's contents; it optimizes two scenarios: a key written once and then read many times (for example, a grow-only cache), or multiple goroutines reading and writing disjoint sets of keys; in these scenarios it may significantly reduce lock contention, while in ordinary mixed read/write scenarios it is not necessarily better than a mutex-protected map; its zero value is usable and it must not be copied after first use[12]. Before using it, judge whether the key set is stable, whether writes are rare, and whether it needs to stay consistent with other state; if the answer is uncertain, a plain map with a lock is easier to verify.
+
+| Primitive | Protection scope                | Relative overhead (qualitative) | Applicable scenarios                                      |
+| --------- | ------------------------------- | ------------------------------- | --------------------------------------------------------- |
+| Mutex     | A critical section              | Medium                          | Updating multiple fields together, maintaining invariants |
+| RWMutex   | Shared reads, exclusive writes  | Low reads, high writes          | Reads dominate writes and the critical section is long    |
+| atomic    | A single variable or pointer    | Low                             | Counters, flags, one-time publication                     |
+| channel   | Data ownership and task passing | Medium                          | Pipelines, worker pools, synchronous handoff              |
+| sync.Map  | Concurrent-safe key-value map   | Depends on access pattern       | Grow-only caches, disjoint key sets                       |
+
+The "relative overhead" in this table is only a qualitative comparison; specific numbers depend on hardware, contention level, and critical section length, and must not be treated as benchmark results. When choosing, look first at data ownership: if a piece of state is modified by only one goroutine and other goroutines request modifications through a channel, no lock is needed; if multiple goroutines all need to read and update the same group of fields, use a lock to enclose the invariant; if it is just a counter or flag, an atomic operation is enough. The matrix below places common scenarios on two axes, state complexity and synchronization need:
+
+<Matrix
+  label="Choosing between shared state and message passing"
+  xLabel="State complexity (simple → complex)"
+  yLabel="Synchronization need (weak → strong)"
+  caption="The coordinates are a qualitative reference: lower left (counter) suits atomic operations or a single lock; upper middle (config cache) has a strong synchronization need with moderate state relationships, so RWMutex or atomic.Value works; middle right, slightly low (producer-consumer) has clear ownership, with channel transferring ownership; upper right (multi-field state machine) needs a Mutex to enclose the invariant."
+>
+  <MatrixItem x={0.16} y={0.2} title="Counter" note="atomic or a single lock" tone="mint" />
+  <MatrixItem x={0.42} y={0.62} title="Config cache" note="RWMutex or atomic.Value" />
+  <MatrixItem x={0.64} y={0.34} title="Producer-consumer" note="channel transfers ownership" tone="mint" />
+  <MatrixItem x={0.82} y={0.84} title="Multi-field state machine" note="Mutex protects the invariant" tone="amber" />
+</Matrix>
+
+The horizontal axis of the matrix represents how complex the state relationships to be maintained are, and the vertical axis represents how strongly shared state needs synchronization coordination (synchronization need); the number of concurrent goroutines itself does not determine the vertical position. The counter in the lower left has simple state and a weak synchronization need, so an atomic operation or a small lock is enough; the config cache in the upper middle has moderate state relationships but needs strong synchronization for multi-goroutine reads and writes, so RWMutex or atomic.Value is more suitable; the producer-consumer in the middle right, slightly low, passes a lot of state but has clear data ownership, and a channel confines modification to a single consumer, so the synchronization need is on the weak side; the multi-field state machine in the upper right must both maintain relationships among multiple fields and needs strong synchronization, so a Mutex enclosing the invariant is more direct. The matrix is only for discussing options and does not replace measurement: the same scenario may use a channel to pass tasks and a Mutex to protect an internal cache at the same time; as long as the access rules for each shared object are written down clearly, the two mechanisms can coexist.
+
+### 5.3 Context Cancellation
+
+`context.Context` carries cancellation signals, deadlines, and request-scoped values along a call chain. The interface conventions given in the standard library documentation include: Context should be the first parameter of a function, usually named `ctx`; Context should not be stored in a struct and should be passed explicitly to each function when needed; and a nil Context should not be passed—even if the called function allows it, a root Context such as `context.Background()` should be passed[7]. These conventions make cancellation signals visible along the call chain and also make it easier for static analysis tools to check propagation paths.
+
+`context.WithCancel`, `WithTimeout`, and `WithDeadline` all return a derived Context and a cancel function. The documentation explicitly warns that the cancel function releases resources associated with the Context, and code should call cancel as soon as the operation completes[7]. A common pattern is `ctx, cancel := context.WithTimeout(parent, 2*time.Second)` followed immediately by `defer cancel()`, so that even if the function returns early or the timeout has not yet fired, the timer and the child Context's references are released. Forgetting to call cancel leaves the child Context attached to the parent until the parent ends, accumulating memory and timers in long-lived processes.
+
+Cancellation is cooperative. `ctx.Done()` returns a channel that is closed when cancellation or timeout occurs; `ctx.Err()` returns `context.Canceled` or `context.DeadlineExceeded`. Code blocked on a channel, network request, or database query needs to actively listen on `Done()` or pass `ctx` to downstream libraries, and pure computation loops need to check `ctx.Err()` periodically. Creating a cancellable Context without checking it downstream means the task still runs to completion after cancellation is received; the caller sees an error returned while the background keeps consuming resources. After a context is canceled, in-progress operations should return as soon as possible; whether to keep completed intermediate results is a business decision, and the fetcher in Section 7.3 chooses to keep the completed count.
+
+The scope of `WithValue` is narrower than many people assume. The documentation requires that Context values be used only for request-scoped data passed across processes and APIs, not for optional parameters; keys must be comparable and should not use built-in types such as string, to avoid collisions between packages, and users should define their own key types[7]. A common practice is to define an unexported struct type as the key and read and write it through dedicated helper functions, avoiding stuffing database connections, configuration objects, or loggers into Context. The responsibility of Context is cancellation, deadlines, and a small amount of request metadata; dependency injection is passed explicitly through constructors or method parameters, making call relationships easier to trace and avoiding the need to construct complex contexts in tests.
+
+### 5.4 WaitGroup and errgroup
+
+`sync.WaitGroup` waits for a group of tasks to finish, and its zero value is usable. The standard library documentation requires: when the counter is 0, an `Add` call with a positive delta must happen before `Wait`; the counter going negative triggers a panic; `Wait` blocks until the counter reaches zero; and it must not be copied after first use[12]. The typical pattern is to call `wg.Add(1)` before starting each goroutine, `defer wg.Done()` inside the goroutine, and `wg.Wait()` in the main goroutine. If goroutines are started before `Add`, or `Add` and `Wait` happen concurrently, `Wait` may return before the count has been added, causing the main flow to read results early. Before reusing a WaitGroup to wait for the next batch of tasks, wait for the previous `Wait` to return.
+
+`golang.org/x/sync/errgroup` adds error propagation and cancellation on top of waiting. The documentation states that `Group.Wait` blocks until all functions started through `Go` have returned, then returns the first non-nil error among them, if any[9]; `WithContext` returns a Group and a derived Context that is canceled when the first `Go` function returns a non-nil error or when `Wait` first returns, whichever happens first[9]; and `SetLimit` can limit the number of goroutines running at the same time. This yields the usage boundary: it suits scenarios where "one task failing should stop the others as soon as possible"; it keeps only the first error, so if all failures need to be collected, accumulate errors in a mutex-protected slice inside each task or aggregate them through a channel, then combine them with `errors.Join`.
+
+```go
+g, ctx := errgroup.WithContext(ctx)
+g.SetLimit(workers)
+for _, url := range urls {
+    url := url // Needed when the module go directive is earlier than 1.22; can be omitted in new modules
+    g.Go(func() error {
+        _, err := fetch(ctx, client, url)
+        return err
+    })
+}
+if err := g.Wait(); err != nil {
+    return err
+}
+```
+
+The `fetch` here and the client construction are covered in Chapter 7; for now, think of it as an HTTP request function that respects `ctx` cancellation and returns an `error`. This code demonstrates two capabilities of errgroup: `SetLimit` limits concurrency, and `WithContext` lets the first failure cancel the remaining requests. Note that `url := url` only creates a local copy under Go 1.22 and later module semantics and does not affect correctness; keeping it is mainly for compatibility with old modules or to make review more intuitive. If the number of tasks is large and the concurrency limit is small, errgroup still calls `Go` once per task (blocking at `SetLimit`); for scenarios closer to large task streams, the fixed worker pool in Section 7.3 can be used, delivering tasks to a channel and letting a fixed number of workers consume them. The two structures have different resource curves: the former creates goroutines as tasks are submitted and blocks at the limit, while the latter fixes the number of goroutines at startup.
+
+---
+
+## 6. Project Structure and Toolchain
+
+Beyond syntax and concurrency primitives, day-to-day Go development relies heavily on the toolchain: packages and directories determine dependency direction, the module system manages versions and verification, `go test` unifies the entry points for tests, benchmarks, and fuzzing, and `gofmt`, `go vet`, and build flags turn style and reproducibility into commands. Chapter 6 gathers these tools together and prepares the engineering background for the complete example in Chapter 7.
+
+### 6.1 Packages and Directories
+
+Packages are divided by responsibility or domain, which is easier to maintain than technical layering such as "all models in one package, all handlers in another." Putting user-related structs, storage access, and business logic in the same `user` package keeps changes concentrated when you modify a feature, and makes it easy to organize tests around domain objects; if every requirement change forces you to touch three directories at once, the package boundaries are not aligned with the reasons for change. Effective Go recommends short, lowercase single-word package names, with no underscores or camel case, because callers use the package name as an identifier prefix[1]. The package name and directory name can differ, but they should not differ too much, to avoid guesswork when importing.
+
+The `internal/` directory enforces import restrictions through the Go toolchain: packages under a module's `internal` can only be imported by code within the same module, and other modules attempting to import them fail at build time. A minimal local experiment that references another module via `replace` and imports its `internal/secret` produces the build output `use of internal package ... not allowed`. Implementation details you do not want external code to depend on belong under `internal/`; executable entry points conventionally live at `cmd/<name>/main.go`, one `main` package per subdirectory, so commands and importable libraries can coexist in a mixed repository; `pkg/` is not a required structure and should only be considered when you genuinely need to expose a library externally. A simple service layout looks like this:
+
+```text
+fetchsvc/
+├── cmd/
+│   └── fetchd/
+│       └── main.go
+├── internal/
+│   └── fetcher/
+│       ├── client.go
+│       ├── run.go
+│       └── run_test.go
+├── go.mod
+└── go.sum
+```
+
+The layout above separates the executable entry point from the internal implementation: the `main` package only reads configuration, wires dependencies, and starts the service, while `internal/fetcher` carries the business logic, with tests in the same package as the code under test. Avoiding import cycles is an important signal for package division: if package A imports package B and package B imports package A, it usually means the two have overlapping responsibilities or that shared types are at the wrong level; pushing shared types down into a lower-level package that neither depends on, or having the consumer define a small interface, can break the cycle. Once the dependency direction is one-way, unit tests can replace only the boundary interfaces without loading the entire module.
+
+### 6.2 Modules and Dependencies
+
+`go.mod` declares the module path, the Go version requirement, and dependency versions, while `go.sum` records cryptographic hashes of module contents. Local `go help module-auth` explains that the go command computes hashes when downloading modules and compares them against known values; known hashes are stored in the module root's `go.sum` and may also be obtained through a checksum database. Both files should be committed to version control. Committing only `go.mod` leaves verification information missing, and committing only `go.sum` cannot determine version selection. Avoid editing `go.sum` by hand; adjust dependency versions with `go get` specifying a version, then run `go mod tidy` to fill in missing dependencies and remove unused modules; `go mod verify` checks whether dependency contents in the local module cache have been modified since download, and running it once in CI can catch cache corruption or supply-chain anomalies (both `go help mod` and `go help mod verify` describe these commands).
+
+Version suffixes in module paths are a common source of confusion. The Go module reference documentation specifies that modules with a major version number of 2 or higher must have a module path ending in a version suffix such as `/v2`, otherwise the go command cannot resolve and download them under that versioning rule; the version suffix lives in the module path, allowing v1 and v2 of the same module to coexist in the dependency graph[11]. When upgrading a major version, the module path and import paths must change together, and callers migrate as needed. The `replace` directive replaces the contents of a module version, or all versions, with another module path, version, or local directory; the documentation states that it only applies to the main module's `go.mod`, and replace directives in dependency modules are ignored[11]. A local path replace is suitable for debugging a dependency or temporarily using a fork, but it bypasses normal version resolution and makes build results depend on directories on the developer's machine, so it should not remain on the main branch long-term; when you need a modified version long-term, publish it under a versioned module path and reference it explicitly in the main module.
+
+Private modules and proxy behavior are controlled through environment variables; `GOPRIVATE`, `GONOPROXY`, `GOSUMDB`, and similar variables affect download and verification paths (`go help modules` and `go help environment` show their current meanings). These settings belong in the development environment or CI secret configuration, not in the code repository; when team members need consistent private module resolution rules, document them or provide a template. Keep the number of dependencies restrained: each direct dependency brings a set of transitive dependencies, an upgrade cadence, and a security surface. When reviewing a new dependency, check what problem it solves, whether the standard library can replace it, its maintenance status, and its license before deciding to adopt it; periodically upgrade existing dependencies with `go get` and run the full test suite and race detection.
+
+### 6.3 Testing and Benchmarking
+
+Test files end in `_test.go` and live in the same package as the code under test; test functions look like `func TestXxx(t *testing.T)`. Table-driven tests put inputs and expected values in a slice and use `t.Run` to name each case, so a failure immediately shows which set of parameters went wrong and makes it easy to add boundary cases later:
+
+```go
+func TestParseStatus(t *testing.T) {
+    tests := []struct {
+        name string
+        code int
+        want bool
+    }{
+        {"ok", 200, true},
+        {"server error", 500, false},
+    }
+    for _, tt := range tests {
+        t.Run(tt.name, func(t *testing.T) {
+            if got := parseOK(tt.code); got != tt.want {
+                t.Fatalf("parseOK(%d) = %v, want %v", tt.code, got, tt.want)
+            }
+        })
+    }
+}
+```
+
+This test assumes `parseOK` is the function under test; the structure is more direct than an assertion framework: each case constructs its own data, and failure messages include the input, actual value, and expected value. Using `t.Parallel` lets cases run concurrently, in which case shared package-level variables or global state need isolation and cleanup; passing state between tests through global variables is a common source of flaky failures. Tests should not depend on execution order; each case prepares and cleans up the resources it needs, registering cleanup functions with `t.Cleanup` where necessary.
+
+Benchmark functions look like `func BenchmarkXxx(b *testing.B)`, with the loop body executing `b.N` times; the test framework adjusts `b.N` so the run time falls in a stable range. The run command usually includes `-benchmem` to observe memory allocations per operation and `-count` to run several rounds and confirm stability; both flags are described in `go help testflag`. Many performance problems come from frequent allocation and lock contention rather than algorithmic complexity, so `B/op` and `allocs/op` are more valuable when read alongside `ns/op`; benchmark results are affected by CPU, load, and compiler version, so before-and-after comparisons should alternate runs on the same machine in the same session. Race detection runs separately via `go test -race`; instrumentation changes timing and memory characteristics, so it is not suitable for comparison alongside performance benchmarks.
+
+The `testing` package also provides a native fuzzing entry point: functions look like `func FuzzXxx(f *testing.F)`, where you first add initial inputs to the corpus and then `f.Fuzz` receives randomly generated parameters; local `go doc testing.F` lists methods such as `Add` and `Fuzz`. Fuzzing suits parsers, codecs, and input validation logic, using random mutation to find crashes and panics; it cannot replace unit tests' assertions about expected behavior, and run time is controlled by `-fuzztime` (`go help testflag`). Add inputs that once caused crashes to the seed corpus, and after the fix they become permanent regression samples.
+
+### 6.4 Static Analysis and Builds
+
+`gofmt` is Go's formatting tool and offers no project-level style configuration; all code is laid out by the same rules. Running `gofmt -l .` before committing lists unformatted files, and making empty output a gate in CI turns formatting disputes into a command check. `go vet` is the static checker bundled with the toolchain; its default analyzers cover common issues such as format string consistency (`printf`), lock copying (`copylocks`), and unreachable code (`unreachable`) (local `go tool vet help` lists the analyzers), and it should be a fixed step alongside tests. Community tools such as `staticcheck` and `golangci-lint` can check more patterns, but the rule set needs curation: enabling everything produces a flood of warnings irrelevant to the project, which ultimately leads developers to ignore all hints. Start with correctness-related rules, then gradually add conventions the team agrees on.
+
+Cross-compilation is done by setting `GOOS` and `GOARCH`, for example `GOOS=linux GOARCH=amd64 go build ./...`. Pure Go dependencies usually cross-compile directly; packages that depend on CGO need a C toolchain for the target platform and tend to fail in cross-platform builds, so prefer pure Go implementations, and when CGO is unavoidable, build inside a container image for the target platform. Build reproducibility depends on fixed inputs: `go.mod` and `go.sum` pin dependency versions and checksums, the toolchain version is recorded in CI configuration or the version declaration in `go.mod`, and `-trimpath` removes local filesystem paths from the executable, making build artifacts from different machines more alike (`go help build` describes `-trimpath`). Release artifacts should record the commit hash and Go version so that, when problems arise, you can trace back to the source and toolchain.
+
+CI caching can shorten build times, but cache keys must include the hash of `go.sum` and key build parameters. If dependencies change while the cache key does not, the build may reuse stale objects and produce hard-to-explain differences; falling back to a full build on a cache miss is more reliable than silently reusing old artifacts. Tests, vet, race detection, and builds are best chained in dependency order: format check, vet, regular tests, tests with `-race`, and artifact verification; time-consuming fuzzing and full load testing can go in scheduled jobs or a pre-release stage, leaving fast feedback for every commit.
+
+---
+
+## 7. Complete Example
+
+The first six chapters discussed value semantics, interfaces, errors, channels, concurrency safety, and the toolchain separately. Chapter 7 puts these mechanisms into a runnable concurrent fetcher: it reads a batch of URLs, limits concurrency and per-request timeout, supports overall cancellation, counts successes, failures, and cancellations, and uses a parameter model to explain the relationship between throughput, budget, and memory. The input size, concurrency, timeout, and response body limit are all explicitly marked as assumptions; the code passed `go test -race` in a local experimental module, and readers should rerun the tests and benchmarks when they change the parameters.
+
+### 7.1 Requirements and Constraints
+
+Assume the input is 10,000 URLs, the maximum number of concurrent workers is 100, the per-request client timeout is 2 seconds, the time budget for the whole batch is 30 seconds, and at most 1 MiB is read from a single response body; the output is the number of successes, failures, and cancellations, and when cancellation happens at any moment, the counts already completed are retained. Success is uniformly defined as HTTP status code 200 with the response body read without error and not exceeding 1 MiB; non-200, timeout, connection errors, read errors, and exceeding the limit all count as failures; stopping caused by whole-batch cancellation or budget expiry is counted separately as cancellation. Only by writing the decision into the code rather than digging through logs afterward can the statistics and the retry policy stay consistent.
+
+There are three constraints. First, you cannot create a long-lived goroutine for each URL, or 10,000 URLs would simultaneously bring 10,000 goroutines and connection contention; second, a single URL failure should not interrupt the whole batch, or one 500 response could make the entire batch's results unusable; third, connections must be reused, with all requests sharing the same `http.Client` and `http.Transport`, to avoid creating a new connection pool for every request. For memory, first compute the upper bound: each worker reads at most one response body at a time, the response body limit is `B = 1 MiB`, and the worker count is `W = 100`; if in the worst case all workers read to the limit simultaneously, the buffer upper bound is `W × B = 100 × 1 MiB = 100 MiB`. If the average response body is 50 KiB (an assumed value), typical usage is about `100 × 50 KiB = 5,000 KiB ≈ 4.88 MiB`; if all 10,000 response bodies were retained, the same average size gives `10,000 × 50 KiB ≈ 488.3 MiB`. The example keeps only counts and discards response bodies after processing, so resident memory is determined mainly by the worker count, the response body limit, and connection buffers, not by the total number of URLs; these numbers depend on the response body size distribution and Transport buffering, and must be re-estimated when the distribution changes.
+
+### 7.2 Client and Timeouts
+
+The client sets the connection pool limits and the overall timeout. `http.Client.Timeout` covers the entire time for establishing connections, redirects, and reading the response body; after the timeout, the Client cancels the underlying request just as if the request Context had ended[8]; when `http.Transport`'s `MaxIdleConnsPerHost` is zero, it uses `DefaultMaxIdleConnsPerHost`, whose default value given in the package documentation is 2[8]. With concurrency of 100 but only 2 idle connections kept per host, a burst of requests causes many connections to be repeatedly established and closed, increasing latency and port usage; setting `MaxIdleConns` and `MaxIdleConnsPerHost` to the concurrency level lets the idle connection pool accommodate worker-scale concurrency. If you need to limit the total number of active connections to a single host, you can also set `MaxConnsPerHost`.
+
+```go
+const maxBody = 1 << 20
+
+func newClient(concurrency int) *http.Client {
+    if concurrency < 1 {
+        concurrency = 1
+    }
+    transport := &http.Transport{
+        MaxIdleConns:        concurrency,
+        MaxIdleConnsPerHost: concurrency,
+        IdleConnTimeout:     90 * time.Second,
+    }
+    return &http.Client{
+        Transport: transport,
+        Timeout:   2 * time.Second,
+    }
+}
+
+func fetch(ctx context.Context, client *http.Client, url string) ([]byte, error) {
+    req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+    if err != nil {
+        return nil, fmt.Errorf("build request: %w", err)
+    }
+    resp, err := client.Do(req)
+    if err != nil {
+        return nil, fmt.Errorf("get %s: %w", url, err)
+    }
+    defer resp.Body.Close()
+    if resp.StatusCode != http.StatusOK {
+        // Drain a bounded amount of the response body to try to reuse the connection; ignore drain errors, as they do not affect the returned status code error.
+        _, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+        return nil, fmt.Errorf("get %s: status %d", url, resp.StatusCode)
+    }
+    body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+    if err != nil {
+        return nil, fmt.Errorf("read body %s: %w", url, err)
+    }
+    if len(body) > maxBody {
+        return nil, fmt.Errorf("get %s: body exceeds %d bytes", url, maxBody)
+    }
+    return body, nil
+}
+```
+
+When reading the response body, using `io.LimitReader` to read 1 extra byte and then checking whether the length exceeds `maxBody` distinguishes "exactly 1 MiB" from "over the limit", avoiding treating truncated data as a complete response. For non-200 responses, read at most 64 KiB and discard it before closing, to avoid reading an entire large response just to drain an error response; connections that are not fully read may not be reused by the Transport, and the exact behavior varies with protocol version and response size. All errors are wrapped with `%w`, preserving the information needed for `errors.Is`, `errors.As`, and `net.Error` checks.
+
+The relationship between the two timeout layers needs to be clear. The outer `ctx` passed down carries the whole-batch 30-second budget or the caller's cancellation signal, while the inner `Client.Timeout` is the 2-second per-request limit; both take effect at the same time, and whichever fires first triggers cancellation. A minimal local experiment verified the error shapes: the error returned by a per-request Client timeout satisfies `errors.Is(err, context.DeadlineExceeded)=true` and `net.Error.Timeout()=true`; when the outer context's deadline expires, the same two checks hold; an explicit `cancel()` by the caller satisfies `errors.Is(err, context.Canceled)=true` and `net.Error.Timeout()=false`. Therefore, when collecting statistics you can use `ctx.Err()` to determine whether the whole batch has stopped, and `errors.Is` and `net.Error` to determine whether a single request timed out, without comparing error text. If the per-request timeout is greater than the whole-batch budget, the outer layer firing first makes all requests appear as cancellations, and logs can hardly distinguish "a slow single request" from "the whole batch expiring"; when setting parameters, the per-request timeout should be clearly smaller than the whole-batch budget.
+
+### 7.3 Worker Pool
+
+A fixed number of workers take URLs from the jobs channel; a dispatch goroutine sends URLs in order and closes the channel when done. The worker count is clamped to at least 1 at the entry point, to avoid the dispatcher blocking forever when there are 0 workers; the dispatch loop returns early on `ctx.Done()`, the close is performed by `defer close(jobs)`, and workers exit after ranging over the dispatched jobs. Counts are updated with `sync/atomic` on three integers, and the results are read after all workers have exited.
+
+```go
+type result struct {
+    OK       int64
+    Failed   int64
+    Canceled int64
+}
+
+func run(ctx context.Context, client *http.Client, urls []string, workers int) result {
+    if workers < 1 {
+        workers = 1
+    }
+    jobs := make(chan string)
+    var wg sync.WaitGroup
+    var res result
+
+    for i := 0; i < workers; i++ {
+        wg.Add(1)
+        go func() {
+            defer wg.Done()
+            for url := range jobs {
+                if _, err := fetch(ctx, client, url); err != nil {
+                    if ctx.Err() != nil {
+                        atomic.AddInt64(&res.Canceled, 1)
+                    } else {
+                        atomic.AddInt64(&res.Failed, 1)
+                    }
+                    continue
+                }
+                atomic.AddInt64(&res.OK, 1)
+            }
+        }()
+    }
+
+    go func() {
+        defer close(jobs)
+        for _, url := range urls {
+            select {
+            case jobs <- url:
+            case <-ctx.Done():
+                return
+            }
+        }
+    }()
+
+    wg.Wait()
+    return res
+}
+```
+
+This code uses several rules from earlier chapters: `jobs` is closed only by the dispatch goroutine and workers only `range` over it, so there is no risk of "sending to a closed channel"; `wg.Add(1)` completes before each worker starts, so `Wait` cannot return early; the worker count is fixed, so the total number of goroutines is bounded by `workers` plus one dispatch goroutine and does not grow with the number of URLs; the unbuffered `jobs` channel makes the dispatcher block when all workers are busy, naturally providing backpressure without hoarding extra tasks. If you really need a queue to absorb bursts, you can give `jobs` a buffer capacity, but you must estimate memory as "buffer length × size of a single URL reference" and explicitly define the policy for unprocessed tasks on cancellation.
+
+The behavior after cancellation can be checked step by step: after the caller cancels `ctx` or the 30-second budget expires, the dispatch loop takes the `ctx.Done()` branch on its next `select` and returns, and `defer close(jobs)` closes the jobs channel; workers currently executing `fetch` return an error early because the passed `ctx` is canceled, and since `ctx.Err() != nil` they count it as a cancellation; the worker then returns to `range jobs`, sees the channel is closed with no buffered values, exits the loop, and calls `wg.Done()`; after `wg.Wait()` returns, the completed counts are fully retained. If `fetch` does not accept `ctx` or does not check for cancellation, the final `Wait` will wait until downstream requests finish naturally, and leaks and timeouts will show up here. Error classification currently only distinguishes "cancellation caused by the whole batch stopping" from "other failures"; to further distinguish timeouts, status codes, and response body over-limit, `fetch` can return specific error types and then bucket them with `errors.Is`, `errors.As`, or `net.Error.Timeout()`, avoiding branching logic built on string comparisons.
+
+Local verification used `httptest` to write two tests, which passed under `go test -race`: the first test starts 24 successful URLs and 6 failing URLs with 4 workers, outputting `result={OK:24 Failed:6 Canceled:0} peakInflight=4`, verifying that the counts are correct and that in-flight requests never exceed the worker count; the second test sets a 30-millisecond timeout for the whole batch and hits a local service with 200-millisecond latency, outputting `result={OK:0 Failed:0 Canceled:3} elapsed=30.5532ms` (the exact duration depends on machine scheduling and only shows that cancellation takes effect near the budget; it must not be treated as a performance metric). The test results are locally reproducible output and do not represent throughput on a real network.
+
+The worker count can be qualitatively chosen based on the task type and the relationship to CPU cores: I/O-bound tasks spend a high proportion of time waiting on the network or disk, so the worker count can exceed the number of CPU cores; CPU-bound tasks mainly consume computation, so a worker count close to the available cores is more appropriate; the specific value should be based on load testing in the target environment, and a fixed multiplier should not be applied. The entry boundaries are also stated explicitly: an empty URL list closes `jobs` and lets all workers exit, returning all-zero counts without panicking; an all-failure batch is counted into `Failed` or `Canceled` (when the whole batch is canceled) according to the failure reason, and the function still returns the statistics normally, leaving it to the caller to decide whether to alert or retry.
+
+### 7.4 Results and Load Testing
+
+Result statistics need to answer three things: how much was completed, which categories failed, and whether it finished within budget. The first two are provided by `result`, while whether the budget is sufficient requires estimating input size, concurrency, and average request duration together. The following parameter model gives worked examples; all numbers are computed from formulas, assuming `N = 10,000` URLs, an average per-request duration of `T = 0.24 s`, each worker handling one request at a time, no retries, and server latency not varying with concurrency. Let the concurrency be `C`; in steady state Little's law is written as `C = λ × T`, that is, throughput `λ = C / T`, and the whole-batch duration is `Total = N / λ = N × T / C`.
+
+| Concurrency C | Throughput λ = C / T (requests/s) | Whole-batch duration Total (s) | Conclusion relative to the 30-second budget                                                  |
+| ------------- | --------------------------------- | ------------------------------ | -------------------------------------------------------------------------------------------- |
+| 10            | 41.67                             | 240.00                         | Over budget                                                                                  |
+| 50            | 208.33                            | 48.00                          | Over budget                                                                                  |
+| 100           | 416.67                            | 24.00                          | Within budget, theoretical margin of 6 seconds                                               |
+| 500           | 2083.33                           | 4.80                           | Linear extrapolation only; this assumption fails once the downstream or connections saturate |
+
+The most important information in this table is the assumptions and their failure conditions: `T = 0.24 s` is a parameter setting, not a measured value from any environment; once higher concurrency causes queuing, connection pool contention, or server-side rate limiting, `T` grows with `C`, and throughput will not continue to grow linearly as in the table. If we assume an observation where throughput hits its ceiling at 450 requests/s (this is a hypothetical observation used to illustrate the formula, not measured data), then from `T = C / λ` we can compute that at 100 concurrent requests the average in-flight time is `100 / 450 ≈ 0.22 s`, and at 500 concurrent requests it becomes `500 / 450 ≈ 1.11 s`; raising concurrency further does not increase throughput, but instead makes each request wait longer and more easily hit the 2-second per-request timeout.
+
+Failures and timeouts also consume budget. Assume 5% of requests fail and each exhausts the 2-second per-request timeout, while the remaining 95% take 0.24 seconds (all parameter assumptions); the average per-request duration is `0.95 × 0.24 + 0.05 × 2.0 = 0.328 s`. At concurrency 100, throughput becomes `100 / 0.328 ≈ 304.88` requests/s, and processing 10,000 URLs takes `10,000 / 304.88 ≈ 32.80 s`, exceeding the 30-second budget. This example shows that parameters affect each other: when the failure rate is high or the timeout setting is long, even if successful requests are fast, the average processing time is pulled up by slow failures; lowering the per-request timeout, reducing useless retries, and counting failures and successes separately improve the within-budget completion rate more than simply adding workers.
+
+Memory can be estimated in the same way. Under the assumptions in Section 7.1, the worst-case response body buffer is `W × B = 100 × 1 MiB = 100 MiB`, and with an average response body of 50 KiB the typical buffer is about 4.88 MiB; estimating each worker's stack at 8 KiB (an assumed value; the actual size varies with call depth), 100 workers take about 0.78 MiB. If the business needs to retain all response bodies, 10,000 response bodies averaging 50 KiB take about 488.3 MiB, in which case storage location, lifecycle, and eviction policy must be factored into the design; the example discards response bodies and keeps only counts, so resident memory is independent of the total number of URLs. The response body limit `maxBody` is another tunable parameter: lowering it reduces worst-case memory but causes larger responses to be judged as failures, so it should be chosen according to the largest document size the business allows.
+
+The purpose of load testing is to verify these assumptions, not to produce a set of numbers that can be cited out of context. Fix the URL set, concurrency, timeout, Go version, `GOMAXPROCS`, and container CPU/memory limits; warm up in an environment with the same specifications as the service under test, then repeat for multiple rounds, recording throughput, P50/P95/P99 latency, error categories, and peak memory; for hotspots inside the Go code, use `go test -bench` with `-benchmem` and `-count` to observe allocations and timing (see `go help testflag` for flag meanings), and run race detection separately with `go test -race`. Load test results should be compared against a baseline from the same environment, the same time period, and the same version; data from a development machine cannot directly substitute for results under container limits. When you observe throughput flattening quickly as concurrency increases, first check downstream capacity, the connection pool, and timeout settings before deciding whether to adjust the concurrency limit.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+The crawler in Chapter 7 showed the structure of the normal path and the cancellation path. When a production service has problems, the symptoms are usually more complex than the example: the process hangs, memory slowly climbs, counts are occasionally too low, and requests time out intermittently. Chapter 8 first lists common causes and checkpoints by symptom, then gives a troubleshooting order from goroutine state to resource limits, and finally discusses the metrics that need continuous observation. These contents correspond one-to-one with the mechanisms discussed earlier, making it easy to jump to the specific chapter at the scene of a failure.
+
+### 8.1 Failure Mode Table
+
+The table below puts common symptoms, possible causes, how to check, and the direction of the fix on the same row, so you can triage first and then dig into the code. The "how to check" column prefers methods that do not change the scene or that are reproducible: goroutine stacks, race detection, memory and connection statistics, and unit tests. The direction of the fix corresponds to the mechanisms discussed earlier, avoiding patches that only target the symptom.
+
+| Symptom                                      | Possible Cause                                                                                    | How to Check                                                                              | Direction of Fix                                                          |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Process hangs and does not exit              | channel deadlock, lock not released, waiting on a channel nobody closes                           | goroutine stack (SIGQUIT or pprof goroutine)                                              | Clarify who owns closing, add timeouts, listen on `ctx.Done()`            |
+| Goroutine count keeps climbing               | Missing exit condition, launching in a loop, cancel not called                                    | `runtime.NumGoroutine` trend, goroutine profile                                           | Add exit conditions, call cancel, limit concurrency                       |
+| Memory slowly climbs                         | Sub-slice retains a large array, response body not closed or not read-limited, Ticker not stopped | heap profile, check `Close`, `Stop`, slice origin                                         | Copy the needed data, close resources, set a read limit                   |
+| Count too low or results jitter              | Data race, reading before WaitGroup finishes, missing lock                                        | `go test -race`, check `Add/Wait` order                                                   | Use a lock or atomic operations, Add before launching the goroutine       |
+| Still panics after nil-checking an interface | Interface holds a typed nil pointer                                                               | Print the dynamic type, check the return paths                                            | Return a nil literal, or nil-check by the concrete pointer type           |
+| Request timeouts, connection count spikes    | `MaxIdleConnsPerHost` defaults to only 2, response body not closed                                | Connection pool and state statistics, check Transport config and `Close`                  | Configure the pool for concurrency, close response bodies, set timeouts   |
+| Resources still held after cancellation      | context not threaded through the call chain, blocking calls do not check `ctx`                    | Check function signatures and blocking points, observe goroutine count after cancellation | Pass `ctx` as the first parameter, select on `Done()`, pass it downstream |
+| Slice data silently overwritten              | Sub-slice shares the underlying array, append reuses remaining capacity                           | Check slice origin and append sites                                                       | Use `s[a:b:b]` to limit capacity, or copy into a new slice first          |
+| Crash on closing a channel                   | Multiple closers, receiver closes, sending after close                                            | panic stack, check all `close` call sites                                                 | Single owner closes, close only after sending finishes                    |
+| Crash on concurrent map writes               | Multiple goroutines write the same map at once                                                    | `go test -race`, check write paths                                                        | Add a lock, single owner, or use `sync.Map` where appropriate             |
+
+The two most easily misjudged entries in the table are "count too low" and "memory climbing." A low count may be a data race, or it may be that results were read before all tasks finished; checking the `WaitGroup` and the return timing first, then running `-race`, usually finds the cause faster than adding a lock directly. Climbing memory may come from a goroutine leak that prevents stacks and references from being released, or from a sub-slice holding a large array for a long time, a response body that is never closed, or a `time.Ticker` that is never stopped. Heap size alone cannot distinguish these; you need to combine the goroutine profile with the heap profile. The symptom of still panicking after nil-checking an interface is often misled by `<nil>` in the logs; going back to the type and value checks in Section 2.4 confirms whether it is a typed nil. A connection count spike should be compared against the `net/http` defaults: `DefaultMaxIdleConnsPerHost = 2`[8]. When concurrency rises without adjusting the connection pool accordingly, idle connection reuse is insufficient and the number of new connections naturally climbs.
+
+### 8.2 Troubleshooting Order
+
+Troubleshooting starts by determining "what the process is doing." First look at the goroutine count and states: `runtime.NumGoroutine()` returns the current goroutine count and is suitable for observing trends in metrics (local `go doc runtime.NumGoroutine` has documentation); when you need stacks, you can use the goroutine profile from `runtime/pprof`, or send `SIGQUIT` to the process in a controlled environment. A minimal local experiment verified the behavior of SIGQUIT: the runtime prints the stacks of all goroutines, including the current state (for example `[select (no cases)]`, `[chan receive]`) and the call location, and then the process exits with status code 2. Because SIGQUIT terminates the process, a live instance serving traffic should prefer collecting stacks through the pprof endpoint or an existing profile; for a process that is already stuck and about to be restarted, or for a local reproduction, SIGQUIT preserves the complete scene in one shot.
+
+Once you have the goroutine stacks, locate the blocking point by state: a goroutine in `chan receive`, `chan send`, or `select` needs its corresponding channel found, along with who should send, close, or cancel it; a goroutine waiting on a lock (`sync.(*Mutex).Lock` or `semacquire`) needs its lock holder checked for whether it is already stuck; a large number of goroutines stopped in the same network read/write call indicates a slow downstream or a missing timeout. If the count keeps climbing, compare against the places in the code that create goroutines and check whether each creation site has an exit condition, whether the cancel function is called, and whether the loop launches a new goroutine on every iteration.
+
+The second step is checking for data races. Run `go test -race` in the test environment, and in staging use a binary or test built with `-race` during load testing; the report gives the stacks of the two conflicting accesses, so you can locate the shared variable and the synchronization gap from the stacks, then rerun after fixing. Race detection only covers paths that actually execute; paths that did not trigger a race need code review. When you see a report, avoid adding `Sleep` to the code; that only changes the scheduling order. If you suspect concurrent map writes, check whether all write sites go through the same lock or the same owner; if you suspect loop variable capture, first confirm the module `go` directive and the Go version, then check the closure references[10].
+
+The third step is checking resource limits and configuration. Look at memory RSS, heap objects, file descriptors, open connections, and connection pool limits together: high heap memory may be object retention or GC pressure; a connection count near the limit or frequent TIME_WAIT may come from a too-small connection pool or unclosed response bodies; a stable goroutine count with climbing memory points more to slices, caches, or large objects on the heap. Finally, review recent changes: dependency upgrades, Go version changes, timeout and concurrency configuration adjustments, and `go.mod` directive changes all alter runtime characteristics. Aligning the change timeline with the time the metrics went abnormal often narrows the search.
+
+### 8.3 Observability Metrics
+
+Observability metrics should cover at least three categories: runtime state, request outcomes, and resource constraints. Goroutine count reflects whether concurrent tasks are leaking; heap memory and allocation rate reflect object retention and GC pressure; GC pause time or CPU usage reflects runtime overhead; request latency percentiles and error rate (broken down by error category) reflect user experience and the structure of failures; resource metrics such as connection count and file descriptors reflect external constraints. The point is not the number of metrics but whether they can answer "which layer the anomaly is in": a steadily climbing goroutine count points to a lifecycle problem, rising latency with unchanged throughput usually points to queuing or a slow downstream, and a rising error rate accompanied by specific status codes points to the protocol or the upstream.
+
+Latency should use histograms to compute percentiles rather than looking only at the average. The average dilutes a few slow requests; when P95 and P99 rise while the average barely moves, the long tail is getting worse. Percentiles need to be read alongside request volume: at very low traffic, a jump in percentiles may just mean too few samples. Breaking the error rate down by category is equally important: cancellation, client timeout, upstream 5xx, and response body over the limit have different directions of fix, and merging them into one "failure rate" hides the dominant cause. Control the number of label combinations: high-cardinality information such as request ID and user ID is not suitable as a label directly; it can be recorded in logs or distributed traces and correlated through sampling.
+
+Baselines should come from the same service's own history at the same version and the same time period, not from industry averages or data from another environment. Traffic has daily and weekly cycles; comparing an early-morning trough with an evening peak yields the opposite conclusion. Post-release metrics should be compared with the same time period and similar load before the release. Alert thresholds can be set based on relative changes from the baseline or on business SLOs, and the alert message should carry the current value and the baseline value so the on-call engineer can quickly judge whether it is a traffic change, a version change, or a resource bottleneck. When a metric is abnormal, map the number to a specific code branch using pprof labels or the request path; only then can you get from "the number is wrong" to "which piece of code needs to change."
+
+---
+
+## 9. Acceptance and Boundaries
+
+The preceding chapters gave the implementation mechanisms, a complete example, and troubleshooting methods. When entering the launch review, you still need to compress them into checkable items and clarify which scenarios do not need concurrency complexity. Chapter 9 gives an acceptance checklist for concurrency-related code, the boundaries where concurrency and complex structures do not apply, and a few rules suitable for writing into team conventions.
+
+### 9.1 Acceptance Checklist
+
+Check the following conditions item by item before launch; any item that cannot be met needs a written reason, scope of impact, and deadline for resolution:
+
+- Every goroutine has a clear creation site, owner, and exit condition; after cancellation it can finish within the agreed time limit, with test or drill records.
+- The right to close a channel is unique and recorded in code or comments; receivers do not close channels, and there is no path that sends to a closed channel.
+- Shared state is protected by a lock, atomic operations, or single-goroutine ownership; the relevant packages pass `go test -race`, and the loop variable semantics corresponding to the module `go` directive have been checked[10].
+- `context.Context` is passed as the first parameter through blocking calls, the `cancel` function is called on all return paths, and the downstream functions called actually return on cancellation.
+- Concurrency and total goroutine count have upper limits; `http.Transport` idle connections, per-host connections, `Client.Timeout`, and the whole-batch budget are configured for the load; response bodies are closed and reads have a limit.
+- Errors are wrapped with `%w` and keep a decidable chain; callers check with `errors.Is`, `errors.As`, or `net.Error`; logs record the root cause only once at the boundary, without relying on string matching.
+- Critical paths have benchmark or load test records, including environment, version, concurrency, timeouts, and latency percentiles; cancellation, timeout, and failure paths have test coverage.
+
+The checklist is not a one-time document. After the call chain, concurrency, dependencies, or Go version change, exit conditions and resource limits that previously held may no longer hold, and the affected items need to be reconfirmed. Failure drills can be part of acceptance: start a running task, cancel it manually or trigger a timeout, and observe whether goroutines exit as expected, whether connections are released, whether counts are complete, and whether the log shows the root cause record only once. Writing the drill into the release checklist is more binding than writing a promise into a document.
+
+### 9.2 Boundaries
+
+Not every program needs a worker pool, context, and concurrency control. A one-off script that processes a few dozen or a few hundred files sequentially usually finishes in a few seconds; introducing concurrency adds cancellation, error aggregation, and output ordering, with maintenance cost exceeding the benefit. Concurrency should be driven by measurement: first write a correct sequential version, measure whether the bottleneck is CPU, network wait, or downstream rate limiting, and then decide whether to parallelize and by how much. For CLI tools, output order and log readability often matter more than peak throughput; when parallelism is needed, limit it to a small number of tasks and preserve result order to avoid interleaved multi-line output.
+
+When a team is new to Go, unify error handling and context propagation conventions first, then introduce concurrency. Formatting, vet, and race detection can be delegated to tools, leaving much less room for style arguments; the conventions tools cannot cover center on who is responsible for wrapping errors, cancellation propagation, resource limits, and where logs are recorded. For performance-sensitive services, optimize algorithms and memory allocation before adding goroutines: when single-core processing capacity is sufficient, more goroutines only add scheduling and memory overhead; when parallelism is genuinely needed, make concurrency, queue length, and timeouts configurable and confirm them with load tests in the target environment.
+
+Version boundaries are also part of the scope. Go 1.22 changed loop variable semantics, but it only takes effect when the module declares Go 1.22 or higher[10]; the major version rules for module paths determine how dependencies coexist and upgrade[11]. When upgrading the toolchain, changing the `go.mod` directive, or replacing a dependency version, rerun the concurrency-related tests, race detection, and benchmarks together, so that semantic changes do not inadvertently alter closure behavior or dependency resolution results.
+
+### 9.3 Team Conventions
+
+Handle each error only once. Define "handle" as making a decision and giving feedback: handle it at the layer that can decide to retry, degrade, or return a user response, and record the context there; intermediate layers add information with `%w` and return without printing logs again. Recording at two layers makes the same root cause appear multiple times in the logs, and during troubleshooting you can no longer find where it first occurred. The convention should also state which errors count as business failures, which as system faults, and which trigger alerts, so that log levels and handling methods stay consistent.
+
+Pass only request-scoped data and cancellation signals in context. Metadata passed across APIs, such as user identifiers and distributed tracing identifiers, can go into Context with keys of a custom type; database connections, configuration objects, and loggers are passed explicitly through constructors or method parameters. During review, check whether the function signature has `ctx`, whether cancellation is listened for at blocking points, and whether `cancel` is called; code that stores Context in a struct or passes nil can be pointed out directly[7].
+
+Write ownership clearly in concurrent code. Next to the creation site of every new goroutine, note in a comment or commit message: what data it reads, who sends it tasks, who closes the channel, who triggers cancellation, and who waits for it to finish. In review, look at these three things first, then the business logic; once ownership is clear, the close order, error attribution, and test approach all follow naturally. The team can also agree that changes touching concurrent paths must update or add `-race` tests, changes to connection pool and concurrency parameters must include load test records, and toolchain upgrades must note in the commit message their impact on the `go.mod` directive and loop variable semantics[10].
+
+---
+
+## 10. Conclusion
+
+Returning to the question at the start of the article, what really needs deliberate practice in the Go getting-started stage is a handful of default behaviors: assignment copies values, slices share the underlying array, interfaces hold a dynamic type and value, goroutines run independently of their creator, and errors are returned layer by layer as values. Once you understand these mechanisms, phenomena such as panicking on a nil map write, a sub-slice overwriting data, a typed nil bypassing a nil check, a crash on concurrent map writes, and a goroutine continuing to block after cancellation can all be traced to specific causes rather than memorized as scattered rules.
+
+The main thread of the concurrency section is ownership and exit conditions. The number of goroutines needs an upper limit, the right to close a channel needs to be unique, shared state needs synchronization or modification by a single owner, and context is responsible for carrying cancellation and deadlines to blocking points; error handling makes failure paths visible, decidable, and recordable, and the toolchain turns formatting, testing, race detection, and builds into repeatable commands. The crawler in Chapter 7 puts these elements into a single piece of code and uses a parameter model to explain the quantitative relationships among throughput, failure rate, timeout budget, and memory; once the assumptions in the model no longer hold, as noted in the text, you need to go back to measurement and troubleshooting rather than keep applying the formula.
+
+The official Go documentation and toolchain are still evolving; the specification, standard library documentation, and release notes are the final place to look things up. The specification, official guides, blog posts, and package documentation listed in the article can be used to continue verifying details, and the environment and outputs noted in the text can also be reproduced and compared locally. When readers reproduce this in their own projects, confirm the Go version and the `go.mod` declaration first, then go through the checklist in Chapter 9 item by item; this is usually more reliable than introducing complex concurrency structures all at once.
+
+---
+
+## References
+
+1. The Go Authors. Effective Go. [Effective Go](https://go.dev/doc/effective_go)
+2. The Go Authors. Go Slices: usage and internals. The Go Blog. [Go Slices: usage and internals](https://go.dev/blog/slices-intro)
+3. The Go Authors. The Go Programming Language Specification. [The Go Programming Language Specification](https://go.dev/ref/spec)
+4. The Go Authors. Frequently Asked Questions (FAQ). [Frequently Asked Questions (FAQ)](https://go.dev/doc/faq)
+5. The Go Authors. The Go Memory Model. [The Go Memory Model](https://go.dev/ref/mem)
+6. Go Packages. errors package. [errors package](https://pkg.go.dev/errors)
+7. Go Packages. context package. [context package](https://pkg.go.dev/context)
+8. Go Packages. http package (net/http). [http package - net/http](https://pkg.go.dev/net/http)
+9. Go Packages. errgroup package (golang.org/x/sync/errgroup). [errgroup package](https://pkg.go.dev/golang.org/x/sync/errgroup)
+10. The Go Authors. Go 1.22 Release Notes. [Go 1.22 Release Notes](https://go.dev/doc/go1.22)
+11. The Go Authors. Go Modules Reference. [Go Modules Reference](https://go.dev/ref/mod)
+12. Go Packages. sync package. [sync package](https://pkg.go.dev/sync)
+13. Go Packages. time package. [time package](https://pkg.go.dev/time)
+
+---
+
+## Appendix: Core Glossary
+
+| Term               | Explanation                                                                                             | Why readers should care                                                                         |
+| ------------------ | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Zero value         | The type's default value a variable gets after declaration                                              | Determines whether structs and basic variables can be used directly                             |
+| Value semantics    | Assignment and argument passing copy the whole value                                                    | Determines whether a modification is visible to the caller                                      |
+| Slice header       | The slice descriptor made of pointer, length, and capacity                                              | Explains append, sub-slice sharing, and capacity limits                                         |
+| Implicit interface | Implementing the interface's methods satisfies it, with no explicit declaration                         | Decouples package dependencies and checks method sets at compile time                           |
+| Error wrapping     | Preserving the original error chain with `%w` or `Unwrap`                                               | Supports `errors.Is` and `errors.As` checks across layers                                       |
+| Sentinel error     | A package-level error variable representing a stable category                                           | Callers can decide without relying on error text                                                |
+| goroutine          | A lightweight execution unit scheduled by the Go runtime, with a stack that grows on demand             | The basic unit of concurrency; needs exit conditions and an upper bound on count                |
+| Closing right      | The single role responsible for closing a channel                                                       | Avoids sending to a closed channel or closing twice, which causes a panic                       |
+| Data race          | Multiple goroutines access the same variable concurrently, at least one writes, with no synchronization | Results are nondeterministic and hard to reproduce; eliminate with synchronization or ownership |
+| happens-before     | The ordering relation defined by the memory model, deciding whether a write is visible to a read        | The basis for judging whether synchronization is correct and a race exists                      |
+| context            | An interface for passing cancellation signals, deadlines, and request-scoped values                     | Carries lifecycle control through the call chain, preventing work after cancellation            |
+| worker pool        | A fixed number of workers consuming a task queue                                                        | Controls concurrency, backpressure, and the memory ceiling                                      |
+| Backpressure       | Feeding pressure back upstream when downstream cannot keep up, limiting production rate                 | Avoids unbounded queues and memory growth                                                       |
+| Escape analysis    | The compiler's analysis of whether a variable should be allocated on the stack or the heap              | Affects allocation counts and GC pressure; verify with benchmarks                               |

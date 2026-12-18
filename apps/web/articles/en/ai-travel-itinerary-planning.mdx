@@ -1,0 +1,666 @@
+---
+title: 'Travel Itinerary Planning: Constraint Solving, Local Replanning, and Transport Hallucination Repair'
+summary: 'Treat an itinerary as a constraint system jointly defined by time, transport, opening hours, budget, and travel companions; explain the mechanisms of requirement structuring, candidate generation, independent validation, scheduling and versioning, local replanning, transport hallucination repair, and launch acceptance; and use reproducible parameter examples and public sources to give executable product rules.'
+category: 'AI'
+tags: ['Itinerary Planning', 'Constraint Solving', 'Local Replanning', 'Transport Hallucination', 'Travel Products']
+author: 'Max Zhang'
+date: '2026-11-18'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+Travel products often present itinerary planning as a writing task: the user gives a destination and a number of days, and the system returns a block of text arranged by day. What the user actually needs is a schedule that can be executed in time, where every time slot has a place, an arrival time, a dwell duration, a transport mode, a booking status, and a source of information; the text is merely the surface that carries this schedule. When an itinerary is written as an article, the evaluation criteria tend to lean toward tone and richness; when an itinerary is treated as a set of interlocking constraints, we can answer a more fundamental question: can this schedule be completed without violating hard limits, and once conditions change, how do we repair it back?
+
+Around this question, this article uses several fixed terms. A **constraint system** refers to the set of feasible solutions jointly bounded by time, space and transport, opening hours, budget, companions, and preferences; conditions that cannot be violated are called **hard constraints**, and conditions that can be ordered within the feasible region are called **soft constraints**. Re-solving the affected time slots over the smallest possible scope after conditions change is called **local replanning**; when a model generates nonexistent services, wrong times, or wrong routes, this is called **transport hallucination**. These terms recur throughout the following chapters, and their meanings follow the definitions given here.
+
+The article does not recommend attractions or compare specific platforms; its scope is limited to the mechanisms and engineering workflows of itinerary products: how an itinerary is modeled, how requirements are structured, where candidates come from, what validators check, how scheduling and output are organized, how changes are locally replanned, how transport information is verified and repaired, what metrics are used for acceptance before and after launch, and which scenarios are unsuitable for this approach. For route ordering and time-window problems, see the traveling salesman problem and vehicle routing problem models in operations research[1][2][3]; for road network computation and public transit timetables, one can draw on public specifications and data interfaces such as OSRM and GTFS[4][5]; the relationship between the generation stage and external evidence, and the types and evaluation of hallucination, relate to research on retrieval-augmented generation and hallucination in natural language generation[6][7]. The product risk and launch governance sections draw on the NIST profile of generative AI[8], and the independence boundaries of automated review draw on research on LLM-as-judge[9].
+
+The article unfolds across ten chapters. Chapter 1 defines the itinerary as a constraint system and gives the criteria for executability; Chapter 2 explains how requirements become checkable structured objects; Chapter 3 discusses candidate generation and candidate pool quality; Chapter 4 lays out the checks performed by validators and their execution order; Chapter 5 handles scheduling, output, and versions; Chapter 6 discusses local replanning, impact scope, and degradation; Chapter 7 analyzes the forms of transport hallucination, the repair flow, and evaluation; Chapter 8 gives acceptance metrics, launch gates, and failure mode troubleshooting; Chapter 9 defines the scope and boundaries; Chapter 10 closes the article. All numbers appearing in the text are parameter examples with stated assumptions, used to demonstrate arithmetic relationships and not representing statistical results from any real product; for information involving real-time services, fares, visas, and opening hours, the operator or official channels should be authoritative.
+
+---
+
+## 1. Itinerary as a Constraint System
+
+Chapter 0 reduced the core difficulty of itinerary planning to feasibility and repairability. Chapter 1 first completes the conceptual modeling: it explains the difference between generation and solving, lists six constraint types and their hardness, gives the solving priority and the division of readers and granularities, and on that basis defines when an itinerary counts as executable. The requirements, candidates, validation, and replanning in later chapters all take the definitions in this chapter as their baseline.
+
+### 1.1 The Boundary Between Generation and Solving
+
+A generative model produces text step by step according to token probabilities; the objective it optimizes is whether the next segment is linguistically coherent and resembles how things are written in the corpus, not whether this day can be completed on time. The model has no clock, road network, opening-hours table, or booking inventory in hand, yet it can write "about 40 minutes" in a confident tone, because such numbers frequently appear alongside "drive time" in the corpus; the corpus is not responsible for guaranteeing that this particular 40 minutes holds. The deliverable of an itinerary is a schedule that maps places, times, transport, and bookings to one another, where every row should be extractable and checkable on its own.
+
+Take a set of assumed parameters to illustrate the problem. Suppose the road distance from point A to point B is 70 kilometers, and the average speed is estimated at 40 km/h; then the one-way time is 70 ÷ 40 = 1.75 hours, or 105 minutes, and the round-trip transport time totals 210 minutes. If the available window for the day is 09:00 to 18:00, a total of 540 minutes, the round-trip transfer alone accounts for 210 ÷ 540 ≈ 38.9%. If the last entry time at point B is 14:30, departing from A at 13:00 arrives at 14:45, already past the last entry time. These numbers serve only to demonstrate arithmetic relationships; actual distances and durations are determined by road network data and the travel date. They show why a plan like "A in the morning, far-suburb B in the afternoon, back to downtown C in the evening" can be unexecutable while being grammatically flawless.
+
+A simple criterion can tell whether an output is content or a plan: can it be checked item by item? Each time slot has a place, an arrival time, a dwell duration, a transport mode, and a source, which gives it the basic structure of a plan; if it has only place names and adjectives, it is still a travel guide. Fluent text increases the user's sense of certainty, making it easier for the user to mistake an infeasible plan for a feasible one; this gap is one of the most dangerous failure modes for itinerary products.
+
+### 1.2 Six Constraint Types and Their Hardness
+
+A trip contains at least six constraint types: time, space and transport, opening hours, budget, companions, and preferences. Hardness describes whether a constraint can be sacrificed when a conflict occurs; it depends on the consequences of violation and on reversibility, not on the field name itself.
+
+| Constraint type     | Typical fields                                          | Default hardness            | Common sources of change                                    | Consequence of violation                           |
+| ------------------- | ------------------------------------------------------- | --------------------------- | ----------------------------------------------------------- | -------------------------------------------------- |
+| Time                | Flights, trains, bookings, return deadlines             | Hard                        | Delays, rebooking, adding an activity on the fly            | Missing subsequent items or being unable to return |
+| Space and transport | Origin and destination, mode, duration, road network    | Hard, mode can be swapped   | Traffic conditions, schedule adjustments, temporary detours | Broken time slots or late arrival                  |
+| Opening hours       | Opening, last entry, closing days, holidays             | Hard                        | Temporary closures, seasonal or holiday adjustments         | Unable to enter at the door                        |
+| Budget              | Total, line items, currency, payment timing             | Total hard, line items soft | Changing hotels, adding paid activities                     | Overspending or squeezing later days               |
+| Companions          | Age, stamina, naps, accessibility, dietary restrictions | Hard                        | Members added or removed, changes in condition              | Pace collapses or safety risks appear              |
+| Preferences         | Interests, pace, indoor vs. outdoor, dining tastes      | Soft                        | User changes their mind                                     | Lower satisfaction                                 |
+
+The table's "total hard, line items soft" or "mode can be swapped" shows that hardness can be conditional: for the same budget, the total usually cannot be exceeded while line items can be adjusted; for the same transport leg, the mode can be replaced, but the times of the anchors before and after cannot be moved freely. Refundable tickets are closer to soft constraints, non-refundable bookings closer to hard constraints; the same museum is optional for someone passing by, but an anchor for someone making a special trip to see a featured exhibition. Treating preferences as hard constraints compresses the feasible region to the empty set; treating opening hours as soft constraints makes the itinerary fail at the door.
+
+An executable solving order is to first derive the feasible region from hard constraints, then rank within the feasible region by soft constraints. Hardness should be modifiable by the user item by item, because changing hardness means changing the feasible region; when the user downgrades an anchor or upgrades a preference, the system needs to surface the trade-offs this produces.
+
+<Layers
+  label="Four-layer structure of itinerary constraints"
+  caption="From top to bottom: time and opening, space and transport, companions, preferences; the higher the layer, the more directly it determines feasibility, and the lower the layer, the more it leans toward pace and ordering."
+>
+  <Layer title="Time and opening" note="Flights, bookings, closures, last entry" tone="danger" />
+  <Layer title="Space and transport" note="Distance, traffic, schedules, transfers" />
+  <Layer title="Companions" note="Stamina, naps, accessibility, dietary restrictions" />
+  <Layer title="Preferences" note="Interests, budget flexibility, pace, indoor vs. outdoor" tone="mint" />
+</Layers>
+
+The four-layer diagram expresses the support relationships among constraints. The top layer, time and opening hours, determines "can we go, and when must we leave"; the space and transport layer determines whether points can be connected in order and how long the connection takes; the companions layer changes the width of time windows and dwell durations—for example, a nap window splits a half day into two segments; the preferences layer sits inside the feasible region and ranks multiple feasible plans. When checking feasibility, validate layer by layer from top to bottom; when understanding requirement changes, look from bottom to top to see which layer's parameters have changed. If any layer is skipped as optional, the feasible regions of the remaining layers change accordingly.
+
+### 1.3 Feasibility Before Preference
+
+Scheduling usually has three objectives satisfied in sequence: first find a feasible solution; among feasible solutions, choose the one with the higher preference score; when preference scores are close, choose the more robust one. Robust means ample slack, available alternatives, and insensitivity to single-point changes. There is a clear priority among these three objectives; merging them into a single weighted total score table obscures which item is sacrificed first.
+
+Folding hard constraint violations into a small penalty term and then weighting it with the preference score is a common but dangerous implementation. Suppose the preference score has a maximum of 100, and a plan scores 92 on preference but arrives at a certain gallery at 16:10, while the gallery's last entry time is 16:00; if the penalty for violating a hard constraint is set to only 10, the total is 92 − 10 = 82, which may exceed another fully feasible plan's 78 − 0 = 78. The system then selects an itinerary that cannot get in. Switching to lexicographic comparison, or setting the hard constraint violation penalty far larger than any preference difference, avoids this exchange. With a hard constraint penalty of 1000, the infeasible plan scores 92 − 1000 = −908 and the feasible plan scores 78 − 0 = 78, and the comparison flips immediately. This 1000 declares "non-negotiable" and cannot be used as an adjustable weight.
+
+When constraint conflicts make the problem unsolvable, the system needs to relax soft constraints in a pre-declared order and state which one was relaxed and at what cost; the full degradation order and conflict-handling examples are developed in Section 6.5. For users to understand why the system first cancels a certain point and leaves a confirmed booking untouched, this degradation principle must be written into the product rules and the cost of each relaxation stated in the output.
+
+A single total score cannot tell the user which hard constraint was violated. Seeing a score of 86, the user may think it is merely slightly out of the way, when in fact the last point can no longer be entered; the higher the score, the stronger the misdirection. Feasibility and preference need to be reported separately, and violations and repair options need to be listed separately as well.
+
+### 1.4 Four Kinds of Readers and Three Granularities
+
+The same itinerary is used by different people. Travelers care about where to go at what time, how to get there, and how long to stay; companions care about pace, meeting points, and rest arrangements; drivers or pick-up providers care about route order, pick-up times, and parking locations; people involved in bookings and insurance care about confirmation numbers, change and refund rules, and responsible parties. A usable itinerary needs views tailored to each reader, so that each person sees the fields relevant to their decisions without having to extract information from a long article themselves.
+
+| Granularity | Variables decided             | Change cost | Applicable scenarios                        |
+| ----------- | ----------------------------- | ----------- | ------------------------------------------- |
+| Day         | City, theme, accommodation    | Low         | Multi-city routes, long-distance travel     |
+| Half day    | Area, main activity, dining   | Medium      | Most leisure travel                         |
+| Time slot   | Specific place, booking, show | High        | Schedules with bookings, shows, restaurants |
+
+Granularity needs to match change frequency and recovery cost. Parts that change easily suit coarser granularity; parts that are hard to recover suit finer granularity. Writing a whole day's plan as a minute-level table means a single delay invalidates all subsequent times; writing only "day two: old town" cannot support booking, transport, and budget validation. A seven-day, three-city itinerary can assign cities by day, areas by half day, and time slots only for bookings and shows: a city-level change affects one day, an area-level change affects half a day, and a booking change triggers time-slot-level local rescheduling.
+
+Finer granularity brings more locked items and also compresses the freedom of replanning. The product can let users choose granularity and explicitly warn them when they want to fix a time slot that it will become a locked item; defaulting to the finest granularity turns refinement into fragility.
+
+### 1.5 Six Conditions for Executability
+
+Not running over time is not enough to show that an itinerary is executable. An itinerary must satisfy six hard conditions simultaneously: time stays within the window, the route does not backtrack, opening hours and bookings match, stamina is not exceeded, the budget is not exceeded, and key segments have sources; on top of these there are two delivery conditions: every anchor has a feasible alternative that passes the same set of validations, and every change can be rolled back.
+
+| Condition                          | What is checked                                                | Typical symptom when unmet                             |
+| ---------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------ |
+| Time within window                 | Sum of dwell, transport, dining, and buffer ≤ available window | Later segments compressed or unable to return at night |
+| Route does not backtrack           | Direction of transfers and area order within a day             | Crossing back and forth, transport time doubles        |
+| Opening and booking match          | Arrival time, last entry, closing days, booking slots          | Turned away at the door or missing a booking           |
+| Stamina not exceeded               | Continuous walking, standing, naps, accessibility              | Afternoon pace collapses or companions fall behind     |
+| Budget not exceeded                | Total, line items, and daily cash flow                         | Cutting activities on the fly or overspending          |
+| Key segments have sources          | Sources and update times of hard information                   | Schedules, times, fares cannot be verified             |
+| Anchors have feasible alternatives | Alternatives under the same validator                          | No solution at all when it rains or a venue closes     |
+| Changes can be rolled back         | Versions, locked items, and diff records                       | One bad edit cannot be undone                          |
+
+The first six conditions determine whether the itinerary can be completed; the last two delivery conditions determine whether it remains usable amid real-world changes. Slack is the key quantity in the time condition. Suppose the available window is 540 minutes and the plan occupies 460 minutes; then slack is 540 − 460 = 80 minutes, or 80 ÷ 540 ≈ 14.8%. If the slack threshold for a typical adult is set at 10% of the available window, i.e., 54 minutes, 80 minutes passes; if the threshold for someone traveling with a 5-year-old is set at 20%, i.e., 108 minutes, 80 minutes falls below the threshold, and one point must be cut or the half day extended. The 10% and 20% here are parameter assumptions that the product can calibrate, used to demonstrate the judgment method.
+
+Slack reserves room for queuing, finding the way, impromptu restroom stops, and changes in companions' condition. A fully packed itinerary looks rich on the surface, but in execution every segment may run slightly longer than the map estimate, and insufficient slack lets the first small delay propagate through the whole day. The definition of executable therefore includes three items: all hard constraints pass, slack reaches the threshold for the corresponding group, and every key point has an alternative that passes the same set of validations; if any one of the three is missing, it can only be called "looks walkable."
+
+## 2. Requirement Structuring
+
+Chapter 1 defined an itinerary as a feasible region bounded jointly by hard and soft constraints. For these constraints to enter the system, they still need to be converted into objects with explicit fields, consistent types, and readability by multiple modules. Chapter 2 discusses requirement structuring: which fields must be collected early, how to order questions by information value, how to present missing and contradictory information, how to encode companion constraints, and finally how to form a versionable requirement confirmation sheet.
+
+### 2.1 Required Fields and Their Cost
+
+The purpose of required fields is to close off the highest-cost branches in the feasible region; collecting information is only an incidental experience concern. Miss one field, and the system has to substitute a default value; once that default deviates from reality, every subsequent scheduling decision rests on a false premise.
+
+| Field                          | Default assumption when omitted                                             | When to ask        | How it is displayed when missing                              |
+| ------------------------------ | --------------------------------------------------------------------------- | ------------------ | ------------------------------------------------------------- |
+| Arrival time and port of entry | Assume a morning start, ignore immigration or station exit time             | Round 1            | "Arrival time to be confirmed"                                |
+| Companion composition          | Estimate by ordinary adult pace and stamina                                 | Round 1            | "Estimated at adult pace"                                     |
+| Accommodation area             | Estimate daily first and last legs of commuting from a city-center location | Round 2            | "Accommodation undecided, commuting is an estimate"           |
+| Budget and currency            | Cannot prune candidates, or carries over the wrong currency                 | Round 2            | Show currency and whether long-distance transport is included |
+| Must-visit and must-do         | Generation has no anchors, preferences cannot be ranked                     | Round 2            | List filled anchors, prompt for more when blank               |
+| Hard return deadline           | The return day may be scheduled full                                        | Round 1            | "Return time to be confirmed"                                 |
+| Unacceptable things            | Easy to repeatedly recommend the same kind of experience                    | Round 3 (optional) | Record exclusions and display them                            |
+| Transport mode preference      | Distance conversion and service judgment become inaccurate                  | Round 3 (optional) | Annotate available modes and restrictions                     |
+
+This round arrangement is consistent with the rule in Section 2.2 that each round asks no more than three questions: Round 1 confirms arrival time and port of entry, companion composition, and the hard return deadline; Round 2 collects accommodation area, budget and currency, and must-visit and must-do items; the remaining two go in later rounds and may be skipped.
+
+Arrival time is the most expensive missing field. Suppose a day's available window is 09:00 to 18:00, 540 minutes in total; the system assumes the user starts at 09:00, but the user actually arrives at 16:00, so the remaining available time that day drops from 540 minutes to 120 minutes, a reduction of 420 minutes, or 420 ÷ 540 ≈ 77.8% of the original window, and every subsequent time window must be recalculated. The default "can depart at any time" causes a similar problem: when the user is dragging luggage, the arrival time at the first stop, the luggage storage arrangement, and the entry time all shift.
+
+When required fields are missing, the safer output is a "to be confirmed" skeleton: show the area, theme, and possible anchors, give no precise times, and place the fields needing confirmation in a prominent position. This preserves a starting point for discussion and avoids disguising default values as confirmed facts.
+
+### 2.2 Information Value of Progressive Questioning
+
+Question order can be ranked by information value: does this answer change the top three plans, or does it change arrangements for more than two days. If two answers ultimately lead to the same set of candidates, the question is not worth taking up the first round; if it changes multi-day time windows and candidate combinations, it is worth asking early. For example, "can you accept getting up early" affects whether a museum is placed in the opening hours or before closing, and may change the arrangement of two days; "what cuisine do you like" usually affects one meal, so it can go in a later round or be handled with a default plus "replaceable." Putting both kinds of questions in the same round makes users feel the product is interrogating them repeatedly.
+
+The effect of question count on completion rate can be estimated with a simple model. Assume each additional required question multiplies the completion rate by a fixed factor of 0.8; this is an assumed parameter used to illustrate magnitude, not measured statistics. Asking 12 questions in a row gives a completion rate of 0.8¹² ≈ 6.9%; keeping it to 3 questions gives 0.8³ = 51.2%. Long forms filter out a large share of users in the first few steps, often not because any single question is hard to answer, but because consecutive questions leave users unable to tell how much longer they have to fill things in.
+
+The actionable questioning rule is no more than three questions per round, each with a default value and a skip option, and each stating the purpose of the question. For example, "we ask for arrival time so we can fit meals and rest into the first day" is easier to get an answer to than a bare time input box; stating the purpose also lets users know which fields matter more and makes them willing to spend time checking them.
+
+### 2.3 Missing, Contradictory, and Assumed Information
+
+Missing information needs to be handled with conservative defaults plus explicit annotation, not filled in by model guesswork. If you do not know whether a place is closed on a given day, treat it as possibly closed and configure a same-area alternative; if you do not know the queue time, give a range and suggest arriving early; if you do not know whether companions can walk for long stretches, assume lower stamina and state the basis.
+
+| Situation                 | Handling                                                           | What the user sees                                          |
+| ------------------------- | ------------------------------------------------------------------ | ----------------------------------------------------------- |
+| Field missing             | Take a conservative default and annotate the source                | "Estimated on a 14:00 arrival" "At adult pace"              |
+| Contradictory information | Show the conflict and offer two or three trade-off options         | Budget gap, downgraded accommodation, or increased budget   |
+| Stale data                | Mark as "to be confirmed" and give alternatives                    | Update time, alternative points, and replacement conditions |
+| Out of scope              | State clearly that it is unsupported and offer a close alternative | Boundary explanation and feasible substitute                |
+
+Contradictory information must be shown directly, not averaged away. Suppose a six-day, five-night trip for two has a total budget of 8000 CNY, and the user also specifies a hotel at 1500 CNY per night; five nights of accommodation cost 1500 × 5 = 7500 CNY, leaving 500 CNY; counting six days for two people gives 12 person-days, so the remaining budget works out to 500 ÷ 12 ≈ 41.7 CNY per person per day. That figure has to cover meals, tickets, and local transport, which is beyond "a bit tight" and is an infeasible combination requiring the user to make a new trade-off. The product can offer three explicit options: lower the nightly accommodation cap to 1000 CNY, saving 2500 CNY over five nights and leaving 3000 CNY, or 3000 ÷ 12 = 250 CNY per person per day; raise the total budget to 10500 CNY; or shorten the trip. Each option must state what is given up, and the user chooses.
+
+A common risk is writing an assumption as a fact. When users see the words "hotel confirmed," they usually will not check again; if this is only a placeholder hotel generated by the system from the budget, then once the actual booking fails, what is lost is not just itinerary feasibility but also the user's trust in the product. The display layer should separate "confirmed," "booked," and "estimated from budget" into distinct states, and make each state traceable to a source or user input.
+
+### 2.4 Modeling Companion Constraints
+
+Companions are an important source of hard constraints and cannot be reduced to preference tags. Traveling with a 5-year-old changes the feasible region through nap windows, continuous walking limits, the frequency of finding seats and using the restroom, and indoor substitutes when it rains. The following thresholds are parameter assumptions used to illustrate the modeling approach: a nap window of 12:30 to 14:00, no more than 20 minutes of continuous walking, a place to sit every 90 minutes, one main activity per half day, and indoor alternatives within 2 km; actual thresholds need to be adjusted by age, health status, and personal habits.
+
+These conditions need to be encoded as constraints a validator can judge. Writing only "family-friendly" gives the validator nothing to judge and the scheduler nothing to execute; writing continuous walking duration, seat-node intervals, and the number of main activities in the morning and afternoon lets the validator check whether requirements are still met when candidates are swapped. For example, scheduling a science museum for two hours, with an interactive area and rest seating, suits an afternoon with a nap window better than scheduling a museum for three hours; swapping the museum for the science museum and adding a nearby park as an activity-release point is more feasible than cramming in two so-called family-ranking spots.
+
+Companion structure changes hard constraints and time-slot lengths, not just weights. Treating a child as a "preference bonus" may make the schedule look fine on day one, only for day two's afternoon to fail entirely because of continuous walking and a missed nap. Confirming companions' ages, accessibility needs, dietary restrictions, and nap habits before departure is more effective than adding a few tags to the preference field.
+
+### 2.5 Requirement Confirmation Sheet
+
+The requirement confirmation sheet is a structured object, not a natural-language description. It contains at least four groups: hard constraints that must be satisfied, soft preferences that are desired, items explicitly unacceptable, and current assumptions and open questions. Generation, validation, and replanning all read the same confirmation sheet, so modules do not each interpret the same sentence in their own way.
+
+Budget needs to be written as an object. Total 8000 CNY, currency CNY, whether long-distance transport is included, nightly accommodation cap 600 CNY—each of these fields determines a different validation branch. If it only says "budget around 8000," the generation module may read it as excluding airfare while the validation module checks it as including airfare, and the two modules' conclusions can never align. Time, companions, accommodation area, and must-visit items use the same structure, with each field carrying a value, unit, source, and confirmation status.
+
+The confirmation sheet needs versioning. Each time the user changes the budget, adds a companion, or changes dates, a new version is produced; old versions are kept for rollback and comparison. Before each generation, the user is asked to confirm the current version; after that, each change produces a new version and records the field differences. Without version records, after three rounds of changes no module can determine which version of the constraints is currently in effect, and generation, validation, and replanning lose their shared input.
+
+---
+
+## 3. Candidate Generation
+
+The requirement confirmation sheet produced in Chapter 2 sets the boundaries of the feasible region; next we need to prepare candidates that can enter the feasible region and be consumed by the validator. Chapter 3 discusses how candidate generation is organized: partition first and then pick places, define the minimum fields of the candidate pool, separate the content layer from the planning layer, configure buffers by category, and prune by budget using full cost. The quality of the candidate pool determines whether the validator is making judgments or rescuing the generation output.
+
+### 3.1 Region First, Then Place
+
+Scheduling works best starting from partitions, with place selection after partitioning. Cut the city into several activity clusters, each containing points reachable on foot or by a short trip, then assign each half day to one cluster; with no more than one cross-cluster transfer per day, itinerary executability improves noticeably. Partitioning can be done by geographic clustering, fixing must-visit points as anchors and letting the rest gravitate toward the anchors; it can also be done by subway line or walking circle, which is simpler to implement. The key constraint is that points within the same half day share one transport corridor.
+
+A common failure is being in the east of the city in the morning, the west in the afternoon, and back east in the evening. Each of the three points looks good on its own, but together they produce two cross-city traversals. Suppose each traversal takes 45 minutes, so two take 90 minutes; in a 540-minute window from 09:00 to 18:00 that is 90 ÷ 540 ≈ 16.7%, not yet counting waiting for transport, walking, and fatigue. If the day's core activity itself needs three to four hours, these two transfers fragment the available time and make an otherwise feasible booking tight.
+
+The actionable rule is at most one cross-district transfer per day, placed around lunch or at the start or end of the day. Putting the transfer at three in the afternoon spends the highest-fatigue period on the road, and subsequent activities are easily squeezed by delays. A partition is not a fixed administrative district but an activity belt formed by transport accessibility; candidates within the same area can replace one another, while cross-area candidates require recalculating transfer time.
+
+### 3.2 Fields of the Candidate Pool
+
+The candidate pool is a small database, not a list of names plus descriptions. Each candidate must carry at least eight categories of fields; missing one means the corresponding validation cannot be done, and where validation cannot be done, the model tends to improvise.
+
+| Field                     | Used for which validation                      | Handling when missing                                                               |
+| ------------------------- | ---------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Coordinates               | Distance, routes, and area partitioning        | Do not admit to the candidate pool                                                  |
+| Opening hours             | Time windows, last entry, closing days         | Mark as "to be confirmed" and configure a same-area alternative                     |
+| Suggested dwell time      | Time budget and slack calculation              | Use the category median and annotate as an estimate                                 |
+| Ticket price and currency | Budget and full-cost comparison                | Mark as "price to be confirmed," exclude from precise budget ranking                |
+| Reservation requirement   | Feasibility and locked items                   | Treat as requiring reservation and provide a placeholder booking entry              |
+| Indoor or outdoor         | Weather substitution and alternative selection | Treat as a fair-weather candidate for now                                           |
+| Accessibility             | Companion constraints                          | Do not schedule for users with accessibility needs unless availability is confirmed |
+| Source and update time    | Credibility and freshness                      | Do not admit to the candidate pool                                                  |
+
+Missing fields must be treated as "unknown," not as "none." Not knowing whether a reservation is required does not mean no reservation is required; not knowing what time it closes does not mean it is open all day. Treating unknown as a default value is a shared source of transport hallucinations and closure incidents. The candidate pool should retain the source and update time of each field so the validator can judge at runtime whether data is stale, rather than recalling it when generating copy.
+
+Candidate count needs a buffer. Take a set of assumed parameters: six full days with three time slots each gives 18 slots; if the historical validation pass rate is 60%, filling 18 slots requires 18 ÷ 0.6 = 30 candidates. Under the rule "total candidates at least 1.5 times the number of slots," 18 × 1.5 = 27, so 30 candidates satisfy the requirement. If only 18 candidates are prepared, once the validator rejects a few, the scheduler faces pressure to lower standards or leave slots empty.
+
+The admission rule for the candidate pool can be written as: candidates missing more than two fields do not enter the pool, and the total candidate count is at least 1.5 times the planned slot count. When candidates are insufficient, it is better to reduce slots or shorten dwell times than to let the validator relax hard constraints; once the validator lowers standards to fill slots, all subsequent metrics become distorted.
+
+### 3.3 Separating the Content Layer from the Planning Layer
+
+A place contains two kinds of information: the content layer explains why it is worth visiting, and the planning layer states when to go, how long to stay, how to get there, and whether a reservation is needed. The two layers need to be generated separately and placed separately, not mixed into the same passage. The content layer can be written by the model; the planning layer can only be written from structured data. A candidate can have a 200-word introduction, but opening hours, ticket prices, coordinates, and suggested dwell time must come from candidate pool fields; the model may cite these fields but must not rewrite them.
+
+Mixing them produces a subtle error: to keep the copy smooth, the model casually alters a planning field. For example, an evening arrangement only holds if the place is "open until 21:00," the copy says "also open at night," and the actual data says last entry at 18:00. The problem is not that the model intends to deceive the user, but that the generation objective puts linguistic coherence ahead of field consistency. When the user finds they cannot get in at the door, the trust loss is borne by the whole itinerary.
+
+At the product level, planning fields can be given a read-only constraint: the generation interface receives candidate pool objects and outputs copy plus field references; opening hours, ticket prices, distances, and reservation requirements appearing in the copy must match field values; before publishing, run a field-level comparison, and when a conflict is found, the field and its source prevail and the copy must be rewritten. The content layer handles expression and explanation, the planning layer handles facts and executability; once separated, the validator gets stable input.
+
+### 3.4 Candidate Quotas and Buffers
+
+Candidates need category quotas; they cannot all belong to the same category. A day of nothing but museums causes attention and stamina fatigue, nothing but trendy shops introduces queue uncertainty, and nothing but outdoor spots gets thrown off entirely by a single weather change. A reasonable structure contains one main anchor, one adjacent experience, and one point for rest or substitution. Suppose a quota of 40% anchors, 40% adjacent experiences, and 20% rest and alternatives; this is a parameter ratio used to illustrate the allocation, and the specific ratio should be adjusted by destination and companions.
+
+Buffers need to be calculated by category, not just in total. Suppose the historical validation pass rate is 70%, outdoor 50%, and dining 90%; to get 10 candidates that pass validation, history needs 10 ÷ 0.7 ≈ 14.3, rounded to 15; outdoor needs 10 ÷ 0.5 = 20; dining needs 10 ÷ 0.9 ≈ 11.1, rounded to 12. Using the reciprocal of the pass rate (without rounding), the buffer coefficients are 1 ÷ 0.7 ≈ 1.43, 1 ÷ 0.5 = 2, and 1 ÷ 0.9 ≈ 1.11; rounded up to whole candidates, they are 15, 20, and 12, equivalent to 1.5, 2, and 1.2 times. When the total buffer is sufficient but the category buffer is not, the fair-weather itinerary looks rich while the rainy day may have no indoor point to substitute.
+
+Keep at least two same-category alternatives for each key time slot; this rule avoids the situation where "the list is long but only one can be swapped in." If the two alternatives happen to be closed on the same day or fully booked in the same time slot, the backup fails; alternatives need independent validation of opening hours, transport, and reservation conditions, and each retains its own source and update time in the candidate pool.
+
+### 3.5 Budget Pruning and Full Cost
+
+The budget constraint can be viewed as a knapsack problem: choose a set of candidates with higher preference scores subject to total cost not exceeding the cap. The real difficulty is the cost basis. Counting only tickets makes a far but cheap option look worthwhile and a near but slightly pricier option look wasteful; full cost should include tickets, round-trip transport, necessary meals, and time cost, where time cost can be expressed as the value of the displaced time slot or opportunity cost.
+
+Take a set of assumed parameters: a five-day budget for two can be split into 2400 CNY transport, 2500 CNY accommodation, 1500 CNY meals, 800 CNY tickets, and 800 CNY buffer. The five items sum to 2400 + 2500 + 1500 + 800 + 800 = 8000 CNY, and the buffer is 800 ÷ 8000 = 10%. The buffer must be counted in the total budget, not treated as whatever is left over; without a buffer, a single impromptu taxi ride or extra ticket purchase makes budget validation fail.
+
+Candidate comparison should also use full cost. Suppose point A's ticket is 40 CNY cheaper than point B's, saving 80 CNY for two; but point A is 30 minutes farther each way and adds 20 CNY in fares round trip, costing 40 CNY more for two, so direct cost nets a saving of 80 − 40 = 40 CNY; in time, each person spends 60 minutes more, 120 person-minutes for two. If those 60 minutes displace a booked experience or force a stop to be dropped that day, point A's real cost exceeds the 40 CNY saving on paper. Budget validation should happen during candidate generation and scheduling; warning about overspending only after generation is complete makes the user go through the selection process again and makes the validator miss the chance to swap points at the candidate stage.
+
+## 4. Constraint Validation
+
+The candidates prepared in Chapter 3 must pass a validation process independent of generation before they can enter scheduling and output. Chapter 4 breaks the validation process apart by what is being checked: first compute the time budget and slack, then validate transfers using the road network and time of day, then check opening hours, budget, and stamina, and finally agree on the execution order and output contracts of the validators. The question the validators answer is narrow: can this arrangement be completed on schedule without violating any hard constraint?
+
+### 4.1 Time Budget and Slack
+
+The time budget formula has four parts and can be written as:
+
+Total occupied time = sum of dwell times + sum of transfer times + meal time + buffer for queuing and walking
+
+The available window minus the total occupied time gives the slack, and the ratio of slack to the available window is called the slack rate. The formula itself is not complicated; the difficulty is that every term needs a basis and cannot rely on a "roughly" estimate. The vehicle routing problem with time windows uses a time matrix to record travel times between locations and requires each location's arrival to fall within an allowed time window [3]; itinerary validation can be seen as a simplified form of this time-window constraint, where each node has an earliest arrival, a latest arrival, and a departure time.
+
+Take a set of assumed parameters: an itinerary with three locations plus one lunch, with a 90-minute dwell at A, 40 minutes of travel from A to B, a 90-minute dwell at B, 30 minutes of travel from B to C, a 60-minute lunch, a 90-minute dwell at C, and a 40-minute buffer for queuing and walking. The total occupied time is 90 + 40 + 90 + 30 + 60 + 90 + 40 = 440 minutes, and the schedule starting at 09:00 is as follows.
+
+| Time slot   | Content             | Minutes | Cumulative |
+| ----------- | ------------------- | ------- | ---------- |
+| 09:00-10:30 | Dwell at A          | 90      | 90         |
+| 10:30-11:10 | A to B              | 40      | 130        |
+| 11:10-12:40 | Dwell at B          | 90      | 220        |
+| 12:40-13:10 | B to C              | 30      | 250        |
+| 13:10-14:10 | Lunch               | 60      | 310        |
+| 14:10-15:40 | Dwell at C          | 90      | 400        |
+| 15:40-16:20 | Queuing and walking | 40      | 440        |
+
+This table maps each time slot to cumulative minutes, making it easy to check which segment causes the window overrun. If the day has only the four morning hours, that is, a 240-minute window, the 440-minute arrangement exceeds it by 440 − 240 = 200 minutes and is judged infeasible; one location must be cut or the itinerary extended to a full day. If the available window is extended to 09:00 to 18:00, or 540 minutes, the remaining slack is 540 − 440 = 100 minutes, and the slack rate is 100 ÷ 540 ≈ 18.5%. Under the 10% threshold for a typical adult, 540 × 10% = 54 minutes, and the current arrangement passes; under the 20% threshold for traveling with children, 540 × 20% = 108 minutes, and 100 minutes falls below the threshold, indicating that this arrangement is not robust enough when traveling with children.
+
+The specific slack threshold values are product parameters that need to be calibrated against city queuing risk, companion structure, and transport reliability. A typical adult can use around 10%, traveling with children or older adults can use around 20%, and time slots containing non-changeable reservations should add an extra 10 minutes. Queuing, finding the way, impromptu restroom stops, and changes in companions' condition all consume slack; ignoring buffers for transport, queuing, and walking, or treating average waiting time as a fixed value, will make the formula's feasibility diverge from the actual experience.
+
+### 4.2 Distance, Road Network, and Time of Day
+
+Straight-line distance is suitable for coarse screening and cannot be converted directly into travel time. An engineering estimate can first set road distance to 1.3 to 1.5 times the straight-line distance, then calibrate it with actual road network data according to urban form, river crossings and mountainous road networks, one-way streets, and traffic restriction rules; public transit also requires adding walking to the stop, waiting, transfers, and exiting the station. OSRM's HTTP API provides route, nearest, table, match, and trip services, with the travel mode statically determined by the Lua profile [4]; route computes a single-leg route, and table returns the travel time matrix between locations, which is exactly the data shape scheduling needs.
+
+Take a set of assumed parameters: a straight-line distance of 6 km, with a factor of 1.4 giving an estimated road distance of 6 × 1.4 = 8.4 km; at an urban average speed of 20 km/h, the driving time is 8.4 ÷ 20 × 60 = 25.2 minutes. For the same segment by bus, assume a 30-minute ride, 10 minutes walking to the stop, and 8 minutes waiting, totaling 30 + 10 + 8 = 48 minutes, which is 48 − 25.2 = 22.8 minutes more than driving. Those 22.8 minutes are enough to push the arrival at the next location past last entry, or to make a slack check that previously passed now fail. The parameters need to be replaced with data for the specific city and time of day, but the calculation structure stays the same.
+
+Travel time must also be computed by departure time of day. Free-flow speeds in the early morning, the morning peak, and the afternoon off-peak produce markedly different results; scheduling a daytime itinerary with early-morning data is a common source of "looks close, actually unreachable." The accommodation location participates in the same calculation: it determines the first and last transfer of each day, and staying far out increases daily commuting, while staying close but expensive requires comparing the accommodation price difference against the transport time and cost saved.
+
+When a single-leg transfer time exceeds 30% of the length of the time slot it belongs to, consider swapping the location or adjusting the order; when it exceeds 50%, the combination is usually no longer worth keeping. For a 240-minute half day, 30% is 72 minutes and 50% is 120 minutes. The purpose of the thresholds is to turn the road network check into an executable triage rule; the specific values can be adjusted by urban transport reliability, but every judgment should record the data source used, the query time, and the travel mode.
+
+### 4.3 Opening Hours and Last Entry
+
+Opening hours are a set of intervals with exceptions, and opening time, last entry time, closing days, holiday arrangements, and temporary closures need to be stored separately; a single "09:00-17:00" string is not enough. Miss one dimension and the itinerary can fail at the door, while "open now" in a map app only says the place is open at the current moment and does not guarantee the user can still enter or complete a visit after arriving.
+
+Last entry time is the most easily overlooked. When a museum closes at 17:00 with last entry at 16:00, arriving at 16:10 is infeasible even if the map still shows "open now." The validation conditions need to be written as two: arrival time no later than last entry, and arrival time plus dwell time no later than closing time; plus arrival no earlier than opening time, the date not in the closing-day set, and holidays using their special arrangements.
+
+| Check item  | Validation condition                          | Data source                      | Symptom on failure                           |
+| ----------- | --------------------------------------------- | -------------------------------- | -------------------------------------------- |
+| Opening     | Arrival time no earlier than opening time     | Official page or open data       | Waiting at the door, compressing later slots |
+| Last entry  | Arrival time no later than last entry time    | Official page or open data       | Refused entry at the door                    |
+| Closing day | Travel date not in the closing-day set        | Official page and calendar rules | A whole day wasted                           |
+| Holiday     | Use holiday or special opening arrangements   | Official announcements           | Scheduled by weekday rules by mistake        |
+| Dwell       | Arrival time plus dwell no later than closing | Dwell time estimate field        | Cleared out or visit interrupted             |
+
+Boundary values need explicit comparison operators. Arriving at 15:30 with a 90-minute dwell gives a departure time of 17:00, equal to closing time, which is acceptable; arriving at 15:31 gives a departure time of 17:01, one minute past closing time, which fails. Writing "no later than" as strictly less than would misjudge a feasible plan that lands exactly on the line as infeasible; ignoring "last entry" would let through a plan that cannot actually get in.
+
+Data freshness needs to enter validation. Opening hours whose update time is more than 30 days old can be downgraded to "to be confirmed" with a backup configured; holidays and temporary closures need separate queries of official announcements and cannot reuse weekday data. When different sources give conflicting information, show the conflict, timestamps, and source links for the user or operations staff to confirm, rather than silently picking one. When hard information has no source or update time, it is impossible to judge whether it still holds, and the validator should refuse to treat it as a deterministic basis.
+
+### 4.4 Three-Layer Budget Validation
+
+The budget needs to be checked at three layers: total, line items, and cash flow. The total check asks whether total spending exceeds the cap; the line-item check asks whether any category such as dining, tickets, accommodation, or transport is blown out; the cash-flow check asks whether a particular day suddenly requires a large outlay. The three layers answer "is the whole enough," "is the structure reasonable," and "can it be paid on the day."
+
+Still using the 8000 CNY total budget as an example. Confirmed transport and accommodation are 6200 CNY, leaving 8000 − 6200 = 1800 CNY; for five days with two travelers, the average daily allowance is 1800 ÷ 5 = 360 CNY, or 360 ÷ 2 = 180 CNY per person per day. This allowance must cover dining, tickets, and local transport. If day three has a 600 CNY show, plus an assumed 100 CNY for that day's dining and local transport, day three's cash requirement is 600 + 100 = 700 CNY, which is 340 CNY above the 360 CNY daily average. Suppose further that the other four days cost 250 CNY each, for a total of 4 × 250 + 700 = 1700 CNY, which does not exceed the 1800 CNY remaining total; the total check passes, but day three's cash-flow requirement is nearly twice the usual, and without advance reserves the day's experience will be crushed by the budget.
+
+The purpose of line items and cash flow is to catch this averaging trap. Product rules can keep a 10% buffer; 10% of 8000 CNY is 800 CNY, and the buffer must be reserved at planning time rather than recorded after the fact from what is left. Any line-item overspend needs to trigger explicit trimming or a request for user confirmation, and must not be silently shifted from other line items; when multiple currencies are mixed, the exchange rate assumption and conversion date must also be recorded, to avoid mistaking exchange rate fluctuations for budget changes.
+
+### 4.5 Stamina, Pace, and Dwell Time
+
+Stamina consumption correlates with travel distance but is not equivalent to it. Standing continuously for three hours, climbing a flight of steps, and queuing under a blazing sun all consume differently from walking on flat ground; counting only kilometers would pack a museum day fuller than a hiking day. At the coarse screening stage, a set of assumed ranges by group can be used: a typical adult walks 8 to 12 km a day, dropping to 3 to 5 km with a 5-year-old child, and 4 to 6 km for older adults; these ranges need to be adjusted for individual health condition and usual exercise habits and must not be treated as medical advice.
+
+Layering pace rules on top of distance is more useful, for example no more than 90 minutes of continuous standing, a seated rest every two hours, and a 60-minute low-intensity node inserted after every two high-intensity slots. A typical counterexample is three museums in a row: two hours each, totaling 360 minutes of standing and slow walking, with only one meal seated in between; the road distance between the three venues may be only 3 km, yet the felt exertion exceeds a 10 km city stroll. The adjustment can keep two venues and swap the third for a park or café with seating, without deleting the whole afternoon.
+
+The validator needs to check both average load and peak load. Walking 6 km a day on average may look reasonable, but if one morning involves two hours of continuous queuing and the afternoon adds a long walk, the peak exceeds what the companions can bear. Writing dwell time, standing attributes, seat availability, accessibility conditions, and nap windows into the candidates and validation rules gives the stamina check an executable object.
+
+### 4.6 Validator Order and Contracts
+
+Validators are best executed in a fixed order: structural validation, hard constraints, soft constraints, robustness, output. The order is determined by check cost: structural errors are cheapest, detectable by reading fields; hard constraint failures come next, requiring time and rule computation; soft constraint scoring involves preferences and weights; robustness checks run extra computation for alternatives and slack and are the most expensive.
+
+<Flow
+  label="The five stages of itinerary validation"
+  caption="Validation runs in order of increasing cost: structure, hard constraints, soft constraints, robustness, output; any stage that fails returns the candidate or triggers replanning and does not proceed to later stages."
+>
+  <FlowStep title="Structure" note="Fields, types, sources" />
+  <FlowStep title="Hard constraints" note="Time, opening, budget, stamina" tone="danger" />
+  <FlowStep title="Soft constraints" note="Preferences, pace, distance" />
+  <FlowStep title="Robustness" note="Slack, alternatives, locked items" tone="amber" />
+  <FlowStep title="Output" note="Layering, explanation, version" tone="mint" />
+</Flow>
+
+The five nodes in the flow diagram correspond to five gate judgments. The structure stage confirms that the candidate object contains required fields, has consistent units, and has sources and update times; the hard constraint stage checks time windows, opening and last entry, budget caps, and companions' hard conditions; the soft constraint stage computes preference scores only among feasible solutions that passed the hard constraints; the robustness stage checks whether slack meets the threshold, whether alternatives also pass validation, and whether locked items are preserved; the output stage organizes content by reader and attaches source and version information. When any stage fails, the validator returns the candidate or triggers replanning and does not carry the failed state forward.
+
+Each check item should return a four-tuple: whether it passed, what the evidence is, which constraint was violated, and an optional repair suggestion. A validator that returns only true or false cannot tell the scheduler what to change, so the scheduler can only start over entirely, and local replanning loses its foundation. Evidence can be a calculation, a data field, a source link, or a rule number; returning evidence together with the constraint number gives the subsequent change log and manual walkthrough traceable material.
+
+Validators need to be independent of the generator. Having the same model check its own output is like letting the test-taker grade their own paper; model self-consistency does not prove factual correctness, and format correctness does not prove feasibility. Zheng et al.'s research on LLM-as-a-Judge shows that strong-model judging has high agreement with human preferences, while also reporting limitations such as position bias, verbosity bias, and self-preference [9], which indicates that automated judging can serve as an auxiliary signal but cannot replace independent rules and manual spot checks. NIST AI 600-1 is the cross-sector generative AI companion profile to AI RMF 1.0, covering trust considerations across design, development, use, and evaluation [8]; an itinerary product can combine a rule engine, road network and timetable queries, and manual walkthroughs into an independent validation layer. Each check item can be tested individually, and generation and replanning share the same validator, avoiding validation logic scattered across prompts where the model claims "checked" without actually executing it.
+
+---
+
+## 5. Scheduling, Output, and Versioning
+
+Chapter 4 explained how validators determine feasibility and infeasibility. Once validation passes, Chapter 5 handles three things: first deciding the order of places and the allocation of time, then organizing output that different readers can understand, and then using a versioning mechanism to retain a rollback-capable history of changes. Scheduling, output, and versioning together determine whether a feasible itinerary can enter actual use.
+
+### 5.1 Anchors, Insertion, and Swapping
+
+Scheduling starts from anchors. Flights, train services, reservations, performances, and booked restaurants are first fixed on the timeline and are not moved arbitrarily for the sake of being "more on the way"; the gaps between anchors become the space for inserting candidates. The traveling salesman problem in operations research studies how to visit all locations and return to the starting point under a given distance matrix so that total distance is minimized[1]; the vehicle routing problem extends a single vehicle to multiple vehicles and multiple routes[2]; the vehicle routing problem with time windows further introduces a time matrix and a time window for the allowed arrival at each location[3]. A travel itinerary is not fully equivalent to these models—for example, there is usually only one traveler, there is an accommodation base point, and opening hours and preferences are more complex—but the concepts of nodes, arcs, travel time matrices, and time windows can be reused directly.
+
+When inserting candidates, the cheapest insertion method can be used: for each candidate and each gap, compute the added transport and waiting time after insertion, then choose a position in combination with the preference gain. Suppose three fixed anchors are arranged in a line, forming four insertable gaps; if nine candidates are each evaluated once against the original four gaps, the count is 9 × 4 = 36 evaluations, a simplified figure used to show order of magnitude. If calculated as the full process of inserting one by one, where the number of gaps increases by 1 after each insertion, the total number of evaluations is 9 × 4 + 8 × 5 + 7 × 6 + 6 × 7 + 5 × 8 + 4 × 9 + 3 × 10 + 2 × 11 + 1 × 12 = 300. For comparison, enumerating only the relative order of nine candidates gives 9! = 362,880 arrangements, which is 362,880 ÷ 36 = 10,080 times the simplified count of 36; if these are further assigned to the four slots separated by three fixed anchors, the number of arrangements is 9! × C(12, 3) = 362,880 × 220 = 79,833,600, about 266,112 times the 300 sequential evaluations. The real problem also includes time windows and opening hours, making enumeration even less usable.
+
+After insertion is complete, local swap optimization is performed. The 2-opt neighborhood removes two edges from the route and reverses the path between them; swapping the positions of two nodes belongs to a different neighborhood (swap or 2-exchange), and the two must not be conflated. If the total transport time decreases after reversal, the change is kept. 2-opt does not guarantee a global optimum, but its computational cost is low: the swap pairs formed by nine candidate nodes taken two at a time number C(9, 2) = 36 pairs; if edge pairs are counted for an open path containing only nine nodes, there are 8 edges and C(8, 2) = 28 pairs. Whichever neighborhood is used, one round of evaluation is only a few dozen computations, enough to eliminate obvious detours. For an itinerary product, "good enough and able to explain why it is ordered this way" is more suitable to show users than a theoretical optimum. An executable sequence is: fix anchors first, then insert candidates sorted by "preference gain ÷ added cost," then perform a limited number of swaps; if the order is optimized first and anchors are inserted afterward, every added anchor overturns the existing order, and the cost of rescheduling rises rapidly.
+
+### 5.2 Feasibility of Alternatives
+
+An alternative means another solution in the same time slot that passes the same set of validations. "There is another spot nearby" is far from enough: close but closed that day, open but fully booked, accessible but beyond the stamina of companions—none of these constitutes an alternative. A qualified alternative needs to satisfy five conditions: available in the same time slot, arrival time no later than last entry, transport time no more than 15 minutes longer than the original plan, ticket price within budget, and feasible for companions. The 15 minutes is a parameter example used to illustrate a threshold; the specific value can be adjusted to the pace of the trip.
+
+Suppose the original plan is an outdoor observation deck at 14:00, and the alternative is an indoor museum two kilometers away, open until 17:00, last entry at 16:00, ticket price 60 CNY, with an elevator. If it takes 8 minutes from the original location, arrival time is 14:08, and after a 90-minute stay the departure time is 15:38, satisfying the last-entry and closing conditions, and the ticket price and accessibility conditions are also satisfied; if the day of travel happens to be the museum's closing day, this alternative should be judged unqualified. Whether an alternative is feasible depends on the travel date, companions, and budget context, and cannot be hard-coded in advance based only on distance and name.
+
+The alternative list needs to go through the same validation as the main plan. Many products list a string of "alternative attractions" on the page, yet when rain or a closure actually occurs, not one can be substituted, because the alternatives were only filtered by distance. Bring alternatives into the same validator, record validation time and source, and let alternatives participate directly in local replanning when a change occurs.
+
+### 5.3 Six Parts of the Output
+
+Itinerary output can be divided into six parts: overview, daily schedule, map, budget, alternatives, and bookings and sources. Each part corresponds to one type of reader and one core question; mixing them together produces a long document no one can finish reading.
+
+| Part                 | Primary readers          | Must include                                                             | Common defect                                      |
+| -------------------- | ------------------------ | ------------------------------------------------------------------------ | -------------------------------------------------- |
+| Overview             | Companions               | Days, cities, pace, meeting points, important constraints                | Only attraction names, no pace description         |
+| Daily schedule       | Travelers                | Time slots, places, arrival and departure times, transport, dwell        | Missing transport and times, only a list of places |
+| Map                  | Drivers and companions   | Route order, areas, alternative locations, meeting points                | Map inconsistent with text                         |
+| Budget               | Travelers and companions | Total, line items, currency, buffer, large daily expenses                | Only a single total given                          |
+| Alternatives         | Travelers                | Trigger conditions, replacement points, cost, validation status          | Alternatives not validated                         |
+| Bookings and sources | All readers              | Confirmation numbers, change and refund rules, source links, update time | Hard information lacks source and time             |
+
+The overview is for companions and answers "roughly how will these days go, and where do we meet"; the daily schedule is for travelers and answers "where to go at what time, how to get there, how long to stay"; the map is for drivers and companions and answers "in what order do we move"; the budget is for travelers and companions and answers "which categories the money goes to, and which day requires larger spending." The alternatives section must state trigger conditions and the cost after replacement, and the bookings and sources section must make hard information verifiable. Opening hours, ticket prices, reservation requirements, train services, and flight times all carry a source and update time; hard information without a source does not enter the output. Users do not need to read ten reference documents, but they should be able to click a link to confirm where a piece of information came from.
+
+The output must also stay consistent. The order on the map, the order in the daily schedule, and the ticket and transport amounts in the budget need to come from the same structured itinerary; if different modules generate them separately, it is easy to end up with the map drawing A→B→C while the text says A→C→B. Using a structured object as the single source of truth and then rendering each view from it can reduce this kind of inconsistency.
+
+### 5.4 Versions, Diffs, and Rollback
+
+An itinerary needs versions, and a version should be a comparable object: version number, parent version, set of locked items, diff, reason, time, and operator. Saving a copy is far from enough; without these fields, after three edits the user does not know which version they are looking at, nor can they tell which confirmed arrangements a given change touched.
+
+Diffs can be divided into four types: move, replace, delete, and add. A move changes the time of the same place; a replace changes the place; a delete removes an arrangement; an add inserts an arrangement. The four types correspond to different rollback costs; replacement and deletion are usually harder to recover, because the original arrangement may depend on the reservation, ticket price, or companion state at the time. The diff record must save the field values and sources before and after the change, so that rollback can revalidate whether the original plan is still feasible.
+
+For example, v3 adjusted the order of the third afternoon, and v4 changed the hotel; the user wants to return to the third day of v3 while keeping the v4 hotel. When the version object supports this kind of partial rollback, the system can restore only the third day's arrangements and keep the hotel change; when only a whole-version rollback is possible, the user has to give up the already-confirmed hotel improvement. Every user-visible change produces a version; automatic changes are first saved as drafts and converted to official versions after user confirmation; in-place overwriting without version records means that one mistaken edit leaves the user unable to go back.
+
+## 6. Local Replanning
+
+The itinerary output by Chapter 5 is feasible at the moment of generation, but conditions during travel change continuously. Chapter 6 discusses replanning after conditions change: first distinguish the sources of change, then compute the impact scope and locked items, use local rescheduling to control response cost, clarify the boundary between confirmation and automation, handle the degradation order when there is no solution, and make replanning comparable and improvable through logs and replay. The goal is to restore feasibility while preserving arrangements the user has already confirmed.
+
+### 6.1 Four Sources of Change
+
+Changes have at least four sources: environment, suppliers, user state, and companion relationships. The four sources differ in detection method, impact scope, and confirmation requirements; handling them with the same process brings both erroneous actions and slow responses.
+
+| Source                  | Detection method                                    | Typical impact scope            | Confirmation requirement                        |
+| ----------------------- | --------------------------------------------------- | ------------------------------- | ----------------------------------------------- |
+| Weather                 | Forecasts and real-time warnings                    | Outdoor segments of the day     | Can be replaced automatically with notification |
+| Suppliers               | Closure notices, flight or train service updates    | A single point or the whole day | Paid items require confirmation                 |
+| User state              | User actively expresses fatigue or a wish to change | The current half day            | Requires confirmation                           |
+| Companion relationships | Conversation, voting, or division-of-labor changes  | Half a day to a day             | Requires negotiation                            |
+
+Weather is usually detected earliest, with trends visible a day ahead; closure and transport delay information usually appears on the day; user state needs to be expressed by the user; companion relationships need the product to provide a channel for expression. The later detection occurs, the less time is available for replanning, and the greater the reliance on contingency plans. Different data also has different update frequencies: opening hours update daily, weather updates hourly, and transport status may update by the minute; each piece of information should carry its own timestamp, to avoid mixing yesterday's weather and the just-updated transport status into the same "latest."
+
+The confirmation method can be divided by whether the consequence is reversible. Safety-related changes can present a plan first and notify afterward, for example a weather warning replacing an entire outdoor segment with indoor arrangements; paid changes require confirmation first, for example changing hotels or rebooking flights. Urgency affects the notification method but does not change the reversibility judgment; executing a paid change automatically as if it were a safety change turns a weather adjustment into an irreversible charge.
+
+### 6.2 Impact Scope and Locked Items
+
+The first step of replanning is to compute the impact scope: which time slots this change will break. The impact scope spreads along the dependency graph; transport in the same time slot, the arrival time at the next point, shared reservations, and that day's dinner may all be affected. Locked items are the parts outside the impact scope that must be preserved: items already paid for, items the user explicitly requested, arrangements agreed with companions, and arrangements already confirmed to others. Locked items cannot be deleted during replanning, only moved, and moving them should incur an extra cost.
+
+Take a budget adjustment as an example. The user lowers the budget from 8000 CNY to 6500 CNY; the 1500 CNY difference first affects accommodation and dining, and should not touch already-booked tickets; if the algorithm only looks at "optimal total cost," it may cut the higher-priced tickets first, which is exactly the part the user is least willing to give up. Explicitly encoding locked items into the objective function and constraints is more reliable than manually checking after generation; when a locked item needs to change, the user must explicitly unlock it, and the reason for unlocking is recorded.
+
+<Matrix
+  label="Change impact scope and time urgency"
+  xLabel="Impact scope: small → large"
+  yLabel="Time urgency: low → high"
+  caption="The four quadrants correspond to four types of replanning actions: local fine-tuning, full-day rescheduling, immediate replacement, and activating a contingency plan. The larger the horizontal axis, the more time slots are involved; the higher the vertical axis, the more response time must be shortened."
+>
+  <MatrixItem x={0.2} y={0.2} title="Local fine-tuning" note="Swap one point, keep locked items" tone="mint" />
+  <MatrixItem x={0.8} y={0.2} title="Full-day rescheduling" note="Affects the day, keeps later days" />
+  <MatrixItem
+    x={0.2}
+    y={0.8}
+    title="Immediate replacement"
+    note="Current time slot, give a feasible plan first"
+    tone="amber"
+  />
+  <MatrixItem
+    x={0.8}
+    y={0.8}
+    title="Activate contingency plan"
+    note="Safety first, notify before confirming"
+    tone="danger"
+  />
+</Matrix>
+
+The horizontal axis of the matrix represents impact scope, expanding from a single point to a whole day or even multiple days; the vertical axis represents time urgency, from offline rescheduling to the user waiting on site. The lower-left quadrant has small impact and low urgency, suitable for local fine-tuning that replaces only one point and keeps locked items; the upper-left quadrant has small impact but high urgency, for example sudden rain in the current time slot, requiring immediate replacement and a feasible plan as soon as possible; the lower-right quadrant has large impact and low urgency, allowing full-day rescheduling while keeping later days; the upper-right quadrant has large impact and high urgency, for example a safety warning or widespread delays, requiring activation of a contingency plan that notifies before confirming. The replanning strategy is to choose the smallest impact scope that restores feasibility; global rescheduling on every change would alter today everything the user confirmed yesterday.
+
+### 6.3 Worked Example of Local Rescheduling
+
+Local rescheduling computes only the time slots of the current half day or the current day, while global rescheduling recomputes all subsequent days. The time difference between the two determines whether the user waits on site or has already walked out the door. The following uses a set of assumed service parameters to demonstrate the gap: global rescheduling takes 3 minutes each time, equivalent to 180 seconds; local rescheduling takes 20 seconds each time. When five changes occur in a day, the global cumulative time is 5 × 180 = 900 seconds, or 15 minutes; the local cumulative time is 5 × 20 = 100 seconds, or 1 minute 40 seconds. These values are used to show order of magnitude and do not represent any measured results.
+
+Local rescheduling also has a failure probability. Suppose each local rescheduling has a 1/3 probability of finding no feasible solution and needs to escalate to a larger scope, with each escalation costing an extra 40 seconds; the expected time for a single change is 20 + (1/3) × 40 ≈ 33.3 seconds, and the expected cumulative time for five changes is 5 × 33.3 ≈ 166.7 seconds, about 2 minutes 47 seconds, still far below the 900 seconds of global rescheduling every time. This expected value implicitly assumes "one escalation is enough to find a feasible solution" and does not count a second escalation or waiting variance; if escalation can still fail, the probability and time of a second escalation must be included in the recursion, and the expected value will be higher. Both the probability and the times are assumed parameters; actual values should be measured according to city data coverage and candidate density.
+
+Escalation needs a cap. An executable process is: try locally at most twice; if there is still no feasible solution, expand the scope outward by one ring, for example from 4 kilometers to 8 kilometers; if expanding the ring still fails, then consider rescheduling over a larger scope. Taking rain at 14:00 as an example, the change goal is to replace the current two outdoor points, with the scope limited to 4 kilometers, keeping the 19:00 dinner reservation; local rescheduling produces a combination of an indoor museum plus a café within 20 seconds. If there is no feasible solution within 4 kilometers, expand to 8 kilometers rather than directly rescheduling the whole afternoon. Writing the number of escalations into the process prevents repeated local trial and error from prolonging the wait.
+
+### 6.4 Confirmation, Communication, and the Automation Boundary
+
+A change notification needs to make four things clear: what happened, what was affected, how it is suggested to change, and what other options exist. A notice saying "Your itinerary has been updated for you" leaves the user not knowing what changed or whether to accept it. The content of the notification should be consistent with the change log and able to link back to the corresponding source and validation evidence.
+
+The automation boundary is divided by reversibility: free and reversible adjustments can be executed automatically with an undo option; adjustments involving payment, reservations, documents, and safety require user confirmation. Arrangements the user has confirmed cannot be optimized away, even if the algorithm considers them not on the way; such arrangements are locked items, and changing them requires the user's explicit consent. A confirmation message in a hypothetical scenario could be: "The 14:00 outdoor observation deck is closed due to rain. Suggested change: an indoor museum 8 minutes' walk away, ticket 60 CNY, closes at 17:00; alternatively, keep the original plan and take a taxi, about 25 minutes." This sentence contains the change, the reason, the cost, and the alternative, letting the user decide within ten seconds; the times, ticket prices, and distances in the message should all come from validated data in an actual product.
+
+Reversibility and risk level determine who bears the change. Low-risk actions such as weather replacement, order adjustment, and adding rest points can be completed automatically by the system with undo allowed; rebooking, cancellations, cross-border transport, and adjustments involving companion safety and meeting points require confirmation or negotiation. Silently changing an itinerary leaves the user discovering at the door that they have gone to a different place; this kind of problem damages trust far faster than one explainable wait.
+
+### 6.5 Infeasibility and the Degradation Order
+
+Infeasibility is a normal output of a constraint system and should be presented as an explicit state, not concealed by forcing out an itinerary. When hard constraints conflict, the product needs to tell the user which constraint conflicts, what can be given up, and what the cost of each option is. The degradation order is arranged from highest to lowest reversibility: first remove optional points, then shorten dwell time, then move to the next day, then switch to an equivalent-level replacement, and only finally touch anchors and confirmed reservations. The product documentation needs to publish this order so users know which type of arrangement is sacrificed first when a conflict occurs.
+
+| Conflict                     | Available options                                                   | Cost that must be explained                     |
+| ---------------------------- | ------------------------------------------------------------------- | ----------------------------------------------- |
+| Last entry has passed        | Move to the next morning, or switch to a place open at night        | One fewer afternoon point, or more driving time |
+| Reservation is full          | Switch to an equivalent venue, or move to another date              | Longer drive or a shorter itinerary             |
+| The whole day runs over time | Cut one point, or shorten dwell time                                | Lower experience or less depth of visit         |
+| Budget overrun               | Change accommodation, change transport, or reduce paid items        | Longer commute or fewer experience items        |
+| Companions cannot keep up    | Return to the hotel to rest, or lower the intensity of what follows | The afternoon is voided or needs rescheduling   |
+
+For example, last entry is at 16:00, the projected actual arrival time is 16:30, and there is no nearby equivalent alternative open into the evening; three options can then be given: move to the next morning, switch to an equivalent point open at night, or give up the point. All three options must state their impact on subsequent arrangements, not just say "adjusted." Better to output "infeasible plus options" than to output an infeasible itinerary with a footnote; hiding the conflict in small print at the end means the user discovers it only after walking through, at a cost far higher than choosing in advance.
+
+### 6.6 Change Log and Replay
+
+Each change needs to record: trigger reason, input snapshot, solver version, candidates considered, final result, whether the user accepted, and elapsed time. The main purpose of the log is to give the next judgment a basis; archiving is only a side effect. Without logs, the team can only remember the last few obvious problems; with logs, it can analyze which types of changes fail most easily and which constraints conflict most often.
+
+With logs, replay can be performed based on historical changes: take the past hundred real changes, rerun them with the new solver version, and compare feasibility rate, scope of change, and user acceptance rate. Replay also needs to record rejected candidates and rejection reasons; otherwise, when a problem occurs, it is hard to tell whether the data is wrong, the rules are wrong, or the solver is wrong. Logs need to be replayable and comparable, and must not store plaintext personal information; location and document information should be desensitized or hashed. If only the final itinerary text is saved, then after a problem occurs the team can only rely on the user's retelling, and neither replay nor attribution is possible.
+
+---
+
+## 7. Transport Hallucination Repair
+
+The local replanning in Chapter 6 depends on reliable external facts, and transport information is the part of an itinerary that is most easily generated incorrectly and most easily caught by users on the spot. Chapter 7 discusses transport hallucinations: first distinguishing four forms and their detection methods, then explaining the data principle of "look it up rather than generate it," downstream revalidation after repair, evaluation by road segment, and how to label sources and capability boundaries when presenting the information. If any one of the train number, time, transfer, or duration is wrong, the credibility of the entire itinerary drops.
+
+### 7.1 Four Forms of Transport Hallucination
+
+Transport hallucination is not just "inventing a train number that does not exist." There are four common forms: nonexistent train numbers or flights, wrong times, wrong durations or routes, and wrong stations or transfers; their detection methods and repair costs differ.
+
+| Form                      | Parameter example (fictional identifier, does not correspond to a real service) | Detection method                         | Repair cost                                             |
+| ------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------- |
+| Nonexistent service       | Train X-100, departing 08:15                                                    | Timetable entity matching                | High: must replace the service and recompute downstream |
+| Wrong time                | Actual 09:40, written as 08:15                                                  | Timetable comparison against travel date | Medium: fix the time and rearrange connections          |
+| Wrong duration            | Actual 65 minutes, written as 15 minutes                                        | Route or timetable recomputation         | Medium: recompute arrival time and dwell                |
+| Wrong station or transfer | Written to a station with the same name but a different location                | Station ID and line validation           | High: may change the route and transfer arrangements    |
+
+Transport information is high-entropy, long-tail, and constantly changing data. The model has seen a large number of sentences of the form "train so-and-so departs at such-and-such time" in its corpus; what it learned is the way of expressing it, not the timetable for a particular day. It does not know whether this line operates on the travel date, nor does it know about temporary adjustments. The survey by Ji et al. systematically reviews hallucination in natural language generation, including evaluation metrics, mitigation methods, different downstream tasks, and the hallucination challenges in large language models [7]; transport facts are a part that is highly sensitive to verifiable world state, and language fluency cannot make up for factual deviation.
+
+What makes it worse is that transport errors usually look plausible. A real line, a common departure time, and a plausible-looking train number combine together, and users can hardly see through it from experience alone; they often find out only when they arrive at the station. Any combination of "proper noun plus time" needs external verification and cannot be generated directly by the model; when presented in the interface, such combinations also need to carry a source and query time.
+
+### 7.2 Look It Up Rather Than Generate It
+
+The principle for handling transport facts can be summarized as: look it up rather than generate it. The routing engine handles distance and duration, timetable data handles services and stations, and operator APIs handle remaining tickets and status; the model handles organizing language and explaining, not providing facts. OSRM's route, table, and nearest services can compute routes and travel times between places from the road network [4]; the Google Transit GTFS timetable reference also explains the differences between its implementation and the official GTFS specification, involving static timetable files such as routes.txt, stops.txt, trips.txt, and stop_times.txt, and notes that the general official GTFS specification takes precedence [5]; operator APIs, when authorized, provide inventory, fares, and real-time status.
+
+Retrieval-augmented generation offers another way to organize this. The RAG proposed by Lewis et al. combines parametric memory with non-parametric retrieval, letting generative models use externally retrieved evidence in knowledge-intensive tasks [6]. In an itinerary product, the more reliable implementation is to ground the retrieval layer in structured queries and APIs: the model calls timetable or road network APIs, gets back fielded results, and generates explanatory text and citations from them; the train numbers, times, and station names in the model output need to match the API return values field by field, rather than being filled in from memory. The three types of data sources differ in freshness and coverage; routing engines, timetable data, and operator APIs cannot substitute for one another, nor can historical caches substitute for real-time queries.
+
+When there is no data source, giving ranges and boundaries is more appropriate than giving definite values. "About 40 to 60 minutes by car, depending on traffic" is more honest than "40 minutes"; "train numbers are subject to the ticketing page" is safer than inventing a train number. When hard information has no source, it should be marked "to be confirmed" and excluded from definite commitments, while telling the user where to verify it and which fields need verification.
+
+### 7.3 Repair Flow and Downstream Revalidation
+
+Repairing a transport hallucination is a chain: identify entities and times, query and verify, replace or annotate, and recompute downstream time slots. Fixing a sentence is not enough; without the downstream recomputation step, the corrected train number throws off the entire rest of the itinerary. Take a set of hypothetical parameters for demonstration: the original plan says departure at 08:15 and arrival at 09:20; after verification, the actual service departs at 09:40 and arrives at 10:45, with both departure and arrival pushed back by 85 minutes, because 08:15 to 09:40 is 85 minutes and 09:20 to 10:45 is also 85 minutes. In the original plan there is a lunch reservation at 11:30 and the first afternoon stop at 13:00; if the downstream schedule shifts by 85 minutes as a whole, lunch needs to move to 12:55 and the first afternoon stop shifts to 14:25; if the restaurant can only move it to 12:30, then the afternoon arrangements need further compression, or one of the stops needs to move to the next day.
+
+The repair result needs to preserve the difference between the original plan and the new plan, so the user sees "because the train was adjusted, the lunch restaurant moved to 12:55 and the first afternoon stop shifted to 14:25." What the user accepts is a specific change; a freshly regenerated piece of unfamiliar text is hard to earn the same trust. The repair process should be treated as a replanning: after updating the transport facts, rerun the validators to check time windows, opening hours, reservations, and subsequent locked items, then output the diff and the affected scope. A repair that only changes the display copy without recomputing downstream time slots leaves the user holding an itinerary marked "repaired" while still missing the train.
+
+### 7.4 Evaluation by Road Segment
+
+Transport hallucinations need to be evaluated by road segment, not scored as a single total for the whole itinerary. An itinerary containing twenty transport segments is wrong if even one segment is wrong; counting the other nineteen and getting a score of 95 cannot reflect the failure the user actually encounters. Counting by segment and stratifying shows which transport mode, which type of city, or which type of service the errors concentrate in.
+
+| Metric                 | Definition                                            | Parameter target  |
+| ---------------------- | ----------------------------------------------------- | ----------------- |
+| Entity accuracy        | Train numbers, stations, lines, and operators correct | Above 95%         |
+| Time accuracy          | Departure and arrival times correct                   | Above 95%         |
+| Duration error         | Difference between predicted and actual duration      | Within 10 minutes |
+| Unsupported claim rate | Proportion of definite facts given without a source   | Below 1%          |
+| Source coverage        | Proportion of hard information carrying a source      | 100%              |
+
+The targets in the table are parameter thresholds set by the product to demonstrate the acceptance criteria, not measured industry data. The evaluation set needs to include both positive and negative samples: real services, discontinued services, different stations sharing a name, cross-border lines, and seasonally operating lines. Negative samples are especially important, because the model easily invents plausible times for nonexistent services; testing only real services makes it hard to discover how the generator behaves when it has no basis.
+
+Evaluation data needs to be independent of the examples given in the prompt. A model that gets every example right may simply have memorized the examples; change the city or the season and the error rate shows a different distribution. Evaluation should also be stratified by transport type, city, and season, with negative samples making up no less than 20%, a proportion that is likewise an adjustable parameter rule. Counting by segment and stratifying by type lets you locate the specific data source gap or generation step.
+
+### 7.5 Presentation, Sources, and Availability Boundaries
+
+Presenting transport information needs to carry three things: source, update time, and information type. The source tells the user where to verify, the update time shows how fresh the information is, and the information type distinguishes scheduled times, real-time delays, and estimated durations; mixing the three makes users assume scheduled times carry real-time guarantees. A qualifying statement in a hypothetical format could be: "Departs 09:40, arrives 12:05, duration 2 hours 25 minutes; information from the timetable, updated 08:10 today; remaining tickets and fares are subject to the ticketing page." The duration is computed from 09:40 to 12:05 as 145 minutes, that is, 2 hours 25 minutes, with the data and the source shown together.
+
+Availability boundaries need to be stated clearly: without an inventory API you cannot write "tickets available," without a real-time API you cannot write "currently clear," and without operator confirmation you cannot write "departure guaranteed." These clauses draw the product's capability boundaries, which is different from a disclaimer; they determine which fields can be shown as definite facts and which fields need to direct users to official channels for confirmation. Remaining tickets, fares, and whether a service operates are three types of information that make no real-time commitment when the corresponding API is absent, avoiding trading "seat guaranteed" for short-term conversion, with customer service and refunds ultimately bearing the cost.
+
+The presentation layer should also distinguish "data missing" from "data unavailable." When data is missing, explain what is missing and suggest where to verify; when an API times out or hits a rate limit, show the time and source of the last successful query and note that it may be stale. Users need to know the strength of evidence behind the information in front of them, so they can judge whether to confirm again before departure.
+
+## 8. Acceptance, Failure Modes, and Launch
+
+The previous chapters gave the mechanisms for validation, replanning, and transport repair; next we need to answer whether these mechanisms are actually working. Chapter 8 discusses acceptance metrics, manual walkthroughs, launch gates, canary rollout cadence, and failure mode troubleshooting: use feasibility rate and completion rate to judge whether an itinerary can be completed, replanning metrics to judge the change experience, and hallucination rate and data freshness to judge the reliability of transport information, and feed discovered problems back into the candidate pool, validators, and evaluation set.
+
+### 8.1 Feasibility Rate and Completion Rate
+
+The feasibility rate is the proportion of sampled itineraries that pass an independent validator. Take 200 sampled itineraries as a hypothetical sample, of which 168 pass validation, giving a feasibility rate of 168 ÷ 200 = 84%; the 32 that fail account for 16% and need to be classified by failure reason: not enough time, opening hours or last entry mismatch, budget overrun, missing data, or stale sources. The feasibility rate is computed by an independent validator; self-assessment by the generation module cannot serve as acceptance evidence. When the generation module reports "feasible," it needs to attach the evidence from independent validation.
+
+The completion rate is the proportion of planned time slots that users actually complete. The definition needs to be written down in advance: does arriving at the door without going in count as completed, does switching to somewhere else on the spot count as completed, does not going but being highly satisfied count as a failure. When definitions are inconsistent, the data mixes different meanings together, and a metric that looks improved may just mean users changed how they check in. A more robust approach is to record "completed as planned," "completed by substitution," and "skipped" separately, then aggregate into completion rate and substitution rate.
+
+| Metric           | Definition                                                         | Observation method                                       |
+| ---------------- | ------------------------------------------------------------------ | -------------------------------------------------------- |
+| Feasibility rate | Proportion of sampled itineraries passing an independent validator | Offline sampling, rule and road network validation       |
+| Completion rate  | Proportion of planned time slots actually completed                | User check-ins, feedback, and voluntary location sharing |
+| Change response  | Time from a change request to a feasible plan                      | Instrumentation and call logs                            |
+| Acceptance rate  | Proportion of users who accept the new plan given by the system    | Interaction records                                      |
+| Satisfaction     | Post-trip rating and willingness to recommend                      | Surveys and follow-up interviews                         |
+
+The feasibility rate needs to be reported stratified by city, number of days, companion structure, and transport mode. Suppose the overall feasibility rate is 84% while the subset with children is only 52%; these two numbers are used only to illustrate the importance of stratification, not as measured statistics. If only the total is reported, families with children, a group more sensitive to feasibility, disappear from the report. Stratified reporting lets the team see which type of constraint fails most easily and directs improvement resources to the real weak spot.
+
+### 8.2 Replanning Metrics
+
+Replanning needs to be observed through four metrics at once: response time, acceptance rate, escalation rate, and locked-item retention rate. Taken together, the four metrics show whether replanning is "fast but messy" or "slow but stable." Response time looks at p50 and p95; suppose the target for local rescheduling is p50 of 2 seconds and p95 of 8 seconds, and when p95 exceeds 15 seconds users easily suspect the page has frozen; these values are example service targets and need to be set according to the actual interaction scenario. The escalation rate is the proportion of local rescheduling failures that escalate to a wider-scope rescheduling; an overly high escalation rate means the local scope is set too small or candidates are insufficient. A low acceptance rate usually means the change exceeded user expectations, for example the user only wanted to swap one stop but the system changed half a day. When the locked-item retention rate falls below 95%, the problem has moved from experience to trust: the system touched arrangements the user had already confirmed, and even if the new plan is more convenient, it makes users afraid to confirm any next step.
+
+The four metrics need to be counted separately by change type; weather, closures, and users changing their minds cannot be mixed together. The acceptance rate triggered by weather and the acceptance rate for user-initiated changes reflect different mechanisms: when users change their minds, changing less matters more than changing fast; when a sudden closure occurs, response time and the quality of alternatives are more critical. Mixed statistics can produce an average that looks good while the acceptance rate in rainy scenarios is clearly low, and rainy days are exactly when replanning is most valuable.
+
+### 8.3 Hallucination Rate and Data Freshness
+
+The transport hallucination rate needs to be converted into the probability of "at least one error per itinerary," not just the per-segment error rate. Suppose the per-segment transport information error rate is 5% and an itinerary contains 20 transport segments; under the simplifying assumption that segments are independent, the probability that all are correct is 0.95²⁰ ≈ 0.3585, and the probability of at least one error is 1 − 0.95²⁰ ≈ 64.2%. In practice, segments may be correlated because they come from the same data source, so the independence assumption will underestimate or overestimate the true probability, but the conversion illustrates the difference in user experience: a 5% per-segment error rate corresponds to a fairly high probability of an error in the whole itinerary. Giving both the per-segment error rate and the probability of at least one error per itinerary in external communication aligns the metrics with the user experience.
+
+Data freshness also needs to be measured: the proportion of opening hours older than 30 days, the proportion of transport data older than 24 hours, and the proportion of missing sources. These thresholds are example definitions and can be adjusted by data type; real-time traffic and static timetables obviously need different freshness requirements, for example. Freshness is not an internal metric for the data team; it directly determines whether users can get in at the door and board the train at the station. Source coverage should be a hard metric, with a target that can be set at 100%; insufficient coverage means there is still room for the model to fill in hard information from impression, and that room is the source of transport hallucinations and closure incidents. Before release, convert the hallucination rate into the per-itinerary error probability, then decide whether to scale up in combination with the consequences of incidents.
+
+### 8.4 Manual Walkthrough
+
+Manual walkthroughs complement data validation. Ask people familiar with the local area to walk through the itinerary under real constraints, checking whether transfers are convenient, whether queues match the estimates, whether restaurants are actually open, and whether walking routes are blocked by construction. These issues may not have fields in structured data; only people who have walked the route or know the area can discover them. Walkthrough samples need to cover different cities, different numbers of days, different companion structures, and different seasons, with at least 30 samples as a starting parameter; each sample needs a constraint list, expected feasibility, and actual walkthrough conclusions. A walkthrough without a constraint list is only an experience record and cannot serve as acceptance evidence.
+
+The walkthrough checklist can be fixed at six items: is there enough time, is the route smooth, are opening hours correct, are reservations feasible, can stamina hold up, and can the alternatives really be swapped in. If any item fails, it needs to go back to the candidate pool or the validator for correction, not just a copy change. For example, if a walkthrough finds that getting between two stops requires crossing a stretch of pedestrian street with no shade, unsuitable for children on a summer afternoon, this information should enter the candidates or rules and affect subsequent scheduling, rather than adding a reminder to a single itinerary.
+
+Walkthrough samples need to include edge cases: rainy days, holidays, traveling with children, and cross-city transfers. Walking through only the optimal itineraries means the smoother the sample, the harder it is to expose problems. Manual walkthrough results can flow back as validation rules, candidate labels, and evaluation samples; if walkthrough conclusions stay in a document and never enter automated checks, the same kind of problem will recur in the next generation.
+
+### 8.5 Launch Thresholds and Canary Release
+
+At least three conditions must be met before launch: data can be verified, itineraries can be self-checked, and changes can be rolled back. Without verifiable data, users find the opening hours are wrong at the door; without itinerary self-checks, the team cannot know before release which arrangements are infeasible; without rollback for changes, a single bad adjustment cannot be undone. The three conditions correspond respectively to the executability definition in Chapter 1, the validators in Chapter 4, and the versioning mechanism in Chapter 5, forming the basic launch gate.
+
+Canary rollout needs to proceed in batches by city and user group. First pick a city with good data coverage and one user group, run for four to six weeks as an example observation window, and compare feasibility rate, completion rate, replanning acceptance rate, and complaint rate; expand the scope once the four metrics are stable. During the canary period, keep a human fallback channel so users can be transferred to a human when they hit an unsolvable case or a transport error, and feed the human handling records back into the evaluation set and candidate pool. Following NIST AI 600-1's recommendations on generative AI risk management, post-deployment monitoring and human fallback should be written into the canary process [8], rather than being added after launch.
+
+Canary releases also expose boundary issues beyond data coverage. Scale up only after feasibility rate, source coverage, and rollback drills all meet their targets; scenarios involving payment, documents, and personal safety need additional human confirmation and stricter source requirements, and cannot be automatically cleared just because the canary metrics look good. Launching broadly while data is not yet fully connected amounts to treating users' actual travel as a test set.
+
+### 8.6 Failure Mode Troubleshooting
+
+Failures in itinerary products usually come from some constraint not being validated or being handled incorrectly; writing style is rarely the root cause. Troubleshooting by the symptom the user sees is faster than troubleshooting by module: first see which step the user failed at, then go back to the corresponding validation item and data source.
+
+| Symptom                                | Possible cause             | Check method                                 | Repair direction                            |
+| -------------------------------------- | -------------------------- | -------------------------------------------- | ------------------------------------------- |
+| Looks good but cannot be completed     | Transport time not counted | Recompute total duration and slack           | Add transfer and queue time                 |
+| Arrive to find it closed               | Stale opening hours        | Check source update time                     | Connect official data and temporary notices |
+| Changing one stop scrambles everything | Only global rescheduling   | Check rescheduling scope and duration        | Local first, then expand                    |
+| New plan not accepted                  | Locked items were changed  | Check change log and diff                    | Preserve user-confirmed arrangements        |
+| Train number does not match            | Generated by the model     | Spot-check sources and query records         | Connect timetable and rerun validation      |
+| Recommendations look like ads          | Ranked only by commission  | Check recommendation distribution and labels | Add neutrality constraints and disclosure   |
+| Users only use it once                 | No in-trip replanning      | Check repeat usage and follow-up records     | Fill in change and alternative capabilities |
+
+The troubleshooting order can proceed through feasibility, change experience, and neutrality. Fix the three types of problems separately: feasibility errors are usually data or rule problems, slow changes are architecture problems, and non-neutral recommendations are business model problems; a single patch that handles all three types at once usually handles none of them thoroughly. A retrospective needs to answer five questions: where was the error, why was it not found earlier, who is responsible for acceptance, how to roll back, and how to prevent it next time. The answers need to become concrete changes, owners, and deadlines; statements like "strengthen management" cannot be accepted.
+
+Failure modes migrate as data and user behavior change. After data is filled in, closure incidents decline while transport hallucinations may actually rise, because users start relying on the details the system provides; after replanning capability ships, users modify itineraries more frequently, and insufficient candidates and lock conflicts become the new main problems. Metrics and troubleshooting tables need to be updated as risks change, and every real problem should enter the evaluation set and validators to avoid the same kind of error recurring.
+
+## 9. Applicability Boundaries
+
+The methods discussed above apply to travel that involves multiple locations, multiple constraints, and changes. They do not suit every trip, and not every user needs them. Chapter 9 defines the applicability boundaries: which scenarios do not need a full itinerary system, what order a small team should implement things in, what additional constraints international travel introduces, how product form should match change frequency, and what can and cannot be promised externally.
+
+### 9.1 Scenarios That Do Not Need an Itinerary
+
+City walks, single-point vacations, and group tours have different constraint structures and do not need a full replanning system. City walks care more about areas and themes, single-point vacations care more about lodging and activities, and group tours care more about reminders and meeting information; forcing these scenarios into multi-location scheduling adds unnecessary forms and locked items. When a user says "just wander around," they mostly do not want to be scheduled, and politeness is often only skin deep; handing them a table scheduled to the minute only adds burden, and what fits better is a map, a few areas, and a "where to go when it rains" fallback.
+
+The criterion can be whether the user is willing to provide constraints. Users willing to provide arrival time, companions, must-visit items, and budget have the informational basis for validation and replanning; users unwilling to provide this information are better served by inspiration and map products. When constraints are insufficient, degrading to an inspiration product is more honest than pretending planning is complete with default values; pushing every user into "generate an itinerary" usually ends with most of them stopping at the first step.
+
+### 9.2 Implementation Order for Small Teams
+
+Small teams tend to start with global coverage and fully automatic generation, because these two look like the best demonstration of capability; the more reliable order is the opposite: first build single-city plus itinerary checking, then local rescheduling, then fill in data accuracy, and leave content and recommendations for later.
+
+| Order | What to build first                 | Reason                                                                            |
+| ----- | ----------------------------------- | --------------------------------------------------------------------------------- |
+| 1     | Single-city plus itinerary checking | The data scope is controllable, and errors are easy for people to spot and review |
+| 2     | Local rescheduling                  | The repair needs brought by changes are more direct and verifiable                |
+| 3     | Data accuracy                       | When data is inaccurate, the more you generate, the more errors you produce       |
+| 4     | Content and recommendations         | Content improves experience but cannot replace feasibility and sources            |
+
+Building itinerary checking first also has a commercial benefit: users can bring an existing itinerary to be checked without generating from scratch; checking is a light decision with a lower conversion threshold than full planning, and once problems are found, guiding users to replanning follows a smoother logic. Prove "can detect infeasibility" first, then prove "can generate feasible itineraries"; if you build generation first instead, the interface looks complete, but the team lacks the means to judge right from wrong and has little idea whether the next improvement should go into data, rules, or the model.
+
+### 9.3 Additional Constraints for International Travel
+
+International travel adds three layers of constraints beyond domestic travel: entry and visas, language and payment, and transport rules and schedules. Itineraries need to account for entry time, time zones, SIM cards or network access, currency exchange, and driving permits, and cannot assume domestic experience transfers directly. After a flight across time zones, the usable window on the day of arrival must deduct time for entry, baggage claim, and transfers; the specific duration depends on the port and flight and needs to be estimated from official information and airport guidance; such time assumptions must be written into the itinerary with sources noted.
+
+Data is also more sensitive. Passport information, visa status, and real-time location are highly sensitive data, and the less collected the better; when collection is necessary, state the purpose, retention period, and deletion method, and cross-border transfer must also comply with the requirements of applicable regions. Visa, entry, and cross-border data rules change, so product rules should follow official channels; this article does not constitute legal, visa, or compliance advice; rules concerning specific countries or regions should be reviewed by qualified personnel.
+
+Alternatives for international itineraries need to be more conservative. Once cross-border transport is delayed, the alternative may involve visas, border inspection, and re-entry permits, and switching to another train does not always solve the problem; such segments should write the "latest acceptable arrival time" as a hard constraint and reserve longer buffers than domestic routes. For international itineraries, confirm the hard deadlines for entry and return first, then arrange attractions; write "subject to official information" for uncertain rules, and avoid applying domestic high-speed rail transfer experience directly to cross-border routes while ignoring border inspection and time zone differences.
+
+### 9.4 Form Selection and Replanning Cost
+
+The three common forms of itinerary products are the generator, the concierge, and the embedded form. The difference among them lies in who bears the change: the generator hands changes back to the user, who re-initiates generation; the concierge has the system absorb changes and continuously maintain the itinerary; the embedded form distributes changes across transaction or service flows, completing adjustments during booking, rebooking, and similar steps. The generator has the lowest data dependency and suits one-off use before departure; when the user modifies the itinerary, it often can only regenerate, and two changes may be enough to lose trust. The concierge has the highest cost, requiring real-time data integration and compressed response times, but the longer the trip and the more frequent the changes, the more obvious its value. The embedded form has distribution advantages and also a neutrality risk: once recommendations are tied to commissions, itineraries skew toward bookable items; the product needs to label commercial content or separate recommendations from transactions, and cannot take commissions while pretending to be fully objective.
+
+Form selection can be judged by change frequency and the value of a single trip: short-haul, low-frequency scenarios suit the generator plus itinerary checking; long-haul, high-frequency-change scenarios suit the concierge; consider the embedded form when distribution is the bottleneck. Equipping a low-frequency scenario with a heavy-asset concierge, or offering only one-off generation for a high-frequency scenario, both create a mismatch between cost and demand. More automation is not always better; the scope of automation must match reversibility, data coverage, and human fallback capability.
+
+### 9.5 What We Do Not Promise
+
+The product cannot promise weather, queue times, real-time traffic, or inventory, nor can it promise the "optimal itinerary." When there are many constraints, optimality itself lacks a unified definition: preferences, budget, stamina, and source reliability have no common unit, and promising optimality creates an acceptance standard that cannot be met. What can be promised are three things: feasible, explainable, adjustable. Feasible means it passes validation; explainable means each arrangement can state its basis and source; adjustable means a new plan can be produced within an acceptable time after a change. All three can be accepted and all three can be perceived by users.
+
+External copy needs to follow capability changes. Change "guaranteed availability" to "subject to the ticketing page," "best route" to "feasible route under current constraints," and "AI handles everything for you" to "helps you plan, helps you change, helps you verify sources." Every external promise should be covered by a corresponding acceptance metric; if it cannot be covered, do not put it in the copy; when marketing promises "fully automatic" while the product actually needs human fallback, customer service and user trust end up bearing the gap.
+
+---
+
+## 10. Conclusion
+
+The product value of itinerary planning shows not only at the moment of generation but also after the plan is disrupted. Generating a fluent itinerary is something models already do well; making it feasible, changeable, and rollback-capable is a problem the product needs to solve over the long term. Building time, transport, opening hours, budget, and companions into a verifiable constraint system gives generated results the foundation to enter actual travel.
+
+Usability comes from independent validation and local replanning. Without validators, the more you generate, the harder errors are to find; without local replanning, a single change overturns the whole trip. Transport facts need external verification: train numbers, schedules, and transfers go through a lookup flow, downstream validation is rerun after repair, and sources and update times are shown in the presentation. The requirement confirmation sheet, candidate pool, versions, change log, and evaluation set connect these problems into a traceable chain, and also let every failure flow back into rules, data, or the interface.
+
+Itineraries change, and the product must change with them. Build the constraints right, absorb the changes, and preserve confirmed arrangements, and the product can move from a guide generator toward a travel assistant. Itinerary replanning depends on clear failure states and handoff design; see [AI Product Design: Failure States, Trust Calibration, and Handoff](/posts/ai-product-design-principles).
+
+---
+
+## References
+
+1. Google OR-Tools. Traveling Salesperson Problem (TSP). [OR-Tools TSP guide](https://developers.google.com/optimization/routing/tsp)
+2. Google OR-Tools. Vehicle Routing Problem (VRP). [OR-Tools VRP guide](https://developers.google.com/optimization/routing/vrp)
+3. Google OR-Tools. Vehicle Routing with Time Windows (VRPTW). [OR-Tools VRPTW guide](https://developers.google.com/optimization/routing/vrptw)
+4. Project OSRM. OSRM API Documentation. [OSRM API documentation](https://project-osrm.org/docs/v5.24.0/api/)
+5. Google Transit. Google Transit GTFS Schedule Reference and Differences. [Google Transit GTFS reference](https://developers.google.com/transit/gtfs/reference)
+6. Lewis, P., et al. Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks. arXiv:2005.11401, 2020. [arxiv.org/abs/2005.11401](https://arxiv.org/abs/2005.11401)
+7. Ji, Z., et al. Survey of Hallucination in Natural Language Generation. arXiv:2202.03629, 2022. [arxiv.org/abs/2202.03629](https://arxiv.org/abs/2202.03629)
+8. NIST. Artificial Intelligence Risk Management Framework: Generative Artificial Intelligence Profile (NIST AI 600-1). 2024-07-26. [NIST publication page](https://www.nist.gov/publications/artificial-intelligence-risk-management-framework-generative-artificial-intelligence)
+9. Zheng, L., et al. Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena. arXiv:2306.05685, 2023. [arxiv.org/abs/2306.05685](https://arxiv.org/abs/2306.05685)
+
+---
+
+## Appendix: Core Glossary
+
+| Term                    | Explanation                                                                 | Role in the product                                |
+| ----------------------- | --------------------------------------------------------------------------- | -------------------------------------------------- |
+| Constraint satisfaction | Finding a feasible arrangement under multiple restrictions                  | The foundational problem of itinerary planning     |
+| Hard constraint         | A condition whose violation is unacceptable                                 | Determines whether the itinerary has a solution    |
+| Soft constraint         | A preference for ordering within the feasible region                        | Determines experience and priority                 |
+| Time window             | The period during which a place or reservation allows arrival and use       | Prevents missing last entry and reservations       |
+| Slack                   | The margin left after deducting planned occupancy from the available window | Measures the itinerary's tolerance for delays      |
+| Feasibility rate        | The proportion of itineraries that pass the independent validator           | Core acceptance metric                             |
+| Local rescheduling      | Replanning that modifies only the current half-day or day                   | Reduces waiting and the scope of changes           |
+| Locked item             | An arrangement the user confirmed, paid for, or agreed to                   | Must be preserved during replanning                |
+| Impact scope            | The set of time slots a change will disrupt                                 | Determines the scope of replanning                 |
+| Transport hallucination | Fabricating nonexistent services or writing wrong times or routes           | The error most likely to damage trust              |
+| Source coverage         | The proportion of hard information with sources and update times            | Indicates whether information can be verified      |
+| Infeasible              | Constraints conflict and cannot be satisfied simultaneously                 | Must be clearly communicated with options provided |

@@ -1,0 +1,628 @@
+---
+title: 'Agent Sandbox: Isolation, Processes, and Lifecycle'
+summary: 'Design the Agent sandbox as a reclaimable execution service: break down the four boundary types (files, network, processes, credentials) and isolation levels, define failure semantics and idempotency for the file, Shell, and process APIs, organize the container lifecycle into six stages (create, start, ready, use, keep-alive, destroy), explain how Supervisor process supervision works with Xvfb, Chromium, CDP, x11vnc, websockify, and noVNC in the display stack, and use recomputable parameter examples to discuss memory, concurrency capacity, TTL, and image cost, concluding with failure troubleshooting, launch checks, multi-tenancy, and compliance boundaries.'
+category: 'Backend'
+tags: ['Sandbox', 'Docker', 'Supervisor', 'Process Isolation', 'Lifecycle']
+author: 'Max Zhang'
+date: '2026-12-24'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+A key difference between an agent and a conventional backend service is that an agent generates and executes new code while it runs. The model outputs a shell command, a Python script, or a page-click instruction, and the host executing those actions holds real files, real networks, and real credentials. Models make mistakes: path joins miss boundaries, loop conditions are written wrong, dependencies are half-installed, or user data is sent to an unexpected domain. The job of a sandbox is to contain the consequences of these mistakes within a replaceable, observable, reclaimable execution environment, so that a single failure does not escalate into damage at the host or account level.
+
+Turning a sandbox into a service requires answering far more questions than "start a container." Which boundaries must the execution environment restrict, and to what granularity; how should the file, shell, and process interfaces specify return values and failure semantics; what states does a sandbox pass through from creation to destruction, and who cleans up after a failure; who uniformly starts and restarts the API, browser, virtual display, and remote-screen processes inside the container; how much memory does a single sandbox consume, how many concurrent sandboxes fit on one machine, and how do TTL and keep-alive affect cost. These questions fall under isolation, contract, lifecycle, process supervision, display stack, and capacity planning, and they are intertwined: viewed in isolation, each has a simple answer, but combined they often contradict one another on failure paths.
+
+Reading the following chapters requires only two prerequisite concepts. The first is Linux namespaces and control groups (cgroups): namespaces give processes isolated views of resources such as mount points, process IDs, networking, users, and hostnames, while control groups organize processes into hierarchies and enforce and account for resources such as memory and CPU[4][5]; ordinary containers are execution units built on these two kernel capabilities. The second is the responsibility boundary of a container runtime: the OCI runtime specification defines a container's configuration, execution environment, and lifecycle operations[3], and the runtime is responsible for turning configuration into isolated processes, while management of long-running services inside the container is left to the image or the application itself.
+
+This article discusses the implementation of the sandbox service itself; it does not compare the merits of various runtimes, nor does it repeat introductions to image building and Docker commands. Generative AI risk governance provides the external context: NIST AI 600-1 is the cross-sector companion document to the AI Risk Management Framework AI RMF 1.0 for generative AI, advocating that trustworthiness considerations be incorporated into the design, development, use, and evaluation of AI products[7]. That document is voluntary guidance and does not prescribe a specific sandbox implementation; trade-offs involving compliance need to be combined with the regulations of the relevant jurisdiction and professional advice, and this article does not constitute legal advice.
+
+The article unfolds along a single service implementation chain. Chapter 1 defines the sandbox's boundaries and isolation levels; Chapter 2 specifies the API contract the agent calls; Chapter 3 discusses the container lifecycle across six stages; Chapter 4 introduces a Supervisor to manage long-running processes inside the sandbox; Chapter 5 breaks down the display stack composed of Xvfb, Chromium, CDP, and VNC; Chapter 6 works through resource and cost calculations using an example with explicitly assumed parameters; Chapter 7 strings together the complete flow with a CSV processing task; Chapters 8 and 9 give failure troubleshooting, monitoring, launch checks, and scope and boundaries respectively; Chapter 10 closes the article. The configurations, interface code, and parameter values appearing in the text are all reference implementations and can be replaced according to the runtime and image in use.
+
+---
+
+## 1. Problems the Sandbox Solves
+
+Risk arises from "execution," not "generation," so isolation begins at the moment a process actually touches system resources. To discuss how to design a sandbox service, we first need to clarify what it provides fallback for: why execution needs to be hosted, what each of the four boundaries—file, network, process, and credential—restricts, how processes, containers, user-space kernels, and microVMs divide the work, and what problems the sandbox itself cannot solve.
+
+### 1.1 From Executing Code to Hosted Execution
+
+Executing a piece of code requires only a process; hosting execution requires a whole set of boundaries. The process boundary determines whether code can affect the host, the file boundary determines which paths it can read and write, the network boundary determines which addresses it can connect to, and the credential boundary determines whom it can act on behalf of. Each of the four boundaries has limited value on its own: if file writes are unrestricted, a task can rewrite host configuration or install scheduled jobs; if the network is unrestricted, a task can send environment variables it has read to the outside; if the process runs with high privileges, both file and network policies may be modified; and if credentials remain valid for a long time, the impact of a single unauthorized read persists after the sandbox is destroyed.
+
+The reference implementation makes the sandbox a standalone FastAPI service that the agent calls over HTTP, rather than directly calling `exec` in its own process. This layer of network isolation brings two benefits: a sandbox process crash or resource exhaustion will not bring down the agent API; and sandboxes can be created, scaled, and reclaimed individually per task. The cost is equally clear: every tool call adds a serialization and a network round trip, the tool layer needs to maintain sandbox endpoints and service discovery, and error semantics change from an exception object into timeouts, disconnects, and unknown states that must be handled.
+
+Whether it is worth splitting execution into a separate service can be judged by three conditions: whether the task needs to run untrusted code generated by the model; whether the execution environment needs to be reclaimed per task or session; and whether multiple callers need to share the same set of sandbox capabilities. When two of the three conditions hold, the isolation and lifecycle benefits of a separate service generally outweigh its communication and operational costs; when only one holds, controlled in-process execution, a one-off local script, or a managed cloud sandbox may be more appropriate. This judgment is an engineering recommendation; task scale, compliance requirements, and the team's operational capability vary, and the threshold should be adjusted accordingly.
+
+### 1.2 The Four Isolation Boundaries
+
+The file boundary constrains which paths can be read and written and how much can be stored. The minimum requirement is an independent working directory per task, with host source code, key files, and database files kept out of the container; a stricter approach makes the root filesystem read-only, mounts runtimes and system libraries read-only, and makes only the task directory writable. The file boundary also includes limits on write volume and file count, otherwise a single loop that generates logs is enough to fill the node's disk. Path validation must be done on the server side; it cannot rely on the prompt to constrain the model to choose the "correct directory." The issues of symlinks and `..` normalization are covered in Chapter 2.
+
+The network boundary constrains both outbound and inbound traffic. Outbound traffic needs an allowlist by domain, port, and protocol—for example, allowing access only to object storage endpoints and package mirrors; inbound traffic exposes only the necessary API and debugging channels, and debugging channels are usually accessed through a proxy. Denying all outbound traffic by default and then adding allow rules per task is easier to audit than allowing by default and maintaining a blocklist. Network policy must cover host and metadata addresses outside the container; the instance metadata endpoint in cloud environments especially needs to be explicitly blocked, to avoid trading one outbound connection for the host's identity.
+
+The process boundary constrains privileges and resources. Linux capabilities refine the traditional root/non-root dichotomy into capabilities that can be granted item by item, and Docker starts containers with a restricted capability set by default[6], but defaults are not the same as least privilege: a sandbox should still explicitly drop unneeded capabilities, disable privileged mode, forbid mounting the host Docker socket, and run services as a non-root account. On the resource side, cgroups limit memory, CPU, and process count[5], preventing a single task from dragging down other sandboxes on the same node through a fork bomb, a memory leak, or continuous rendering. User namespaces can map root inside the container to a non-root user on the host[6]; whether to enable them depends on distribution and runtime support, and they are usually not enabled in the default configuration.
+
+The credential boundary constrains whom the sandbox can act on behalf of. The safer approach is for the sandbox not to store long-lived cloud account keys; when access to external services is needed, the API side exchanges short-lived tokens per task, or injects request headers through an outbound proxy; tokens are bound to a task ID, a permission scope, and an expiration time. Writing long-lived keys into environment variables means that a single file read, log print, or command output can leak the permissions of the entire account. Offline tasks should avoid credential injection where possible, and when dependencies need to be downloaded, do so through a controlled mirror.
+
+| Boundary   | What it constrains              | Typical ways it fails                                      | Minimum implementation                                           | Underlying mechanism                       |
+| ---------- | ------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------ |
+| File       | Paths, capacity, types          | Mounting host directories, unbounded disk writes, symlinks | Independent task directory, read-only root filesystem, quotas    | Mount namespaces, volume and tmpfs limits  |
+| Network    | Outbound domains, inbound ports | Allow by default, exposed debug ports, metadata            | Deny by default, outbound allowlist, ports exposed via proxy     | Network namespaces and network policy      |
+| Process    | Privileges, CPU, memory         | Privileged containers, root, mounted Docker socket         | Non-root, explicit capability drops, resource and process limits | Capability sets, cgroups, seccomp/AppArmor |
+| Credential | Accounts and permission scope   | Long-lived keys, token passthrough                         | Short-lived tokens, proxy injection, least scope                 | Issuance and revocation on the API side    |
+
+The four boundaries share the same set of kernel and platform mechanisms in implementation; the "Underlying mechanism" column in the table gives the main points of application: namespaces provide isolated views[4], cgroups provide resource accounting and limits[5], and capability trimming and access control policies reduce process privileges[6]. The Docker security documentation breaks this down into kernel namespaces and cgroups, the daemon attack surface, container configuration, and kernel hardening[6], and this division also serves well as a review framework for sandboxes.
+
+<Layers
+  label="The four isolation boundaries of a sandbox"
+  caption="File, network, process, and credential are independent; if any one layer is missing, the other three can be bypassed."
+>
+  <Layer title="File" note="Paths / quotas / read-only system" tone="mint" />
+  <Layer title="Network" note="Outbound allowlist / inbound ports" />
+  <Layer title="Process" note="Non-root / capability trimming / resources" />
+  <Layer title="Credential" note="Short-lived tokens / proxy" tone="amber" />
+</Layers>
+
+The four layers in the diagram are parallel, not a pipeline that takes effect in sequence. Without file constraints, a task can directly read host configuration or write a persistent backdoor to disk; without network constraints, any data it reads can be exfiltrated; without process constraints, a high-privilege process can modify mounts, restart services, or even reach the runtime control plane; without credential constraints, a legitimate request outside the network allowlist may still carry a long-lived identity that can be abused. The diagram uses color to distinguish "routine hardening" from the two ends that need extra review (file quotas and credential proxy); it does not mean the middle two layers can be omitted. For the product-level view of boundaries and permission trade-offs, see [Office and Coding: Generation, Agents, and Review](/posts/ai-office-and-coding-tools); this article continues with the implementation of the sandbox service itself.
+
+### 1.3 Division of Labor Between Sandboxes, Virtual Machines, and Process Isolation
+
+The choice of isolation level depends on the balance between blast radius and startup cost. Process isolation is the lightest, relying on operating system users, permission bits, and working directories to constrain behavior; startup is close to that of an ordinary command, making it suitable for trusted scripts or local development. It cannot restrict files and networks accessible to the same user, nor can it stop a process from exhausting host resources. Container isolation sits in the middle, using namespaces and control groups to encapsulate filesystem, process ID, network, and resource limits[4][5]; startup overhead comes mainly from the image and the init process, making it suitable for most tasks that need to execute model-generated code. Containers share the kernel with the host, so kernel vulnerabilities, privileged configuration, dangerous mounts, and capability abuse can all break the boundary; the Docker security documentation also lists the daemon attack surface and container configuration as independent sources of risk[6].
+
+When a stronger boundary is needed, there are two common routes. The user-space kernel approach moves the system interfaces originally implemented by the host kernel into a separate application kernel for each sandbox; gVisor implements Linux-compatible interfaces in a memory-safe language and provides the OCI runtime `runsc` to plug into existing container toolchains, reducing the risk of container escape[1]. The microVM approach places workloads in lightweight virtual machines; Firecracker targets multi-tenant container and function-computing scenarios, providing enhanced security and workload isolation while maintaining resource efficiency and startup characteristics close to containers[2]. What both have in common is that they move the isolation boundary up from "sharing the host kernel"; the cost is that system call compatibility, device support, or operational complexity must be verified against the workload.
+
+| Isolation level               | Who provides the boundary                                          | Typical characteristics                                                          | Suitable scenarios                              | Risks to verify                                            |
+| ----------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------------- | ----------------------------------------------- | ---------------------------------------------------------- |
+| Process isolation             | Host users, permissions, and directories                           | Fastest startup, depends on host environment                                     | Trusted scripts, local development              | Same-user files and network unrestricted                   |
+| Container isolation           | Namespaces, cgroups, capabilities, and access control[4][5][6]     | Startup overhead mainly from image and initialization                            | Most agent code execution tasks                 | Shared host kernel, privileged configuration, wrong mounts |
+| User-space application kernel | A separate user-space kernel per sandbox[1]                        | System calls must be handled by the application kernel                           | Workloads needing reduced container escape risk | Call compatibility, performance, and debugging complexity  |
+| MicroVM                       | An independent VM boundary provided by the virtualization layer[2] | Stronger isolation than ordinary containers, faster startup than traditional VMs | High-risk code, multi-tenant execution          | Image, kernel maintenance, and scheduling complexity       |
+
+There is no need to pursue the highest level when choosing. A read-only analysis script with a read-only directory and process-level limits is sufficient; for running user-uploaded code, a container with complete boundaries is a common starting point; for running binaries of unknown origin, handling multi-tenant sensitive data, or needing kernel-level isolation, evaluate a user-space kernel or microVM. The "Suitable scenarios" column is an engineering recommendation; the actual choice must also take compliance requirements into account: tasks handling personal information have stricter constraints on network, storage, and auditing, and when the isolation level is insufficient, they should not go live even if the functionality works.
+
+### 1.4 The Sandbox Is Not a Security Panacea
+
+A sandbox limits consequences; it does not guarantee that code is correct. The model may generate commands that are syntactically correct but wrong in business logic—for example, writing cleaned results into the wrong directory, or deleting the input file itself; the sandbox will faithfully execute these commands. Reducing such errors requires the tool layer to validate parameters, the task layer to require confirmation for destructive operations, and the result layer to check artifacts; the sandbox sits at the execution boundary and provides fallback rather than judgment. Placing all security responsibility on isolation gives wrong parameters and wrong business decisions a stable, reproducible execution environment.
+
+A sandbox also cannot replace auditing. Once a container is destroyed, the files, processes, and network connections inside it disappear with it; if commands, return values, network requests, and artifacts are not written to external storage, an incident cannot be replayed afterward. The audit chain must sit outside the sandbox and be protected from modification by code inside it: logs are recorded and forwarded by the API layer, artifacts are validated by the server and then written to object storage, and the sandbox holds only short-lived, narrowly scoped write credentials. Writing logs only to the container's writable layer is equivalent to discarding the evidence along with the container at reclamation.
+
+Another tendency to correct is treating the sandbox as a reason to relax permissions. The value of an isolation layer is that it allows a smaller permission configuration; it must not let permissions keep expanding: least privilege still applies inside the container, capabilities are explicitly dropped, outbound traffic is denied by default, and credentials are issued per task. Even with an isolated runtime environment, a single misconfigured mount or a single long-lived key can still invalidate the entire boundary.
+
+Once the boundaries are clearly defined, the next question is how the agent reaches these boundaries without introducing new attack surface. Tool calls enter the sandbox service over HTTP, and file reads and writes, command execution, and process queries are all exposed as interfaces; the return fields and failure semantics of these interfaces determine whether the upper layer can retry safely. Chapter 2 specifies this contract across four aspects: files, shell, processes, and error handling.
+
+---
+
+## 2. The Sandbox API Contract
+
+Once the boundaries are defined, the Agent does not operate the container directly; instead, it uses the sandbox through a set of interfaces. The interface contract determines whether the tool layer can call the sandbox reliably, and whether, on failure, it can distinguish "the command did not execute" from "the command executed but the result was lost." Files, Shell, process state, and error handling are the four conventions that need to be nailed down.
+
+### 2.1 File Interface
+
+The file interface usually includes five kinds of operations: read, write, replace, search, and find. The read operation takes a path, start line, end line, and maximum byte count, to avoid returning hundreds of MiB of content at once; the write operation distinguishes overwrite from append and returns the actual number of bytes written; the replace operation returns the number of replacements, so the model can confirm whether it matched; the search operation returns line numbers, matched content, and context lines; the find operation describes its scope with a directory, name pattern, depth limit, and result count limit. Every interface that returns large blocks of content needs a truncation mechanism, and when truncating it must give the position to continue reading from or an explicit flag, so the caller knows the current content is not the full set.
+
+Paths must be absolute and fall within the allowed root directory. A string prefix comparison alone is not enough: `/home/ubuntu/../etc/passwd` can bypass a check for the prefix `/home/ubuntu`; a symlink pointing outside can also make a legitimate path actually land outside the root directory. The server should first normalize the path, then check whether it lies under the allowed root directory, while also validating the path components and the final resolved result, forbidding symlinks from escaping the root directory. For implementations with higher security requirements, a directory file descriptor combined with a relative path can be used to open files, reducing the race window between check and use.
+
+The file interface's return value includes a success flag, content, a truncation flag, a continuation position, and an error code. Error codes must distinguish cases such as "file does not exist," "insufficient permissions," "path out of bounds," "content too large," and "insufficient disk space," because different errors correspond to different remediation actions: nonexistence usually means a path typo or a failed upload, out-of-bounds requires fixing the path, and insufficient space requires cleaning up artifacts or raising the quota. The interface should also validate the single-write size and the task directory quota; a failure from filling the disk should be caught before writing, rather than waiting for the filesystem to report an error.
+
+### 2.2 Shell Interface
+
+The Shell interface usually includes executing commands, reading output, waiting for processes, writing to standard input, and terminating processes. Executing a command requires specifying a working directory, a session identifier, a timeout, and an environment variable whitelist; reading output supports incremental reads by cursor; waiting for a process supports blocking waits and timeout returns; writing input is used for commands that require interaction; terminating a process must be able to end the entire process group, preventing child processes from continuing to consume resources after escaping supervision. The return structure includes at least the session identifier, running state, exit code, and the output fragment read this time.
+
+The session identifier is the hub of this group of interfaces. A single task may run multiple long-lived processes at the same time, each with its own output stream; without a session identifier, reading output would mix the content of different processes together. The session identifier must also be bound to the sandbox ID and become invalid after the sandbox is destroyed; an old session cannot be reused in another sandbox. The server should maintain a bounded output buffer for each session: when a command keeps printing, old output is truncated or dropped according to policy and the number of dropped bytes is recorded, preventing logs from filling up memory and disk.
+
+The command string itself is text handed to the Shell for execution, and the model can execute arbitrary commands, so trying to block "dangerous commands" through keyword filtering is unreliable. The workable strategy is to limit the resources a command can reach: the working directory is confined to the task directory, environment variables contain no long-lived credentials, the network is filtered by whitelist, runtime is constrained by timeout, and on timeout or cancellation the entire process group is terminated. The discussion of command injection needs to be understood from a different angle here: the concatenated input comes from the model, and the model already has execution intent, so the protection focus falls on permission boundaries and observability.
+
+### 2.3 Process and State Interface
+
+The process and state interface is used to determine whether the sandbox is ready, which services are running, how many resources are in use, and to extend the sandbox's lifetime. It includes at least five capabilities: health checks, process listing, process restart, timeout settings, and keep-alive. Health checks must cover key dependencies, such as the API service, the browser CDP endpoint, the virtual display, and the process supervision service, rather than merely checking whether a port is listening; a port being connectable while dependencies have not finished initializing is quite common during startup.
+
+The process list returns process name, state, PID, start time, restart count, most recent exit code, and most recent exit time. A continuously growing restart count indicates the process is in a crash loop; a nonzero exit code combined with the exit time can distinguish configuration errors, dependencies not yet ready, and insufficient resources. The PID returned here should be the process number within the sandbox namespace, not the host process number; the sandbox ID, host paths, internal container runtime identifiers, and environment variables should also not be returned verbatim to the model, to avoid turning the host layout into inferable information.
+
+The keep-alive interface extends the sandbox's expiration time while a task is active. Interactive tasks may last tens of minutes; a base TTL that is too short will destroy the environment mid-task, while a TTL that is too long lets idle environments occupy resources for a long time. A reasonable design is for the API layer to trigger renewal on every tool call, while setting a per-renewal duration, a total lifetime cap, and a maximum number of renewals; beyond the cap, renewal is refused and an explicit error is returned. The keep-alive cap needs to constrain both the individual sandbox and the entire session, preventing an Agent stuck in a call loop from occupying a node indefinitely.
+
+### 2.4 Error Semantics and Idempotency
+
+Errors fall into four categories: request errors, permission errors, execution errors, and unknown state. A request error means invalid parameters or resource specifications that cannot be satisfied, and retrying is pointless; a permission error means a path out of bounds, expired credentials, or failed API authentication, and repeated calls will likewise not succeed; an execution error means the command ran and returned a nonzero exit code, and the output needs to be handed to the model for judgment; unknown state comes from a timeout, a dropped connection, or a service restart, where the operation may have completed or may not have started. Mixing the four categories into a single "failure" return leaves the upper layer either afraid to retry or blindly retrying and causing duplicate side effects.
+
+Unknown state needs the most dedicated handling. When a sandbox creation request times out, the container may already have been created while the response was lost; when command execution times out, files may already have been modified; when a destroy call is disconnected, the container may already be deleted or may still be running. The interface must support idempotency keys and query interfaces, so the caller can, after a timeout, query the result or confirm the state using the same key, avoiding directly resending the request. The idempotency records themselves need to be persisted with a reasonable retention period: if the retention period is shorter than the client's retry window, idempotency loses its meaning; if the retention period grows without bound, it brings storage and cleanup problems.
+
+Idempotency keys cover four entry points: create, execute, query, and destroy. Creation uses the task ID or "task ID + session turn" as the key, and duplicate requests return the same sandbox or the same failure result; command execution uses the tool call ID as the key, and duplicate requests return the same execution record and output; destruction uses the sandbox ID as the key, and duplicate destruction returns success; queries themselves have no side effects and can be queried by session or call ID. Without idempotency keys, an upstream timeout retry will amplify a small glitch into multiple parallel sandboxes or repeatedly executed commands.
+
+| Interface         | Key parameters                          | Idempotency basis | Success return                                  | Failure semantics and retry advice                                                                   |
+| ----------------- | --------------------------------------- | ----------------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Create            | Task ID, image, TTL, network policy     | Task ID           | Sandbox ID, endpoint, state, expiration time    | If it already exists, return the original sandbox; if resources are insufficient, retry with backoff |
+| File read         | Path, start/end lines, maximum length   | No side effects   | Content, truncation flag, continuation position | Out-of-bounds, permission, too-large, and disk errors returned separately                            |
+| File write        | Path, content, append flag              | Call ID           | Bytes written                                   | Insufficient space, read-only, and path out-of-bounds are not retried automatically                  |
+| Command execution | Session ID, directory, command, timeout | Tool call ID      | Session ID, exit code, output                   | Timeout marked as unknown state, query by call ID                                                    |
+| Process read      | Session ID, incremental cursor          | No side effects   | Output fragment, whether finished, exit code    | Session not found returns an explicit error                                                          |
+| Destroy           | Sandbox ID                              | Sandbox ID        | Destroyed or never existed                      | Idempotent success; cleanup failures recorded for reconciliation                                     |
+
+This table defines the minimum consensus between the tool layer and the server: operations with side effects all have an idempotency basis, read-only operations allow safe retries, and unknown state must be queryable. The "retry advice" in the table is not a mandatory rule; the caller still has to judge based on the side effects of the specific task—for example, repeatedly executing a script that incurs charges requires caution even when the idempotency key hits. Once the interface conventions are settled, the next step is to place these calls into the stages of the sandbox's life from birth to death.
+
+---
+
+## 3. Container Lifecycle
+
+A sandbox is not a short command that ends with a single `docker run`. The OCI runtime specification defines container configuration, execution environment, and lifecycle[3], providing unified semantics for runtime lifecycle actions; a sandbox service must add readiness checks, session binding, keep-alive, and resource reconciliation on top of that. Walking through the six stages of create, start, ready, use, keep-alive, and destroy makes it possible to pin down the inputs, checks, and post-failure cleanup responsibilities of each stage in the implementation.
+
+### 3.1 Create: Image, Network, and Resources
+
+The create stage must settle four things: which image to use, which network to attach to, how many resources to allocate, and which environment variables to inject. The image preinstalls the runtime and common tools so nothing needs to be installed on the fly when a task begins; the network is isolated from the business network, with only the necessary egress opened; resources specify explicit memory, CPU, and disk limits; environment variables carry only non-sensitive configuration, while credentials are issued on demand by the API side. When generating the container name, append a random suffix or use the sandbox ID to avoid name collisions under concurrent creation.
+
+One single-host implementation creates containers through the Docker SDK, treating the container name as the sandbox ID and the container IP as the access address. This approach suits demos or small-scale deployments; production needs to account for container orchestration, endpoint changes, and service discovery, since the IP may change after a restart or migration and the tool layer should not cache stale addresses for long. The create request carries an idempotency key; the server first queries by task ID whether a sandbox already exists, then decides whether to create one or return the existing instance. Creation failures must distinguish "the container was never created" from "the container was created but fetching the response or endpoint failed": the former can be retried, while the latter requires querying the runtime by name or label first to confirm whether a half-built instance exists before deciding to reuse or clean it up.
+
+The following Compose fragment is a reference configuration showing how the isolation boundaries map onto runtime parameters:
+
+```yaml
+services:
+  sandbox:
+    image: agent-sandbox:2026.12
+    user: '1000:1000'
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+      - /home/ubuntu/.cache:size=128m
+      - /home/ubuntu/.config:size=32m
+    volumes:
+      - task_data:/home/ubuntu/workspace
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1536m
+    cpus: 0.5
+    environment:
+      SERVICE_TIMEOUT_MINUTES: '60'
+    networks:
+      - sandbox_net
+```
+
+Each line in the configuration corresponds to one of the boundary types discussed earlier. `user: "1000:1000"` makes processes run as a non-root user; the image build must pre-create that UID/GID and set the owner or permissions of `/home/ubuntu/workspace` and its subdirectories, along with the `/home/ubuntu/.cache` and `/home/ubuntu/.config` mount points, so that this user can write to them; if the image uses a different UID, adjust to the actual value. `read_only: true` makes the root filesystem non-writable, leaving only the `/home/ubuntu/workspace` volume and the three `tmpfs` mount points writable; the `upload`, `output`, and `tmp` directories agreed on in Section 3.3 all live under that volume. Chromium still needs writable cache and configuration directories under a read-only root filesystem, so `/tmp`, `~/.cache`, and `~/.config` are mounted as `tmpfs` with size limits, totaling 64 + 128 + 32 = 224 MiB. `volumes` places task data in a separate volume that can be cleaned up or retained according to policy after the container is destroyed. `cap_drop: ALL` drops all capabilities beyond Docker's default restricted capability set[6], and `no-new-privileges` prevents privilege escalation through setuid programs. `mem_limit` and `cpus` correspond to cgroups memory and CPU limits[5]; `1536m` is interpreted with a binary suffix as 1,536 MiB (1.5 GiB); if the runtime environment interprets the suffix as decimal MB, rewrite it as the equivalent byte count 1610612736 to avoid drift. The environment variables contain no secrets, and the network attaches to an isolated custom network. `tmpfs` consumes memory, and the 224 MiB cap is already counted as one line in the per-sandbox budget in Section 6.1; in the worst case the items sum to 1,536 MiB.
+
+### 3.2 Start: Waiting for Services to Be Ready
+
+A container entering the running state does not mean the sandbox is usable. Supervisor starts first as the container's main process and brings up the dependency chain; FastAPI loads its dependencies and binds its port; Xvfb creates the virtual display; Chromium completes its first launch; x11vnc and websockify then become ready. The API side needs a readiness check that polls the health endpoint until it reports all dependencies available or the startup timeout is exceeded. Both the polling interval and the total timeout need upper bounds: too dense an interval adds load during startup, and too long a total timeout leaves tasks stuck in "preparing" for a long time.
+
+The health endpoint should return per-item status, for example whether the API service, Chromium CDP, Supervisor, and filesystem are each available, along with failure reasons. Returning only HTTP 200 is not enough to show the environment can accept tool calls: the API process may already be up while the browser has not finished its first initialization, or some process may have exited immediately after starting. The health check's pass criteria should be explicit; any critical item failing marks the sandbox as not ready, while non-critical items (such as the remote display proxy) can degrade independently, with whether they block readiness decided by the task type.
+
+A startup timeout must trigger cleanup. At the moment of timeout the container may still be starting or may already have crashed and exited; the API should actively initiate destruction and record the failure stage, and must not leave a half-started sandbox for the next task to reuse. Failure stages should at least distinguish image pull failure, container creation failure, process startup failure, and port or health check failure; the logs should retain the exit code and the last few lines of output for the corresponding stage, so that troubleshooting can tell whether the problem is the image, insufficient resources, or a dependency anomaly. If cleanup itself fails, record the sandbox ID and send it to a reconciliation queue for later scanning.
+
+### 3.3 Use: Binding Sessions to Sandboxes
+
+A task is usually bound to one sandbox. The session table records task ID, session ID, sandbox ID, creation time, last-used time, status, and expiration time; before each tool call, confirm that the sandbox exists, is in a usable state, and has not expired, and if it does not exist, create one or return an error according to the task policy. The binding must be persisted so that it can be recovered after an API process restart; a mapping kept only in memory turns running containers into orphans after a restart.
+
+Sharing one sandbox across multiple tasks can save startup time and memory, but it introduces file pollution, port conflicts, and process interference. One task deletes a file and another may not find its input; a service started by one task may occupy a port another task needs; when a browser is shared, page state, cookies, and tabs affect each other as well. When sharing is genuinely needed, restrict it to read-only tasks, short tasks, or scenarios where each task has its own subdirectory and isolation is explicit, and write the sharing scope into the task configuration. The default policy is one task per sandbox, which is easier to reason about and to bill.
+
+The sandbox maintains a fixed directory convention: rooted at the writable task volume `/home/ubuntu/workspace`, uploaded files go in `/home/ubuntu/workspace/upload`, task artifacts go in `/home/ubuntu/workspace/output`, temporary files go in `/home/ubuntu/workspace/tmp`, and the tool interface only allows access to these directories and their subdirectories. An initialization script creates these three subdirectories inside the volume and sets their owner to the runtime user so that non-root processes can write to them. The convention is written into both the API and the tool description, so the model knows where artifacts should be saved and the server can apply quotas, synchronization, and cleanup by directory. The binding must also support migration: when a node fails or a container exits, the task layer can request a new sandbox and resynchronize input files from object storage; the migration decision lives in the task layer, and the tool layer only handles operations within the current sandbox.
+
+### 3.4 Destroy: TTL, Cancellation, and Leaks
+
+Destruction has three triggers: task completion, task cancellation, and TTL expiry. On task completion, save artifacts first by synchronizing the `/home/ubuntu/workspace/output` directory to object storage and verifying file count and size, then destroy the sandbox; on task cancellation, first terminate still-running process groups and close long-lived connections, then destroy the container and associated resources; on TTL expiry, first check whether there are still active tasks or valid keep-alives, handle still-running tasks according to the keep-alive rules, and reclaim idle environments directly. All three triggers converge on the same idempotent destroy interface; repeated calls return success, and when the container has already been deleted manually, only the database records and residual resources are cleaned up.
+
+Destruction does not just delete the container. Network endpoints, temporary volumes, task directories, browser processes, VNC ports, session records, and pending requests must all be handled; deleting only the container while missing volumes or networks accumulates invisible cost over long runs. The most common source of leaks is a successful creation whose record is lost: the container is running, the database has no corresponding sandbox ID, and nobody destroys it after the task ends; or a destroy request partially fails, the container remains but its status is mistakenly written as destroyed. A periodic reconciliation task scans the runtime's container list against database records, comparing by label and task ID to find orphan containers, missing containers, and status inconsistencies; the former are cleaned up and the latter have their records corrected.
+
+| Stage      | Trigger                          | Key Checks                                                            | Consequence of Failure                                  | Cleanup Responsibility                    |
+| ---------- | -------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------- | ----------------------------------------- |
+| Create     | New task or no available sandbox | Image, network, resources, name collisions, idempotency record        | Task cannot start                                       | API and server rollback                   |
+| Start      | Container created                | Process startup, ports, image pull                                    | Task stuck in preparation                               | API triggers destruction and records it   |
+| Ready      | Startup check in progress        | Per-item health endpoint, browser, Supervisor                         | Tool calls fail                                         | API marks unavailable or rebuilds         |
+| Use        | Tool call                        | Sandbox exists, session binding, quota, path validation               | Interference, privilege escalation, resource exhaustion | Server and quota layer                    |
+| Keep-alive | Long task or interactive renewal | Remaining TTL, renewal cap, total lifetime cap                        | Task destroyed mid-run or occupied long-term            | API session layer                         |
+| Destroy    | Completion, cancellation, TTL    | Artifact sync, process termination, associated resources, idempotency | Container and volume leaks                              | Destroy interface and reconciliation task |
+
+<Flow
+  label="The six stages of a sandbox from creation to destruction"
+  caption="Creation and startup failures must be cleaned up, use and keep-alive must have caps, and destruction must be idempotent and reclaim associated resources."
+>
+  <FlowStep title="Create" note="Image / network / resources" />
+  <FlowStep title="Start" note="Dependencies / ports" tone="mint" />
+  <FlowStep title="Ready" note="Health check" />
+  <FlowStep title="Use" note="Tool calls / quota" />
+  <FlowStep title="Keep-alive" note="Renewal / caps" tone="amber" />
+  <FlowStep title="Destroy" note="Sync / idempotency" />
+</Flow>
+
+The table and the flow diagram describe the same chain: each stage has entry conditions, checks, and post-failure cleanup actions; the difference is that the table adds the consequences of failure and the responsible party, while the flow diagram emphasizes stage order and the two places that need caps (startup waiting and keep-alive renewal). Stages do not always proceed smoothly downward: creation failure returns to "no sandbox," readiness failure returns to destruction or rebuild, and exceeding the keep-alive cap jumps straight to destruction. The implementation must encode these fallback transitions in the state machine and cover the three paths of startup timeout, readiness failure, and keep-alive cap exceeded with fault-injection tests.
+
+The lifecycle governs the container layer, but inside the container there are multiple processes that must run for a long time and depend on one another. The API service, browser, virtual display, and remote display proxy can each crash; who starts them, in what order, how they restart after exiting, and how their status is aggregated are the questions Chapter 4 addresses.
+
+---
+
+## 4. Process Supervision
+
+Lifecycle management handles the container boundary, but inside the container there is a set of interdependent long-running processes. The API service, browser, virtual display, VNC service, and port proxy each own a piece of capability, and the exit of any one of them makes some class of tool unavailable. A process manager is needed to start, restart, collect logs, and report status uniformly, which is why Supervisor enters the design scope; its placement, the responsibilities of the six processes inside the sandbox, exit and restart policies, and the status interface all need to be made explicit.
+
+### 4.1 Why Supervisor Is Needed
+
+Supervisor is a client/server system for monitoring and controlling a set of processes on UNIX-like systems, describing processes in a configuration file and managing their lifecycle, while providing an XML-RPC interface for external queries and operations[8]. The official documentation specifically notes that its design goal is not to replace the operating system's init as PID 1, but to manage a group of processes belonging to a project or customer[8]. This positioning suits a sandbox: the sandbox itself is a temporary project environment that needs to be brought up, observed, and reclaimed as a unit, rather than a complete host that evolves over the long term.
+
+The main reason for adopting Supervisor is a single entry point. Without it, every process needs its own startup script, log redirection, restart loop, and status file, and the API layer has to adapt to the output format of each script separately; with it, process commands, environment variables, startup priorities, restart counts, and log destinations are centralized in one configuration file, and the API obtains the status of all processes through a single query channel. During troubleshooting, you look at Supervisor's aggregated status first and then dig into individual process logs, which is a shorter path than guessing process by process.
+
+Supervisor itself also needs to be managed. In a container, supervisord is usually started as the main process, and its exit brings the container down, which in turn triggers reclamation or recreation on the platform side. Because the official documentation states that it is not designed to replace init, putting it in a container as PID 1 requires verifying signal forwarding and child process reaping: when the container stops, signals must be passed to child processes; after a process exits, zombie processes must not linger; and on restart or stop, the relevant child process groups must be terminated together. This can be controlled through configuration and container runtime parameters, and rehearsed once each in a staging environment with stop, restart, and force-kill operations. The Supervisor configuration file is part of the runtime contract and should be version-controlled and shipped with the image, to avoid configuration drift caused by manual edits inside production containers.
+
+One-off commands are not handed to Supervisor. Model-triggered Shell calls are numerous, short-lived, and frequently changing in parameters, so they are better executed directly through the session interface from Chapter 2 with output collected; Supervisor is responsible for long-running processes that exist for the lifetime of the sandbox, such as the API service, browser, and display stack. Separating the two kinds of processes avoids modifying the Supervisor configuration on every tool call or generating a large number of short-lived program entries.
+
+### 4.2 Responsibilities of the Six Processes
+
+A sandbox with a browser typically contains six kinds of processes: FastAPI provides the file, Shell, and process interfaces; Xvfb provides the virtual X11 display; Chromium provides page execution and the CDP interface; x11vnc converts the virtual display image into VNC; websockify converts VNC into WebSocket; and socat forwards the CDP port within a controlled scope. The dependencies among the six processes can be described as one main chain: Xvfb before Chromium, Chromium before x11vnc and the CDP proxy, x11vnc before websockify; FastAPI is relatively independent of the display chain, but the readiness check must wait for the entire chain to be available.
+
+| Process    | Responsibility                    | Dependencies               | Main impact after exit                          |
+| ---------- | --------------------------------- | -------------------------- | ----------------------------------------------- |
+| Xvfb       | Provides the virtual X11 display  | None                       | Chromium cannot display or start properly       |
+| Chromium   | Page execution, CDP service       | Xvfb                       | Page operations fail, CDP connection drops      |
+| x11vnc     | Exports the X display as VNC      | Xvfb, Chromium window      | Remote view goes black, Agent may be unaffected |
+| websockify | Converts VNC to WebSocket         | x11vnc                     | Browser-side remote viewing cannot connect      |
+| socat      | Controlled forwarding of CDP port | Chromium CDP               | Cross-boundary CDP connections fail             |
+| FastAPI    | File, Shell, process API          | Filesystem, Supervisor RPC | All sandbox tool calls fail                     |
+
+Supervisor's `priority` controls the order in which programs start, with smaller values starting first, but it cannot guarantee that the previous process has finished initializing. Chromium may still exit because the display socket is not yet ready even though the Xvfb process exists, and the page debugging port may not yet be listening even though the Chromium process exists. Startup order therefore only answers "who gets brought up first"; availability determination is still handled by the API-side readiness check, which probes ports, health endpoints, and page state item by item. Exit policies also need to differ by process: FastAPI is restarted after a crash; Chromium can be restarted after a crash, but the page context needs to be rebuilt; an Xvfb crash usually means the entire display chain is unavailable, and recreating the sandbox is cleaner; a websockify or x11vnc crash only affects the manual viewing chain, and whether to recreate immediately depends on whether the task relies on remote takeover.
+
+The following Supervisor configuration shows an excerpt of three programs: Xvfb, Chromium, and the WebSocket proxy (the configurations for FastAPI, x11vnc, and socat follow the same format):
+
+```ini
+[program:xvfb]
+command=Xvfb :1 -screen 0 1280x1024x24 -nolisten tcp
+autostart=true
+autorestart=true
+priority=10
+startsecs=1
+stdout_logfile=/dev/stdout
+stderr_logfile=/dev/stderr
+
+[program:chromium]
+command=chromium --display=:1 --remote-debugging-address=127.0.0.1 --remote-debugging-port=8222 --disable-dev-shm-usage --no-sandbox
+environment=DISPLAY=":1"
+autostart=true
+autorestart=true
+priority=20
+startsecs=5
+startretries=3
+stopasgroup=true
+killasgroup=true
+stdout_logfile=/dev/stdout
+stderr_logfile=/dev/stderr
+
+[program:websockify]
+command=websockify 127.0.0.1:5901 127.0.0.1:5900
+autostart=true
+autorestart=true
+priority=50
+stdout_logfile=/dev/stdout
+stderr_logfile=/dev/stderr
+```
+
+In the configuration, `startsecs` indicates how many seconds a process must stay alive after starting before it is considered successfully started, `startretries` limits the number of retries after consecutive startup failures, and `stopasgroup` and `killasgroup` handle the child process group together when stopping or terminating. Logs point to `/dev/stdout` and `/dev/stderr`, so child process output enters the container log collection channel and is not written to the container's writable layer where it would be lost on destruction. Among the Chromium parameters, `--disable-dev-shm-usage` avoids startup or rendering failures caused by too little shared memory in the container, and `--no-sandbox` disables Chromium's own sandbox, to be used only when container isolation is already reliable enough; Chapter 5 expands on this trade-off.
+
+### 4.3 Process Exit and Restart Policies
+
+Restart policies should distinguish by exit cause rather than applying the same number of restarts to every exit. An exit caused by a configuration error, such as a wrong command path, an unrecognized parameter, or a missing dependency, will produce the same exit code no matter how many times it is restarted; an exit caused by a dependency not yet being ready, such as Chromium exiting before the display socket appears, is suited to a retry after a short delay; an exit caused by out-of-memory requires raising the limit or fixing the memory leak first, otherwise the process will be repeatedly killed and drag down other sandboxes on the same node; an occasional segmentation fault or browser crash is suited to a limited number of backoff restarts. Only by combining the exit code, exit time, and recent logs can an exit be placed in the right category.
+
+Restart counts need an upper bound. Unlimited restarts cause logs to grow continuously and also mask the root cause; once the limit is reached, Supervisor marks the process as FATAL or stops retrying, the API returns "sandbox unavailable" along with the failed process name in the status interface, and the task layer decides accordingly whether to recreate the sandbox or terminate the task. Before recreating, process logs and exit records should be preserved for later analysis. The backoff interval can grow with the number of consecutive failures, both leaving time for dependencies to recover and avoiding a flood of restart logs within a few seconds.
+
+Each process should retain the most recent several exit codes and exit times rather than only the current state. A process whose current state shows `running` may have just completed its third restart, and the state alone cannot distinguish stable operation from a crash loop; only by looking at state, restart count, most recent exit code, and uptime together can you judge whether the environment is healthy. The XML-RPC interface provided by Supervisor can support collecting these fields[8], and the implementation needs to watch for query timeouts: when Supervisor itself is unresponsive, the status should return "unknown" rather than reusing the last cached `running`.
+
+Logs go uniformly to standard output and standard error. Container log collection typically reads the standard output of the main process and its children, and logs written to files inside the container cannot be read after the container is destroyed; logs should carry the process name, timestamp, and key identifiers (task ID, sandbox ID, session ID) so they can still be filtered when output from multiple processes is mixed together. Fields containing user data or credentials should be redacted, and redaction should happen before writing to the log rather than being patched up in the presentation layer.
+
+### 4.4 Process State API
+
+The status interface should return at least the process name, running state, PID, start time, uptime, restart count, most recent exit code, and most recent exit time, and be able to aggregate by sandbox. The frontend uses this to display "API service healthy, browser healthy, Supervisor healthy," so troubleshooting does not require entering the container and running `ps` process by process. Aggregated results should retain the source and timestamp of each item, to avoid treating a state from three seconds ago as current fact.
+
+The status interface provides restart and stop operations, but only exposes them internally to the platform or to administrators. The Agent should not have permission to restart sandbox processes at will, otherwise a single erroneous tool call could disrupt an ongoing page session or interrupt file synchronization; permission checks belong in the API layer, decided by identity and scope, and must not rely on prompts or tool descriptions for enforcement. Audit logs for administrative operations should be recorded separately from ordinary tool calls, retaining the operator, target sandbox, and reason.
+
+Status data has a freshness problem. When a process has just exited, the cached state may still show it as running; the timestamp returned by the interface lets the caller know when the data was collected. Frontend polling can read a short-TTL cache, while pre-destruction checks, restart decisions, and health determinations should read live values; both cache expiration and query timeout should return an explicit status field rather than continuing to display stale values. The response structure of the status interface should stay stable, with new fields added in a backward-compatible way, so the tool layer does not fail to parse because process fields changed.
+
+Process management answers "what services exist inside the sandbox and whether they are still alive," but the browser group of processes has its own display and remote access chain. Any misconfiguration along the virtual display, browser debugging port, VNC, and WebSocket chain can manifest as "the browser failed to start" or "the user cannot see the screen"; the next chapter breaks this chain down segment by segment.
+
+---
+
+## 5. Browser and Display Stack
+
+The browser is the most dependency-heavy capability group in the sandbox. The agent operates the page through CDP, while the user views the screen and takes over through VNC. The two paths share the same Xvfb and Chromium, but they diverge at the proxy layer. If one segment breaks, the other does not necessarily fail in sync. Only by following the dependencies down through Xvfb, Chromium and CDP, and x11vnc and websockify, and then defining where noVNC sits, can this display stack be explained clearly.
+
+### 5.1 Xvfb Virtual Display
+
+Xvfb emulates an X11 display in memory and needs no physical screen or graphics card. Chromium needs a `DISPLAY` environment variable to start in headed mode; without an available X display, headed mode cannot start, and you must either explicitly enable headless mode or provide a virtual display. Yet some page behaviors, extensions, and human takeover capabilities differ between headed and headless modes. The sandbox adopts the combination of Xvfb plus headed Chromium, mainly so that the agent's automated operations and the user's screen takeover share the same browser instance, avoiding the need to maintain two sets of page state at once.
+
+The virtual display's resolution determines page layout. Too small a resolution makes responsive pages switch to a mobile layout, and element positions, visible area, and screenshot dimensions change accordingly; too large a resolution increases rendering and memory overhead. The resolution should be chosen according to the access scenario of the target task's pages: desktop pages can use common specifications such as 1280×1024 or 1440×900, while mobile pages use the corresponding narrow-screen specification. The resolution here is part of the task configuration; changing it means page breakpoints, screenshots, and element coordinates all change, and the acceptance baseline must be updated in sync.
+
+Before Xvfb starts, leftover display lock files must be handled. After a container exits abnormally and restarts, `/tmp/.X1-lock` may still exist, and Xvfb will refuse to start because the display number is occupied; the startup script can clean up the lock file after confirming no Xvfb is running, or choose a new display number for each start. The cleanup scope is limited to the display lock and the corresponding socket, to avoid touching other task files in `tmpfs`. Whether the display is available can be determined by probing the X display connection or running a client command that depends on the display; placing such checks in the readiness endpoint is faster than guessing afterward from browser logs.
+
+The display path is also subject to memory constraints. The virtual framebuffer, browser rendering cache, and multiple tabs all consume memory at once; resolution and the number of open tabs are both tunable parameters. The per-sandbox budget in Chapter 6 reserves an allowance for the display and browser portion, and counts the combined 224 MiB cap of the three `tmpfs` mounts `/tmp`, `~/.cache`, and `~/.config` as a separate line in the memory total, avoiding the situation where "there is quota in the cgroup, but it is actually exhausted by tmpfs."
+
+### 5.2 Chromium and CDP
+
+The Chrome DevTools Protocol (CDP) is a JSON-based protocol that connects debugging and automation targets such as browsing contexts and Workers to a trusted debugging client, with commands and events organized into domains such as DOM, Debugger, and Network [9]. Automation libraries such as Playwright connect to the browser endpoint through `connect_over_cdp`; the protocol documentation explicitly states that CDP exposes a large number of high-privilege capabilities, that clients are assumed to be trusted, and that it is not a stable public-facing API of Chrome [9]. These characteristics determine how the CDP port is exposed: only controlled APIs or an authenticated proxy may access it, and it must not be mapped directly to the public internet or a shared host network.
+
+The reference implementation has Chromium listen on port 8222 on the container's loopback address, with FastAPI connecting locally; when cross-container or cross-node debugging is needed, socat forwards the loopback port to a controlled container network endpoint, which is then exposed externally through an authenticated gateway or tunnel, with the gateway allowing only the task owner or platform operator access within a limited time window. Among the browser startup flags, `--remote-debugging-address=127.0.0.1` restricts the listen address, and `--disable-dev-shm-usage` avoids startup failures caused by insufficient container shared memory. `--no-sandbox` weakens the sandboxing mechanism that Chromium itself relies on; it can be a trade-off when the container already provides isolation such as namespaces, capability trimming, and a read-only filesystem, but it should not be enabled when running directly on the host or in an environment with insufficient outer isolation.
+
+Page state must be reconstructible. After the browser crashes, the CDP connection drops, and the current page, execution context, and element references all become invalid; when the interface layer detects a closed connection or a failed heartbeat, it should restart Chromium or rebuild the sandbox and return an explicit error to the tool layer. The tool layer should not cache element handles, selector positions, or page objects for long periods, since DOM updates and page navigation invalidate old indices; re-querying the page structure before each operation costs a few protocol round trips, and the payoff is avoiding failures like "clicked the wrong element" that are hard to attribute.
+
+CDP connections need a connection timeout, a command timeout, and a reconnection policy. After the browser process exits, existing connections do not recover automatically; when the interface layer detects a dropped connection, it first tries to restart the browser and re-establish the connection, and once the failure count reaches a threshold, it escalates to rebuilding the sandbox. After a successful reconnection, previously unfinished tool calls should return an explicit failure or an unknown state; the results of operations on the old page must not be treated as results on the new page and reused.
+
+### 5.3 x11vnc and websockify
+
+x11vnc exports the Xvfb display content as the VNC protocol, and websockify then bridges the VNC TCP connection into a WebSocket, with noVNC on the browser side receiving the screen and sending keyboard and mouse events. The dependency chain across the four segments is: Xvfb provides the display, Chromium creates windows on that display, x11vnc reads the display content, and websockify adds a WebSocket access layer for VNC. Whether the remote screen is available does not depend on whether CDP is connected; the two paths share state only at Xvfb and Chromium.
+
+x11vnc's access control depends on its startup flags; if no password or access control option is enabled, any client that can reach the VNC port can see the screen and operate the keyboard and mouse (before deployment, verify the default behavior against the documentation for the version in use). Exposing VNC directly on the public internet or a shared network is equivalent to handing the browser session and the login state in the page to any visitor; in production, x11vnc and websockify should listen on loopback or container-internal addresses, with external access going through gateway authentication and short-lived credentials issued per task and user. Credentials are bound to the task ID, sandbox ID, and session, and become invalid immediately after takeover ends; port allocation is managed centrally by the platform, and multiple sandboxes on the same node must not reuse the same VNC port.
+
+The frame rate and color depth of the remote screen need upper limits. High resolution, true color, and high frame rates significantly increase encoding overhead and bandwidth usage, whereas human takeover usually only needs to see the page clearly and click. You can lower the color depth, limit the update frequency, and pause or shut down the forwarding process when no user is viewing. It is necessary to distinguish "the task is running" from "someone is viewing": read-only viewing and interactive takeover can be granted different permissions, and audit logs should be recorded during takeover, including the visitor, start and end times, and the associated task.
+
+### 5.4 The Boundaries of noVNC
+
+noVNC is a VNC client that runs in the browser, receiving the screen over WebSocket and sending back keyboard and mouse events. It is suited to human takeover and observation: when the agent gets stuck on a login, a CAPTCHA, or a complex interaction, the user can click and type directly in the browser; operators can also view the task scene in read-only mode. noVNC transmits pixel images, from which a model cannot reliably extract structure and semantics directly, so it is not suitable as the agent's primary operation channel. The agent's automation should still be done through the DOM, the accessibility tree, or CDP, with noVNC handling human fallback and visual observation.
+
+Human takeover needs explicit mutual exclusion and handoff rules. When takeover begins, the agent's browser operations are paused to prevent both sides from clicking at once; takeover has a time limit, after which permissions are automatically revoked; when takeover ends, the agent re-reads the page state and must not reuse element references or page assumptions from before the takeover. Takeover events and subsequent agent operations are written to the same task timeline, so that during troubleshooting it is possible to tell whether a given click came from the model or from a human.
+
+| Component  | Responsibility                        | Listen address and exposure surface                     | Failure symptom                        | Impact on the other path         |
+| ---------- | ------------------------------------- | ------------------------------------------------------- | -------------------------------------- | -------------------------------- |
+| Xvfb       | Virtual X11 display                   | Display number inside the container, no network port    | Chromium and VNC fail together         | Both paths fail entirely         |
+| Chromium   | Page execution and CDP service        | Loopback 8222 (socat forwards to 9222)                  | Page operations fail, CDP disconnects  | VNC screen stops updating        |
+| x11vnc     | Exports the X display as VNC          | Loopback 5900                                           | Remote screen goes black               | CDP operations may still work    |
+| websockify | Converts VNC to WebSocket             | Controlled 5901                                         | Frontend remote viewing cannot connect | CDP operations may still work    |
+| noVNC      | Browser-side VNC client               | Loaded by the frontend page, no separate listening port | User cannot see the screen             | Agent automation is unaffected   |
+| socat      | Controlled forwarding of the CDP port | Controlled 9222 forwarded to loopback 8222              | Cross-boundary CDP connection fails    | Human VNC viewing may still work |
+
+This table shows that the failure domains of the two paths do not overlap: when Xvfb or Chromium has a problem, page automation and human viewing fail together; when x11vnc, websockify, or noVNC has a problem, usually only human viewing capability is lost; when socat has a problem, only cross-boundary CDP access is affected, and the interface process inside the container can still operate the browser via loopback. Operations and readiness checks should probe the two paths separately and report "agent available" and "human takeover available" as distinct states, avoiding a single vague "browser is fine" that masks partial failures.
+
+The display stack raises the fixed cost of each sandbox by a notch: in addition to the interface process and the browser, it also bears the virtual display, the remote screen, and related caches. Only by understanding the resources each of these components consumes can the per-sandbox budget, concurrency capacity, and idle reclamation be calculated accurately; Chapter 6 moves on to the cost model.
+
+---
+
+## 6. Resources and Cost
+
+The display stack raises the fixed overhead of each sandbox beyond the API process: the virtual framebuffer, browser rendering, page cache, and remote display all consume memory and CPU, and idle containers still hold quota. Cost consists mainly of four parts: resident memory, CPU quota, image and startup time, and idle time. Below, a set of explicitly labeled parameter examples breaks these costs down item by item; the parameters can be replaced with actual load-test results while the calculation structure stays the same.
+
+### 6.1 Per-Sandbox Budget
+
+The memory budget is the basis of capacity planning. Linux cgroups can limit and account for the memory usage of process groups[5], and container runtimes typically set memory limits accordingly; when anonymous pages, cache, or tmpfs usage reaches the limit, the kernel may trigger reclamation or OOM-kill processes, which shows up as a process inside the container suddenly exiting. The budget table breaks the memory limit of a single sandbox into several components and keeps headroom to absorb page complexity and peak fluctuations:
+
+| Item            | Budget (MiB) | Basis                                               |
+| --------------- | ------------ | --------------------------------------------------- |
+| Base system     | 200          | Runtime, system libraries, command-line tools       |
+| Chromium        | 400          | Browser main process, renderers, and basic cache    |
+| Pages and tabs  | 300          | Page DOM, script heap, and multi-tab overhead       |
+| FastAPI service | 100          | API process and dependencies                        |
+| Display and VNC | 100          | Xvfb, x11vnc, websockify, and framebuffer           |
+| tmpfs limit     | 224          | `/tmp` 64 + `~/.cache` 128 + `~/.config` 32         |
+| Headroom        | 212          | Peaks, memory fragmentation, and page fluctuations  |
+| Total           | 1,536        | Planning limit, corresponding to `mem_limit: 1536m` |
+
+The seven line items in the table sum to 200 + 400 + 300 + 100 + 100 + 224 + 212 = 1,536 MiB, matching Compose's `mem_limit: 1536m` one-to-one (under the binary convention of 1 GiB = 1,024 MiB, 1,536 MiB is 1.5 GiB). The tmpfs row counts the capacity limits of three mount points, which is a worst case; in practice cache and configuration usually do not reach their limits, but the worst-case values are already included in the limit, so the 224 MiB must not be added to the total a second time. These numbers are assumed parameters for capacity arithmetic; in production, measure your own image and typical pages and replace them: browser version, fonts, extensions, page complexity, and the number of concurrent tabs all change actual usage. The 212 MiB of headroom is reserved for garbage collection, page switching, and temporary objects; if measured peaks keep approaching the limit, what needs adjusting is the limit or the task specification, because running continuously at the edge makes OOM the norm.
+
+Disk and memory budgets are independent of each other. The task volume `/home/ubuntu/workspace` holds uploaded files, intermediate artifacts, and final output, and needs its own capacity quota and cleanup policy; when the container is deleted the writable layer disappears, and only the volume and artifacts already synced to object storage survive. Chapter 3 uses `tmpfs` to provide Chromium's cache and configuration directories under a read-only root filesystem; `tmpfs` pages are backed by memory, so the table above lists the combined limit of the three mount points, 64 + 128 + 32 = 224 MiB, as a separate row rather than treating it as free disk; volume quotas are counted against disk capacity and do not occupy this memory table. Real monitoring should record both the usage of each `tmpfs` and cgroup memory usage, and alert when either approaches its limit.
+
+### 6.2 Concurrency Capacity
+
+The number of sandboxes a single node can host is determined jointly by memory and CPU constraints: take the smaller of the two, then multiply by the planned utilization. Let the host's total memory be M (GiB), the amount reserved for the system, container runtime, and page cache be R (GiB), the per-sandbox memory limit be m (GiB, including all `tmpfs` limits), the host's logical core count be C, the per-sandbox CPU quota be c cores, and the planned utilization be u, with memory uniformly computed under the binary convention of 1 GiB = 1,024 MiB. Then:
+
+- Memory constraint: N_mem = floor((M − R) / m)
+- CPU constraint: N_cpu = floor(C / c)
+- Theoretical upper bound: N = min(N_mem, N_cpu)
+- Planned capacity: N_plan = floor(N × u)
+
+Substituting a set of assumed parameters: host M = 64 GiB, reserve R = 16 GiB, m = 1.5 GiB (that is, 1,536 MiB); C = 16 cores, c = 0.5 cores; planned utilization u = 0.7. The memory constraint gives (64 − 16) / 1.5 = 48 / 1.5 = 32; the CPU constraint gives 16 / 0.5 = 32; the theoretical upper bound is N = min(32, 32) = 32 sandboxes; the planned capacity is N_plan = floor(32 × 0.7) = floor(22.4) = 22 sandboxes. If utilization is taken as 0.8, planned capacity becomes floor(25.6) = 25; if the measured per-sandbox budget drops to 1.25 GiB (1,280 MiB), the memory constraint becomes floor(48 / 1.25) = floor(38.4) = 38, and the theoretical upper bound is still determined by the CPU constraint of 32, so raising density further requires lowering the CPU quota or upgrading the CPU.
+
+The planned utilization u = 0.7 is an engineering assumption, not a constant. Browser rendering, file extraction, and dependency installation briefly exceed the average load, and memory also rises with page cache, so 30% headroom is reserved to absorb peaks and node maintenance. If tasks are dominated by short bursts of rendering, lower u or set a stricter CPU limit for rendering; if tasks are mostly lightweight file operations, it can be raised moderately after load testing. The CPU quota limits sustained compute, but short bursts still contend for physical cores, so the scheduling layer needs to decide placement based on node load.
+
+Ports and networking must also be reserved. If each sandbox needs three externally addressable ports (API proxy, controlled CDP proxy, WebSocket remote display), 22 planned concurrent sandboxes correspond to 66 ports, and a contiguous range must be carved out up front in the node port range, load balancer, and firewall rules; ports are allocated per sandbox and reclaimed on destruction, and only when the allocation table matches the database records can leaks be avoided. At the cluster level, failure headroom must also be counted: 5 nodes of the same specification at 22 planned capacity each give 110 slots in total, and after a single-node failure 4 × 22 = 88 remain; if peak demand is 100, you need ceil(100 / 22) + 1 = 6 nodes, that is, 5 worker nodes plus 1 redundant node.
+
+### 6.3 TTL and Keep-Alive
+
+TTL (Time To Live) determines idle cost and also determines how long resources stay occupied on failure. Let the number of daily tasks be q, and let each sandbox occupy t_active minutes on average when destroyed as soon as the task ends; if sandboxes are uniformly retained for t_retain minutes after the task ends before destruction, then:
+
+- Daily sandbox time with immediate destruction: T_immediate = q × t_active
+- Daily sandbox time with uniform retention: T_retained = q × t_retain (counting the full retention window)
+- Average concurrent sandboxes: L = T / (24 × 60)
+
+Take assumed parameters q = 100 tasks/day, t_active = 12 minutes, t_retain = 60 minutes. With immediate destruction, T_immediate = 100 × 12 = 1,200 sandbox-minutes/day, an average concurrency of about 1,200 / 1,440 ≈ 0.83; with uniform 60-minute retention, T_retained = 100 × 60 = 6,000 sandbox-minutes/day, five times the former, an average concurrency of about 6,000 / 1,440 ≈ 4.17. Averages mask peaks: if 100 tasks arrive within 2 hours and each occupies 12 minutes, peak concurrency will also be significantly higher than the daily average, so capacity validation should use peak concurrency computed from the hourly distribution.
+
+Keep-alive suits scenarios where "the user may follow up right away" or a long task is still running, but it needs three layers of constraints: a base duration, a per-renewal increment, and a total lifetime cap. One workable parameter combination is: base TTL of 10 minutes; each tool call or active request sets the expiry to the greater of "last active time plus 5 minutes" and the current expiry; and in no case does it exceed 60 minutes after creation. While active operations such as running commands or file sync are in progress, the server should automatically maintain the lease, preventing expiry when the Agent is waiting on a long command with no new tool calls; the lease is always subject to the 60-minute cap. Renewal count and total lifetime are written to the session record, and requests exceeding the limit return an explicit error, leaving the caller to decide whether to create a new sandbox or end the task.
+
+It is necessary to distinguish "task end" from "session end." After an interactive task completes, the sandbox can be retained for a short while for reuse in the next round of conversation, and destroyed once the session closes or the retention window expires; batch tasks are destroyed as soon as they end, with no reuse window. During retention, unnecessary background activity should stop, for example closing tabs that are no longer needed, pausing page polling, and lowering browser priority, to avoid burning CPU while idle. TTL policy is configured in tiers by task type: interactive tasks get a base duration plus renewal, batch tasks get a shorter idle timeout; covering all tasks with one set of TTLs will swing back and forth between wasted resources and frequent interruptions.
+
+### 6.4 Image and Startup Cost
+
+Image size directly affects startup latency on cold nodes. Let the image size be S MiB and the effective pull throughput on a cold node be B MiB/s; the first pull takes approximately T_pull = S / B; if the node has cached some read-only layers and the fraction that must be downloaded again is p, then T_pull = (S × p) / B. Take assumed parameters S = 1,200 MiB, B = 50 MiB/s: a cold node pulls 1,200 / 50 = 24 seconds; if 80% of the layers are already cached on the node, 240 MiB must be downloaded, taking 240 / 50 = 4.8 seconds. Actual throughput depends on the image registry, network quality, layer compression ratio, and number of concurrent pulls; the figures above illustrate the order-of-magnitude effect of layer caching and image slimming on startup latency, and are not measurements of any particular image.
+
+The startup path is more than image pulling. The time from creation to usability of a sandbox can be written as T_ready = T_pull + T_create + T_init + T_probe, where T_create is container creation and network configuration time, T_init is initialization time for the API service, Xvfb, Chromium, and the supervisor processes, and T_probe is the wait for the readiness check to detect availability; with a polling interval of d, probe latency is at most d. Optimizations include: pre-pulling base images on nodes, splitting rarely used tools into on-demand install layers, reducing font and cache size in the image, merging initialization steps during startup, shortening the health check interval, and avoiding serial waits on unrelated dependencies at each step. If startup takes tens of seconds, the frontend should show "preparing environment" and report this time separately from model inference time; otherwise users will mistake environment cold start for the model getting slower.
+
+Images need traceable version tags. Using `latest` causes different nodes to pull different content at different times, making production failures hard to reproduce and leaving rollback without a target; use a date plus commit digest, or the content digest directly, as the tag, and pin the same image version at deployment. Image upgrades should first run regression on the toolchain, browser, and file interface in staging, then roll out to nodes; keep the previous image version for fast rollback. Only when image tags, build records, and deployment manifests correspond to one another can a postmortem confirm which image version a given failure occurred on.
+
+The cost model provides a calculation structure under replaceable parameters: the memory budget determines per-node density, the concurrency formula gives planned capacity, the TTL example shows the cost of idle retention, and the image formula explains the order of magnitude of cold start. Chapter 7 uses one complete task to tie these parameters and lifecycle stages together, showing how a single call goes from creation to reclamation.
+
+---
+
+## 7. Complete Example
+
+The previous chapters discussed boundaries, interfaces, lifecycle, process supervision, the display stack, and cost separately. Only by putting them into a single task can you see how the constraints of each stage interlock. Below, a task that "downloads a CSV, cleans it, generates a chart, and delivers the files" ties together an end-to-end flow; the memory, CPU, timeout, TTL, and polling parameters in this text are task configuration values used to illustrate the flow and the arithmetic relationships, and can be replaced according to the actual environment.
+
+### 7.1 Scenario and Constraints
+
+The task's input is a natural-language description and a CSV attachment, and its output is a PNG chart and a Markdown summary. The task configuration declares: sandbox memory limit 1.5 GiB (1,536 MiB), CPU quota 0.5 cores, maximum single-task duration 30 minutes, sandbox TTL 60 minutes, outbound access allowed only to the object storage endpoint and the package management mirror, and artifacts must be returned to object storage. Constraints must be written into a verifiable task configuration structure, and field completeness checked before creation: whether memory and CPU are within the platform's allowed range, whether the TTL exceeds the upper limit, whether the network allowlist points to registered services, and whether the artifact directory is within the allowed range; missing or out-of-range configuration is rejected outright, rather than reminding the model in the prompt to comply.
+
+The flow contains three cross-boundary transfers: object storage to API, API to sandbox, and sandbox to object storage. Each transfer needs retry, size limits, and integrity checks: verify file size and digest before upload, and verify the byte count after writing into the sandbox; when returning artifacts, first list the files, verify each one's size and compute its digest, and only update the session file list after all succeed. Cross-boundary transfers have a higher failure rate than operations inside the sandbox; treating them as reliable local file copies will cause the whole task to lose its artifacts at the last step.
+
+When the task starts, the API calls the idempotent creation interface with the task ID; the attachment is downloaded from object storage and written via the file interface to `/home/ubuntu/workspace/upload/input.csv` on the writable volume; the Agent executes the image's built-in cleaning script `/opt/sandbox/clean.py` under `/home/ubuntu/workspace` through a Shell session, and the script reads the CSV and writes the chart to `/home/ubuntu/workspace/output`; after the task completes, the API syncs the `workspace/output` directory to object storage and destroys the sandbox once verification passes. Constraint checking, idempotent creation, readiness probing, session execution, and artifact sync each correspond to a mechanism discussed in the previous chapters.
+
+### 7.2 Creation and Readiness Check
+
+The creation request carries the task ID, image version, TTL, resource specification, and network policy. The server first queries by task ID whether a sandbox already exists; if it exists and its state is usable, it returns it directly and renews it; if not, it calls the container runtime to create one, waits for the container endpoint to be ready, and then polls the health interface. The health interface returns three statuses: the interface service, the browser, and the Supervisor; if any one is not ready, it keeps waiting until all are ready or the timeout expires. The idempotency key ensures that a task retry does not create a second sandbox, avoiding doubled resource usage and duplicate billing caused by a single network blip.
+
+The readiness check uses fixed parameters: the first probe is issued 2 seconds after creation completes, and thereafter one probe every 2 seconds, at 2, 4, ..., 60 seconds (including the 60-second boundary), for a total of 60 / 2 = 30 probes; if it still fails at 60 seconds, startup is judged timed out. The number of probes and the interval determine the control-plane load during the wait, and also determine how promptly failures are reported; if the container is already ready within the first second, it can be confirmed at the second second, and the worst-case wait introduced by the polling interval is 2 seconds. Once startup timeout is determined, the server actively destroys the container, returns a startup failure, and records the image version, a container log excerpt, the health interface's most recent response, and the failure stage. After creation succeeds, the session table writes the sandbox ID, endpoint, creation time, expiration time, and initial lease; before a tool call, the session is looked up first to confirm the state is usable and not expired, and if it is not usable, it is rebuilt according to the task policy.
+
+Handling startup failure must likewise be idempotent. A destroy request may return "no such container" because the container no longer exists, and the caller treats this as success; when destruction fails, the sandbox is marked as pending reconciliation and the reason is recorded. The health interface's response structure is written to the logs together with the failure stage, so that during troubleshooting one can quickly distinguish slow image pulls, process startup failures, and port probe failures.
+
+### 7.3 Executing the Task
+
+The Agent first calls the file interface to read the first few rows of the CSV, confirming the column names, delimiter, and encoding, then calls the Shell interface to execute `/opt/sandbox/clean.py` under `/home/ubuntu/workspace`. The script first writes a temporary file in `/home/ubuntu/workspace/tmp`, and on success atomically renames it into the `/home/ubuntu/workspace/output` directory; on failure it keeps the logs and does not overwrite old artifacts, making it easy to tell which step went wrong. The session identifier is fixed as a logical name within the task, and the API maps it to a unique session bound to the sandbox ID, preventing concurrent calls within the same task from overwriting each other's output.
+
+Each command execution carries a timeout parameter, for example a 300-second timeout for a single command; when waiting for output, a shorter read-wait window is used, for example 60 seconds. If the wait window expires while the command is still running, the API returns "still running" along with the most recent output, and the Agent can keep waiting or terminate; the terminate operation kills the entire process group to prevent child processes from lingering. Here the 60 seconds is the read-wait parameter and the 300 seconds is the command timeout parameter; the two control response pacing and maximum execution time respectively, and should not be conflated into one value. The overall 30-minute maximum task duration constraint is enforced jointly by the session layer and the scheduling layer; when the limit is exceeded, the task is cancelled and enters the reclamation flow.
+
+After the chart is generated, the Agent calls the file interface to list the `/home/ubuntu/workspace/output` directory, confirms that the PNG and summary files exist and are of reasonable size, and then sends the summary and attachments to the user through the messaging tool. The attachment path is returned and verified by the sandbox API and must not be assembled by the model from host paths; display or download uses the copy in object storage. Intermediate artifacts (the cleaned CSV, script logs, chart source files) are kept in the `/home/ubuntu/workspace/output` directory and retained with the task record, so that on failure one can pinpoint the specific step rather than getting only a "command failed" message.
+
+### 7.4 Reclamation and Results
+
+After the task ends, the API first syncs the `/home/ubuntu/workspace/output` directory to object storage, checking the file count, sizes, and digests; only after the sync succeeds does it destroy the sandbox. If the sync fails, the sandbox is kept for a period to allow retries, and the failure reason is recorded; after the TTL expires it is forcibly destroyed, and the list of files that failed to sync is written to the task record, so that a human or a compensation task can handle it. The destruction order is to first stop the processes managed by the Supervisor, then delete the container, and then clean up the volume, network, and session record; the destroy interface is idempotent, repeated calls return success, and when the container no longer exists only the database record is cleaned up.
+
+The results page shows the file list, generation time, and source task. What the user downloads is the copy in object storage, independent of whether the sandbox is still running; the files remain accessible after the sandbox is destroyed. The reclamation stage must also record anomalies such as sync failures, processes that cannot be terminated, and volume deletion timeouts, and turn them into task records or a manual handling queue; returning only a generic failure status would leave operations unable to judge whether intervention is needed.
+
+The Python snippet below writes this flow as a server-side orchestration function:
+
+```python
+async def run_task(task_id: str, local_csv: str) -> dict:
+    sandbox = await sandbox_service.ensure(task_id)
+    await sandbox.upload(local_csv, "/home/ubuntu/workspace/upload/input.csv")
+    result = await sandbox.exec(
+        session_id="clean",
+        workdir="/home/ubuntu/workspace",
+        command="python /opt/sandbox/clean.py --input upload/input.csv --output output/chart.png",
+        timeout=300,
+    )
+    if result.status != "exited" or result.exit_code != 0:
+        return {"ok": False, "stage": "clean", "status": result.status, "output": result.output}
+    files = await sandbox.list("/home/ubuntu/workspace/output")
+    synced = await file_service.sync_from_sandbox(task_id, files)
+    if not synced.ok:
+        # On sync failure, keep the sandbox to allow retries; the reclamation task forcibly destroys it after the TTL expires
+        return {"ok": False, "stage": "sync", "reason": synced.reason}
+    await sandbox_service.destroy(sandbox.id)
+    return {"ok": True, "files": synced.files}
+```
+
+In the snippet, `ensure` idempotently gets or creates the sandbox by task ID; `upload` verifies the byte count after writing; `exec` invokes the image's built-in script under the writable volume `/home/ubuntu/workspace` and checks both the session status and the exit code, avoiding misjudging an unfinished timeout as success; `list` and `sync_from_sandbox` handle the artifact list and sync verification; only after the sync is confirmed successful is `destroy(sandbox.id)` called, consistent with the contract in Section 2.4 that "destruction uses the sandbox ID as the idempotency basis." Any step that fails returns an explicit stage name, and the task record uses it to distinguish upload failure, execution failure, sync failure, and reclamation failure; the order of these checks cannot be swapped: first confirm the exit status, then sync the artifacts, and only after the sync succeeds destroy the sandbox.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+At the business layer, a sandbox failure usually surfaces only as "tool call failed," but the root cause may lie in the container, a process, the network, a file, or credentials. Confirm the sandbox entity, process and supervisor state, the specific tool, and resource configuration in order from the outside in, then consolidate common failure modes, monitoring metrics, and security boundaries into a reusable troubleshooting framework, so that the acceptance checklist in Chapter 9 has something concrete to check.
+
+### 8.1 Failure Mode Table
+
+| Symptom                      | Possible Cause                                                               | How to Check                                                                  | Fix and Prevention                                                                            |
+| ---------------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Unavailable after creation   | Slow image startup, missing dependencies, insufficient resources             | Check container logs, individual health endpoint items, and the failure stage | Pre-pull images, fix dependencies, verify resource specs and readiness timeout                |
+| Tool call connection timeout | Sandbox endpoint changed, port not open, network policy blocking             | Check session endpoint, container network, proxy and gateway logs             | Refresh endpoint cache, correct network policy, query status by idempotency key after timeout |
+| Chromium fails to start      | Display not ready, insufficient shared memory, leftover lock file            | Check Xvfb status, display lock, Chromium exit code                           | Adjust startup order, clean up lock files, add `--disable-dev-shm-usage`                      |
+| VNC black screen             | x11vnc not connected to display, websockify not forwarding                   | Check x11vnc and websockify logs, port connectivity                           | Fix DISPLAY parameter, restart the display pipeline; does not affect the CDP pipeline         |
+| File write failure           | Disk full, quota exceeded, path out of bounds, read-only mount               | Check task volume usage, path normalization result, mount configuration       | Clean up or expand, fix path validation, confirm writable volume                              |
+| Shell command hangs          | Interactive command waiting for input, child process not exiting             | Check session incremental output, process tree, and wait time                 | Write input or terminate the process group, set command timeout and read window               |
+| Container leak               | Not recorded after creation, partial destroy failure, missing reconciliation | Compare runtime container list with database records                          | Reconciliation task cleans up orphans, idempotent destroy, tag resources                      |
+| Task output files lost       | Not synced, sync failed, volume deleted, wrong path                          | Check sync logs, object storage manifest, task records                        | Sync and verify before destroy, keep sandbox for retry on failure                             |
+
+This table is organized by the symptoms an on-call engineer observes first, and each row gives an entry point for checking and a direction for fixing. It cannot cover everything: kernel vulnerabilities, image supply chain issues, credential leaks, and resource contention at the scheduling layer each require their own security and capacity processes. When using the table, first confirm which pipeline the symptom corresponds to, then collect evidence in the order given in the next section, so that you do not see "tool call failed," restart the sandbox, and wipe out the logs along with it.
+
+### 8.2 Troubleshooting Order
+
+First, confirm the sandbox entity. Query the sandbox ID, session state, and expiration time in the database, then query the container runtime for whether the corresponding container exists and whether its state is running, and finally probe whether the endpoint is reachable. When the three disagree, treat the container's existence in the runtime as the objective state: if the database says it exists but the runtime does not, correct the database record and check whether an unexpected destroy occurred; if the runtime has it but the database does not, collect logs from the orphan container and then clean it up; if the endpoint is unreachable, check the container network, proxy, and gateway. Do not delete the container before this step, because logs and exit records may still be inside it.
+
+Second, confirm the processes. Call the Supervisor status endpoint to check the state, restart count, and most recent exit code of the API service, Chromium, Xvfb, x11vnc, websockify, and socat. When an item is FATAL, read that item's logs and exit code first, then determine whether it is a configuration error, a dependency not yet ready, or insufficient resources; when Supervisor itself is unreachable, mark the state as unknown and fall back to container-level logs and process state checks. Normal process state does not mean the service is available; port listening and dependency health are still reported item by item by the health endpoint.
+
+Third, confirm the tool layer. For file failures, check the path normalization result, permissions, quota, and mounts; for Shell failures, check the session identifier, incremental cursor, exit code, and most recent output; for browser failures, check the CDP connection, page state, display, and VNC pipeline. The three kinds of failure should be handled separately rather than retried together: a path out of bounds will still be out of bounds after a hundred retries, while a CDP disconnect requires rebuilding the browser or the sandbox.
+
+Fourth, confirm resources and configuration. Check container memory, CPU throttling, disk and temporary directory usage, file descriptor count, and whether the image version and network policy changed around the time of the failure. When resources are maxed out, a restart only restores service temporarily; you need to scale up, adjust quotas, or limit tasks, and fix the source of the leak. Only when troubleshooting records carry a unified timeline with task ID, session ID, and sandbox ID, and creation, readiness, each tool call, and destroy events are aligned with container logs, can the order of failure be reconstructed.
+
+### 8.3 Monitoring Metrics
+
+| Metric                 | Definition and Measurement                                                                    | Anomaly Signal                                                                              | Drill-Down Dimensions                    |
+| ---------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| Creation success rate  | Successful creations / creation requests (excluding idempotent hits)                          | A drop usually points to image, resource, or runtime errors                                 | Image version, host, error code          |
+| Readiness latency      | Time from creation to health check passing, recorded as p50 and p95                           | An increase may come from image pulls, dependencies, or network                             | Image version, host                      |
+| Running sandbox count  | Difference between the current number of running sandboxes and the number of database records | A sustained rise may indicate a leak or capacity pressure                                   | Task type, host, state                   |
+| Destroy failure count  | Number of failed destroy requests and number of sandboxes pending reconciliation              | An increase usually comes from runtime exceptions, permissions, or volume deletion timeouts | Error code, host, runtime version        |
+| Process restart count  | Supervisor restart count by process name                                                      | A concentrated rise indicates a crash loop, OOM, or dependency anomaly                      | Process name, sandbox, image version     |
+| Tool call failure rate | Failure share by tool name and error category                                                 | Distinguish changes in request errors, execution errors, and unknown state                  | Tool name, error category, image version |
+
+Grouping metrics by image version and host is what lets you distinguish version problems from node problems; splitting by error category avoids lumping model parameter errors and infrastructure failures into a single ratio. Aggregated values serve alerting trends; pinpointing a specific failure requires task ID, sandbox ID, session ID, and tool call ID. These high-cardinality identifiers belong in logs, traces, and samples attached to alerts, not directly as labels on long-term metrics, to avoid bloating metric storage. The difference between the running sandbox count and database records should be included in reconciliation alerting: a positive difference suggests orphan containers, and a negative difference suggests missing records or endpoint resolution errors.
+
+The mapping between the six metrics and common failures can be used as follows: when the creation success rate drops, check the image registry and node resources first; when readiness latency rises, check the image pull cache and startup dependencies first; when the running count keeps rising while destroy failures also increase, suspect the destroy pipeline or missing reconciliation first; when process restarts concentrate on Chromium, check page complexity, the memory limit, and shared memory parameters; when the share of unknown state in the tool failure rate rises, check network stability, timeout settings, and API restart records. During troubleshooting, drill down by error category first, then check creation, readiness, tool call, and destroy events in chronological order: use metrics to narrow the scope and logs to confirm the root cause.
+
+### 8.4 Security Boundaries
+
+The sandbox API requires authentication and authorization. Creation and destruction are called by the Agent service with dedicated credentials; users can only access the sandboxes and artifacts corresponding to their own tasks; management endpoints such as query, restart, and stop are only callable from inside the platform. Externally, expose only the necessary endpoints authenticated through the gateway, and keep management ports off the public network. Read and write permissions are split by endpoint: read-only tools and executable tools have different credential scopes, and execution permission is granted to a smaller set of callers. Authentication failures and unauthorized access are recorded in audit logs and trigger alerting.
+
+Containers should not mount the host Docker daemon socket. Docker's security documentation states that the daemon requires root privileges by default (unless Rootless mode is enabled) and should only allow trusted users to control it, because through the daemon one can share host directories and start privileged containers [6]. Mounting the socket into a sandbox is equivalent to handing control of the host's containers to arbitrary code inside the sandbox: even with a read-only filesystem and restricted network, the runtime API can be used to create a new container that mounts the host root directory. When sandboxes need to be created dynamically, an orchestration service outside the sandbox provides a controlled interface, and processes inside the sandbox request resources through that interface according to policy rather than touching the runtime socket directly.
+
+Logs and audits must be redacted and distinguish the responsible party. Commands, file contents, page text, and network requests may contain personal information, business data, or credentials; redact by field before writing logs, keeping task ID, error code, and necessary summaries, while passwords, tokens, cookies, and full file contents are never written to disk. Platform-triggered creation, destruction, and reconciliation are recorded separately in the audit from user-triggered tool calls, including operator identity, authorization scope, target sandbox, time, and result, so that platform actions and user actions can be distinguished after the fact. Audit logs are stored in external storage that the sandbox cannot write to, and retention periods and deletion procedures are designed according to the compliance requirements in the next chapter. On the network side, also block sandbox-to-sandbox traffic and access to cloud instance metadata addresses, and expose debugging channels such as CDP and VNC uniformly through an authenticated gateway.
+
+---
+
+## 9. Acceptance and Boundaries
+
+Whether a sandbox is usable comes down to three things: tasks can be completed, failures can be reclaimed, and costs can be calculated. Before launch, verify item by item against a checklist, writing each check as an executable command or API call; at the same time, clarify which scenarios do not need a sandbox, which requirements exceed what a sandbox can bear, and what the boundaries are in multi-tenant and compliance environments.
+
+### 9.1 Launch Checklist
+
+- All four stages—creation, readiness, use, and destruction—have timeouts, retry policies, and idempotency keys; inject timeouts and connection interruptions separately in staging, and confirm that retries do not produce duplicate sandboxes or duplicate execution.
+- File paths go through normalization and root directory validation; call the file interface with paths containing `..`, absolute paths outside the root directory, and symlinks that escape the root directory, and confirm that a path-out-of-bounds error is returned.
+- Containers run as a non-root account (verify the image's default `USER` and Compose's `user` field), capabilities are explicitly dropped, `no-new-privileges` is enabled, and the root filesystem is read-only; check the `id` result inside the container, process capability bits, and mounts, and confirm that the host Docker socket is not mounted.
+- Outbound network is denied by default, with an allowlist configured per task; attempts to reach unregistered domains and cloud instance metadata addresses should fail, while access to allowlisted object storage endpoints should succeed.
+- Health checks cover the API service, the browser, and Supervisor; stop one of these components and confirm that the health endpoint returns unavailable or degraded and identifies the failing item, rather than only checking whether a port is listening.
+- TTL, keep-alive, and destruction all have upper limits; verify that a sandbox is reclaimed on expiration when there are no tool calls, that renewal requests exceeding the total lifetime limit are rejected, and that the reconciliation task can detect and handle a manually induced inconsistency between the database and the runtime.
+- The tool call pipeline carries task ID, session ID, sandbox ID, and tool call ID; extract one call from the logs and confirm that creation, execution, sync, and destroy events can be correlated to the same task.
+- Artifacts are synced to object storage and verified before the sandbox is destroyed; simulate object storage being unavailable and confirm that the sandbox is retained and the task record is marked as sync failed, and that after recovery the retry succeeds before destruction.
+- All eight failure types in the Chapter 8 failure mode table have corresponding alerts and handling entry points; trigger at least the typical failures in staging and confirm that alerts carry task and sandbox identifiers and can link to logs.
+- Per-sandbox resources and concurrency capacity are recalculated using the Chapter 6 parameters; plug the per-sandbox memory and CPU data from load testing into the formulas and confirm that memory, CPU, and readiness latency stay within budget at the planned concurrency.
+
+The numbers in the checklist need to be recalculated against production parameters; for example, the 22 planned concurrent sandboxes and 66 ports derived from the Chapter 6 parameters are only worked-example results and cannot be taken directly as a capacity commitment for all nodes. Checks that cannot be reproduced in staging are rarely executed after launch either; save the check scripts, expected outputs, and the most recent execution records in the release record so that acceptance has a basis.
+
+### 9.2 When Not to Use a Sandbox
+
+Read-only analysis, trusted scripts, and local development can use process isolation or direct execution. When a task is very short and has no side effects, the cost of container startup and readiness checks may exceed the task itself; a single-user, offline environment with fully controllable input also does not need a separate sandbox spun up for every execution. In these cases, keeping basic controls such as path validation, timeouts, and logging is enough, avoiding sacrificing availability for the appearance of isolation.
+
+A sandbox cannot replace business validation. Whether a file is valid, whether a command should be executed, and whether the result meets the task requirements still have to be judged at the tool layer and the task layer; the sandbox is responsible for confining errors to a reclaimable environment, not for judging whether a call is reasonable. Tasks that need GPUs, specialized hardware, or kernel modules are often hard to satisfy with a general-purpose container sandbox; assign them to dedicated nodes or wrap them as controlled services, with the platform managing device access rather than letting the Agent operate the host directly.
+
+The choice of isolation level should be written into platform configuration rather than left to each developer to decide ad hoc. Task type, code provenance, and data sensitivity together determine whether to use process isolation, a regular container, a user-space kernel sandbox, or a microVM; default to the safer tier, and require exceptions to state a reason and have an expiration date. This avoids over-provisioning for low-risk tasks while also preventing high-risk tasks from bypassing isolation to meet a deadline.
+
+### 9.3 Multi-Tenancy and Compliance
+
+Multi-tenant scenarios require isolating network, storage, and control plane at the same time. Network traffic between sandboxes of different tenants is denied by default, and outbound traffic passes through a unified gateway filtered by tenant policy; object storage is separated by tenant prefix or dedicated bucket, database access carries tenant-dimension checks, and logs and artifacts are stored and searched partitioned by tenant; runtime control interfaces on the host are not exposed to tenants, and scheduling policy avoids placing tasks of different trust levels in the same isolation domain. If there is only database row-level permission while container networks can still reach each other, the isolation is incomplete.
+
+Compliance requirements determine log retention, access permissions, and how data is deleted. Commands, files, page text, and screenshots may contain personal information or business secrets; retention periods, who can view them, and how they are deleted need to be decided at design time and implemented as storage lifecycle policies, rather than patched in at audit time. Cross-region deployments need to check data residency requirements: which region a task executes in, which region's storage artifacts are written to, and where backups are replicated all affect contractual and regulatory compliance; before sending data to another region for processing, confirm that contracts and applicable regulations permit it.
+
+NIST AI 600-1, as a cross-sector risk management companion document for generative AI, emphasizes incorporating trustworthiness considerations into the design, development, use, and evaluation of AI products [7]; organizations can use it to work through system-level risks and controls, but it does not prescribe a specific sandbox technical implementation, nor does it replace legal and compliance review. Where personal information protection, cross-border data transfer, industry regulation, or licensing requirements are involved, consult qualified compliance or legal professionals; the mechanisms and checklists discussed in this article do not constitute professional advice. Multi-tenant platforms should also retain emergency measures: the ability to quickly stop and isolate sandboxes by tenant, freeze credentials, and preserve logs and artifacts, then handle the incident according to the incident response process.
+
+---
+
+## 10. Conclusion
+
+From boundaries to lifecycle, the design of a sandbox service can be understood along a single chain: first draw verifiable limits for files, network, processes, and credentials, then expose those limits to the Agent through an API contract; next, manage the start, observable state, and end of each execution environment through the six stages of creation, start, readiness, use, keep-alive, and destruction; inside the container, Supervisor manages processes uniformly, and the browser scenario layers on Xvfb, Chromium, CDP, and the VNC pipeline; resources and cost are accounted for through memory budgets, concurrency formulas, TTL, and the image model; failure troubleshooting and the acceptance checklist turn these mechanisms into executable day-to-day operations.
+
+The formulas and parameter examples in this book illustrate structure and order of magnitude, not precise predictions. Memory breakdowns, utilization, task arrival distributions, image sizes, and pull throughput all need to be replaced with values from the actual environment; when assumptions do not hold, the conclusions must be revised accordingly—for example, if the node's memory or CPU ratio differs, the concurrency bottleneck shifts between the two constraints. Different runtimes, kernel versions, and browser versions differ in isolation details, system calls, and startup behavior, so before launch, rely on reproduction results from staging.
+
+A sandbox cannot constrain all of the model's errors, nor can it replace business validation, access control, and human review. What it provides is a reclaimable execution boundary that makes the consequences of untrusted code controllable, observable, and billable; the remaining risk is borne jointly by credential governance, auditing, compliance review, and organizational processes. The engineering trade-offs around this boundary should be reviewed continuously as task types, threat models, and operational data evolve.
+
+For more on product and permission trade-offs around sandbox boundaries, continue with [Office and Coding: Generation, Agents, and Review](/posts/ai-office-and-coding-tools); for configuration practices with containers, Compose, and local Kubernetes, see [Frontend Containerization: Docker, Compose, and k3d in Practice](/posts/docker-k3d-frontend-guide).
+
+---
+
+## References
+
+1. gVisor. What is gVisor? [gVisor official documentation](https://gvisor.dev/docs/)
+2. Firecracker. Firecracker: Secure and fast microVMs for serverless computing. [Firecracker official site](https://firecracker-microvm.github.io/)
+3. Open Container Initiative. Open Container Initiative Runtime Specification. [OCI Runtime Specification](https://specs.opencontainers.org/runtime-spec/)
+4. Linux man-pages project. namespaces(7) — overview of Linux namespaces. [man7.org namespaces(7)](https://man7.org/linux/man-pages/man7/namespaces.7.html)
+5. Linux man-pages project. cgroups(7) — Linux control groups. [man7.org cgroups(7)](https://man7.org/linux/man-pages/man7/cgroups.7.html)
+6. Docker Inc. Docker Engine security. [Docker Docs](https://docs.docker.com/engine/security/)
+7. NIST. Artificial Intelligence Risk Management Framework: Generative Artificial Intelligence Profile (NIST AI 600-1). [NIST publication page](https://www.nist.gov/publications/artificial-intelligence-risk-management-framework-generative-artificial-intelligence)
+8. Supervisor. Supervisor: A Process Control System (4.3.0 documentation). [supervisord.org](https://supervisord.org/)
+9. Chrome DevTools Protocol. [DevTools Protocol Viewer](https://chromedevtools.github.io/devtools-protocol/)
+
+---
+
+## Appendix: Core Glossary
+
+| Term               | One-line explanation                                                             | Role in sandbox design                                                                    |
+| ------------------ | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Sandbox            | An execution environment that limits the impact of untrusted code                | Determines what the Agent can execute and the blast radius of errors                      |
+| Isolation boundary | Four kinds of limits: file, network, process, credentials                        | Constrains the resources and identities execution can reach                               |
+| Readiness check    | Per-component probes that determine whether a service can accept requests        | Prevents tasks from calling an environment that has not finished initializing             |
+| TTL                | The maximum time a sandbox is allowed to live                                    | Controls idle cost and resource usage on failure                                          |
+| Keep-alive         | Extends sandbox lifetime while a task is active                                  | Prevents long tasks from being destroyed midway, while still bounded by total lifetime    |
+| Supervisor         | A process supervision service that manages long-running processes in the sandbox | Unified startup, restart, logging, and status queries                                     |
+| CDP                | Chrome DevTools Protocol                                                         | The protocol channel through which the Agent drives the browser; exposure must be limited |
+| Xvfb               | Virtual X11 display                                                              | Lets Chromium run in headed mode and allows human handoff                                 |
+| noVNC              | Browser-side VNC client                                                          | The entry point for human viewing and handoff, not the primary automation channel         |
+| Orphan container   | A container that is running but has no record in the database                    | Causes resource and cost leaks; requires reconciliation and cleanup                       |
+| Idempotent destroy | Destroying the same sandbox repeatedly still returns success                     | Prevents retries from causing errors or leaving associated resources behind               |
+| Blast radius       | The scope a single error may affect                                              | Determines isolation level, approval rigor, and capacity redundancy                       |

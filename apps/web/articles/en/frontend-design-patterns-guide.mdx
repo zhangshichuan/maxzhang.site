@@ -1,0 +1,755 @@
+---
+title: 'Frontend Design Patterns: Engineering Scenarios and Trade-offs'
+summary: 'Starting from points of change and abstraction cost, this article discusses the applicable conditions of factory registries, composition and slots, adapters, proxies, strategy tables, observers, and state machines in frontend engineering, and uses dynamic forms, migration paths, and recomputable parameters to explain the cost, acceptance, and boundaries of putting patterns into practice.'
+category: 'Frontend'
+tags: ['Design Patterns', 'Frontend Engineering', 'Components', 'State Management', 'Trade-offs']
+author: 'Max Zhang'
+date: '2022-07-16'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+After a frontend page has been running for two or three years, what wears people out is often the same kind of change showing up in multiple places over and over. Adding a new form field type means editing the creation branch, the render entry point, and the validation logic; adding a new order status makes the boolean flags in the code start fighting each other; swapping out a third-party API forces business components to understand the external SDK's error codes. Design patterns are about exactly this kind of recurring change: gathering one class of change into a named structure, so that modifications have a fixed landing spot and the team can discuss it with the same word.
+
+There are two easily overlooked premises in this definition. Patterns do not eliminate change; they move it from scattered locations to some centralized location, and moving it to the wrong place makes originally intuitive code take a detour. The value of a pattern also does not come from the name itself, but from whether the encapsulated change happens often. A configuration item that is adjusted only once a year is clearer written directly at the call site than extracted into an interface layer. **A design pattern is a structured encapsulation of a point of change; naming provides communication, and gathering provides a predictable scope of modification.** This sentence runs through the whole article: every time a structure is introduced, it must also state what change it gathers, what cost it pays, and under what conditions it stops being worthwhile.
+
+The article does not retell the twenty-three classic patterns one by one. Creation, composition, behavior, and state management in frontend scenarios have their own constraints: the component tree, unidirectional data flow, rendering and side effects, module loading, and runtime type checking all change how classic object-oriented patterns land. The scope covers the common forms of creational, structural, and behavioral patterns in frontend engineering, how to decide where component state belongs, the debugging, testing, and migration costs after patterns land, and a complete example of a dynamic form. Reading the examples requires basic JavaScript, TypeScript, and React component experience; the example code uses `tsx` and `ts` syntax, and the judgments about the patterns themselves apply to most component frameworks.
+
+The article proceeds along the following route: Chapter 1 establishes a method for identifying points of change and calculating abstraction cost; Chapters 2 through 4 discuss creational, structural, and behavioral patterns respectively, with each section giving applicability conditions and counterexamples; Chapter 5 returns to the component itself, handling controlled and uncontrolled, lifting state, Context, derived state, and the relationship between boolean flags and state machines; Chapter 6 accounts for the indirect layers, consensus, types, testing, and migration costs after patterns land; Chapter 7 combines the earlier structures in a dynamic form example and gives reproducible comparison parameters; Chapters 8 and 9 give failure-mode troubleshooting, a code review checklist, acceptance criteria, and scope and boundaries; Chapter 10 closes the judgment. Two diagrams in the text are used for choosing patterns and weighing investment respectively, and the body explains how to read them.
+
+---
+
+## 1. Patterns and Points of Change
+
+Chapter 0 described design patterns as structured encapsulation of points of change, but points of change do not automatically appear in requirements documents. The problem Chapter 1 solves is: how to identify positions worth abstracting from commit history and day-to-day changes, how to estimate the ongoing cost that abstraction brings, and which signs indicate that abstraction has gone beyond what is necessary.
+
+### 1.1 What Patterns Solve
+
+A pattern gives a set of repeatedly validated structures and role relationships, so that the same class of change is concentrated in one place. It provides two layers of value. At the communication layer, saying "put a registry here" or "use a migration table here" is faster than explaining ten lines of branching one by one, but this compressed package holds only if members share an understanding of the structure; if everyone's mental registry is different, the name instead masks disagreement. At the isolation layer, adding a new type changes the registry, adding a new cross-cutting behavior changes a wrapper layer or a Hook, and callers do not need to change along with it.
+
+Frontend pattern forms differ noticeably from classic object-oriented examples. The component tree itself provides composition and nesting mechanisms, props and children take on part of the interface responsibility, state updates and side effects have a fixed lifecycle, the type system constrains structure at compile time, and the module system handles instance sharing. Mechanically copying class diagrams usually produces more convoluted code: a button with only three fixed types gets split into an abstract factory, concrete factories, and a product interface, and adding one button type requires creating three files while the benefit never appears. A more suitable frontend approach is often a mapping object, a function, or an explicit union type for state.
+
+The value of pattern names also depends on team conventions. In the same repository, one place called `registry`, another called `handlers`, and another called `strategies` may point to the same kind of mapping table, and search and maintenance will miss part of it as a result. Writing naming into the code review checklist or team documentation saves more effort than re-explaining it at every review.
+
+Patterns cannot eliminate change itself; they only gather change into a chosen location. If the gathering point is chosen correctly, new requirements concentrate in one or two files; if it is chosen incorrectly, originally scattered but intuitive changes become centralized but roundabout changes. Whether the gathering point is chosen correctly depends on change records and modification scope, not on preference for structure.
+
+### 1.2 Identifying Points of Change
+
+Identifying points of change relies on historical records; intuition can only serve as a clue. Look at commits from the last six months to a year and record which files are often modified together, which conditional branches grow with every release, and which components copy similar wrapper code across multiple pages. During review you can also maintain a simple change record table, writing down the requirement date, affected modules, number of modified files, and number of new branches; the data does not need to be complex, and a few consecutive iterations of records will reveal recurring patterns.
+
+Common signals include: the same component getting a third variant, the same API getting a fourth kind of error handling, the same form getting a fifth field type, the same permission check being copied to three pages, and the types of the same third-party SDK starting to seep into business components. The table below classifies these signals by point of change and lists optional pattern structures and their main costs.
+
+| Point of Change       | Typical Signal                                                                      | Optional Structure           | Main Cost                                         |
+| --------------------- | ----------------------------------------------------------------------------------- | ---------------------------- | ------------------------------------------------- |
+| Object creation       | Constructing or importing by type branch; new types change the entry point          | Factory function, registry   | An extra layer of dispatch and registration       |
+| Component composition | Multiple pages copy wrapper logic or layout structure                               | Composition, slots, wrappers | Deeper component tree, scattered structure        |
+| Behavior branching    | The same function keeps adding parallel conditions                                  | Strategy table               | Needs a default branch and interface conventions  |
+| State transitions     | Multiple boolean flags are mutually exclusive; illegal combinations start appearing | Enum state, state machine    | Needs maintaining states and a transition table   |
+| Cross-layer calls     | Business code directly depends on external service types and errors                 | Adapter, facade              | An extra layer of mapping and capability trimming |
+
+Read the table from the signal on the left to the cost on the right, rather than applying a structure as soon as you see a signal. Change frequency matters more than change count: if a field type has not changed for half a year, continuing to write it directly is reasonable even if it has appeared a third time; if a class of rules grows every quarter, it is worth organizing into a table in advance even if there are currently only three. In practice you can use the "rule of three" as a starting threshold: consider abstraction after the same kind of change appears three or more times, and allow duplication before the third time. This threshold is a rule of thumb, not a law of physics; if you already know clearly that five rules of the same kind will be integrated next quarter, designing the interface in advance is equally reasonable, and the key is being able to state the frequency basis.
+
+You also need to distinguish "the kind of change" from "the way the change is implemented." If every new requirement modifies different sections of the same function, the change is concentrated in behavior branching; if every time you copy the same component and then change its internal structure, the change is concentrated in the composition approach; if every time you add field conversion for a backend API, the point of change is more likely at the cross-layer boundary. If the point of change is located incorrectly, no matter how refined the subsequent pattern selection is, it will take a detour.
+
+### 1.3 Abstraction Cost
+
+The cost of abstraction consists of four parts: an extra layer of indirect calls, an extra file to maintain, an extra type or configuration that must be modified in sync, and an extra piece of context a newcomer must understand. The first three are visible on the day of introduction; the last grows with team size. In a module maintained by three people, an extra wrapper layer is just one more jump; in a module maintained by thirty people across multiple teams handing off to each other, every extra layer must be re-explained in handoff documents and troubleshooting paths.
+
+The annual cost of indirect layers can be written as a discussable estimate:
+
+`C_year = L × P × t × W`
+
+where `L` is the average number of wrapper layers from entry to implementation, `P` is the number of engineers who regularly maintain the module, `t` is the time each person spends per week looking across layers and confirming data flow (hours/person/week), and `W` is the number of working weeks in a year, so `C_year` is in hours/year. Substituting a set of parameters with stated assumptions: `L = 3`, `P = 8`, `t = 0.25`, `W = 48`, gives `3 × 8 × 0.25 × 48 = 288` hours/year. These numbers are used to show the calculation structure and do not represent statistics from any real team; changing `t` to 0.1 hours/person/week lowers the result to 115.2 hours/year, and lowering the layer count to 2 gives 192 hours/year. Laying out `L`, `P`, and `t` during review gives the discussion a shared input.
+
+Whether abstraction is worthwhile must also be compared with the repeated modification time it saves. Let the average time for directly modifying one requirement of the same kind be `Td` hours, the average time after introducing the pattern be `Tp` hours, the number of such requirements per year be `f`, the one-time introduction cost be `Cintro` hours, amortized straight-line over `A` years without discounting, and the annual maintenance cost be `C_year` hours/year. Then the annual net benefit of introducing the pattern (hours/year) is:
+
+`Annual net benefit = f × (Td − Tp) − (Cintro ÷ A + C_year)`
+
+Setting net benefit to zero gives the break-even frequency `f* = (Cintro ÷ A + C_year) ÷ (Td − Tp)`. Below is a set of parameter scenarios independent of the previous paragraph: assume fewer wrapper layers and a team size of 2, with `L = 1`, `P = 2`, `t = 0.125` hours/person/week, `W = 48`; using the same annual cost formula gives `C_year = 1 × 2 × 0.125 × 48 = 12` hours/year. Then take `Cintro = 16` hours, `A = 2` years, `Td = 6` hours, `Tp = 2` hours, giving `f* = (16 ÷ 2 + 12) ÷ (6 − 2) = (8 + 12) ÷ 4 = 5` times/year. If this kind of requirement appears 8 times a year, the annual net benefit is `8 × 4 − 20 = 12` hours/year; if it appears 3 times a year, the annual net benefit is `3 × 4 − 20 = −8` hours/year, and direct implementation is more worthwhile. If `Tp` is adjusted to 4 hours, the break-even frequency becomes `(16 ÷ 2 + 12) ÷ (6 − 4) = 10` times/year, showing that the efficiency of the abstraction itself also affects the conclusion.
+
+This model gives a positive break-even frequency only when `Td > Tp` and all parameters are non-negative; when `Td ≤ Tp`, the pattern does not save time on a single modification, the denominator is not positive, and the abstraction cost cannot be recovered through requirements of the same kind. The model uses straight-line amortization, excludes discounting, and does not account for defect risk, debugging cost, or time value; it is suitable as a starting point for structured discussion and should not be treated as an accurate forecast.
+
+Writing the cost into a technical proposal is more useful than saying verbally that it "feels a bit complex." The proposal can explicitly list the number of wrapper layers, the number of new files, the type locations that must be modified in sync, the expected change frequency, and the break-even frequency, so reviewers can judge whether the abstraction is worthwhile and whether a lighter structure can be used first to validate it.
+
+### 1.4 Counterexamples of Over-Abstraction
+
+Consider a hypothetical counterexample design: a product card component that renders about 40 lines is split into five files—container, view, state, styles, and adapter—and defines four interfaces, while there is currently only one variant. Changing one display field requires modifying four files in sequence: adapter output, state mapping, view props, and container pass-through; troubleshooting one rendering issue means the call stack passes through five layers; a newcomer cannot find the actual render entry point on their first day. All the abstraction cost has been paid, and the benefits of isolating change and communicating have not appeared even once.
+
+To judge whether something is over-abstracted, look at the modification scope of the next requirement of the same kind. After classifying requirements of the same kind, spot-check the most recent implementations: if the change is concentrated in one file and within a few dozen lines, the current abstraction is effective; if every time it crosses four or more files and includes layers that only pass through, the abstraction is amplifying change. Another check is to ask "if this wrapper layer is deleted, which callers need to change": if the answer is zero, or involves only the interior of the same file, the wrapper layer may not carry an independent responsibility.
+
+The "rule of three" can be made more concrete: allow duplication before the same kind of change appears three times; when it appears the third time, put the three implementations side by side, compare their differences, and then decide whether to extract a function, a mapping table, a component, or a state machine; after abstracting, observe the number of modified files in the next one or two changes and use measured results to confirm the benefit. Duplicated code can at least be found by search; a wrong abstraction brings cross-layer dependencies and implicit conventions, which are more costly to discover.
+
+The decision tree below organizes the criteria of Chapter 1 into paths that unfold by location of change: first determine whether the change falls in the creation approach, the composition approach, or behavior and transitions, then combine frequency, change count, and boundary complexity to decide which structure to use. In the tree, mint nodes indicate structures to consider first in most projects, and amber nodes indicate structures that require an extra state diagram or boundary mapping and whose complexity should be confirmed first.
+
+<Tree
+  root="Is the change worth abstracting?"
+  label="Choosing frontend structures by location and frequency of change"
+  caption="A decision tree starting from the point of change: when frequency is insufficient, stop at direct implementation; the three branches are entered only when their conditions hold."
+>
+  <TreeNode title="Creation approach" note="Producing objects by type or configuration">
+    <TreeNode title="Few types and stable" note="Import or construct directly" />
+    <TreeNode title="Many types, decided at runtime" note="Factory function or registry" tone="mint" />
+  </TreeNode>
+  <TreeNode title="Composition approach" note="Wrappers, slots, and boundary adaptation">
+    <TreeNode title="Reusing cross-cutting behavior" note="Prefer custom Hooks, wrap components when necessary" />
+    <TreeNode title="Structure decided by the caller" note="children, named slots, or render props" tone="mint" />
+    <TreeNode
+      title="External APIs have inconsistent shapes"
+      note="Adapters contain conversion and errors"
+      tone="amber"
+    />
+  </TreeNode>
+  <TreeNode title="Behavior and transitions" note="Branching, notification, and ordered processing">
+    <TreeNode title="Parallel rules" note="Strategy table mapping" />
+    <TreeNode title="Ordered state transitions" note="Enum state plus transition table" tone="amber" />
+    <TreeNode title="One-to-many notification" note="Observer with explicit cleanup" />
+  </TreeNode>
+</Tree>
+
+When reading this tree, look first at the root question, then follow the actual point of change downward. If a branch's trigger condition has not appeared—for example, a field type is added only once a year—stop directly at "Import or construct directly"; if the branch has appeared but the frequency is low, keep the duplication and record the change first; if the branch frequency is high and complexity is rising, then enter the corresponding structure in Chapters 2 through 4. The purpose of the tree is to help the team articulate the order of judgment, avoiding picking a name from the pattern catalog first and then looking for a scenario.
+
+---
+
+## 2. Creational Patterns
+
+Chapter 1 gave a method for judging whether a change is worth abstracting. Creational patterns handle the most common category of such change: how an object or component instance is produced. In frontend code, creational change usually shows up as selecting an implementation by an identifier, assembling a complex configuration step by step, or sharing a long-lived instance. Chapter 2 discusses factories and registries, builders, and module singletons in turn, and ends with the criteria for choosing among them.
+
+### 2.1 Factory and Configuration
+
+A factory gathers the "create an object based on its type" branching into one place: the caller passes a type and parameters and does not care where the concrete implementation comes from. In frontend code, the more common form than a class factory is a registry: an object or map that maps type identifiers to components or functions, so adding a new type means adding one registration entry. Here is a registry example for field rendering:
+
+```tsx
+import type { ComponentType } from 'react'
+
+type FieldType = 'text' | 'number' | 'select' | 'date'
+
+type FieldProps = {
+  field: { type: FieldType; label: string }
+  value: unknown
+  onChange: (value: unknown) => void
+}
+
+const renderers: Record<FieldType, ComponentType<FieldProps>> = {
+  text: TextField,
+  number: NumberField,
+  select: SelectField,
+  date: DateField,
+}
+
+function Field(props: FieldProps) {
+  const Renderer = renderers[props.field.type]
+  if (!Renderer) throw new Error('unknown field type: ' + props.field.type)
+  return <Renderer {...props} />
+}
+```
+
+The type union `FieldType` is not decoration here. TypeScript's union types combine several types into "the value belongs to one of them," and literal unions can restrict valid values to a finite set[3]. Once the registry is declared with `Record<FieldType, ...>`, omitting a field type produces a compile-time error; types read from external JSON can still be misspelled at runtime, so a lookup hit check and an explicit error cannot be omitted. Silently returning `null` turns a configuration error into a blank page, and the troubleshooting cost is far higher than a single exception.
+
+Components in a registry must share a consistent props contract. If the props structures of different fields differ greatly, the caller has to branch on the type before passing arguments, which cancels out the registry's role of isolating change. When there are many types or the components are large, you can split the registry by route or field category and switch large field components to on-demand loading; Chapter 7 explains this kind of splitting together with dynamic imports. Note that a registry is not better the bigger it gets: cramming every type into one file enlarges both the compilation dependencies and the code review scope. Grouping by business domain lets each group maintain only its own set of mappings.
+
+### 2.2 Builder and Forms
+
+A builder suits scenarios that "assemble a complex configuration step by step," such as multi-step forms, query builders, or report filters. It separates the assembly process from the final structure, with each step providing explicit defaults or constraints, and finally produces the result object. Frontend implementations usually do not need a class; a chain of functions that return a new configuration is enough:
+
+```ts
+type Query = {
+  where: Array<[string, string]>
+  orderBy?: string
+  limit?: number
+}
+
+type QueryBuilder = {
+  where: (field: string, value: string) => QueryBuilder
+  orderBy: (field: string) => QueryBuilder
+  limit: (n: number) => QueryBuilder
+  build: () => Query
+}
+
+function createQuery(initial: Query = { where: [] }): QueryBuilder {
+  const next = (patch: Partial<Query>): QueryBuilder => createQuery({ ...initial, ...patch })
+  return {
+    where: (field, value) => next({ where: [...initial.where, [field, value]] }),
+    orderBy: (field) => next({ orderBy: field }),
+    limit: (n) => next({ limit: n }),
+    build: () => initial,
+  }
+}
+```
+
+This implementation returns a new configuration object on every call and does not mutate the previous layer's state. Frontend state comparison, logging, and undo history all rely on reference changes, and in-place mutation breaks these mechanisms. If the query builder needs boundary validation, put the validation in `build` or in the corresponding step and name the field and the invalid value in the error message; this is more reliable than making the caller guarantee that the configuration is complete.
+
+The risk with builders is over-design. For a three-field form, writing an object literal directly is clearer, because the reader can see the complete structure at a glance; when there are many fields, complex combination rules, and several pages reusing the same set of filter conditions, separating the assembly steps pays off. You can turn the criterion into a question: can the caller correctly assemble a valid configuration without reading the internal implementation? If not, a builder or factory function provides the constraints; if the object literal itself is already short and clear, keep the direct form.
+
+### 2.3 Singleton and Modules
+
+ES modules are often treated as the lightest singleton mechanism in frontend code. The Node.js documentation states that ES modules are resolved and cached by URL[2], and the module specification organizes modules into a dependency graph, where each module explicitly declares its dependencies and exports bindings[1]. Within the same module graph, multiple importers receive the same module instance and export bindings, so a global store, configuration object, or HTTP client can be shared through module-level variables.
+
+This "singleton" has a clear scope boundary. It holds only within the same runtime module graph: different browser tabs each load the modules and do not share in-memory state; in a server-side rendering environment, module-level variables may be reused across multiple requests in the same process. If user information, tenant configuration, or permission sets are placed in module-level variables, concurrent requests contaminate each other, so such state should be passed through context, parameters, or a request-level container. Long-lived infrastructure, such as loggers, telemetry clients, and read-only configuration, is better suited to module singletons, because their lifecycle matches the page or process and does not change with an individual request.
+
+Another hazard of module singletons is test isolation. When test cases share mutable state, a modification in an earlier case affects a later one, and changes in execution order cause random failures. You can expose an explicit reset function, or wrap the singleton in an injectable factory so tests can create independent instances:
+
+```ts
+let client: ApiClient | null = null
+
+export function getApiClient(): ApiClient {
+  client ??= createApiClient(config)
+  return client
+}
+
+export function resetApiClientForTests(): void {
+  client = null
+}
+```
+
+The reset function should be called explicitly as part of the test boundary, so that test code does not depend on module load order. For components that need multiple coexisting instances, such as two editors or two independent forms open at the same time, a module singleton is not appropriate; an upper-level container should hold the instances and inject them through props or Context. A singleton suits stable dependencies of which there is "exactly one globally," not state of which "there is usually one per page."
+
+### 2.4 Choosing Creational Patterns
+
+When choosing a creational structure, check three questions in order: is the number of types stable, does the creation process involve multi-step assembly, and does the caller need to know the concrete implementation. When there are few, stable types, direct import or direct construction is clearest; when there are many types decided at runtime, use a registry; when the creation process has multiple steps, defaults, or validation rules, use a builder; when multiple modules share the same long-lived instance, use a module singleton and prepare a reset mechanism.
+
+| Scenario                                               | Recommended approach | Approach to avoid                  | Basis for the decision                                                 |
+| ------------------------------------------------------ | -------------------- | ---------------------------------- | ---------------------------------------------------------------------- |
+| Up to three fixed components                           | Direct import        | Building a factory system for each | Types are stable, branching is short, direct reading is clearer        |
+| Ten or more types or runtime configuration             | Registry             | Long conditional branch chains     | A new type is concentrated into one registration entry                 |
+| Multi-step configuration with defaults and validation  | Builder function     | One huge configuration literal     | The assembly process and validity constraints need explicit expression |
+| Global logging, telemetry, and read-only configuration | Module singleton     | Creating one per component         | The lifecycle matches the page and a single exit point is needed       |
+
+When the caller needs to know the concrete type, direct import is better than a factory, because a factory hides the type relationship without reducing the cost of understanding; when the caller does not need to know where the implementation comes from, a factory function or registry makes sense. Frontend code rarely needs a full factory method inheritance hierarchy; a function returning an interface plus a registry usually fits the component model better. Once you decide to use a registry, you must also decide the source of types, the props contract, how unknown types are handled, and the granularity of registry splitting. If these boundaries are not settled clearly, the factory only moves the original conditional branches to another location and leaves them there.
+
+---
+
+## 3. Structural Patterns
+
+Chapter 2 addressed how instances are created; Chapter 3 deals with how instances are composed once they exist. In the frontend, the units of composition are components, props, children, slots, and module boundaries. The value of structural patterns lies in making composition relationships explicit and replaceable, without affecting callers when an implementation is swapped out. Below we discuss decorators and higher-order components, composition and slots, adapters, proxies and lazy loading, and facades and SDKs in turn.
+
+### 3.1 Decorators and Higher-Order Components
+
+A decorator adds behavior without modifying the original object. In the frontend component system, the common form is the higher-order component: it takes a component and returns a new component with authentication, telemetry, or an error boundary attached. Here is an example of an authentication wrapper:
+
+```tsx
+import type { ComponentType } from 'react'
+
+function withAuth<P extends object>(Wrapped: ComponentType<P>) {
+  function WithAuth(props: P) {
+    const session = useSession()
+    if (!session) return <LoginPrompt />
+    return <Wrapped {...props} />
+  }
+  WithAuth.displayName = `withAuth(${Wrapped.displayName || Wrapped.name || 'Component'})`
+  return WithAuth
+}
+```
+
+Wrapper layers deepen the component tree, and prop forwarding and naming conflicts grow along with them. When multiple higher-order components are stacked, a chain of `WithXxx` entries appears in the debug panel, and tracking down which layer rewrote a given value requires expanding them one by one; if a wrapper does not set `displayName`, the component name degrades to a generic wrapper, and the readability of performance profiles and error stacks suffers. When forwarding props, you also need to be explicit about which props the wrapper consumes and which continue to the inner component, so that same-named attributes do not overwrite each other.
+
+Now that Hooks have become the primary reuse mechanism, most cross-cutting logic can be written directly as a custom Hook, with one fewer component wrapper and easier composition and testing. Higher-order components still have their place: when you need to wrap the rendered structure, intercept rendering of a subtree, or maintain legacy logic from the class component era. Old-style experimental decorators require compiler configuration such as `experimentalDecorators` in TypeScript, and the support range for standard decorators across frameworks and build chains needs to be confirmed against the TypeScript version and toolchain in use; before applying decorators to classes or methods for cross-cutting logic, check the project configuration, and when composing components, prefer explicit wrappers and custom Hooks. Before choosing a wrapper layer, ask whether the new behavior needs to change the rendered output; if it does not, a Hook is usually lighter.
+
+### 3.2 Composition and Slots
+
+Composition hands structural control to the caller through children, named slots, or render props. The container component owns data, state, and overall layout, while the content is decided externally; compared with inheritance, the advantage of composition is that structure can vary at runtime—a modal component can accept arbitrary content without creating a new subclass for each kind of content.
+
+React's children is the lightest form of slot, suitable for placing an already-written subtree inside a container; when the caller needs to decide what to render based on data inside the container, render props or callback children can pass parameters; some component systems provide named slots that name multiple content regions separately. Whichever form is used, the component contract must be spelled out: which regions are provided externally, which the component renders itself, what data the container passes to the slot, and whether there is a default fallback for empty content. When the contract is unclear, callers come to depend on internal DOM structure and style class names, and later layout adjustments become breaking changes.
+
+The cost of composition is scattered structure. Reading a page means jumping back and forth between parent and child components, and over-splitting can scatter a single page's structure across a dozen files. You can give containers clear responsibilities: data fetching, error states, and the layout skeleton; content components handle specific presentation; the page layer decides which content goes into which region. With this split, changing a presentation block does not require understanding the container's internals, and changing data logic does not require traversing every content component.
+
+### 3.3 Adapters and Interfaces
+
+An adapter converts an external interface into a unified internal shape. Third-party SDKs, legacy APIs, and the response structures of different payment channels are all good candidates for adaptation at the boundary. Business code depends on a stable interface defined internally; when a vendor is replaced, the adapter implementation is replaced, and business modules do not need to be modified along the call chain.
+
+An adapter needs to close off at least three kinds of differences: data shape, error semantics, and lifecycle behavior. Data shape includes field renaming, flattening nested structures, and default values for nulls; error semantics include error codes, timeouts, empty responses, and responses where "the HTTP status is successful but the business operation failed"—all of these should be converted into a unified internal error type so that business code handles only one error contract; lifecycle behavior includes cancellation, retry, and timeout cleanup—if the external SDK provides a cancellation mechanism, the adapter must expose it as an internally usable interface, otherwise request pile-ups happen without the business layer knowing.
+
+Place adapters at the boundary, not deep inside the business logic. If business components depend directly on the external SDK's types and exception classes, replacing the vendor drags in the entire module; putting the adapter in the API layer or service layer keeps external details from leaking into the view layer. Adapters also hide information: if the external interface has a capability but the internal interface has no corresponding field, the business layer cannot use it; when designing the internal interface, preserve the necessary extension points, such as passing through the raw response or providing an explicit escape hatch, so that you do not hard-add a field to the internal interface every time a special field comes along.
+
+### 3.4 Proxy and Lazy Loading
+
+A proxy controls access without changing the interface. Image lazy loading, API caching, permission checks, and component lazy loading in the frontend can all be seen as proxies: the caller sees the same interface or component, with access timing and permission control added behind it. Proxies and decorators are structurally similar but differ in intent: a proxy controls whether and when access happens, while a decorator adds behavior before and after access.
+
+React's `lazy` defers loading component code until the first render; rendering suspends while loading, so `Suspense` is needed to show a loading state; `lazy` relies on dynamic `import()`, which usually requires bundler or framework support, and the imported module must provide a default export[9]. Dynamic `import()` returns a Promise that resolves to a module namespace object[1]. Here is an example of loading a preview panel on demand:
+
+```tsx
+import { lazy, Suspense } from 'react'
+
+const Preview = lazy(() => import('./Preview'))
+
+function Panel({ open }: { open: boolean }) {
+  if (!open) return null
+  return (
+    <Suspense fallback={<div>Loading...</div>}>
+      <Preview />
+    </Suspense>
+  )
+}
+```
+
+This code splits the component code out of the first-screen dependencies, requesting the corresponding module only when the user opens the panel. Splitting also introduces new failure paths: network failures, load timeouts, and old pages requesting old chunks after a code version update can all make lazy loading fail. Real projects need to pair it with error boundaries, retry entry points, or resource preloading strategies; if the panel is opened very frequently, preloading or reverting to a static import may be more appropriate, and whether splitting is worthwhile should be judged against the first-screen size budget and the interaction path.
+
+A proxy adds one level of indirection. On performance-sensitive paths, such as scroll handlers that run every frame or input validation that fires frequently, the overhead of the proxy layer needs to be judged with measurement data—do not assume it is cheap. Providing a switch to bypass the cache or permission check during debugging lets you quickly determine whether the problem is in the proxy layer or the business logic; the bypass switch must be restricted to the development environment or controlled configuration, to avoid a permission gap caused by misuse in production.
+
+### 3.5 Facade and SDKs
+
+A facade wraps a set of complex calls into a simple interface. An upload component may involve signing, chunking, retry, progress, and cancellation behind the scenes, while the business layer just calls `upload(file)` to submit a task; payment, rich text editors, and map components also commonly use facades to consolidate initialization and teardown flows. Facades suit SDKs delivered across teams: consumers depend on a small set of stable methods, while internal protocols and implementations can evolve independently.
+
+The risk of a facade is that capabilities get trimmed. When consumers need finer control, the facade either exposes the underlying object or keeps adding parameters until it becomes another complex interface. A more robust design provides both common entry points and a controlled escape hatch—for example, returning a result object with an underlying handle, or offering an `advanced` option that lets special cases inject custom handling. Keep the common entry points simple, and give the escape hatch a clear name and documentation, so that special requirements do not drag the main interface into complexity.
+
+What structural patterns have in common is that they make a certain kind of relationship explicit while introducing new boundary costs. The table below organizes these five structures by the change they encapsulate, to make comparison and selection easier:
+
+| Structure         | Encapsulated change           | Typical frontend scenario                   | Main cost                                      |
+| ----------------- | ----------------------------- | ------------------------------------------- | ---------------------------------------------- |
+| Decorator wrapper | Behavior before/after access  | Authentication, telemetry, error boundaries | Deeper component tree, complex prop forwarding |
+| Composition slots | Structure decided by caller   | Modals, cards, layout containers            | Scattered structure, contract maintenance      |
+| Adapter           | External interface shape      | Third-party SDKs, legacy APIs               | Extra mapping layer, limited extension info    |
+| Proxy             | Access timing and permissions | Lazy loading, caching, permission checks    | Indirection overhead and debugging bypasses    |
+| Facade            | Collection of complex calls   | Upload, payment, editors                    | Trimmed capabilities, hard escape-hatch design |
+
+This table shows the cost structure, not a recommended order: although all of these are called "encapsulation," a wrapper layer adds component tree depth, an adapter adds mapping and information loss, and a proxy adds access timing and failure paths. Confirming which category the point of change belongs to before choosing a structure can keep you from using a decorator to solve an interface-shape problem, or a facade to handle structure that the caller genuinely needs to control.
+
+---
+
+## 4. Behavioral Patterns
+
+Chapter 3 dealt with how components and modules are composed; Chapter 4 turns to how logic flows. Behavioral changes in the frontend cluster in five places: parallel rules, one-to-many notification, state transitions, operation history, and sequential processing. These correspond to strategy tables, observers, state machines, commands, and chains of responsibility. Understanding the control flow of these structures matters more than memorizing pattern names.
+
+### 4.1 Strategy and Rule Tables
+
+A strategy hides a set of interchangeable, parallel algorithms behind a unified interface. Frontend rule validation, price calculation, permission checks, and analytics event mapping all fall into this category. In implementation, a mapping table plus a set of pure functions usually fits the frontend better than class inheritance: the caller selects a function by a type key, adding a strategy means adding one mapping entry, function inputs and outputs stay consistent, and tests can construct the function arguments directly.
+
+```ts
+type RuleName = 'required' | 'maxLength' | 'pattern'
+
+type RuleContext = { limit?: number; regex?: RegExp }
+
+type Rule = (value: unknown, context: RuleContext) => string | null
+
+const rules: Record<RuleName, Rule> = {
+  required: (value) => (value === '' || value === null || value === undefined ? 'Required' : null),
+  maxLength: (value, context) => (String(value).length <= (context.limit ?? 0) ? null : 'Exceeds length limit'),
+  pattern: (value, context) => (!context.regex || context.regex.test(String(value)) ? null : 'Format mismatch'),
+}
+
+function validate(name: RuleName, value: unknown, context: RuleContext = {}): string | null {
+  const rule = rules[name]
+  if (!rule) throw new Error('unknown rule: ' + name)
+  return rule(value, context)
+}
+```
+
+A rule table needs explicit handling of unknown keys. Without a default branch, a misspelled rule name in configuration is silently skipped, the form appears to pass validation, and the problem only surfaces in production; throwing at the mapping lookup or returning a structured error exposes configuration problems earlier. Rule names read from external configuration cannot be fully constrained by the type system, so runtime validation is still necessary; for rule names internal to the code, a union type moves spelling mistakes to compile time[3].
+
+Strategies suit parallel relationships, not logic with sequential dependencies or state transitions. When the result of rule A determines whether rule B runs, the order itself is part of the logic, and a chain of responsibility or an explicit flow function is more appropriate; when rules change system state, the transition constraints provided by a state machine are clearer. Keeping strategy functions pure has another benefit: the same strategy can be reused in client-side validation, server-side re-checking, and tests, without producing different results because it depends on component state.
+
+### 4.2 Observer and Subscription
+
+The observer lets one event source notify multiple subscribers. Frontend state library subscriptions, WebSocket message dispatch, and cross-module event notification all use this structure. The event source maintains a set of subscribers and iterates over them to notify when state or events change; subscribers do not need to know about other subscribers.
+
+The most common subscription failure is leakage. If a component does not unsubscribe on unmount, the callback keeps holding component state or closure references, leading to repeated execution, memory usage, and stale state being written back. A clean subscription contract should return an unsubscribe function that the caller invokes on unmount or when dependencies change; the unsubscribe function should be idempotent when called repeatedly, to avoid errors when cleanup order changes. When multiple subscriptions are scattered across multiple places, a centralized registry can record the unsubscribe functions and clean them all up when the component or module is destroyed.
+
+The following approach keeps subscription and cleanup in the same scope, so readers can directly see the lifecycle pairing:
+
+```ts
+function subscribeToChannel(channel: Channel, onMessage: (msg: Message) => void) {
+  const unsubscribe = channel.subscribe(onMessage)
+  return () => unsubscribe()
+}
+```
+
+Event buses should be used within limits. Global events make data flow hard to trace: any module can emit events and any module can listen, so during debugging it is hard to determine who triggered a state change; relationships that can be expressed with props, Context, or explicit service calls gain implicit dependencies when moved into a global event bus. Event buses suit weak cross-module relationships, such as notification centers, analytics collection, and cross-window messages; when subscribers need to know event order strictly, the observer degenerates into an implicit chain of responsibility, and an explicit pipeline is easier to verify. Subscription callbacks should also avoid heavy computation or throwing uncaught exceptions; one failing subscriber should not stop other subscribers from receiving events.
+
+### 4.3 State Machines
+
+A state machine writes states and transitions out explicitly, and suits scenarios where the number of states is limited, transition rules are clear, and illegal states need to be excluded. The transition table below describes four states of form submission and the legal events:
+
+```ts
+type State = 'idle' | 'submitting' | 'done' | 'error'
+type Event = 'submit' | 'success' | 'failure' | 'retry'
+
+const transitions: Record<State, Partial<Record<Event, State>>> = {
+  idle: { submit: 'submitting' },
+  submitting: { success: 'done', failure: 'error' },
+  error: { retry: 'submitting' },
+  done: {},
+}
+
+function transition(state: State, event: Event): State {
+  const next = transitions[state][event]
+  if (!next) throw new Error('invalid transition: ' + state + ' / ' + event)
+  return next
+}
+```
+
+The value of a state machine lies in rejecting illegal transitions. A form that is submitting cannot be submitted again, a completed order cannot return to pending payment, and a playing player cannot skip pause and stop directly; writing these rules in a transition table makes them easier to check than scattering them across multiple event handlers. TypeScript's discriminated unions let each state carry its own fields, so after narrowing you access fields by state, and a `never` branch can check whether a `switch` covers all states[4]. In this way, "which states exist" is defined by types, "how transitions happen" is constrained by the transition table, and render branches can catch omissions at compile time.
+
+Not every component needs a state machine. A toggle with two states and one transition is more direct with a boolean; when states exceed four, transitions cross over, or illegal events need to be rejected, the readability and testability of a transition table start to pay off. One caveat: reaching a threshold in the number of states is not by itself proof that a state machine is warranted; if four states have no illegal transitions between them, an enum plus conditional branches is equally clear. The criterion is whether transition rules need constraints, and whether side effects need to be triggered uniformly after specific transitions.
+
+Requests, analytics, and cleanup after state changes should be handled uniformly alongside transitions, rather than scattered across event handlers. For example, entering `submitting` starts the request and records the start time, entering `done` or `error` clears the timer, and entering `error` keeps the retry entry point. Keep the transition function pure and place side effects after the transition result or in a unified effect layer, so testing transition rules does not require mounting components.
+
+### 4.4 Command and Undo
+
+A command encapsulates an operation as an object containing the information needed to execute and undo it. Editor undo/redo, canvas operation history, and operation replay in collaborative applications all rely on this structure. The key to implementing the command pattern in the frontend is choosing the history representation: store full document snapshots, or store operation diffs.
+
+We can compare the two with a storage model. Let the document snapshot size be `S`, the average size of a single-step operation diff be `D`, and the history depth be `H`. If each step stores an independent snapshot, history usage is about `H × S`; if one base snapshot plus per-step diffs is stored, usage is about `S + H × D`. Substituting the assumed parameters `S = 200` KB, `D = 2` KB, `H = 100`: the snapshot approach is `100 × 200 = 20,000` KB, about 19.5 MB (at 1 MB = 1024 KB); the diff approach is `200 + 100 × 2 = 400` KB, about 0.39 MB. The diff approach is far smaller in storage, but undo requires replay or maintaining inverse operations, and generating and merging diffs for complex operations is harder; when the document is small, the snapshot approach has lower implementation cost. The choice should consider history depth, fluctuation in per-step diff size, and the need to restore to an arbitrary step.
+
+The formula assumes snapshot size and per-step diff size are roughly stable; with complex document structures, a single-step diff may be far larger than average, so you should measure on the real operation distribution and keep a compression strategy, such as saving a checkpoint every few steps. Command history also needs a cap: storing operations without limit causes memory to grow continuously; keeping the most recent 50 to 100 steps can serve as a starting assumption, with the specific number calculated from document size and memory budget rather than treated as a fixed standard.
+
+A command object should contain the minimal context needed for execution, avoiding stuffing the entire component instance or page state into the command. The minimal context includes the target identifier, values before and after the change, and necessary coordinates or selection information; undo restores the view from this information, and execution does not depend on volatile closures. Frontend undo is a local view operation and is a separate matter from backend writes: write operations already committed to the server need idempotency keys, compensation, or inverse operations, and cannot rely on local undo commands to roll back server state. Keeping the two separate avoids the inconsistency of "undo succeeded but the server has already written."
+
+### 4.5 Chain of Responsibility and Middleware
+
+A chain of responsibility arranges processing logic in sequence, with each node deciding whether to pass on or terminate. Frontend request middleware, form validation pipelines, and permission check chains all belong to this structure. Unlike a strategy table, the key to a chain of responsibility is order: authentication before cache, logging wrapping retry, data transformation after validation; change the order and the behavior changes.
+
+Middleware must be able to short-circuit. When authentication fails or parameter validation fails, the node returns an error or response directly without calling subsequent nodes; a chain that cannot short-circuit carries invalid requests to the deepest layer and also triggers side effects. Nodes on the chain should also agree on input and output shapes: each node receives a unified context and returns a continue or terminate signal, without arbitrarily modifying unrelated fields of the shared object. Debugging a chain of responsibility is harder than debugging a single-layer function: after a request passes through multiple nodes, the error location is not obvious; you can record a trace identifier, input summary, and elapsed time at node boundaries, or provide a chain execution log in the development environment.
+
+The table below summarizes the five behavioral structures, ordered by control flow and applicable scale:
+
+| Structure               | Problem Solved                          | Typical Frontend Scenario                | Applicable Scale                            |
+| ----------------------- | --------------------------------------- | ---------------------------------------- | ------------------------------------------- |
+| Strategy table          | Selection among parallel rules          | Validation, pricing, permission checks   | Three or more parallel rules                |
+| Observer                | One-to-many notification                | State subscription, message dispatch     | Multiple subscribers with cleanup needed    |
+| State machine           | State and transition constraints        | Forms, orders, players                   | Four or more states or crossing transitions |
+| Command                 | Undoable and replayable operations      | Editors, canvases                        | History and undo needed                     |
+| Chain of responsibility | Ordered processing and short-circuiting | Request middleware, validation pipelines | Three or more processing nodes              |
+
+What these structures share is writing implicit control flow as explicit rules. To choose among them, first observe the existing control flow in the code: lots of parallel selection suggests a strategy table, lots of notification relationships suggests a subscription contract, lots of states and illegal combinations suggests a transition table, a need for history suggests recording commands, and lots of ordering and short-circuiting suggests splitting into a chain of responsibility. Record the pattern name as an outcome, not as a starting point.
+
+---
+
+## 5. Components and State
+
+Chapter 4 wrote behavioral control flow as explicit rules. Patterns inside components have to answer another question: where state lives, who modifies it, and how it is derived from existing data. Choose the wrong location and a pattern degrades into a set of synchronization code; choose the right one and the component tree itself carries most of the organizational work. Chapter 5 starts with controlled and uncontrolled components, then discusses lifting state and context, derived state, and the transition from boolean flags to state machines.
+
+### 5.1 Controlled and Uncontrolled
+
+A controlled component's value is determined by parent or upper-level state; each input updates state through a change callback and passes the value back into the component. An uncontrolled component's value is stored by the DOM or inside the component, and upper levels read it on submit or when needed. Controlled is suitable for inputs that need immediate validation, field linkage, and formatting, because every change can be observed by the state flow; uncontrolled is suitable for forms with simple fields, many fields, or validation only on submit, since it reduces the upper-level updates triggered by each input.
+
+Mixed patterns are common in practice: fields that need linkage are controlled, while independent and numerous fields are uncontrolled, and everything is read together on submit. The key to mixing is consistency within the team and within the form, avoiding two different read timings for two fields of the same form; otherwise validation, reset, and error display behavior become hard to predict. You can write the form's "where values come from, when to validate, when to read" as a single contract, and implement the code according to that contract.
+
+Performance problems with controlled components usually come from parent re-renders, not from the controlled mechanism itself. Isolating an input into a child component so that state changes affect only that child, or having components subscribe to fine-grained slices of an external store, can reduce re-renders of unrelated fields. If the performance problem has been traced to re-rendering, first use render profiling to confirm which component is re-rendering repeatedly, then decide whether to split components, memoize callbacks, or adjust where state lives; converting all inputs to uncontrolled will not avoid the problem either, because the need for immediate validation and linkage does not disappear.
+
+The choice between controlled and uncontrolled ultimately depends on validation timing and data usage. If format errors need feedback or linkage needs to be triggered while typing, use controlled; if completeness only needs to be checked on submit, uncontrolled is lighter; if both scenarios must be supported, concentrate the controlled fields in one sub-region of the form and keep the rest uncontrolled, so the state flow does not span the entire page.
+
+### 5.2 Lifting State and Context
+
+When two sibling components need to share state, lift the state to their nearest common parent, let the parent hold the value and the update function, and let the children read and write through props[5]. This way both components always display from the same state, without each storing its own copy and synchronizing with the other. The cost of lifting state is that intermediate layers may be forced to receive and pass through props they do not use; the deeper the hierarchy, the more easily intermediate components' interfaces are polluted by unrelated fields.
+
+Context lets an upper-level component provide data to consumers at any depth in the subtree without passing props through every layer[8]. It suits values that change infrequently and are depended on in multiple places, such as theme, language, and current user information. Context's update behavior needs particular attention: when a Context's value changes, all components using that Context re-render; if the upper level creates a new object or function as the value on every render, consumers re-render even when the underlying data has not changed[8]. You can split the value into multiple Contexts to reduce the subscription scope of unrelated consumers, or use `useMemo` and `useCallback` to stabilize object and function references[8]:
+
+```tsx
+const AuthContext = createContext<AuthValue | null>(null)
+
+function AuthProvider({ user, login, children }: AuthProviderProps) {
+  const value = useMemo(() => ({ user, login }), [user, login])
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
+}
+```
+
+This code creates a new value only when the `user` or `login` reference changes. If `login` itself is recreated on every render of the parent component, `useMemo` still fails, so function references also need to be guaranteed by `useCallback` or a stable external method. Context is not suitable for high-frequency data such as an input's live value, since every input notifies all consumers; keep that kind of state near the input component, or subscribe through a fine-grained external store.
+
+Neither lifting state nor Context solves sharing across pages. Context values disappear when components unmount, so route-level state, user sessions, and cross-page caches need an independent data layer or store to manage their lifecycle. When deciding where state belongs, ask layer by layer by scope: used only by that component, keep it inside the component; shared by sibling components, lift it to the nearest common parent; shared by a deep subtree and changing infrequently, put it in Context; shared across routes or pages, hand it to the data layer.
+
+### 5.3 Derived State
+
+A value that can be computed from existing props or state does not need another copy of state. Derived state is computed directly during render, or cached with `useMemo` when the computation is expensive; the official React documentation lists "values that can be computed from existing props or state" as a typical case that should not go into state, and points out that synchronizing two copies of state with an Effect adds an extra render and easily produces brief inconsistencies between updates[7].
+
+For example, a shopping cart total can be computed directly during render with `reduce`:
+
+```ts
+const total = items.reduce((sum, item) => sum + item.price * item.quantity, 0)
+```
+
+Creating a separate piece of state for `total` and updating it with an Effect when `items` changes introduces a copy of data that needs synchronization; when list item counts change, discount rules change, or asynchronous updates interleave, the two copies may briefly fall out of sync. Direct computation does not have this problem, and the code is shorter by one block. When the computation really is expensive, such as filtering and sorting thousands of records, you can memoize the result with `useMemo`, but the documentation also notes that `useMemo` does not make the first render faster; it helps skip repeated computation on updates, and you should measure first to confirm the cost[7]. Simple string concatenation and a little arithmetic usually do not need caching; adding `useMemo` early only increases the maintenance cost of the dependency array.
+
+Derived state also needs to avoid unstable references. Returning a new array or object on every render invalidates the `useMemo` or child component memo that depends on it, increasing the number of computations instead; when necessary, use stable source state as the dependency, or move the derivation logic to a place with lower render cost. If a value looks like it can be computed from either A or B, first determine the single source, then decide whether to cache; multi-source derivation often indicates that the state model itself needs tidying.
+
+### 5.4 Boolean Flags and State Machines
+
+Four boolean flags can combine into `2^4 = 16` possible values, most of which are invalid in business terms. For example, `loading`, `success`, `error`, and `empty` being true at the same time is hard to rule out in code; when an event handler forgets to update flags in pairs, the UI enters a state that cannot be described in words. Replacing multiple booleans with a set of enum values or a union-type state reduces the number of valid states from 16 to 4, and invalid combinations do not exist at the type level. The official React documentation also recommends merging boolean states that always change together into a single state variable and removing redundant flags that lead to "impossible states"[6].
+
+| Representation                 | Number of values                       | Transition constraints                    | Suitable scenarios                    |
+| ------------------------------ | -------------------------------------- | ----------------------------------------- | ------------------------------------- |
+| n boolean flags                | 2 to the power of n, including invalid | None                                      | A single toggle or simple show/hide   |
+| Union-type state               | n                                      | Invalid values excluded at compile time   | Parallel UI states                    |
+| State machine transition table | n                                      | Explicit constraints on event transitions | Ordered flows and side-effect cleanup |
+
+Enum states solve "which states exist"; state machines solve "how to transition"; the two can be combined: define states and the data each state carries with a union type, constrain allowed events with a transition table, and use a `never` branch to check whether render or handler functions cover all states[4]. For example, form submission can replace `isSending` and `isSent` with the three states `'typing' | 'sending' | 'sent'`: resubmission is not allowed while sending, and a sent form cannot return to editing; if failure retry is added later, extend the state into a discriminated union carrying error information, and the transition table forces the code to handle the new branch explicitly.
+
+To migrate from boolean flags to enums, first list all valid combinations, delete flags that cannot appear together, then consolidate modification entry points into a single transition function. During migration you can keep the old read interface as an adapter layer to reduce one-off changes by callers; mark the adapter layer with a deprecation date and delete it once callers have migrated. Keep the transition function pure: it takes the current state and an event and outputs the next state; testing the transition table directly with table-driven assertions is much simpler than mounting components to test.
+
+---
+
+## 6. Cost of Putting Patterns into Practice
+
+Chapter 5 discussed where state belongs inside components; Chapter 6 pulls the view back to the engineering ledger. A pattern's benefits usually appear after the third similar change, while its costs start counting from the day it is introduced; if the costs are not written down clearly, abstraction becomes new technical debt. This chapter accounts for four kinds of cost in turn—abstraction layers and debugging, team consensus, types and testing, and migration paths—and uses an investment matrix to organize the relationship between change frequency and maintenance cost.
+
+### 6.1 Abstraction Layers and Debugging
+
+Each additional wrapper adds a frame to the call stack and a node to the component tree. When troubleshooting, engineers need to confirm across layers where data was rewritten, which layer converted a null value into a default, and which layer triggered an extra request. You can measure layers by "the shortest path from entry to implementation": within three layers, most teams can still maintain a complete mental model during review and debugging; beyond five layers, you should check layer by layer whether each still has an independent responsibility. This threshold is engineering experience, not a hard standard: two layers of wrapping can cost more to debug than five layers of simple pass-through if each layer performs complex transformations; the core of the judgment is whether each layer carries an independent, nameable responsibility.
+
+Debugging cost also shows up in tooling. Higher-order components change component display names, dynamic registries make the component tree show generic wrappers, and it is not easy to see directly in React DevTools which component is actually rendered. Ways to reduce debugging cost include: setting `displayName` for wrapper components, logging the matched type and component name from the registry in development, keeping recognizable names on lazy-loading wrappers, and logging input/output summaries at key boundaries. These actions keep the call chain readable and make problems easier to locate than adding another layer of logs.
+
+Layer count should be read together with change scope. Which files a requirement modified, and how many of them are pass-through or adapter layers, directly exposes whether the structure is too deep; if a small change has to cross four or more indirection layers and each layer only moves parameters around, merging boundaries is more valuable than adding more layers. You can record the number of files changed and the call-chain depth of the last few requirements in technical proposals or retrospective notes, as a baseline for the next refactoring.
+
+### 6.2 Team Consensus
+
+A pattern is only valuable with consensus. In the same repository, if one place uses a strategy table, another a long `switch`, and another class inheritance, maintainers have to re-understand the code on every change, and searches easily miss one of the styles. Consensus can be written into a code review checklist: whether new types are centralized in the registry, whether new states update the transition table, whether new wrapper layers keep display names, and whether unknown types and invalid states have explicit behavior. Keep the checklist short, with items that can be judged right or wrong directly, and put explanations in documentation.
+
+Consistent naming is part of consensus. If `registry`, `handlers`, and `strategies` all refer to the same kind of mapping structure, pick one name and write it into the documentation so that search and maintenance cover everything. Consensus also needs to cover boundaries: which scenarios allow writing conditional branches directly, and which require going through a registry or strategy table; writing this down is more stable than verbal agreement. Hand conventions that can be checked automatically to tools wherever possible; for example, using a lint rule to restrict direct type checks at render entry points is easier to enforce over the long term than writing it only in documentation.
+
+Consensus needs to be passed on. Put patterns into onboarding tasks, so that newcomers add a type or a rule in a real small change; this forms a consistent understanding more easily than reading documentation alone. As team size changes, the consensus document should be updated too: a system maintained by three people can share naming from memory, while a system maintained by thirty needs the pattern entry points, extension steps, and review checklist written into the repository to reduce drift from word of mouth.
+
+### 6.3 Types and Testing
+
+Types can constrain the shape of a pattern. Using a union type for registry keys exposes a forgotten registration at compile time[3]; using a discriminated union for state narrows types when accessing fields by state, and combined with `never` can check whether branches are exhaustive[4]; declaring strategy function inputs and outputs with explicit types means callers do not have to guess what parameters mean. Types constrain structural completeness, but runtime input can still come from configuration files, URLs, or APIs, so runtime validation cannot be omitted just because types exist.
+
+Tests should cover behavioral boundaries, not implementation details. Strategy table tests cover each strategy's valid input, invalid input, and boundary values; factory tests cover the error behavior for unknown types; state machine tests cover valid transitions, invalid transitions, and the side-effect trigger conditions for each state; adapter tests cover the paths that convert external error codes, timeouts, empty responses, and business failures into internal errors. Wrapper layers do not need a set of tests each; the number of tests grows with the number of layers, and verifying the combined behavior is more valuable.
+
+Types and tests should be designed together. Types guarantee that branches are not missed structurally, and tests guarantee that behavior matches business rules; without either, a pattern can fail during evolution. Most projects can rely on compile-time checks to catch key-name errors and missed branches, with runtime tests focused on pure functions, state transitions, and boundary conversions; if the project already has type-testing tools, they can lock down public type contracts, but there is no need to add type assertions for every internal helper type.
+
+### 6.4 Migration Paths
+
+When introducing a pattern into existing code, incremental migration is easier to validate than a one-off rewrite. First use the new structure in new features and observe change scope, review comments, and defects; once the benefits are confirmed, replace old implementations module by module. During replacement you can keep the old interface as an adapter layer so callers migrate in batches; the adapter layer must be marked with a deprecation date and an owner, otherwise it will be kept forever and end up as two parallel implementations.
+
+Advance migration in small commits, replacing one module at a time, with a rollback-capable version at every step, and move to the next step only after validation passes. Delete the old path after migration completes; keeping two implementations leaves later maintainers unable to tell which one is in effect, and the value of the pattern is diluted by parallel code. Before deletion, set an observation period: mark it deprecated and record callers, then confirm there are no calls after one release cycle before deleting, to avoid turning a refactoring into a production incident.
+
+Migration investment can be estimated with a parametric model. Suppose there are `K = 12` call sites to replace, each replacement takes `c = 0.5` hours on average, and validation is done in `m = 3` batches with a validation cost of `v = 1.5` hours per batch; then the total migration cost is about `K × c + m × v = 12 × 0.5 + 3 × 1.5 = 10.5` hours. If the old implementation spends 2 hours per month on manual synchronization and the new structure reduces synchronization time by 80%, the monthly saving is `2 × 0.8 = 1.6` hours, and the static payback period is about `10.5 ÷ 1.6 ≈ 6.6` months; if the saving ratio is only 30%, the monthly saving is 0.6 hours and the payback period becomes `10.5 ÷ 0.6 = 17.5` months. Replace the parameters with actual project values; the model is for deciding whether migration is worth scheduling, not a commitment figure.
+
+| Cost item          | When it occurs                     | Estimation method                            | Control measures                                      |
+| ------------------ | ---------------------------------- | -------------------------------------------- | ----------------------------------------------------- |
+| Indirection layers | On the day of introduction         | Layers × per-person cross-layer lookup time  | Limit layers, keep display names                      |
+| Learning cost      | When newcomers join                | Documentation pages and onboarding task time | Consistent naming, examples, and review checklist     |
+| Type maintenance   | Each time a type is added          | Number of declarations to synchronize        | Union types, registry, and exhaustiveness checks      |
+| Migration cost     | When replacing old implementations | Number of call sites × per-site time         | Adapter layer, batched replacement, and rollback path |
+| Testing cost       | Each behavior change               | Number of affected behavioral boundaries     | Test by behavior, reduce wrapper-layer tests          |
+
+This table puts the costs scattered across the previous sections on the same footing: indirection layers and learning cost are ongoing, type maintenance and testing cost occur with changes, and migration cost is a one-time investment. Reviews do not need exact numbers for every item, but should at least state the main cost items and trigger conditions, so that abstraction is not introduced without a rollback and cleanup plan.
+
+The matrix below places change frequency on the horizontal axis and abstraction and maintenance cost on the vertical axis, for quickly judging where a structure's investment sits. Further right means similar changes are more frequent and the reuse benefit of abstraction is greater; further up means the ongoing cost of indirection layers, state diagrams, or contract maintenance is higher. The lower-left corner suits direct implementation, the lower-right corner is the ideal position for high-frequency, low-cost structures, the upper-left corner needs extra justification (such as security or cross-team consistency) to be worth the investment, and the upper-right corner requires change frequency high enough to cover the higher maintenance cost.
+
+<Matrix
+  label="Change frequency and abstraction cost determine pattern investment"
+  xLabel="Change frequency: low → high"
+  yLabel="Abstraction and maintenance cost: low → high"
+  caption="Positions are relative judgments, not precise scores; first estimate the horizontal axis from change records, then place team maintenance cost on the vertical axis."
+>
+  <MatrixItem
+    x={0.18}
+    y={0.18}
+    title="Direct implementation"
+    note="Low frequency, few branches; duplication costs less than abstraction"
+  />
+  <MatrixItem
+    x={0.48}
+    y={0.4}
+    title="Factory registry"
+    note="Types keep increasing; the creation entry point needs to stay stable"
+  />
+  <MatrixItem
+    x={0.84}
+    y={0.34}
+    title="Strategy table"
+    note="Parallel rules added frequently; the interface stays stable"
+    tone="mint"
+  />
+  <MatrixItem
+    x={0.3}
+    y={0.62}
+    title="Higher-order component wrapper"
+    note="Low-frequency cross-cutting across pages; evaluate a custom Hook first"
+  />
+  <MatrixItem
+    x={0.55}
+    y={0.56}
+    title="Composition and slots"
+    note="Structure varies a lot; content is decided by the caller"
+    tone="mint"
+  />
+  <MatrixItem
+    x={0.76}
+    y={0.74}
+    title="State machine"
+    note="Complex states and transitions; invalid paths need constraints"
+    tone="amber"
+  />
+</Matrix>
+
+When reading the chart, first place a candidate structure at its corresponding position: if it is in the upper-left region, maintenance cost is high and change frequency is low, so first verify whether that layer is really needed; if it is in the upper-right region, it only holds when frequency is high enough to amortize the state diagram or contract cost. The coordinates in the matrix are relative positions, for team discussion and ranking, and cannot replace the break-even calculation in Chapter 1.
+
+---
+
+## 7. Complete Example
+
+Chapter 6 laid out abstraction cost and migration paths; the remaining question is how to put these structures into a runnable combination. Chapter 7 uses a dynamic form in an admin system as a running example: field rendering involves creational structures, layout and linkage involve composition and observers, validation involves a strategy table, and state transitions involve enums and a transition table. The parameters below are a scenario set up for accounting purposes and do not represent historical data from any real team.
+
+### 7.1 Form Rendering Requirements
+
+The requirement is to render 12 field types, 3 layouts, and 8 validation rules, support some field linkage, and avoid modifying the rendering entry point and validation entry point when a new field type is added. The input is a versioned JSON schema containing field types, labels, validation rules, layout information, and linkage configuration; the output is a React form component and structured data on submit. The constraints are 4 maintainers (2 frontend, 2 backend), weekly releases, one to two new field types per quarter, and no significant increase in first-screen JS size. Older schema versions must still render, so historical configurations do not fail to open after an upgrade.
+
+To make later calculations easier, the scenario parameters are fixed as follows:
+
+| Parameter              | Setting                   | Purpose                                                         |
+| ---------------------- | ------------------------- | --------------------------------------------------------------- |
+| Field types            | 12                        | Registry size and on-demand loading decisions                   |
+| Layouts                | 3                         | Single column, two columns, grouped                             |
+| Validation rules       | 8                         | Strategy table size and test count estimation                   |
+| New type frequency     | 1 to 2 per quarter        | Change frequency and annual benefit calculation                 |
+| Release cadence        | Weekly releases           | Assessing impact on CI increment and regression time            |
+| Maintainers            | 4 (2 frontend, 2 backend) | Review, handoff, and learning cost estimation                   |
+| First-screen JS budget | 200 KB gzip               | Judging the size share of the registry and adapter layer        |
+| Schema version         | Explicit version number   | Compatibility with old configurations and migration entry point |
+
+The schema needs a version number because field types and rules keep growing. There are two ways to handle old configurations: convert the old schema version into the current structure in an adapter layer, or have the renderer branch on version to provide compatible behavior. Converting the old version into the current structure confines the differences to a single conversion function, which fits the adapter's responsibility; having the renderer branch on version causes the rendering entry point to accumulate version checks over time. The version number also needs to enter the test samples: keep a set of old-version configurations for regression on every structural upgrade, ensuring historical data can still be opened.
+
+The first-screen budget affects the loading strategy. Field components and styles grow together; if all 12 field types are statically imported, the initial bundle grows with the type count. Keeping common fields in the main bundle and switching large or low-frequency fields to dynamic imports can hold first-screen size within budget, at the cost of an extra network request the first time a field is used. This trade-off needs to be decided before implementation, not handled by ad hoc splitting after the bundle size exceeds the limit.
+
+### 7.2 Strategy and Factory Implementation
+
+The rendering entry point uses a registry that maps field types to components; validation uses a strategy table that maps rule names to pure functions; layout uses composition, where a container receives children and decides single column, two columns, or grouped; field linkage uses an explicit dependency table, so when a field changes, only the fields that depend on it are recomputed, avoiding a global event bus that makes data flow hard to trace. The registry is responsible for "which component renders it," the strategy table for "whether the value is valid," and the linkage table for "which fields need recomputation." Once these three responsibilities are separated, adding a field type only requires implementing the component, registering the field, and adding validation rules, without touching the rendering entry point.
+
+Dynamic imports can live in the registry's loader function. Section 3.4 already showed the combination of `React.lazy` and `Suspense`, and the same mechanism applies here: a registry entry returns a Promise that resolves to the field component module; React's `lazy` can accept such a loader function and suspend during rendering until loading completes[9]. Splitting every field into an independent module is not necessarily worthwhile; splitting too finely increases request count and loading-state transitions. A safer approach is to merge loaders by field category, split out large, low-frequency fields separately, and keep common fields synchronously imported.
+
+Validation strategies stay pure functions: they take the field value and rule parameters and return an error message or an empty value. This lets the same strategy be reused in form rendering, pre-submit rechecking, and unit testing without depending on the component lifecycle. Rule names are constrained by a union type, but rule names read from the JSON schema at runtime still need validation with a clear error; unknown rules and unknown field types follow the same principle: throw a locatable error or display a configuration error, and never let the request pass silently.
+
+Layout containers care only about region division and styling, not about specific fields. Callers pass field components as children or named regions, so the container can evolve its layout logic independently and fields do not need to change because the layout changed. The linkage table stores a mapping from field names to lists of dependent fields; after a value updates, related fields are recomputed in dependency order. If linkage rules include asynchronous validation or state transitions, put the asynchronous part into a field-level state machine, avoiding stuffing asynchronous logic into synchronous validation strategies.
+
+### 7.3 Results and Comparison
+
+Below, a set of parameters explicitly marked as assumptions is substituted into the comparison model to check the impact of the structural change on change scope, manual effort, missed-change risk, bundle size, and test time. All "before" and "after" numbers in the table are model inputs, not descriptions of actual measurements from any team; when using them, replace them with the project's own records.
+
+| Metric                   | Parameter setting (assumed)                              | Recalculation                                                                      | Interpretation                                                                                                  |
+| ------------------------ | -------------------------------------------------------- | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Change scope             | Before: 5 files/120 lines; after: 2 files/45 lines       | Line reduction (120−45)/120 = 62.5%; file reduction (5−2)/5 = 60%                  | Changes concentrate in field implementation and registry entries                                                |
+| Annual manual effort     | 6 new types per year; 6 hours becomes 2 hours per change | 6 × (6−2) = 24 hours/year                                                          | Compared with the net benefit parameter set in Section 1.3 (Cyear = 12 hours/year), net benefit is 4 hours/year |
+| Missed-change risk       | 6 per year; single escape probability 8% becomes 1%      | 6 × 0.08 = 0.48 times/year, 6 × 0.01 = 0.06 times/year, difference 0.42 times/year | Probabilities are assumptions and need calibration against defect records                                       |
+| First-screen bundle size | Budget 200 KB gzip; static increment 4.2 KB              | 4.2 ÷ 200 = 2.1%                                                                   | Within budget; large field components switched to dynamic imports                                               |
+| Test increment           | 8 new behavior tests; average 0.225 seconds each         | 8 × 0.225 = 1.8 seconds                                                            | Included in the weekly release CI budget; values are assumed inputs                                             |
+
+The 62.5% reduction in changed lines and 60% reduction in files presuppose a stable interface contract between the registry and the strategy table; if new fields always come with many field-specific props branches, the contract needs redesigning, and a single registry does not automatically reduce complexity. Annual manual effort is calculated using the net benefit parameter set from Section 1.3, which is independent of the 288 hours/year cost example: the parameters are `Cintro = 16` hours, `A = 2` years, `Cyear = 12` hours/year (computed from `L = 1`, `P = 2`, `t = 0.125`, `W = 48`), `Td = 6` hours, and `Tp = 2` hours; with 6 changes per year, annual savings are `6 × (6 − 2) = 24` hours/year, and after deducting the amortized one-time cost `16 ÷ 2 = 8` hours/year and the annual ongoing cost `12` hours/year, the net benefit is `24 − 20 = 4` hours/year. This result is close to the break-even frequency of 5 times/year, meaning a slight downward adjustment of the change-frequency assumption could change the conclusion; recording frequency is therefore more worth establishing first than the abstraction itself.
+
+The missed-change risk calculation depends on escape probability, which is a model parameter and cannot be treated as empirical fact. Its purpose is to remind reviewers that a smaller change scope does not automatically bring zero defects; unknown-type tests, illegal-state tests, and regression samples are still needed. The 4.2 KB gzip bundle increment is 2.1% of the 200 KB budget and covers the registry and adapter layer; switching large field components to dynamic imports can reduce the first-screen increment further, but introduces new loading states and failure retry paths during interaction, which need to enter acceptance. The test increment of 8 behavior tests at 0.225 seconds each is estimated at 1.8 seconds; under a weekly release cadence, this increment enters the CI regression window of every release. The single increase is small, but if the test count keeps growing or release frequency increases, cumulative time needs periodic review. Actual time depends on the test environment and test granularity; the parameter column is assumed for easy replacement.
+
+Before-and-after comparison should use the same batch of requirement samples. If the before statistics cover simple fields and the after statistics cover complex fields, changed lines and effort are not comparable; likewise, if the old code has accumulated many patches while the new structure has not yet been tested by complex requirements, short-term numbers will favor the new structure. Fix the field type range, requirement complexity, and statistical window during comparison for the conclusion to be meaningful.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+The combined example in Chapter 7 showed how patterns work together; real-world problems are often not a lack of patterns but wrong boundaries, inconsistent naming, or incomplete migration. Chapter 8 organizes common symptoms into a troubleshooting table and a troubleshooting order, and provides a code review checklist that can go directly into the review process.
+
+### 8.1 Failure Mode Table
+
+| Symptom                                               | Possible cause                                            | How to check                                                         | Direction for fix                                             |
+| ----------------------------------------------------- | --------------------------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Changing one field touches four files                 | Too many abstraction layers, overlapping responsibilities | Record the files and layers touched by one change                    | Merge pass-through layers, reorganize by points of change     |
+| Adding a type still requires changing the entry point | Registry does not cover creation branches                 | Search for type checks and conditional branches                      | Move branches into the registry and handle unknown types      |
+| Component tree has multiple wrapper layers            | Stacked higher-order components or unmerged wrappers      | Inspect the component tree and display names                         | Switch to custom Hooks or explicit composition                |
+| State has illegal combinations                        | Multiple boolean flags maintained in parallel             | List all flag combinations                                           | Switch to union-type state or a transition table              |
+| Subscription callbacks run repeatedly                 | Subscription not cancelled on unmount                     | Count subscribe and unsubscribe calls                                | Have subscribe return a cancel function and clean up          |
+| New key in strategy table passes silently             | Missing handling for unknown keys                         | Trigger validation with a nonexistent rule name                      | Throw an error or return a structured error                   |
+| Bundle size keeps growing with patterns               | Registry and field components all statically imported     | Check module share in build analysis                                 | Split by business domain, dynamically import heavy components |
+| Newcomers cannot find the rendering entry point       | Too many indirection layers, inconsistent naming          | Ask a newcomer to retell the call chain from entry to implementation | Unify naming, keep display names, add documentation           |
+
+This table maps symptoms to the structural judgments in Chapters 1 through 6. The same symptom can have different causes; for example, "changing one field touches four files" may mean too many layers, or that the field type itself spans display, validation, and linkage boundaries. During troubleshooting, first confirm which layers the change passes through and whether each layer has an independent responsibility, then decide whether to merge or re-split. The last column gives direction and does not replace judgment for a specific scenario.
+
+### 8.2 Troubleshooting Order
+
+Troubleshooting starts from the most recent change. First confirm the change scope: which files a requirement changed, how many belong to the pattern layer and how many to the business layer, and whether any files only pass through. Change scope directly exposes whether abstraction is excessive. Next, walk the call chain from entry to implementation, recording what each layer receives, transforms, and outputs, and identify layers without independent responsibility; those are usually the first candidates for merging.
+
+State issues come after the call chain. List all boolean flags in the current component or module and check for mutually exclusive flags, derived values stored separately, subscriptions not cleaned up, and asynchronous callbacks still writing state after unmount. State troubleshooting can use transition tables and subscription registries as aids: first check legal combinations, then check whether the transition entry point is unique, and finally check whether cleanup functions appear in pairs.
+
+Build artifacts are another clue. Does the bundle size introduced by patterns exceed budget, does the registry bundle all low-frequency components into the first screen, do dynamic imports actually produce separate chunks, and does lazy loading have a failure fallback? Keep the component tree, call chain, and build analysis summary before and after the change in the troubleshooting record, so the next similar symptom can be compared directly without guessing from scratch.
+
+### 8.3 Code Review Checklist
+
+- Are new types centralized in the registry, with no new type branches added at call sites
+- Do the registry and strategy table have explicit behavior for unknown keys
+- Do wrapper layers preserve display names and necessary props pass-through
+- Is state expressed with union types, with illegal combinations excluded
+- Does subscribe return a cancel function, and is it called on unmount or destroy
+- Is derived state computed during rendering, not synchronized with an Effect
+- Does each new abstraction have three or more similar changes or a clear growth expectation as justification
+
+Keep the checklist short; more than ten items lowers compliance, and explanations of the judgment rules belong in team documentation. The checklist also needs to evolve with the code: add a review item when a pattern is introduced, remove the corresponding entry when a pattern is removed, so documentation and code do not diverge over time. If a checklist item does not apply during review, record the reason and re-examine the checklist itself rather than skipping it by default.
+
+---
+
+## 9. Acceptance and Boundaries
+
+Chapter 8 handles problems that have already appeared; Chapter 9 moves judgment forward to the acceptance and boundary stage. Whether a pattern is used in the right place depends on whether change scope, comprehension cost, and runtime cost are balanced; if any one clearly worsens, the structure needs adjustment. The acceptance checklist, scope and boundaries, and evolution strategy together determine whether this approach can be sustained long term.
+
+### 9.1 Acceptance Checklist
+
+- Changes for new requirements of the same kind are concentrated in one or two files, and the caller interface stays stable
+- Callers do not need to know the concrete implementation type; the registry or strategy table handles dispatch
+- Unknown types, illegal states, and illegal transitions have explicit behavior and do not fail silently
+- Component tree and call stack depth are within the team's acceptable range, and pass-through layers have clear responsibilities
+- First-screen or route bundle size increment is within budget, and dynamic imports have loading and failure handling
+- The team can describe the structure with one unified name and find the corresponding documentation or example
+- There are behavior tests covering unknown input, illegal transitions, and cleanup paths
+
+During acceptance, ask an engineer unfamiliar with the module to retell the call chain from entry to implementation and complete an exercise of "adding a new type." If the retelling is unclear or the exercise requires modifying the rendering entry point, the structure is not as clear as it looks in the documentation. Acceptance should also cover failure paths: unknown types, illegal states, subscription cleanup, and lazy-load failures should all have corresponding verification; record the acceptance results as a baseline for the next refactoring.
+
+### 9.2 Boundaries
+
+One-off pages, prototypes, and experimental features usually do not need patterns. Their lifecycle is short, abstraction cost cannot be recovered in time, and direct implementation is easier to delete when requirements change. For logic with only two or three fixed branches, writing conditional checks directly is clearer than introducing a registry or strategy table, because patterns require readers to understand the structure before understanding the business, and short logic cannot bear that reading cost.
+
+When the team has not reached consensus, write documentation and examples first, then introduce patterns. Patterns without consensus become a reason for everyone to write their own version; structures with the same name behave differently in the code, and maintenance cost rises instead. When performance is the primary constraint, reducing indirection layers matters more than structuring; wrappers, registry lookups, and context subscriptions on high-frequency rendering paths all need measurement data to judge whether they are worth keeping.
+
+Boundaries should be written into technical proposals and review checklists: which scenarios use direct conditional branches, which scenarios need a registry, strategy table, or state machine, and reviews judge by the same standard. Team size is also a boundary: for a system maintained by three people, the number of patterns should stay within what members can remember and search for; as the team grows, upgrade verbal conventions into documentation, templates, and automated checks.
+
+### 9.3 Evolution
+
+Patterns evolve with the business and do not stay at the scale they had when introduced. When new field types exceed twenty, the registry can be split by business domain; when states exceed ten, the state machine can be split into sub-state machines or by flow. These numbers are reminder thresholds, not hard rules; the basis for judgment is search time, file length, review burden, and call chain depth. When maintainers start relying on search to find the entry point, splitting should be considered.
+
+The direction of evolution is to reduce comprehension cost, not to add structure. After each refactoring, have an engineer unfamiliar with the module retell the call chain; only a clear retelling counts as success. Old patterns need periodic cleanup: abstractions nobody uses, interfaces with only one implementation, switches that are always true, and branches kept only for historical compatibility should all enter a deprecation process. Before deletion, keep an observation period, mark as deprecated and record callers, and remove only after confirming there are no callers.
+
+Evolution needs metrics. Changed file count, call chain depth, and bundle size increment reflect whether the structure is improving; when metrics keep worsening, rolling back to a simpler structure is often more worthwhile than adding more layers. Evolution also needs a rollback path: after a new pattern goes live, keep the old entry point for one version and delete it after confirming no regression; after migration completes, clean up the old path thoroughly to avoid two implementations coexisting long term.
+
+---
+
+## 10. Conclusion
+
+The problem frontend design patterns solve is to gather recurring changes into a single nameable location and trade an acceptable maintenance cost for a predictable scope of change. Naming lets a team discuss structure; gathering concentrates new requirements at one point of entry. Both depend on judging how often things change and what abstraction costs. From identifying points of change, through the three pattern categories and component state, to the cost of putting patterns into practice, the complete example, failure troubleshooting, acceptance and boundaries, the article presents one and the same order of judgment: first confirm where the change is and how frequently it occurs, then decide whether to use a direct implementation, a mapping table, a wrapper layer, or a state transition table.
+
+Three judgments can serve as long-term standards: consider abstraction only after the same kind of change has appeared three times, and record the frequency; when a single change touches more than three files, check the boundaries and pass-through layers; when the cost of understanding exceeds the business complexity, stop adding layers and roll back to a more direct structure. They are not absolute rules but checkpoints that help a team stay restrained when certainty data is lacking; when business frequency, team size, and risk requirements change, the parameters must be re-evaluated.
+
+Patterns are not a substitute for business rules, nor decoration for tidy code. When the rules themselves are not clear, organize the domain rules and states first, then choose the structure; when the team has no shared naming, add documentation and examples first, then introduce a registry or state machine. Only when structure, cost, and a cleanup plan are written into the technical proposal together do patterns become a maintainable engineering asset.
+
+For further reading, module mechanisms and dynamic imports are covered in the MDN and Node.js documentation[1][2]; type encoding, discriminated unions, and exhaustiveness checking are covered in the TypeScript handbook[3][4]; component state ownership, context, derived state, and lazy loading are covered in the official React documentation[5][6][7][8][9]. For framework-level conventions and explicit trade-offs, continue with [Frontend Framework Selection: Convention, Explicitness, and Engineering Constraints in the AI Era](/posts/convention-vs-explicit-ai-era).
+
+---
+
+## References
+
+1. MDN Web Docs. JavaScript modules. [JavaScript modules | MDN](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Modules)
+2. Node.js. Modules: ECMAScript modules. [Node.js ESM documentation](https://nodejs.org/api/esm.html)
+3. TypeScript. Everyday Types. [TypeScript Handbook: Everyday Types](https://www.typescriptlang.org/docs/handbook/2/everyday-types.html)
+4. TypeScript. Narrowing. [TypeScript Handbook: Narrowing](https://www.typescriptlang.org/docs/handbook/2/narrowing.html)
+5. React. Sharing State Between Components. [React documentation: Sharing State Between Components](https://react.dev/learn/sharing-state-between-components)
+6. React. Choosing the State Structure. [React documentation: Choosing the State Structure](https://react.dev/learn/choosing-the-state-structure)
+7. React. You Might Not Need an Effect. [React documentation: You Might Not Need an Effect](https://react.dev/learn/you-might-not-need-an-effect)
+8. React. useContext. [React reference: useContext](https://react.dev/reference/react/useContext)
+9. React. lazy. [React reference: lazy](https://react.dev/reference/react/lazy)
+
+---
+
+## Appendix: Core Glossary
+
+| Term                               | One-sentence explanation                                                                        | Role in decisions                                                           |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| Point of change                    | A code location that is often modified together and where the same kind of requirement recurs   | Determines where abstraction goes and whether it is worth abstracting       |
+| Factory                            | A function that creates objects by type or configuration                                        | Concentrates creation branches and hides where implementations come from    |
+| Registry                           | A mapping from type identifiers to components or implementations                                | Concentrates new types into a single registration entry                     |
+| Builder                            | A chain of functions that assembles complex configuration step by step and returns a new object | Constrains multi-step configuration and defaults                            |
+| Module singleton                   | A module-level instance shared within the same module graph                                     | Manages long-lived dependencies and test resets                             |
+| Decorator / higher-order component | Adds behavior without modifying the original object                                             | Reuses cross-cutting logic; the number of wrapper layers must be controlled |
+| Composition and slots              | The caller decides the internal structure of the container                                      | Replaces inheritance; the slot contract must be written clearly             |
+| Adapter                            | Converts an external interface into a unified internal shape                                    | Isolates third-party SDKs and error semantics                               |
+| Proxy                              | Controls access timing and permissions without changing the interface                           | Lazy loading, caching, and permission checks                                |
+| Facade                             | Wraps a group of complex calls into a simple interface                                          | Cross-team SDK entry point; an escape hatch must be preserved               |
+| Strategy table                     | A mapping from parallel rule names to pure functions                                            | Replaces long conditional branches; unknown keys must be handled            |
+| Observer                           | A structure in which an event source notifies multiple subscribers                              | Manages subscription relationships and cleanup lifecycle                    |
+| State machine                      | An explicit definition of a set of states and event transition rules                            | Rules out illegal states and illegal transitions                            |
+| Command                            | An operation object that encapsulates the information needed to execute and undo                | Supports undo/redo and operation history                                    |
+| Chain of responsibility            | A chain of handlers that process in order and may short-circuit                                 | Organizes middleware and validation pipelines                               |
+| Derived state                      | A value computed from existing state or props                                                   | Avoids two copies of data getting out of sync                               |
+| Controlled component               | A component whose value is determined by state in a parent layer                                | Supports immediate validation and field linkage                             |
+| Context                            | A mechanism that provides data to a subtree without passing it down layer by layer              | Suited to low-frequency shared values; requires a stable value reference    |

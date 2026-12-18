@@ -1,0 +1,585 @@
+---
+title: 'Frontend Data Structures and Algorithms: Performance, State, and Business Scenarios'
+summary: "Put common data structures back into the browser's main-thread budget: starting from frame time and the rendering path, discuss the applicable conditions, maintenance costs, and failure boundaries of indexes, virtual lists, tree flattening, and bounded caches, and provide reproducible parameter examples, runnable code, failure troubleshooting, and acceptance checklists."
+category: 'Frontend'
+tags: ['Data Structures', 'Algorithms', 'Frontend Performance', 'State Management', 'Business Scenarios']
+author: 'Max Zhang'
+date: '2023-01-14'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+Tables, tree menus, high-frequency search, and caching all ultimately land on the same main thread in the browser. As data scale grows, the source of time consumption may be a linear scan on every keystroke, style and layout for a large number of DOM nodes, a recursively rendered subtree, or cache entries that grow without an upper bound. These costs share one property: they are proportional to the amount of data or the number of operations, and shortening the statements inside a loop body can hardly cross an order of magnitude. The choice of data structure changes the number and frequency of accessed elements, so algorithm analysis has direct use in frontend engineering; the boundaries of its payoff are simultaneously constrained by the frame budget, the rendering pipeline, and the rhythm of user interaction.
+
+The main thread is responsible for executing JavaScript, computing styles, layout, and painting. The time available within a frame is determined by the screen refresh rate, and the browser needs to finish the script within one event loop task while leaving time for subsequent rendering; web.dev calls a task running on the main thread for more than 50 milliseconds a long task, and the portion of the task's total duration minus 50 milliseconds is called the blocking period [4]. Around this constraint, this article discusses four commonly used structures: using an **index** to narrow a linear search down to candidate buckets, using a **virtual list** to decouple the number of DOM nodes from the amount of data, using **flattening** to move tree updates from recursive components to arrays, and using an **LRU** (least recently used) cache with a capacity limit to control hit rate and memory.
+
+The scope of discussion is limited to data organization and rendering within browser pages; it does not cover algorithm competition tricks, nor does it substitute complexity notation for actual measurement. Numbers in the article are uniformly given in the form of "parameter assumptions + formulas + invalidation conditions": frame rate, node cost, filtering time, and access distribution all have their assumptions stated, so readers can substitute their target devices and real data and recalculate. Memory and time figures are model results; launch acceptance is still based on target devices and real user data.
+
+Chapter 1 establishes the boundary between frame budget and data scale; Chapters 2 through 5 address lookup indexing, list virtualization, tree flattening, and cache eviction respectively; Chapter 6 discusses complexity, browser measurement, and Workers; Chapter 7 puts indexing and virtual lists into the same page using an offline order table; Chapters 8 and 9 give failure troubleshooting, an acceptance checklist, and scenarios where the approach does not apply; Chapter 10 summarizes the judgment method.
+
+---
+
+## 1. Constraints of Frontend Performance
+
+Chapter 0 limited the scope of discussion to data organization and rendering within the page. Next we need to answer a prerequisite question: how long the browser allows a single computation to occupy, and where data scale starts to exceed that time. The main thread simultaneously handles script execution, style computation, layout, and painting, and algorithms here face a deadline of a few milliseconds to a dozen-plus milliseconds per frame. Only by understanding how the budget is allocated, which stages data passes through, and how cost changes with scale can we judge whether structures like indexing and virtualization are worth introducing.
+
+### 1.1 The Budget of One Frame
+
+The screen refresh rate determines the frame interval. A 60Hz screen gives about 1000 ÷ 60 = 16.67 milliseconds per frame, and a 120Hz screen about 1000 ÷ 120 = 8.33 milliseconds. The browser needs to complete input event handling, script execution, style computation, layout, and painting within this time; if the script occupies too much time, subsequent stages are delayed, and what the user sees is delayed input echo, sluggish scrolling, or dropped animation frames.
+
+web.dev defines a long task as a task running on the main thread for more than 50 milliseconds, and the portion of the task's total duration minus 50 milliseconds is called the blocking period [4]. A 200-millisecond synchronous filter makes the input box visibly stall: the key event is queued behind it, and the browser cannot insert rendering in the middle of the task. The problem compounds with continuous input: 8 keystrokes each triggering a 50-millisecond computation occupy the main thread for a cumulative 8 × 50 = 400 milliseconds, during which input method feedback and interface updates are all delayed. JavaScript uses a run-to-completion task model: once a synchronous task starts, it runs to the end and can only yield the main thread between tasks; splitting long tasks into shorter ones and yielding execution after handling user-visible updates is more direct than simply compressing loops [4].
+
+Device differences amplify the actual time consumption of the same piece of code. Let the multiplier k denote the measured time ratio between the target device and the development machine; a 30-millisecond function on the development machine corresponds to 30k milliseconds on the target device, and when k = 3 the result is 90 milliseconds. k is not a fixed constant and needs to be calibrated by measurement per device tier; CPU throttling can approximate a slower device, but memory pressure and GPU differences cannot be simulated, so critical paths should still be verified on target real devices. From this we can give an engineering reference: synchronous scripts on interaction paths should use 16 milliseconds as a reference upper limit, and tasks exceeding 50 milliseconds should be split, deferred, or moved off the main thread, with specific thresholds adjusted according to device distribution and interaction type. For display or statistical computations that do not block input, idle or low-priority scheduling means such as `requestIdleCallback` and `scheduler.postTask` can be considered, with specific support depending on the target browser.
+
+### 1.2 The Data Pipeline Before Rendering
+
+A search passes through several stages before writing to the DOM: input event, state update, derived data, list slicing, and DOM commit. The input stage handles value retrieval and debouncing; the state update triggers framework scheduling; the derivation stage performs filtering, sorting, and grouping; the slicing stage decides which portion enters the DOM; and only the commit stage actually writes nodes. The value of breaking the pipeline apart lies in localization: the same input lag may come from a 50-millisecond scan in the derivation stage or from mass node creation in the commit stage, and looking at total duration alone makes it hard to distinguish them.
+
+Framework differences change the default timing of each stage. React generates a new element tree in the render phase and applies DOM updates in the commit phase; Vue collects dependencies when reading reactive data and triggers updates in batches in a microtask. Both put derived computation on the main thread, and both provide means for deferred updates or scheduling. The shape of the pipeline is basically the same; what changes is when each segment triggers and whether it is batched. Measurement should cover the entire pipeline: insert `performance.mark()` before and after input, derivation, slicing, and commit, and read the intervals with `performance.measure()`; the Performance panel in Chrome DevTools can record a CPU profile of the page while it runs, helping locate time-consuming tasks and call stacks [8]. Only after timing each segment does the optimization target have a basis.
+
+<Flow
+  label="The five-stage pipeline of a search from input to DOM commit"
+  caption="The five stages are ordered by how a single event is processed; time may concentrate in any stage, so time each segment before optimizing."
+>
+  <FlowStep title="Input" note="Value retrieval / debounce" />
+  <FlowStep title="State" note="Trigger update" tone="mint" />
+  <FlowStep title="Derivation" note="Filter / sort" />
+  <FlowStep title="Slicing" note="Visible range" tone="amber" />
+  <FlowStep title="Commit" note="Write to DOM" />
+</Flow>
+
+The five stages in the diagram are a logical division, not five parallel threads; synchronous computation within the same event blocks subsequent stages, while asynchronous scheduling defers derivation or commit to later tasks. The purpose of drawing the pipeline is elimination: input lag may come from derived data or from DOM commit, and only by timing each segment first can the location of the change be determined.
+
+### 1.3 Boundaries of Data Scale
+
+To compare different scales, first fix a set of parameter assumptions: each table row has 8 columns, counted as 1 row container plus 8 cells, for 9 element nodes; style and layout together are estimated at 0.9 microseconds per node; a single-row substring containment check is estimated at 0.5 microseconds; each element node's memory is estimated at 0.4 kilobytes. Memory and data volume throughout the article use decimal units (1KB = 1,000B, 1MB = 10^6B). These numbers need to be measured and calibrated in the target environment; here they are used to compare orders of magnitude. Computing with "total time = rows × per-row cost" and "node count = rows × 9" gives the following table:
+
+| Rows    | Element nodes | Render time (model) | One filter pass (model) | Node memory (model) |
+| ------- | ------------- | ------------------- | ----------------------- | ------------------- |
+| 1,000   | 9,000         | 8.1ms               | 0.5ms                   | 3.6MB               |
+| 10,000  | 90,000        | 81ms                | 5ms                     | 36MB                |
+| 100,000 | 900,000       | 810ms               | 50ms                    | 360MB               |
+
+In the table, 1,000 rows take 8.6 milliseconds for rendering and filtering combined, falling within the 60Hz frame budget; 10,000 rows need about 81 milliseconds for rendering alone, exceeding the 50-millisecond long task threshold [4], and 86 milliseconds after adding the 5 milliseconds of filtering, so the user feels a noticeable stall during input; 100,000 rows have a render model of 810 milliseconds and node memory of about 360MB by the model. If the page also layers on sorting or grouping, the cost continues to rise; Section 2.1 will calculate that sorting 100,000 rows takes about 33.2 milliseconds. The table is a parameter model rather than a benchmark: CSS complexity, layout type, text length, and device all change the per-node cost, and node memory also varies with text and attributes.
+
+Putting scale and structural investment into a matrix, with the horizontal axis representing data scale and the vertical axis representing the required structural complexity, the four positions correspond to direct array rendering, debouncing with simple filtering, pagination or on-demand indexing, and indexing plus a virtual list. The matrix expresses a decision tendency, not hard thresholds; in an actual project, the current page should be plotted on the chart according to measured cost before deciding on investment.
+
+<Matrix
+  label="Correspondence between data scale and structural investment"
+  xLabel="Data scale"
+  yLabel="Structural complexity"
+  caption="Each order of magnitude in scale grows render and lookup cost proportionally; structural investment should increase with measured cost, avoiding stacking in advance."
+>
+  <MatrixItem x={0.12} y={0.12} title="Hundreds of rows" note="Direct array rendering, keep it readable" tone="mint" />
+  <MatrixItem x={0.36} y={0.32} title="1 thousand rows" note="Debounce, simple filtering" />
+  <MatrixItem x={0.64} y={0.58} title="10 thousand rows" note="Pagination or on-demand indexing" tone="amber" />
+  <MatrixItem x={0.88} y={0.88} title="100 thousand rows" note="Indexing plus virtual list" tone="amber" />
+</Matrix>
+
+### 1.4 The Order of Optimization
+
+Starting from the cost formula, the levers for reducing total time include: reducing the number of triggers, reducing the work per trigger, caching computed results to avoid recomputation, and lowering unit cost (for example, loop style or a more compact structure). Payoff usually decreases in this order. Debouncing 8 keystrokes down to 2 reduces main thread occupancy from 400 milliseconds to 2 × 50 = 100 milliseconds, cutting the work to a quarter; a prefix index reduces a single 50-millisecond scan to about 0.5 milliseconds, a hundredfold order of magnitude; replacing `forEach` with a `for` loop usually only changes the constant factor, and even assuming a 10% improvement, it needs to be confirmed by measurement. When the order is reversed, it is easy to spend a lot of time for a very small payoff.
+
+Measuring before changing is to avoid optimizing the wrong target. A 100,000-row table's lag may come from formatting a date once per row, or from forced synchronous layout triggered by alternately reading `offsetHeight` and writing styles during scrolling; the former can cache formatting results, while the latter requires merging reads and writes and reducing layout invalidation. Only by timing input, derivation, and commit in segments, then combining with long tasks and call stacks in the Performance panel [4][8], can we determine which segment the cost falls in.
+
+Product-level measures are sometimes cheaper than data structures. When data is under 1,000 rows, one filter pass takes about 0.5 milliseconds by the model in 1.3, so the optimization payoff is very small; showing the last 30 days by default, adding filter conditions, collapsing secondary fields, and pagination all reduce the amount of data entering the page and the DOM, and are also easier to explain to users. Data structures handle the cost when "this much data really needs to be displayed"; if product-level measures can reduce the amount of data entering the DOM through pagination, default filtering, or collapsing, those changes should take priority over data structure rework.
+
+Chapter 1 established the frame budget and the scale boundary, and also grounded the optimization order in reducing the number of triggers and reducing work. Lookup appears in almost every input, filter, and validation, and a linear scan over an array can easily push an interaction past the frame budget; Chapter 2 starts with the cost of linear scanning and index structures.
+
+---
+
+## 2. Lookup and Indexing
+
+Lookup is the most common reducible workload in frontend work: input suggestions, state filtering, deduplication, and permission checks all come down to locating an element in a collection once or many times. Arrays express order directly and suit rendering and traversal, but the cost of a linear scan is proportional to the data volume. This chapter first works out the cost of linear scanning and sorting, then clarifies the comparison semantics of Map and Set, then compares three forms of indexes, and finally discusses the maintenance overhead of indexes and the conditions for building them.
+
+### 2.1 The Cost of Linear Scanning
+
+Let the number of data rows be n, the per-row matching cost be c, and a single query trigger t scans; the total elapsed time is T = n × c × t. Continuing with the assumption from 1.3 that c = 0.5 microseconds: a single scan of 100,000 rows takes 100,000 × 0.5µs = 50 milliseconds; typing 8 characters in a row with one query triggered per character gives t = 8 and a total of 400 milliseconds. Each of the three factors in the product can be intervened on separately: reduce the number of triggers (debouncing), lower the per-row cost (shorter strings, fewer fields checked), or change the lookup structure (an index reduces n to the size of a candidate bucket).
+
+The cost of sorting is often left out of the calculation. Comparison sorting requires about n log₂ n comparisons; for 100,000 rows, log₂ 100,000 ≈ 16.61, so n × log₂ n ≈ 1.66 million comparisons (more precisely 1,660,964). Assuming 20 nanoseconds per comparison, that is about 33.2 milliseconds. If the full result set is filtered and sorted after every keystroke, a single trigger costs about 50 + 33.2 = 83.2 milliseconds, which already exceeds the 50-millisecond long task threshold [4] and far exceeds the 16.67-millisecond frame budget; if the result set is first filtered down to a smaller size, the sorting cost falls with the number of resulting rows, depending on how many rows remain after filtering.
+
+The linear relationship itself is more reliable than the absolute value of 0.5 microseconds: double the rows and the scan time doubles. The 0.5-microsecond figure is affected by string length, cache state, engine optimizations, and whether the scan short-circuits early. Substitute 0.2 microseconds and a scan of 100,000 rows takes 20 milliseconds; substitute 1 microsecond and it takes 100 milliseconds. To decide whether an index is needed, plug the per-row cost on the target device and the trigger frequency into the formula and see whether the product consistently exceeds the frame budget.
+
+Debouncing comes before indexing. Compressing 8 keystrokes into 2 reduces the total full-scan time from 400 milliseconds to 100 milliseconds; a single scan is still 50 milliseconds and still blocks input. Debouncing reduces the number of triggers; to get under the single-scan budget, lookup has to move from scanning to an index or an inverted structure. The semantics of an index depend on how keys are compared, so first look at the semantics of Map and Set.
+
+### 2.2 Semantics of Map and Set
+
+Map stores key-value pairs and preserves the original insertion order of keys; key equality is based on the SameValueZero algorithm: NaN equals itself, primitive values are compared by value, and object keys are compared by reference (object identity) [1]. Two objects with identical content but different references are two distinct keys in a Map, so before using an object directly as an index key it needs to be normalized to a stable id or a comparable string; otherwise the same business entity ends up in different entries, showing up as cache misses or index lookups that find nothing.
+
+Set stores unique values, with value equality likewise based on SameValueZero, and preserves insertion order [2]. The specification requires Map and Set to have average access time better than O(n); common hash table implementations are O(1) on average, while other implementations such as search trees may be O(log n) [1][2]. Compared with arrays, deleting a middle element from a Set does not require shifting the elements after it, which suits deduplication, visibility sets, and expanded-state sets; its insertion order and deletion capability also suit maintaining a simple recently-accessed queue—delete and re-add on a hit, and the entry moves to the end. Actual elapsed time still depends on the implementation and the data distribution; the conclusion that matters more for business code is that they avoid the linear shifting of arrays, at the cost of higher memory overhead than a compact array.
+
+Memory needs a separate estimate. If we assume each Map entry, including key, value, and hash table overhead, amortizes to 80 bytes (this parameter needs to be calibrated with a heap snapshot on the target engine), 100,000 entries take about 8MB; when keys are long text, the strings themselves may dominate, so length needs to be controlled through truncation or hashing, with collisions and readability evaluated. Converting an array to a Map costs O(n) to build; continuing with the 0.5-microsecond-per-row assumption, converting 100,000 rows takes about 50 milliseconds. If the whole session performs only one query, building for 50 milliseconds and scanning for 50 milliseconds are a tie; Map only wins from the second query onward. A prefix index has different build and query costs, and Section 2.4 gives another break-even point.
+
+### 2.3 Three Forms of Indexes
+
+The essence of an index is replacing "scan from the beginning every time" with "locate the candidate set by key first, then verify the candidate set." There are three common forms, with different query capabilities and memory curves:
+
+| Form                | Suitable queries                  | Build cost            | Query cost                                     | Main limitation                                 |
+| ------------------- | --------------------------------- | --------------------- | ---------------------------------------------- | ----------------------------------------------- |
+| Prefix index        | Matching by prefix                | O(n)                  | O(1) bucket lookup plus in-bucket verification | Does not support substrings without a prefix    |
+| Inverted index      | Substring and tokenized queries   | O(n × tokens per row) | Intersection plus verification                 | Memory grows with the number of tokens          |
+| Composite key index | Multi-field equality combinations | O(n)                  | O(1) on average                                | Equality only; must handle delimiter collisions |
+
+A prefix index takes the first k characters of each searchable value as the key and puts row numbers or row references into an array. Building it once costs O(n); a query uses the first k characters of the query string to locate a bucket, then checks each row in the bucket in full. It suits queries such as "names starting with a given prefix" or "codes filtered by prefix"; an arbitrary-position substring query with no prefix constraint will miss matches where the same row matches at another position. The number and distribution of buckets determine the candidate set size; when prefixes concentrate on a few values (common surnames, for example), buckets grow and the benefit shrinks accordingly.
+
+An inverted index first splits text into words or character groups, then builds a mapping from term to list of row numbers. Chinese has no spaces, so bigram splitting is common: the phrase for "frontend performance" splits into three tokens, "frontend", "end-perf", and "performance"; the query string is split by the same rule, the lists containing all query tokens are intersected, and the original text is then verified. Assuming 100,000 rows with 40 Chinese characters per row, each row produces 39 bigrams, for a total of 100,000 × 39 = 3.9 × 10^6 postings; if row numbers are stored compactly as 4-byte integers that is about 15.6MB, and if stored as 8-byte JavaScript number arrays about 31.2MB, not yet counting the term dictionary, strings, and array object overhead. A single-character query cannot hit a bigram and has to fall back to scanning or a separately built single-character index; that is the boundary of an inverted index.
+
+A composite key index combines several equality fields into one key, such as tenant and status. When joining them with a colon into `tenant:status`, if the tenant name itself contains a colon, different combinations can produce the same string, causing collisions. A safer approach is to use a delimiter that cannot appear in field values and escape it, or to serialize a JSON array (longer keys, higher hashing cost), or to use nested `Map`s—for example, an outer map by tenant and an inner map by status holding lists of row numbers—which avoids concatenation and escaping issues. Composite keys suit equality filtering only; range queries (amount greater than some value) need an ordered structure, such as an array sorted by amount with binary search, or a B-tree index on the database side.
+
+### 2.4 Maintenance Cost of Indexes
+
+Building an index has a definite one-time cost. Estimating 2 microseconds per row (normalization, prefix extraction, Map lookup or write), building for 100,000 rows takes about 200 milliseconds; placing this time before first-screen rendering delays first paint, while placing it in idle time may make the first search fall back to scanning before the index is ready. A workable approach is to render the first screen first, then build the index in chunks or in a browser idle callback, showing an explicit state in the input box until the build completes, or letting the first batch of queries use scanning. The build strategy depends on interaction priority; there is no timing that is optimal for every page.
+
+Incremental maintenance is more error-prone. Adding, deleting, and modifying rows all require updating the index in sync; miss one update and you get "can't find the data just created." With optimistic updates, the UI already shows the new row while the index is still in its old state, and a user retry returns an empty result. A workable approach is to give the data and the index the same version number, generate an index fragment or record the change on write, and roll both back together if the commit fails; index rebuilds replace the old reference with an immutable snapshot to avoid reading a half-built state. When field normalization rules (case, whitespace, prefix length) change, the old index needs a full rebuild, and the version number also identifies the rule version.
+
+Whether to build an index can be judged from the read/write ratio and the break-even point. Continuing with the parameters: build 200 milliseconds, a single full scan 50 milliseconds, and an index query that includes verifying 250 rows in the bucket at 250 × 0.5µs = 0.125 milliseconds plus an assumed 0.375 milliseconds of fixed query overhead, about 0.5 milliseconds. Each index query saves 49.5 milliseconds relative to scanning, so the number of queries q needed to recover the build cost satisfies 200 ≤ q × (50 − 0.5), that is q ≥ 4.04, and net benefit begins with the 5th query. If a page typically performs fewer than 5 queries after opening, or if the data is frequently replaced wholesale so the index is rebuilt often, direct scanning is simpler. The break-even point is determined by the build and query parameters and should be recalculated after changing devices or data scale.
+
+Indexes reduce lookup cost but do not change the number of DOM nodes. Even if only a hundred rows remain after filtering, if the table still renders 100,000 nodes, the style and layout costs remain; Chapter 3 turns to list rendering itself.
+
+---
+
+## 3. Lists and Virtualization
+
+Chapter 2 used indexes to reduce the computation needed to find target rows, but another major source of list jank is DOM scale: the cost of the rendering phase is related to the number of nodes, regardless of whether a filter query hits. A virtual list changes the number of DOM nodes from being proportional to the data volume to being proportional to the viewport height. This chapter first explains why DOM scale becomes the main cause, then derives the viewport window model, the measurement method for variable heights, and the browser capabilities that virtualization gives up.
+
+### 3.1 Why DOM Scale Is the Main Cause
+
+The browser's rendering pipeline has to process the element tree during style calculation and layout. Nodes participate in style rule matching and geometry computation even when they are outside the viewport; the paint phase clips to the visible area and skips most off-screen content. Putting all 100,000 rows into the DOM gives 900,000 element nodes under the model in 1.3, with style and layout costs of about 810 milliseconds; the vast majority of those nodes never enter the viewport yet take part in style calculation and layout computation.
+
+Memory cost also grows with the node count. Assuming 0.4KB per node, 900,000 nodes take about 360MB, and this memory crowds out space for the image cache, the framework runtime, and the data itself. Under rising memory pressure the browser collects the heap more frequently, which can show up as intermittent pauses during scrolling. A larger node count also makes the style recalculation and layout checks triggered by each scroll heavier; a virtual list keeps the number of rows in the DOM down to a few dozen, holding the node count within 252 (see the example in 3.2), so the set of objects that need recalculation during scrolling becomes fixed.
+
+To determine whether the bottleneck is DOM scale, record a scroll or first-screen sequence in the Performance panel [8] and observe how much time style recalculation, layout, and paint each take, while counting the current element nodes in the console. If the row count is small but the node count is high, check for hidden lists that were never unmounted, duplicated renders, or nodes that are only appended and never cleaned up. Only once node scale is confirmed as the main cause does virtualization target the problem itself.
+
+### 3.2 The Viewport Window Model
+
+With fixed row heights, a virtual list needs only the scroll position `scrollTop`, the viewport height `viewport`, the row height `rowHeight`, the total row count `count`, and the buffer row count `overscan`. Let `visible = ceil(viewport / rowHeight)` be the number of visible rows and `first = floor(scrollTop / rowHeight)` be the row at the top of the viewport; the start index is `start = max(0, first − overscan)` and the end index is `end = min(count, start + visible + 2 × overscan)`; the rendered slice is `rows.slice(start, end)`, the inner offset is `offset = start × rowHeight`, and the outer container height is `total = count × rowHeight`. Keeping overscan rows above and below reduces blank areas during fast scrolling.
+
+Substituting a 720-pixel viewport, a 36-pixel row height, 4 overscan rows, and 100,000 rows of data: the number of visible rows is 720 ÷ 36 = 20, and with 4 rows above and below, at most 28 rows are rendered at the top and in the middle; at 9 element nodes per row, the DOM holds at most 28 × 9 = 252 nodes (24 rows and 216 nodes when clamped at the bottom of the scroll), about 1/3,571 (roughly three orders of magnitude) of the 900,000 nodes of full rendering. The outer total height is 100,000 × 36 = 3,600,000 pixels, and the inner layer is positioned with `transform: translateY(offset)`; during scrolling, what mainly changes is start, end, and offset, while the node count stays within 252.
+
+Scroll events may fire several times within one frame, and updating state directly in the event handler causes multiple renders in the same frame. A common approach is to write the latest `scrollTop` into a variable and use `requestAnimationFrame` to coalesce it into the next frame for a single slice computation; mark the scroll listener `passive` so the listener does not block the browser's composited scrolling. Keep a single scroll container for the whole list: the outer layer handles scrolling and stretches to the total height, and the inner layer applies the offset; setting `overflow` on both layers scatters the scroll position and distorts the scrollbar length. Recompute the visible row count when the container size changes; `ResizeObserver` can observe element size changes and report the content box or border box dimensions [5], which handles sidebar expansion, window resizing, and similar cases more closely to the list region than listening to the global resize event.
+
+### 3.3 Variable Heights and Measurement
+
+Fixed row height is the simplified case; real lists often have summaries of varying length, images, or expandable content. A common approach is to render first with an estimated height, then obtain each row's actual height through `ResizeObserver` [5], write the difference into a measurement cache keyed by row id, and update the offset table. Estimation error accumulates: if the estimate is 48 pixels and the first 5,000 rows actually average 2 pixels shorter than estimated, then scrolling to row 5,000 leaves a cumulative offset above of 5,000 × 2 = 10,000 pixels; the scrollbar position no longer matches the actual content, and the user sees content jump while dragging. Replacing the estimate for unmeasured rows with the average height of measured rows slows the growth of error with scroll distance.
+
+Height changes push viewport content around. Browsers support scroll anchoring for normal document flow (for example `overflow-anchor`), but a virtual list computes its offsets in script, so anchoring has to be implemented manually: record the id of the anchor row at the top of the viewport and its position relative to the viewport, and after a row's height changes, if the change occurred above the anchor, correct the scroll position by the difference so the row the user is reading stays put. Record the anchor row by id, not by array index; sorting or filtering changes indices, and the anchor would point to a different row.
+
+The measurement cache has a cost and needs an upper bound. If each row stores only one 8-byte height value, the cache data for 100,000 rows is about 0.8MB; if objects and a Map are used for storage, the overhead of keys and objects is noticeably higher, depending on the implementation. Using business ids rather than array indices as cache keys lets entries keep hitting after sorting and filtering. Height measurement callbacks should read in batches, avoiding alternating reads of multiple element dimensions with style writes inside one callback, which causes layout thrashing; for columns with predictable row heights, fixed row heights or measuring only expanded rows can also reduce the measurement scope.
+
+### 3.4 The Cost of Virtualization
+
+Virtualization reduces the node count to a constant while giving up some of the capabilities the browser provides for a complete document. The table below lists common scenarios, their symptoms, and workable countermeasures:
+
+| Scenario         | Symptom                                                                        | Countermeasure                                                             |
+| ---------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------- |
+| Browser find     | Ctrl+F finds only rendered nodes                                               | Provide in-app search and result navigation                                |
+| Printing         | Only the currently rendered rows are output                                    | Switch to full rendering before printing or generate a print-specific view |
+| Screen readers   | Some assistive technologies read from the DOM and cannot reach unrendered rows | Provide pagination, a table view, or a toggle to the full list             |
+| Anchor links     | The target row is not yet mounted, so it cannot be located directly            | Compute the target index first, scroll to the position, then mount         |
+| Nested scrolling | Inner and outer scroll containers compete for scroll events                    | Establish a single scroll container and avoid nested scrolling             |
+| Sticky header    | The fixed header height is not included in the offset                          | Compute the header height separately and include it in the visible range   |
+
+These costs are not rare. In back-office systems users commonly use Ctrl+F to find an order number or customer name; finance opens print preview before exporting; accessibility audits check whether tables can be read completely by assistive technology. Before virtualizing, confirm whether these paths have alternatives and test them item by item in the acceptance checklist. If no alternative path can be provided, pagination or "load more" may be more appropriate than virtual scrolling.
+
+The threshold for introducing virtualization should be determined by measurement. Under the model in 1.3, 200 rows produce 200 × 9 = 1,800 nodes, with a rendering cost of about 1,800 × 0.9µs = 1.62 milliseconds, far below the frame budget; at that point, introducing scroll synchronization, a measurement cache, anchoring, and accessibility handling costs more to maintain than it gains. List length, node complexity, target device, and scroll frequency jointly determine the threshold; in the 100,000-row, 8-column scenario, the rendering model in Section 1.3 gives 810 milliseconds, and the benefit of virtualization is clear.
+
+Lists flatten data into rows of records; when the interface structure itself is a tree, the difficulty of updates and search shifts from DOM count to recursive structure, which Chapter 4 discusses through flattening.
+
+---
+
+## 4. Trees and Flattening
+
+Chapter 3 dealt with flat lists, where nodes have no subordinate relationships; tree menus, org charts, file directories, and comment hierarchies need to handle parent-child structure in addition to node count. Recursive rendering is intuitive to express, but a single expand or search may repeatedly traverse an entire subtree. This chapter analyzes the cost of recursive rendering, presents the flattened model and the search ancestor-retention algorithm, and then discusses persistence of expanded state and URL synchronization.
+
+### 4.1 The Cost of Recursive Rendering
+
+A recursive tree component typically has each node render itself and then recursively call the same component on its children. When the tree has n nodes and depth d, the first render visits all n nodes, and the call stack depth is d. The cost of recursive re-rendering depends on where state lives: when state lives locally in the target node, expanding only re-executes that subtree (for example, if the subtree has 1,000 nodes, 1,000 nodes are visited); when state lives in the root component without memoization, any single expand triggers recomputation of the root component and the entire tree, so for example a tree of 5,000 nodes is fully recomputed. Assuming a fixed 16 microseconds per node, the first render of a 5,000-node org chart tree is about 5,000 × 16µs = 80 milliseconds; this parameter is used to compare orders of magnitude, and the real cost depends on each node's DOM, styles, and component complexity.
+
+Adding `memo` to nodes can reduce some repeated rendering, but it cannot eliminate tree traversal: when the parent component re-renders, it still has to generate elements for child nodes and compare props; as node count grows, this fixed overhead rises with it. A more thorough division of labor turns "which nodes are visible" into an array computation, then hands the array to a list component to render, keeping the component tree flat. Flattening replaces recursive component calls with iterative traversal, and also avoids the risk of extremely deep trees triggering a call stack overflow: recursion depth is limited by the engine's call stack, and imported external data may exceed the depths common in business scenarios, whereas traversing a flat array uses an explicit loop, so call stack depth does not grow with tree depth.
+
+### 4.2 The Flattened Model
+
+Flattening maintains two maps: `nodeById` stores the mapping from id to node data, and `childrenByParent` stores the mapping from parent id to a list of child ids. Before rendering, a single depth-first or breadth-first traversal writes the currently visible nodes into a flat array in display order, with each entry containing at least id, depth, parentId, and hasChildren. The component iterates directly over this array, computes indentation from depth, and no longer renders recursively. Separating row data from tree structure means updates only affect `childrenByParent` or the visible array, without modifying component hierarchy.
+
+The differences among the three implementation strategies can be compared in one table:
+
+| Approach                 | First render                                       | Expanding one node                    | Search filtering                       | Implementation complexity |
+| ------------------------ | -------------------------------------------------- | ------------------------------------- | -------------------------------------- | ------------------------- |
+| Recursive component      | Traverse the whole tree                            | Re-render the target subtree          | Recursively collect hits and ancestors | Low                       |
+| Flat array               | Traverse the whole tree to build the visible array | Recompute the visible array           | One array traversal                    | Medium                    |
+| Flat plus virtualization | Traverse the whole tree and slice                  | Recompute the visible array and slice | One array traversal                    | High                      |
+
+Flattening does not reduce the asymptotic cost of the first render; the initial screen still needs to traverse the whole tree to expand nodes into the visible array. The gains appear on the update path during expand, collapse, search, and filtering. Flat plus virtualization controls DOM count in addition to recomputing the visible array, making it suitable for scenarios with many nodes where a large number of rows still need to render after levels are expanded; the cost is higher implementation and measurement complexity, and the problems from 3.3 and 3.4 still apply, such as variable-height anchors, printing, and screen reader support.
+
+Hierarchy information must be passed along with the array. Once each entry carries depth, the indentation amount is depth × indent, and there is no need to query the level along the parent chain at render time; otherwise every indentation becomes a lookup that grows with depth. Each entry should also carry parentId and hasChildren, used for expand button state and lazy loading; the array order in `childrenByParent` determines the display order of siblings, and sorting requirements should be handled at build time to avoid re-sorting on every render.
+
+### 4.3 Search and Filtering
+
+The difficulty of tree search lies in the comprehensibility of results. When a user searches for "Hangzhou", the hit may be a leaf node, but the results need to show the "Zhejiang" and "East China" it belongs to; otherwise the user cannot judge the context of that result. A workable approach has two steps: first find the hit set among all nodes, then for each hit node walk up the parentId chain and add ancestors to the visible set; finally organize the visible array in the original tree order. Ancestor nodes are retained as context even if they do not match the query.
+
+The complexity of walking up ancestors is the number of hits k times depth d; directly scanning the hit set for every node costs n × k. With 10,000 nodes, 200 hits, and depth 4, the former is 200 × 4 = 800 set operations, while the latter is 10,000 × 200 = 2,000,000 comparisons; even if depth increases to 10, the former's 2,000 operations are still far fewer than the latter. The hit set is stored in a Set, and checking whether an ancestor has already been added takes sublinear time (average O(1) in common hash implementations) [2].
+
+Filtering also has to decide whether to keep siblings or children of hit nodes. Showing only ancestors and hit nodes makes the tree look sparse, and users may lose context; a common approach is to offer two modes, "hits only" and "with context", where the latter also keeps direct siblings or part of the subtree of hit nodes. This is a product decision about information hierarchy that changes visible node count and rendering cost; it should be designed together with search and the current mode should be indicated in the interface.
+
+### 4.4 Expanded State and the URL
+
+Expanded state is stored in a Set of node ids, using its average sublinear access for membership checks and updates (O(1) in common hash implementations), and converted to an array when serialized [2]. When the first level is expanded by default and the rest collapsed, default state must be distinguished from user actions: if only the expanded set is recorded, a user who manually collapses a default-expanded node will see it expand again after refresh; a more complete approach records explicit override sets (explicitly expanded and explicitly collapsed), applying defaults first at render time and then overriding with user choices.
+
+Putting expanded state in the URL makes it easy to share and restore on refresh, but URL length is limited by browsers and proxies, and a full id list may be too long when hundreds of nodes are expanded. You can record only the differences from default state, or short-encode ids; if the state carries a version number or schema version, old links should be recognized as invalid after node id rules change and fall back to default state. The choice between URL parameters and hash affects server-side rendering: the hash is not sent to the server and cannot be read during server-side rendering, whereas query parameters can be read by the server. If you insist on using the hash, the first screen renders with default state and then corrects on the client, which may cause a flash of expansion; putting initial state in query parameters or accepting the flash is easier to control than reading `window` during rendering.
+
+When persisting to localStorage, set an expiration time or a version key. After an org chart adjustment, old ids may no longer exist; on load, filter out invalid ids and ignore unknown versions, and fall back to default expansion when restoration fails, to avoid throwing an error that blocks the page. Persistence is an experience optimization and must not become a correctness dependency: when opened anonymously, in private mode, or when storage is unavailable, the tree should still display normally.
+
+Tree state solves hierarchical display; when the same result is queried repeatedly, repeated computation and repeated requests become the next category of cost, bringing caching and eviction into view.
+
+---
+
+## 5. Caching and Eviction
+
+Chapters 2 through 4 reduced the cost of lookup, rendering, and tree updates respectively, but many derived results are requested repeatedly: the same filter combination, the same customer detail, the same expanded list of a node's subtree. Caching reduces computation by reusing results, and it is also the structure most prone to getting out of control: adding a Map is quick, but deciding which data to keep, when it expires, and how much memory it may occupy at most is what determines whether it turns into a memory leak. This chapter discusses the three constraints of caching, an LRU implementation, a hit rate worked example, and invalidation strategies.
+
+### 5.1 Three Constraints of Caching
+
+A usable cache needs to answer three questions at once: capacity, eviction, and invalidation. Capacity is set by bytes or a memory budget, with a per-entry limit; once full, entries are evicted by policy; data must be invalidated on expiration, version changes, or tenant or account switches. Without capacity control it grows continuously; without invalidation it returns stale data; overly coarse eviction and invalidation policies make the hit rate so low as to be meaningless.
+
+Limiting capacity by entry count is not reliable enough. With 200 cached entries averaging 50KB each, that is about 200 × 50KB = 10MB; if an occasional single 2MB response appears, the worst-case occupancy of 200 entries can reach 200 × 2MB = 400MB. A byte budget plus a per-entry limit, refusing to cache or immediately evicting when exceeded, keeps the worst case within the expected range. Memory estimation needs to distinguish keys, values, and the overhead of the Map structure itself, calibrated with heap snapshots when necessary.
+
+Invalidation strategy should match how the data changes. Configuration data suits whole-cache invalidation by version number or config version; lists and query results suit a short TTL; user-private data needs to be cleared when switching accounts or tenants. Putting all three kinds of data in the same cache instance means any cleanup may accidentally affect other data, harming both hit rate and correctness. Constraints can be passed as cache constructor parameters (capacity, byte limit, TTL, invalidation version, scope), with unified `get`, `set`, `delete`, and `clear` entry points, so callers do not each need to add their own cleanup logic.
+
+### 5.2 Implementing LRU
+
+The LRU (least recently used) policy is: on a hit, mark the entry as most recently used; when capacity is full, evict the least recently used entry. JavaScript's Map preserves key insertion order [1], so "move most recently used to the end" and "evict the first entry" can be combined: on a `get` hit, first `delete(key)` then `set(key, value)`, moving the entry to the end; when `set` causes the entry count to exceed capacity, delete the first key corresponding to `map.keys().next().value`.
+
+The code skeleton can be condensed to the following form, omitting TTL and metrics:
+
+```ts
+class LruCache<K, V> {
+  private map = new Map<K, V>()
+
+  constructor(private capacity: number) {}
+
+  get(key: K): V | undefined {
+    if (!this.map.has(key)) return undefined
+    const value = this.map.get(key) as V
+    this.map.delete(key)
+    this.map.set(key, value)
+    return value
+  }
+
+  set(key: K, value: V): void {
+    if (this.map.has(key)) {
+      this.map.delete(key)
+    } else if (this.map.size >= this.capacity) {
+      const first = this.map.keys().next()
+      if (!first.done) this.map.delete(first.value)
+    }
+    this.map.set(key, value)
+  }
+}
+```
+
+This implementation assumes capacity is a positive integer and cached values are not `undefined`; if business values may be `undefined`, `get` needs to use `has` separately to distinguish "key exists but value is empty" from "miss". The specification requires Map's average access time to be better than O(n), with common hash table implementations averaging O(1) and other implementations possibly O(log n) [1]; therefore a single LRU operation typically costs average O(1) and does not grow linearly with entry count. An array implementation needs to find the element on each hit, then `splice` and `push`, shifting subsequent elements; assuming hit positions are uniformly distributed, with a capacity of 10,000 entries each hit shifts about 5,000 elements on average, and 1,000 hits per second produce about 5 × 10^6 element shifts (worst case 10,000 × 1,000 = 10^7). This is a model estimate based on array shifting; actual time also depends on element size and engine optimization, but the order-of-magnitude difference explains why capacity-limited caches are often implemented directly with Map.
+
+The Map version does not handle TTL, concurrent writes, metrics, or byte-based accounting; real projects need to add these at an outer layer, or check expiration before `get` returns. Cache keys must include scope information such as tenant, user, or version, otherwise after releasing a new version or switching accounts old data will still be hit, manifesting as "the change didn't take effect" or data leaking across accounts. Hits, misses, evictions, and estimated bytes should be counted; the metrics feed the capacity decisions in 5.3 and the monitoring in 8.3.
+
+### 5.3 Hit Rate Example
+
+To compare the benefits of different capacities, first state the access distribution assumptions clearly. Suppose there are 1,000 queries per day, and a hit saves one recomputation averaging 300 milliseconds; there are 10,000 possible keys, and request probability follows a Zipf distribution with parameter s = 1, meaning the probability of the i-th most popular key is proportional to 1/i. Use the fraction of requests covered by the top C most popular keys as an upper-bound estimate of the cache hit rate (a static optimal cache assumption; actual LRU is affected by arrival order and cold requests, so its hit rate is usually below this upper bound and needs to be verified by simulating real access sequences). The harmonic number is H(n) = Σ(1/i) (i from 1 to n), and the coverage of the top C keys is approximately H(C) ÷ H(10,000), where H(10,000) ≈ 9.788. Estimating each cache entry at an average of 50KB, time saved = 1,000 × hit rate × 0.3 seconds.
+
+| Capacity C | Coverage H(C)/H(10,000) | Time saved per day (model) | Memory usage (50KB/entry) |
+| ---------- | ----------------------- | -------------------------- | ------------------------- |
+| 50         | 45.97%                  | 137.9 seconds              | 2.5MB                     |
+| 100        | 53.00%                  | 159.0 seconds              | 5MB                       |
+| 200        | 60.06%                  | 180.2 seconds              | 10MB                      |
+| 500        | 69.40%                  | 208.2 seconds              | 25MB                      |
+
+Taking C = 200 as an example, H(200) ≈ 5.878, 5.878 ÷ 9.788 ≈ 0.6006, covering 60.06%; time saved per day is 1,000 × 0.6006 × 0.3 ≈ 180.2 seconds. Increasing capacity from 50 to 200 raises coverage by about 14.09 percentage points and memory by 7.5MB, averaging about 1.88 percentage points and about 5.6 seconds per MB; increasing from 200 to 500 raises coverage by about 9.35 percentage points and memory by 15MB, averaging about 0.62 percentage points and about 1.9 seconds per MB. The curve flattens because the tail probability of the Zipf distribution is small: once capacity passes the popular head, newly added keys contribute little.
+
+The example is sensitive to parameters. Changing the per-miss cost from 300 milliseconds to 100 milliseconds scales each capacity's time saved to one third, leaving the relative differences between capacities unchanged; multiplying daily queries by 10 scales time saved proportionally. Real access distributions may not match s = 1: if queries concentrate on a few tenants or recent accesses, the hit rate may be higher; if access is close to uniform, the benefit of capacity drops quickly. Capacity decisions should be based on hit rate and memory usage from replaying production access logs; the numbers in the table illustrate how diminishing marginal returns can be recomputed, and why it is hard to judge whether adding capacity is worthwhile without measurement.
+
+### 5.4 Invalidation and Memory Limits
+
+TTL (time to live) suits data that updates slowly, such as configuration and org charts. A TTL that is too short depresses the hit rate; one that is too long lets users see stale state; a reasonable setting depends on data update frequency and the acceptable staleness window. Fast-changing data such as order status needs a shorter TTL or event-triggered invalidation, while org charts can be invalidated hourly or by version; these are business parameters that need to be tuned to actual update frequency.
+
+Versioned keys suit whole-cache invalidation after a release. With a build version or API version in the key, old keys naturally stop being hit after a new version ships, and old entries are evicted by capacity without polluting the new version. The cost is that the cache is completely cold at the moment of release, and the first screen and common queries fall back to computation; you can pre-warm common keys before release, or keep the previous version's cache with a short transition period when switching versions. The version number needs to cover every factor that affects results: data version, API version, and key configuration; omitting any one may let old results keep being hit.
+
+WeakMap suits attaching derived data to objects or DOM nodes. Its keys must be objects or non-registered symbols, and it does not create strong references to keys; once a key is garbage collected its value can be collected, so it does not prevent collection; WeakMap keys are not enumerable, so all keys cannot be listed [3]. These characteristics make it unsuitable for cross-session caches that need capacity control, TTL, or traversal-based cleanup, because entries cannot be counted or enumerated. It suits additional data that is valid for the lifetime of an object, such as caching a node's measurement result or formatted text.
+
+Memory limits should be set per page or module, avoiding a vague global value. At initialization you can set separate budgets for the order page and the report page (for example, 50MB and 100MB are budget allocation examples, not universal standards), accumulate estimated bytes, and when exceeded evict LRU entries and record an eviction event. When switching tenants or accounts, tenant-private caches must be cleared, with cleanup logic placed at the same entry point as session switching rather than scattered across component unmount callbacks. Limits and cleanup policies must be written into monitoring; otherwise memory growth can only be discovered through user feedback.
+
+Lookup, rendering, tree state, and caching constitute the main data structure problems within a page; to judge whether they bring real benefits, you need to return to complexity growth trends and actual measurement, which Chapter 6 addresses.
+
+---
+
+## 6. Computational Complexity and Measurement
+
+The previous chapters discussed indexes, virtual lists, flattening, and caching by structure. Their selection depends on complexity, but also on constant factors and the runtime environment. Complexity answers how cost changes as data scale grows; measurement answers how much time is actually spent under the current browser, device, and data shape. Without measurement, complexity comparisons stay on paper; without complexity, measurements are easily misled by individual samples. This chapter discusses constant factors and real elapsed time, browser measurement APIs, moving computation off the main thread, and common pitfalls of benchmarking.
+
+### 6.1 Constant Factors and Real Elapsed Time
+
+Complexity describes growth trends, not absolute time. Converting common operations into total elapsed time for 100,000 operations under one set of assumptions yields an order-of-magnitude table that is convenient for comparison but must not be treated directly as a benchmark:
+
+| Operation        | Complexity                 | Model assumption                           | 100,000 operations (model) |
+| ---------------- | -------------------------- | ------------------------------------------ | -------------------------- |
+| Array index read | O(1)                       | 5ns each                                   | 0.5ms                      |
+| Map lookup       | Sublinear (typically O(1)) | 50ns each (hash implementation assumption) | 5ms                        |
+| Binary search    | O(log n)                   | About 17 comparisons × 12ns = 204ns        | 20.4ms                     |
+| Linear scan      | O(n)                       | 0.5µs per row (100,000 rows)               | 50ms                       |
+| Sorting          | O(n log n)                 | 1,660,964 comparisons × 20ns               | 33.2ms                     |
+
+These numbers are conversions under assumed parameters, and each assumption can be replaced with values from the target environment; they serve to show order-of-magnitude differences and cannot replace benchmarking. The complexity of Map lookup follows MDN's description: the specification requires average access time better than O(n), hash table implementations are typically average O(1), and other implementations may be O(log n) [1]; the 50ns in the table is a model assumption for a hash implementation. The 17 comparisons for binary search come from rounding log₂ 100,000 ≈ 16.61 up; the sorting comparison count comes from n log₂ n. On small arrays, a linear scan is often faster than binary search or a Map: data is accessed sequentially in contiguous memory, which is friendlier to cache hits and branch prediction, while hashing and random access carry extra overhead. The crossover point varies with element type, array length, and engine; with a few dozen elements you can measure and compare directly, and the complexity advantage only becomes clear at larger scale.
+
+What complexity really decides is how things change with scale. On 100,000 rows, a 50-millisecond scan and a 0.5-millisecond index differ by a factor of a hundred; at 100 rows, both may be sub-millisecond, and code readability and maintenance cost matter more. Use complexity to judge "what happens when scale grows," and use measurement to judge "is it fast enough at the current scale"; only by combining the two can you avoid premature optimization or late refactoring.
+
+### 6.2 Measuring with Browser APIs
+
+`performance.now()` returns a high-resolution timestamp in milliseconds, with finer precision than the millisecond resolution of `Date.now()`; to reduce the risk of timing attacks, browsers coarsen it depending on whether the document is cross-origin isolated (MDN gives a resolution of 5 microseconds in isolated contexts and 100 microseconds in non-isolated contexts) [10]. `performance.mark()` and `performance.measure()` create custom marks and interval entries, `PerformanceObserver` can subscribe to supported performance entries, and the long task metric is provided by `PerformanceLongTaskTiming` [11]. The Performance panel in Chrome DevTools can record CPU profiling while the page runs and analyze the results to locate long-running tasks and call stacks [8]. Measurement code itself has overhead, so sampled recording in production is more feasible than recording everything; for example, sampling 1% to 10% of sessions (a parameter choice, not a fixed standard) preserves trends while controlling overhead.
+
+The long task metric is provided by `PerformanceLongTaskTiming` [11], and tasks exceeding 50 milliseconds along with their blocking periods can also be viewed in the Performance panel [4][8]. Long task entries usually provide when the task occurred and how long it lasted; to pinpoint the specific function, you still need the Performance panel's call stack, React Profiler, or framework performance tools. The measured object should cover the entire chain (from input to the next frame commit); measuring only a filter function misses the cost of rendering, layout, and commit.
+
+The measurement environment should be close to users'. A desktop browser with CPU throttling can roughly simulate a slower device, but cannot fully simulate memory pressure and GPU differences; when possible, run the critical path on real devices in the target tier. In production, keep only sampled marks and aggregate metrics, not full traces; mark names should include page, version, and stage so that changes to the same path can be compared after release. Measurement itself must fix the data, operation sequence, and sample size, otherwise two results are not comparable.
+
+### 6.3 Moving Computation Off the Main Thread
+
+When pure computation consistently exceeds 50 milliseconds and the result does not depend on the DOM, it can go into a Web Worker. Web Workers let scripts run on a background thread separate from the main thread, so the main thread can keep handling input and rendering; the Worker and the main thread communicate by message, sending messages with `postMessage()` and listening for `message` events, and data is copied rather than shared between the two sides [6]. Copying uses structured cloning; `structuredClone()` returns a deep copy of a value or data, and also supports transferring transferable objects from the original object to a new one, after which the original object is no longer accessible [7].
+
+Communication cost must be counted. Suppose each row is about 200 bytes after serialization, so 100,000 rows is about 20MB; if structured clone throughput is assumed to be 500MB/s (to be measured in the target browser), a single copy takes about 20MB ÷ 500MB/s = 0.04 seconds, or 40 milliseconds, already close to the 50 milliseconds of a full scan on the main thread. Passing complete objects to a Worker may be slower than computing directly on the main thread. Ways to reduce transfer include sending only necessary fields, organizing row data as typed arrays and transferring buffers via Transferable [7], and building the index in the Worker and returning only the index or statistics. Workers suit serializable computations such as building indexes, batch formatting, and complex sorting; they cannot manipulate the DOM directly, and computations with very small data volumes are offset by startup and communication overhead.
+
+For high-frequency interaction, you can also split tasks within the main thread first. Breaking a long loop into small chunks and yielding the main thread after handling user-facing updates lets input and rendering run first; web.dev describes splitting long tasks via `setTimeout`, `scheduler.yield()`, and similar approaches, and notes that under the run-to-completion model, synchronous tasks cannot be interrupted midway [4]. This does not change the total computation, but shortens each individual block; the division of labor with Workers is: splitting on the main thread addresses scheduling and responsiveness, while Workers address total computation that cannot finish within a frame.
+
+When multiple requests are sent to a Worker at the same time, messages need a request id that is matched in the response, to avoid results from different queries getting mixed up. Processing tasks of the same kind serially in one long-lived Worker makes memory and ordering easier to control; when parallelism is needed, set the concurrency limit to the number of available cores minus one, leaving headroom for the main thread. Worker startup has a cost, and frequent creation cancels out the benefit; usually keep a long-lived instance and terminate it when the page unloads.
+
+### 6.4 Pitfalls of Benchmarking
+
+Microbenchmarks tend to overestimate gains. The JavaScript engine compiles hot functions to machine code after repeated execution; the first few runs may be interpreted or at a low optimization tier, with higher elapsed time. A reasonable test warms up for several rounds (for example 10 rounds) first, then records the median and P95 over multiple rounds (for example 30 rounds), and reports the sample size. If the test function discards its result, the engine may optimize away side-effect-free computation; benchmark results need to be accumulated or output to ensure the computation actually happens.
+
+Development builds and production builds differ noticeably. Development mode usually includes extra checks, uncompressed code, and source maps, so rendering and execution cost more than in production builds; using development-environment data to decide cache capacity or virtualization thresholds easily overestimates the severity of the problem. Benchmarks should run on production builds, and record the browser version, device, CPU throttling settings, and data scale.
+
+Benchmark data should be close to real workloads. Measuring only a filter function without the rendering and layout it triggers misses most of the cost; using only equal-length short strings underestimates the processing time of long text and edge-case inputs. Putting a small batch of samples from the real data distribution (even just 1,000 rows) into the benchmark is more informative than fully synthetic equal-length data. When reporting results, give both the median and a high percentile (P95 or P99); with too small a sample size or only an average, conclusions are easily swayed by a single jitter.
+
+Chapters 1 through 6 have given the constraints, structures, and measurement methods; next, put these pieces into the same page and use a complete set of inputs, constraints, code, and model results to test how they work together.
+
+---
+
+## 7. Complete Example
+
+The preceding chapters addressed lookup, rendering, trees, and caching separately, and also gave measurement methods; real pages often encounter several problems at once. This chapter constructs an offline-first order admin example that puts a prefix index and a fixed-row-height virtual list on the same page, illustrating the requirement constraints, the code implementation, the boundary conditions, and the before-and-after differences computed from the parameter model. The scenarios and data volumes in the example are design assumptions used to demonstrate the derivation process; they do not represent any real business data.
+
+### 7.1 Requirements and Constraints
+
+Imagine an offline-first order management page: 100,000 rows of order data are read from local IndexedDB. IndexedDB is a client-side structured data storage API provided by the browser; it supports indexed queries and can be used inside a Worker [9]. The table has 8 columns: order id, customer name, city, status, amount, creation time, notes, and channel; customer name and notes are longer text, status and channel are enums, and amount is numeric. The page must work offline, support search by customer name, filter by status, sort by amount, and let users browse all results at once, without server-side pagination.
+
+The constraints include: no server-side search; no large virtualization library, because the bundle size is limited; the target device is an office laptop with 4GB of memory, with an expected input latency below 100 milliseconds and smooth scrolling. The data shape determines the index choice: the common query on customer name is prefix input, which suits a prefix index; status and channel suit composite-key equality filtering; sorting by amount requires numeric comparison, not string comparison; the notes field is long, and building an inverted index for notes would significantly increase both memory and build time, so the first version does not do full-text search on notes.
+
+Using the parameter model from 1.3 and 2.1, the baseline before the change is: full rendering about 810 milliseconds (900,000 nodes × 0.9µs), one full filter about 50 milliseconds (100,000 rows × 0.5µs), sorting about 33.2 milliseconds (1.66 million comparisons × 20ns), and node memory at 0.4KB/node of about 360MB. The real page also needs measurements of first paint, input, and scrolling, recording the median and P95 on the target device; the model numbers are used to determine the optimization direction and do not replace the measurement process in 6.2 and 6.4.
+
+### 7.2 Indexing and Filtering
+
+The index buckets by the first two characters of the customer name; a query first locates the bucket, then performs a full containment check within the bucket. The following TypeScript code assumes the customer name is non-empty and the query is at least two characters; to focus on the search path, `Row` keeps only the fields the example needs, and the creation time, notes, and channel listed in 7.1 do not participate in the prefix index, so omitting them does not affect the logic; `normalize` is used for both building and querying, avoiding key mismatches caused by case and extra whitespace:
+
+```ts
+type Row = { id: number; name: string; city: string; status: string; amount: number }
+
+function normalize(value: string): string {
+  return value.toLowerCase().replace(/\s+/g, ' ').trim()
+}
+
+function buildPrefixIndex(rows: Row[]): Map<string, number[]> {
+  const index = new Map<string, number[]>()
+  for (let i = 0; i < rows.length; i += 1) {
+    const key = normalize(rows[i].name).slice(0, 2)
+    const bucket = index.get(key)
+    if (bucket) {
+      bucket.push(i)
+    } else {
+      index.set(key, [i])
+    }
+  }
+  return index
+}
+
+function search(rows: Row[], index: Map<string, number[]>, text: string): Row[] {
+  const query = normalize(text)
+  if (query.length < 2) {
+    return []
+  }
+  const bucket = index.get(query.slice(0, 2)) ?? []
+  const result: Row[] = []
+  for (let i = 0; i < bucket.length; i += 1) {
+    const row = rows[bucket[i]]
+    if (normalize(row.name).includes(query)) {
+      result.push(row)
+    }
+  }
+  return result
+}
+```
+
+`buildPrefixIndex` iterates over all rows, takes the first two characters of the normalized customer name as the key, and pushes the row index into the bucket array; `search` normalizes the query string the same way, returns empty directly if the length is less than 2, otherwise retrieves the corresponding bucket, runs an `includes` check on the rows in the bucket, and collects the matching rows into the result. The bucket stores row indices rather than copies of whole row objects, and the value is read via `rows[index]` at query time, saving memory during the build; if the data is replaced with an immutable snapshot, the index is built against the old snapshot and replaced together with the snapshot, avoiding indices pointing to different rows in the new array.
+
+The query capability needs to be stated clearly: the first two characters of the query string determine the bucket, so it suits input search that "starts from the beginning of the name"; searching for "Zhang Hang" locates the "Zhang Hang" bucket and then verifies the full string. A single-character input such as "zhou" returns empty directly because the length is insufficient; single-character or mid-string substring search at an arbitrary position requires an inverted index (see 2.3) or a fallback to scanning. The `includes` check within the bucket still allows matching rows whose first two characters are the same and where the query string appears later, but only on the premise that the row's first two characters match the query's first two characters; if the business requires ignoring the start and matching at any position, this index will miss results.
+
+Prefix length and prefix distribution are the main parameters. Assuming the dataset has 400 uniformly distributed two-character prefixes, 100,000 rows average 250 rows per bucket, and the in-bucket scan is about 250 × 0.5µs = 0.125 milliseconds; if some prefixes concentrate a large number of rows, the largest bucket determines the worst-case time of a single query, so the largest bucket should be checked against the real name distribution rather than looking only at the average. Taking a 1-character prefix reduces the number of buckets and increases the average bucket size (for example, with only 20 common first characters, the average is 5,000 rows per bucket, a scan of about 2.5 milliseconds); taking a 3-character prefix makes the number of keys approach the number of distinct customer names, so buckets get smaller but Map entries and string keys increase, raising memory. Before choosing, count the prefix distribution and measure build, query, and memory.
+
+Status filtering and amount sorting do not build an index in the code. Status is an enum, so it can use a composite-key index or simply filter the current results; amount sorting can precompute a sorted array, but sorting 100,000 rows takes about 33.2 milliseconds, so input frequency and sort trigger timing need to be weighed. The first version makes search a prefix index and combines the other conditions as filters on the matched results; if the result set shrinks to the hundred-row level, subsequent filtering and sorting costs drop accordingly. For the index update strategy see 2.4: when the data snapshot changes, rebuild and atomically replace, falling back to scanning or showing a building state during the build.
+
+### 7.3 Virtual List
+
+With fixed row height, the visible range calculation reduces to a pure function:
+
+```ts
+type Range = { start: number; end: number; offset: number; total: number }
+
+function visibleRange(scrollTop: number, viewport: number, rowHeight: number, count: number, overscan: number): Range {
+  const first = Math.floor(scrollTop / rowHeight)
+  const start = Math.max(0, first - overscan)
+  const visible = Math.ceil(viewport / rowHeight)
+  const end = Math.min(count, start + visible + overscan * 2)
+  return { start, end, offset: start * rowHeight, total: count * rowHeight }
+}
+```
+
+`first` is the row number corresponding to the current top of the viewport; `start` steps back by overscan rows and clamps to 0; `visible` rounds up to avoid under-rendering when a partial row is exposed at the bottom; `end` covers the visible row count plus the top and bottom buffers starting from start, without exceeding the total row count; the returned `offset` is used for the inner translation, and `total` is used to make the outer element produce the scrollbar. At render time, set the outer element's height to `total`, set the inner element's `transform: translateY(offset)`, and draw `rows.slice(start, end)`. With a 720-pixel viewport, 36-pixel row height, 4-row overscan, and 100,000 rows of data, the top and middle return a 28-row slice; the container's actual maximum scrollTop is the total height minus the viewport height, i.e. 3,600,000 − 720 = 3,599,280, and substituting gives first = floor(3,599,280 ÷ 36) = 99,980, start = 99,976, end = 100,000, offset = 99,976 × 36 = 3,599,136, clamping to the end at the bottom and returning 24 rows (the bottom overscan is truncated by 4 rows); with empty data, both start and end are 0.
+
+Scroll handling only records the latest `scrollTop` and schedules one recomputation with `requestAnimationFrame`, merging multiple scroll events within the same frame into a single state update. The listener is marked `passive` to avoid blocking the compositor thread's scrolling. With a fixed row height of 36 pixels, no measurement is needed; if in-row expansion or variable-height notes are added later, the measurement cache and anchor scheme from 3.3 are needed. Empty data, changes in total height, and changes in container size all require recomputing the range, and note that when `count = 0` the total height is 0 and offset is 0, avoiding negative values or out-of-bounds slices.
+
+### 7.4 Results and Costs
+
+Substituting the preceding parameters, the model results before and after the change are shown in the table below. These numbers come from the same set of assumptions and do not include data loading, framework rendering, garbage collection, and other overheads; they are recomputable estimates. They are used to compare structural differences and cannot replace measurements on the target device.
+
+| Metric                             | Before (model) | After (model)              | Notes                                                          |
+| ---------------------------------- | -------------- | -------------------------- | -------------------------------------------------------------- |
+| DOM element nodes                  | 900,000        | 216–252                    | Top/middle 28 rows × 9 nodes; bottom clamped 24 rows × 9 nodes |
+| Node memory (0.4KB/node)           | 360MB          | 0.09–0.10MB                | 216 × 0.4KB = 86.4KB to 252 × 0.4KB = 100.8KB                  |
+| Single filter/search computation   | 50ms           | about 0.5ms                | 250 rows in bucket at 0.125ms plus 0.375ms fixed overhead      |
+| Search sorting (full 100,000 rows) | 33.2ms         | Depends on result set size | With m matches, comparisons are about m log₂ m                 |
+| DOM style and layout cost          | 810ms          | about 0.19–0.23ms          | 216–252 nodes × 0.9µs                                          |
+
+Node count and node memory are computed at 9 element nodes per row and 0.4KB per node; after the change, the top or middle has at most 252 × 0.4KB = 100.8KB ≈ 0.10MB, and the bottom clamp has 216 × 0.4KB = 86.4KB ≈ 0.09MB; the style and layout cost is correspondingly 0.19 to 0.23 milliseconds. Filter time follows the assumption in 2.4: 250 rows in the bucket × 0.5µs = 0.125 milliseconds, plus 0.375 milliseconds of fixed overhead, totaling about 0.5 milliseconds; the fixed overhead includes query normalization, Map lookup, array allocation, and result assembly, and the actual values need measurement. Sorting cost drops with the result set size m, because the number of comparisons is about m log₂ m; if the business sorts all 100,000 rows before searching, it still takes about 33.2 milliseconds. Ways to reduce sorting cost include pre-sorting when data changes, maintaining an ordered index on commonly used sort fields, or moving sorting to a Worker.
+
+The cost of the index itself must also be counted: at an estimated 2 microseconds per row, building 100,000 rows takes about 200 milliseconds; the index stores 100,000 row indices, about 0.8MB at 8 bytes each, and the actual footprint is higher once bucket arrays and the Map structure are included, which needs to be confirmed with a heap snapshot. The build is chunked after first paint or run during idle time, and until the build completes, search falls back to a full scan with a clear status message to the user. The boundaries of the prefix index were described in 7.2: single-character input returns no results, mid-string substrings require an inverted index, and full-text search on notes is not implemented.
+
+The interaction path also has printing, Ctrl+F, and accessibility requirements. The virtual list renders only 28 rows or fewer, so printing requires switching to full rendering under print media or generating a print view; Ctrl+F cannot find unmounted rows, so in-app search and "export all" need to be provided; screen readers need a switchable full table or paginated view. These capabilities are alternative paths that should be confirmed before virtualization; otherwise the performance gain comes at the cost of accessibility and usability.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+The example in Chapter 7 reduced performance problems to a few computable structures, but real failures often show up as vague symptoms: slow input, sluggish scrolling, growing memory, wrong data. Between symptom and root cause lie several layers—framework scheduling, browser rendering, and data structure maintenance—so changing code directly easily leads to repeated attempts in the wrong place. This chapter uses a failure mode table to establish an entry point for troubleshooting, then gives a troubleshooting order from interaction type to data scale and memory, and finally discusses production monitoring metrics.
+
+### 8.1 Failure Mode Table
+
+The table below lists common symptoms, possible causes, inspection methods, and fix directions by troubleshooting entry point. The order runs from interaction performance to state correctness and indicates classification only, not actual frequency; priority should be determined together with the monitoring data in 8.3 and business impact.
+
+| Symptom                                   | Possible Cause                                                         | Inspection Method                                                 | Fix Direction                                              |
+| ----------------------------------------- | ---------------------------------------------------------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------- |
+| Noticeable input delay                    | Every keystroke triggers a full filter or sort                         | Check event handler duration and long task records                | Debounce, indexing, move to Worker on demand               |
+| Sluggish scrolling                        | Too many DOM nodes or overly heavy style recalculation                 | Count nodes and inspect style and layout in the Performance panel | Virtual list, reduce nodes and style complexity            |
+| Memory keeps growing                      | Unbounded cache, closures holding old arrays, or listeners not removed | Compare heap snapshots before and after two operations            | Capacity and TTL, clean up listeners and caches            |
+| Newly added data cannot be found          | Index not updated in sync or data and index versions inconsistent      | Compare data version number with index version number             | Update in sync, rebuild index, roll back on failure        |
+| Expanding a tree is very laggy            | Expanded state at the root causes the whole subtree to re-render       | Use Profiler to inspect commit duration and render scope          | Flattening, narrow the state scope                         |
+| Search results missing ancestors          | Only matched nodes added, parent chain not filled in                   | Check the visible set construction logic                          | Fill in ancestors along the parent chain, preserve context |
+| Scrollbar jumping                         | Accumulated row height estimation error or lost anchor                 | Compare estimated height with measured height                     | Measurement cache, anchor correction                       |
+| Wrong data after switching tenant or page | Cache key missing tenant or version, cleanup timing incomplete         | Check key composition and switch entry points                     | Key includes scope and version, clear on switch            |
+
+The performance issues in the table mostly appear along three paths: input, scrolling, and memory; correctness issues are usually more subtle, and failing to find new data, missing ancestors, or stale data across tenants undermines user trust, so version and scope should be confirmed first during troubleshooting. The "Inspection Method" column corresponds to actionable steps: the Performance panel records and analyzes CPU performance [8], heap snapshots compare object counts and reference chains, and version number comparison confirms whether data and index come from the same snapshot. When fixing, add regression cases wherever possible so the same kind of problem does not recur in the next change.
+
+### 8.2 Troubleshooting Order
+
+First determine whether the lag occurs in input, rendering, or scrolling. When input lags, event handlers occupy long task time in the Performance panel, and a long task appears between the keyboard event and the next frame [4][8]; when rendering lags, commit phase, style calculation, or layout time stands out; when scrolling lags, layout or paint work appears in every frame. The three types of problems have different fix locations: for the input path, look first at debouncing, derived computation, and indexing; for the rendering path, look at repeated component rendering, node count, and style rules; for the scrolling path, look at scroll listeners, virtual list slicing, and forced synchronous layout.
+
+Next look at data scale and DOM node count. 1,000 rows and 100,000 rows may behave similarly for different reasons; printing the current row count, element node count, and rendered slice range in the console can quickly rule out assumptions. A small row count with many nodes usually means hidden lists are not unmounted, rendering is repeated, or table nesting is too deep; a large row count with few nodes means the problem more likely lies in derived computation, sorting, or memory reclamation.
+
+Finally check memory and retention relationships. Use heap snapshots to compare object counts before and after an operation, focusing on arrays or DOM references held by Map, Set, closures, and event listeners. The signature of a cache problem is a continuously growing entry count with no eviction; an index problem may be an old index snapshot that is not released; listeners not cleaned up on component unmount prevent the whole component tree from being reclaimed. Recording the snapshot difference before and after an operation is more direct than guessing in code.
+
+Framework tools and browser tools each have their role. React Profiler can locate commit duration and re-render scope, and Vue Devtools can show the component scope triggered by reactive updates; they tell you which component or which update is slow, while the Performance panel tells you whether time goes to script, style, or paint [8]. Use both together: avoid replacing browser measurement with framework tools, and avoid staring at the Performance panel while ignoring repeated rendering at the component layer.
+
+### 8.3 Monitoring Metrics
+
+Production monitoring should cover at least five categories of data: high percentiles of interaction handling duration (for example, P95 from input event to next frame commit), long task count, DOM node count, JS heap usage, and frame drop rate during scrolling. P95 reflects tail lag better than the average, because a small number of long tasks is enough to cause user-perceptible input delay [4]; looking only at the average averages away the long tail. Metrics should be grouped by page, version, and data scale: the order list and the settings page have different baselines, and mixing the P95 of 100,000 rows with that of 1,000 rows makes comparison meaningless.
+
+Alert thresholds can start from actionable starting points, for example interaction P95 over 100 milliseconds, more than 10 long tasks per minute, or heap usage over 300MB; these are example starting points, not universal standards, and should be adjusted according to device distribution, page baseline, and business requirements, and calibrated with target devices or real user data, avoiding setting production thresholds from development machine data. Metric collection should use real user monitoring (RUM) to supplement lab data: the lab can reproduce and locate problems, while production data shows impact scope and device distribution.
+
+Collection must follow privacy and minimization principles. Metrics should not record user input content, full URL query strings, or page body text; keep only aggregated durations, counts, and desensitized scenario labels, and make sampling ratio and retention period explicit. Monitoring is used to verify whether a change is effective and whether a problem recurs; when metric definitions change, note the breakpoint in the dashboard so a definition change is not mistaken for performance regression.
+
+---
+
+## 9. Acceptance and Boundaries
+
+Chapter 8 dealt with how to locate problems once they occur, but for structures to remain effective over time, verifiable standards must be defined before release, and it must be clear which scenarios should not introduce these structures. Acceptance covers correctness, performance, and accessibility; boundaries determine when indexing, virtualization, or complex caching should be rejected. This chapter provides a checkable acceptance checklist, non-applicable scenarios, and delivery conventions.
+
+### 9.1 Acceptance Checklist
+
+Before launch, confirm the following item by item, and record the results together with device, data volume, and measurement method:
+
+- Measure the first screen, input, and scrolling paths on target devices, record P50 and P95, and save the version and data scale.
+- With 100,000 rows of data, keep DOM element node count within 1,000, and it does not grow with data volume during scrolling.
+- The index carries a version number; query results are consistent after insert, update, and delete; on rebuild failure or write failure, roll back together with the data.
+- The cache has capacity, byte limits, TTL, and scope cleanup; clear private data after switching tenant or account.
+- In-app search, printing, Ctrl+F, and screen readers all have usable alternatives, and the verification method is noted in the acceptance record.
+- Performance regression cases include real data shapes (long text, null values, duplicate values, extreme row heights), not only equal-length synthetic data.
+- Monitoring can observe interaction P95, long tasks, DOM node count, and heap usage, and can filter by version and page.
+
+Every item in the checklist must be verifiable; avoid descriptions like "performance is good" that cannot be reviewed. The 1,000-node threshold at 100,000 rows is an example threshold: calculated from the slice of at most 28 rows in 7.3 (clamped to 24 rows at the bottom), the table body has 216 to 252 nodes, leaving room after reserving space for the header, toolbar, and hint components; real projects should write the threshold as a number matching their own DOM structure. Attach device model, browser version, data volume, script version, and measurement method to the acceptance record so the next regression is comparable; if conditions change, record the baseline again.
+
+### 9.2 Scenarios Where It Does Not Apply
+
+When data scale is small, the gains from indexing and virtualization are minimal. With the parameters in 1.3 and 2.4, full rendering of 1,000 rows takes about 8.1 milliseconds and a single scan about 0.5 milliseconds, already within the frame budget; building a prefix index for 1,000 rows at 2 microseconds per row takes about 2 milliseconds, and at query time a bucket holds only about 2.5 rows (assuming 400 buckets), with in-bucket verification of about 2.5 × 0.5µs = 0.00125 milliseconds, but the fixed query overhead of 0.375 milliseconds still dominates, giving a total single-query time of about 0.38 milliseconds, saving only about 0.12 milliseconds relative to a full scan. Introducing index construction, updates, and version synchronization for an absolute gain of less than 1 millisecond is not worth the maintenance cost. At this scale, effort should go into simplifying fields, reducing re-renders, and improving interaction; the break-even point for indexing is determined jointly by construction and query cost, not by data scale alone.
+
+Content-oriented pages are not suitable for virtualization. Article lists, product details, and help centers need to be crawled by search engines, printed, searched with Ctrl+F, and read by assistive technology as a complete document structure; hiding content behind script-driven on-demand rendering weakens discoverability and usability. A better approach is pagination, "load more," or server-side rendering of the full content, keeping the body in the DOM. If the list is genuinely long, progressive enhancement can be used: render the first screen in full, then load subsequent pages.
+
+When a page has no habit of performance measurement, establish a baseline and regression cases first, then introduce complex structures. Without a baseline you cannot tell whether a refactor is effective, and without regression cases later requirements may quietly cancel out the optimization; structural changes should be delivered together with a measured baseline and regression cases, and re-verified when requirements change. For pages where data is loaded only once and request hit rate is very low, complex caching and LRU are also unnecessary; a simple local variable or `WeakMap` covers the need.
+
+### 9.3 Delivery Conventions
+
+Indexes, caches, and virtual lists should all have their invariants written down and expressed as tests. An index invariant can be written as "for any searchable field and existing row, a query finds the corresponding row, and it no longer appears after deletion"; a cache invariant is "entry count and byte count do not exceed limits, expired entries are not returned, and old data is invisible after switching scope"; a virtual list invariant is "rows within the visible range are always present in the DOM, and scrolling to any row locates the corresponding index." Writing invariants as automated tests or repeatable scripts is more reliable than writing them in comments.
+
+Performance budgets should be written into requirements and acceptance criteria. A 1-second first screen, 100-millisecond input, and 60-frame scrolling can serve as example targets; specific values should be determined together with device tier, interaction type, and business tolerance; budgets need to state measurement conditions (device, network, data scale, build mode), otherwise numbers measured by different people cannot be compared. Each budget needs an owner and a regression case, and should be evaluated together when requirements change.
+
+Attach a runbook at delivery: explain when the index is built and how to rebuild it, how to clear the cache and adjust capacity, on which pages or print modes the virtual list is disabled, where monitoring metrics are viewed, and how to roll back on anomalies. The runbook should be kept where the team can find it continuously and updated with the code version; verbal handoffs are lost as people change, while a runbook provides a stable entry point for the next change or troubleshooting session.
+
+---
+
+## 10. Conclusion
+
+Returning to the starting point of this article: the gains from data structures and algorithms in the browser come from reducing actual work—indexing reduces candidate rows, virtual lists reduce DOM nodes, flattening reduces the recomputation scope on updates, and LRU reduces repeated computation; these gains are constrained by frame budget, memory, and data scale, and need to be calculated with specific parameters. web.dev defines a long task as exceeding 50 milliseconds [4], and a frame is typically 8.33 to 16.67 milliseconds, which explains why a single full scan or full render is enough to make interaction noticeably laggy.
+
+Gathering the judgments from each chapter into three actionable starting points: when data reaches tens of thousands of rows and search or scrolling is frequent, consider indexing and virtual lists; when a tree updates more often than it renders, flatten it first and narrow the state scope; a cache must have capacity, invalidation, and scope cleanup, otherwise it turns from an optimization into a leak. These three are starting points for judgment and do not cover every case: data volume, read/write ratio, target devices, accessibility, and SEO requirements all change the conclusion; every change should be measured in the target environment using the method in Chapter 6, and the baseline, thresholds, and regression cases should be kept.
+
+The parameter examples in the article can all be recalculated from their assumptions, and the code examples remain in runnable form; when readers substitute real data, devices, and access logs, the numbers will differ from those in the article, but the derivation method and boundary conditions still apply. Subsequent implementations should recalculate and regress these examples and code on target devices, real data, and access logs; when conditions change, re-measure using the method in Chapter 6 and update the baseline. For related performance metrics and monitoring methods, continue with [APM and Observability: Designing Metrics, Traces, and Alerting](/posts/apm-performance-monitoring-guide).
+
+---
+
+## References
+
+1. MDN. Map. MDN Web Docs. [Map - JavaScript | MDN](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Map)
+2. MDN. Set. MDN Web Docs. [Set - JavaScript | MDN](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Set)
+3. MDN. WeakMap. MDN Web Docs. [WeakMap - JavaScript | MDN](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/WeakMap)
+4. Wagner, J., & Kenny, B. Optimize long tasks. web.dev, 2022-09-30 (updated 2024-12-19). [Optimize long tasks](https://web.dev/articles/optimize-long-tasks)
+5. MDN. ResizeObserver. MDN Web Docs. [ResizeObserver - Web APIs | MDN](https://developer.mozilla.org/en-US/docs/Web/API/ResizeObserver)
+6. MDN. Web Workers API. MDN Web Docs. [Web Workers API - Web APIs | MDN](https://developer.mozilla.org/en-US/docs/Web/API/Web_Workers_API)
+7. MDN. Window: structuredClone() method. MDN Web Docs. [Window: structuredClone() method - Web APIs | MDN](https://developer.mozilla.org/en-US/docs/Web/API/Window/structuredClone)
+8. Chrome for Developers. Performance panel: analyze website performance. Chrome DevTools Docs. [Performance panel overview](https://developer.chrome.com/docs/devtools/performance/overview)
+9. MDN. IndexedDB API. MDN Web Docs. [IndexedDB API - Web APIs | MDN](https://developer.mozilla.org/en-US/docs/Web/API/IndexedDB_API)
+10. MDN. Performance: now() method. MDN Web Docs. [Performance: now() method - Web APIs | MDN](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now)
+11. MDN. Performance APIs. MDN Web Docs. [Performance APIs - Web APIs | MDN](https://developer.mozilla.org/en-US/docs/Web/API/Performance_API)
+
+---
+
+## Appendix: Core Glossary
+
+| Term                      | Explanation                                                                   | Role in This Article                                                                              |
+| ------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Long task                 | A task that runs for more than 50 milliseconds on the main thread             | The entry point for judging whether interaction is blocked                                        |
+| SameValueZero             | The algorithm Map and Set use to test key equality                            | Explains why object keys are compared by reference and why NaN equals itself                      |
+| Prefix index              | Buckets values by their first few characters, then verifies within the bucket | Reduces a full scan to a scan of candidate buckets                                                |
+| Inverted index            | Maps words or bigrams to the list of row numbers that contain them            | Supports substring and tokenized queries, at the cost of memory growing with the number of tokens |
+| Composite key index       | Combines multiple equality fields into a single key                           | Supports multi-field equality filtering, but requires handling delimiter conflicts                |
+| Virtual list              | Renders only the rows in the visible range plus the buffer                    | Decouples the number of DOM nodes from the amount of data                                         |
+| overscan                  | The number of extra rows rendered above and below the visible area            | Reduces blank screens during fast scrolling                                                       |
+| Flattening                | Expands a tree into an array carrying hierarchy information                   | Lowers the update cost of expanding and searching                                                 |
+| Anchor row                | The row whose viewport position must stay fixed when heights change           | Prevents scroll jumping in variable-height lists                                                  |
+| LRU                       | Least Recently Used: evicts the entry unused for the longest time when full   | Controls cache capacity and hit rate                                                              |
+| Hit rate                  | The ratio of cache hits to total requests                                     | Determines whether increasing cache capacity is still worthwhile                                  |
+| Forced synchronous layout | An immediate layout calculation triggered by alternating reads and writes     | A common source of scroll and input jank                                                          |
+| Structured clone          | The default mechanism for copying data across Workers                         | Determines communication cost and the choice of approach                                          |

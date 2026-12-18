@@ -1,0 +1,669 @@
+---
+title: 'NestJS in Enterprise Practice: Modules, Microservices, and Governance'
+summary: 'Centered on NestJS module boundaries, dependency injection, request pipelines, transactions and message semantics, configuration, shutdown, and contract governance, this article provides reproducible latency budgets and connection pool calculations, an order payment module example, a failure troubleshooting table, and an acceptance checklist, and cites official documentation sources for framework conclusions.'
+category: 'Backend'
+tags: ['NestJS', 'Modularity', 'Microservices', 'Dependency Injection', 'Governance']
+author: 'Max Zhang'
+date: '2022-10-15'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+When a NestJS project has only a handful of controllers, its directory layout and dependencies rarely cause controversy. Once the feature count grows to dozens of modules, problems start surfacing from unexpected places: a provider fails dependency resolution at startup, a list query saturates the connection pool as data volume grows, a batch of 502s appears during a release window, or a consumer processes the same message over and over. These symptoms are rarely solved by getting more familiar with decorator syntax; they correspond to structural problems in the module graph, transaction boundaries, failure semantics, and operational sequencing.
+
+This article uses NestJS runtime mechanisms as its thread to discuss the structures that affect maintainability and availability over the long term in medium-to-large services: how modules register and expose providers, how dependency injection constrains substitution and lifecycle, what controllers and services each take on, how the data access layer draws transaction and query boundaries, what costs must be accounted for when splitting into microservices, and how configuration, logging, health checks, shutdown, and contract versioning are governed. The content does not evaluate frameworks or compare ORMs; the examples revolve around two domains, orders and payments, so that modules, tokens, transactions, messages, and latency budgets can be observed along a single chain.
+
+Before reading, you should be familiar with TypeScript, HTTP, and basic database transaction concepts; the NestJS requirement is only that you have written a controller and a provider. The modules, pipes, guards, interceptors, and lifecycle hooks covered in the text are explained in the corresponding chapters. Framework behavior is based on public documentation from NestJS, Google SRE, and OWASP, cited in the text with bracketed numbers and listed at the end; all performance and capacity figures are reproducible worked examples with stated assumptions, and should be replaced with measured data in practice.
+
+The article proceeds from single-process boundaries to cross-process governance. Chapters 1 through 4 address in-process structure: module boundaries, dependency injection, the request chain, and data access. Chapters 5 and 6 discuss message semantics and runtime governance after splitting. Chapter 7 uses an order-creation endpoint to string the earlier constraints into a complete example and work out a latency budget. Chapters 8 and 9 provide failure troubleshooting, metrics, and acceptance boundaries. Chapter 10 closes with the judgment. The appendix keeps a quick-reference glossary.
+
+---
+
+## 1. Module Boundaries
+
+Once the module graph starts to loop, every subsequent feature adds uncertainty to startup and testing. A NestJS module is the unit of container registration and visibility, unrelated to how processes, ports, and databases are divided; confusing the two leaves a team with a batch of "microservices" that cannot start independently and can only be released together, plus a module graph in which the direction of dependencies is invisible. Whether a module boundary holds can be tested by whether providers are exported correctly, which capabilities are suitable for global registration, how circular dependencies form, and whether the directory exposes internal implementation.
+
+### 1.1 Modules as Registration and Visibility Boundaries
+
+NestJS uses the `@Module()` decorator to describe a module; the `providers`, `controllers`, `imports`, and `exports` metadata determine how the container instantiates and connects components. A module encapsulates its providers by default: the current module can inject only providers it declares itself or providers explicitly exported from modules it has imported; the providers a module exports constitute its public interface[1]. `controllers` are likewise registered only within their own module, and cross-module calls cannot bypass the export declaration.
+
+This rule looks like mere syntax, but its effect is on the dependency graph. Without `exports`, other modules cannot reach the implementation and must interact through public services or tokens; exporting a provider puts it into the external contract, so later replacing the implementation or adjusting constructor parameters affects consumers. A module is also not a deployment unit: a single Node process can load a dozen modules sharing one database connection pool, one in-memory cache, and one event loop. Treating the number of modules as the number of services derails the splitting discussion at the very first step.
+
+<Layers
+  label="Three layers within a single NestJS process"
+  caption="Modules are registration and visibility boundaries; the application layer handles use-case orchestration and transaction boundaries; the infrastructure layer provides databases, messaging, and external gateways. The three layers can live in one process or be split apart as deployment requires."
+>
+  <Layer title="Modules" note="Registration, visibility, dependency direction" tone="mint" />
+  <Layer title="Application" note="Controllers, use cases, transaction boundaries" />
+  <Layer title="Infrastructure" note="Databases, messaging, external gateways" />
+</Layers>
+
+The three layers in the diagram describe responsibilities and dependency direction, not a mandatory directory layout. The module layer decides who can see whom, the application layer orchestrates a business action into a use case and fixes the transaction scope, and the infrastructure layer implements adapters for databases, message queues, and third-party gateways. When the three layers sit in one process, module boundaries isolate change; when split across processes, the layers need contracts, timeouts, and failure handling between them, and that cost must be recalculated when discussing microservices.
+
+| Criterion                         | Suitable as an independent module                                | Cost and constraints                                    |
+| --------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------- |
+| Independent reason to change      | Payment rules change with the channel                            | Requires a stable public interface                      |
+| Single dependency direction       | Orders depend on payments; payments do not depend back on orders | Interface design must be right the first time           |
+| Clear data ownership              | The orders table is written by the orders module                 | Cross-module queries go through interfaces or views     |
+| Different runtime characteristics | Reconciliation jobs run hourly                                   | Deployment and monitoring must be configured separately |
+
+This table is for deciding "should the boundary be drawn here"; the criteria come from reason to change, dependency direction, data ownership, and runtime characteristics, and the number of controllers is not a reason. If two directories are always modified, tested, and released together, keeping them in one module is less trouble; if a change on one side always forces a change on the other, the boundary is usually in the wrong place. The last row reminds us of the difference between modules and processes: long-lived connections and scheduled jobs have different demands on resources and release cadence, and combining them in one process drags on each other; where necessary, use that difference as grounds for splitting processes, not just modules.
+
+Once the division is done, go back and check each module's `exports`: does it contain only the services and types external consumers need, and does every cross-module dependency have a clear public entry point? If an export exists only for testing convenience or a temporary call, it probably does not belong in the public interface, and the boundary needs tightening.
+
+### 1.2 The Cost of Shared Modules and Global Modules
+
+NestJS modules are singletons by default: once a module is imported, its exported provider instances can be shared by multiple modules; if each consumer registers the same class again in its own `providers`, each module creates its own instance, and memory and cache behavior diverge accordingly[1]. A shared module declares a provider once and exports it, and modules that depend on it obtain the same instance through `imports`; this mechanism suits connection pools, configuration objects, and stateful clients.
+
+`@Global()` goes further by eliminating layer-by-layer `imports`: the module's exports become visible to all modules. Infrastructure such as configuration, logging, and database connections is needed by almost every module, so global registration can reduce boilerplate dependencies. The cost is that dependencies disappear from the module graph. When both orders and refunds use the payments module, an explicit import lets a reader see from the module declarations who depends on payments; once payments is made global, the call relationships must be reconstructed by full-text search, slowing down boundary reviews and impact analysis.
+
+Testing is affected too. Global dependencies must also be prepared in the test module for unit tests, or injection fails; explicitly imported modules have a smaller scope, so test assembly can use the container's override mechanism to replace a single token precisely without dragging in the entire global graph. The criterion can be written as one rule: global modules hold only foundational capabilities with no business semantics that every module needs; modules containing business rules or state machines stay in explicit `imports`.
+
+### 1.3 Two Forms of Circular Dependencies
+
+Circular dependencies occur at two levels: modules importing each other, and providers injecting each other. NestJS provides `forwardRef()` as a forward-reference tool for both levels, wrapped around the module `imports` and the constructor parameter injection; `ModuleRef` is another path, lazily resolving a provider on one side. The tool unties the resolution deadlock at startup but does not eliminate the overlapping responsibilities themselves[2].
+
+Module-level cycles usually come from overlapping responsibilities. The orders module needs user information, and the users module needs order statistics, so the two modules import each other. There are two ways to clean this up: extract the queries both sides need into a third module that both orders and users depend on; or turn statistics into an event subscription so the users module no longer calls the orders module synchronously, converting a bidirectional dependency into a unidirectional data flow.
+
+Provider-level cycles are more insidious: two services inject each other, each passes its own unit tests with a stand-in, and only integration startup throws a dependency resolution error. The official documentation also notes that the instantiation order of circular dependencies is indeterminate, so when using forward references you should avoid depending on which constructor runs first; combined with `Scope.REQUEST`, you may get `undefined` at runtime[2]. Treating `forwardRef()` as a long-term solution makes modules hard to move independently, forces tests to spin up the whole dependency graph, and makes startup-order problems harder to diagnose.
+
+The more reliable order of handling is to split responsibilities first and cut the back edge with an interface or an event, then consider forward references. Where `forwardRef()` genuinely must stay, record the reason, the affected scope, and the exit condition next to the module, and include it in quarterly dependency checks; otherwise, a few months later, nobody will dare remove the wrapper.
+
+### 1.4 Directory Structure and Public Interfaces
+
+There are two common ways to organize directories: by technical layer and by feature. Technical layering puts controller, service, and repository in separate top-level directories, so as features multiply a single requirement means jumping back and forth among three directories; feature slicing keeps a feature's module, controller, service, dto, domain, and infrastructure in one directory, concentrating the scope of change and making it easier to delete or migrate a module. In very small projects the difference is minor; once there are more than a dozen modules, feature slicing protects boundaries more directly.
+
+If barrel files (`index.ts`) are kept, they are best used to aggregate pure-type or pure-contract exports such as external DTOs, domain event types, and contract interfaces; repositories, internal mappers, and database entities stay inside the directory. Once a barrel exports internal implementation, deep cross-module references grow quickly and the module's `exports` declaration becomes a formality. The NestJS official documentation is stricter about barrel files: avoid importing or exporting module classes and provider classes through barrel files, and avoid importing each other via `index.ts` within the same directory, since such patterns easily create circular dependencies[2]. When a module needs to be exposed, have consumers reference the module file directly, or export types through an explicit contract entry file.
+
+If there are many public types, put contracts in a separate `contracts` file or package and have implementation files reference concrete paths directly, avoiding back edges through index files. To check whether a boundary really exists, try temporarily removing a feature directory from the root module or compiling it separately: if other modules fail only because they referenced unpublished internal files, the public interface has not been cleaned up; you can also put module dependency rules into static checks, forbidding cross-module direct references to another module's repository, internal mapper, or database entity.
+
+## 2. Dependency Injection
+
+What the container decides is how dependencies are created, replaced, and destroyed at runtime, not just saving a few lines of `new` in constructors. NestJS dependency injection is a runtime IoC container: the provider registration method determines where instances come from, the token determines which implementation an injection point binds to, the scope determines the lifecycle, and the testing boundary determines whether these wirings can be verified in isolation. Once the module graph establishes dependency direction, these mechanisms determine whether the objects behind that direction are controllable and replaceable.
+
+### 2.1 Four Ways to Register a Provider
+
+The simplest form, `providers: [OrdersService]`, is equivalent to treating the class itself as both token and implementation: `{ provide: OrdersService, useClass: OrdersService }`. NestJS custom providers build on this with four main registration forms[3]. `useClass` resolves a token to a specified class, which suits binding an interface token to a default implementation or switching implementations by environment; `useValue` directly provides a ready-made object, used for constants, external library instances, and test doubles; `useFactory` constructs an instance through a function, can declare function dependencies with `inject`, and suits choosing an implementation based on configuration or centrally creating clients; `useExisting` creates an alias for an existing provider so that two tokens point to the same instance[3].
+
+| Method        | Semantics                                           | Instance characteristics                          | Common misuse                                          |
+| ------------- | --------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------ |
+| `useClass`    | Resolves the token to a specified class             | One instance per registered token                 | Assuming aliases of the same class share automatically |
+| `useValue`    | Injects a ready-made constant, object, or double    | Created externally, container holds the reference | Putting mutable global state in it                     |
+| `useFactory`  | Constructs an instance conditionally via a function | Whatever it returns is what you get               | Running business queries inside the factory            |
+| `useExisting` | Creates an alias for an existing provider           | Same instance as the source provider              | Duplicate registration producing two instances         |
+
+The first and fourth rows of the table are often confused: `useClass` creates a new instance for the current token, so when two modules each register the same class as a provider, you get two objects, and caches and connections are not shared automatically; when sharing is needed, one module exports it and the others import it[1]. `useValue` provides a reference, so if the object is later modified, every injection point sees the change; configuration objects and test doubles should therefore stay immutable. The value of `useFactory` lies in centralizing construction logic at the composition root; logic that depends on runtime data, such as business queries or permission checks, should not go into a factory.
+
+To choose among these forms, first ask whether the instance needs the container to create it according to its dependencies, then whether the implementation needs to be decided at runtime. Binding an interface to a default implementation usually uses `useClass`; switch-driven or test-replacement cases use `useValue`; reading configuration or composing multiple dependencies uses `useFactory`; when the same instance already exists and you just want another token name, use `useExisting`.
+
+### 2.2 Injection Tokens and Interface Isolation
+
+TypeScript `interface`s are erased after compilation and cannot serve as runtime tokens. To let the domain layer depend on an interface such as `PaymentPort` while letting NestJS know which implementation to inject, you need to declare the token explicitly: a common approach is to use a `Symbol` or a string constant as the value of `provide` and annotate the constructor parameter with `@Inject(token)`[3]. The official NestJS documentation recommends defining tokens in a separate file and importing them uniformly, to avoid writing a separate copy of the string in multiple files[3].
+
+```ts
+export const PAYMENT_PORT = Symbol('PAYMENT_PORT')
+
+export interface ChargeInput {
+  orderId: string
+  amount: number
+  idempotencyKey: string
+}
+
+export interface ChargeResult {
+  transactionId: string
+}
+
+export interface PaymentPort {
+  charge(input: ChargeInput): Promise<ChargeResult>
+}
+
+@Module({
+  providers: [{ provide: PAYMENT_PORT, useClass: StripePaymentAdapter }],
+  exports: [PAYMENT_PORT],
+})
+export class PaymentsModule {}
+```
+
+After the orders module imports `PaymentsModule`, the orders service receives `PaymentPort` in its constructor via `@Inject(PAYMENT_PORT)`; the code depends on the interface and data structures, with no payment SDK types in sight. When switching payment channels or integrating an internal gateway, the changes are concentrated in the adapter and the `providers` binding; integration tests can replace the token with a fake implementation using `useValue` or the container's override mechanism, and the order use cases need not know that an external payment SDK exists.
+
+Token names should reflect stable responsibilities, using business-semantic names such as `PAYMENT_PORT` and `ORDER_REPOSITORY` rather than numbered names like `SERVICE_1`. String tokens collide easily; `Symbol` is unique within a single process, and when shared across packages the same constant must be exported from a contract package. Tokens should also not be so fine-grained as to have one per method, or the injection graph will be split more finely than the modules themselves, making replacement and reading more laborious.
+
+### 2.3 Scopes and Lifecycle
+
+NestJS providers are singletons by default (`Scope.DEFAULT`), with one instance shared across the whole application; `Scope.REQUEST` creates a new instance per request; `Scope.TRANSIENT` creates a new instance per consumer[4]. Singletons are the easiest to reason about and the most resource-efficient; request and transient scopes shorten the lifecycle at the cost of creating an object on every injection or every request.
+
+Scope propagates along the injection chain. The official documentation states that `REQUEST` scope bubbles up: if a controller depends on a request-scoped provider, the controller itself becomes request-scoped; transient dependencies do not bubble up, so when a singleton service injects a transient provider, the singleton stays a singleton and simply receives a fresh transient instance[4]. As the injection chain lengthens, the number of objects created per request grows, and both garbage collection pressure and average response time rise.
+
+A common practice is to mark services as request-scoped so they can read the current user, tenant, language, or request id; this is a usage choice, not a framework-level requirement. The NestJS documentation recommends using `AsyncLocalStorage`-based request-level storage for such data, keeping business providers as singletons[4]. When passing request information through a context object, confirm that asynchronous chains and background tasks do not read stale context, and verify in concurrency tests that data does not leak between requests.
+
+To decide whether request scope is needed, check whether the state genuinely varies per request and must persist for the object's lifetime. Stateless computation, queries, mapping, and adapters stay singleton; only objects that truly hold request-level mutable state and cannot pass it through context should use request scope.
+
+### 2.4 Testing Boundaries of Dependency Injection
+
+When unit testing a service, directly calling `new OrdersService(fakeOrders, fakePayments)` with fake implementations is fastest and gives the most direct failure messages. When you need to verify module wiring, guard order, pipe transformation, or filter mapping, use `Test.createTestingModule` to start a minimal container; in integration tests, `overrideProvider` replaces token bindings, changing only the wiring without touching business code.
+
+A large number of `overrideProvider` calls in tests usually indicates that the module under test depends too broadly: the test case only cares about orders and payments, yet is dragged along by a string of providers for logging, configuration, email, statistics, and so on. Narrowing module dependencies first reduces maintenance cost more than piling on more test doubles.
+
+Framework objects are not good candidates for heavy stubbing. Replacing `Reflector` and `ExecutionContext` entirely with fakes means the test only verifies the behavior of the stubs; the decision logic of guards and interceptors can be extracted into pure functions, with the framework-adapting part covered by a small number of end-to-end or controller tests. Test levels align naturally with module boundaries: every module with complex boundaries gets at least one wiring test, cross-module contracts get integration tests, and core business branches get unit tests.
+
+---
+
+## 3. Controllers and Services
+
+An HTTP request passes through controllers, pipes, guards, interceptors, and exception filters before reaching a use case in the service layer. Controllers handle protocol translation, services handle use case orchestration; mixing the two lets HTTP parameters, status codes, and serialization details seep into business rules, and changing the entry point means duplicating logic. Whether the division of labor along the request path is clear can be checked through input validation, component execution order, error contracts, and the responsibility ceiling of controllers.
+
+### 3.1 DTOs and ValidationPipe
+
+DTOs should be declared as classes. The NestJS documentation points out that TypeScript does not generate runtime metadata for generics and interfaces, so `ValidationPipe` cannot validate DTOs declared with interfaces or generics; type-only imports should also be avoided, because they disappear at runtime[6]. A class with `class-validator` decorators makes field rules visible at runtime, keeping the parameter type and validation rules defined in one place.
+
+Several `ValidationPipe` options determine how strict the interface is. `whitelist: true` strips properties without validation decorators; setting `forbidNonWhitelisted: true` as well rejects extra fields outright, which suits external-facing interfaces[6]. `transform: true` converts plain objects into DTO instances; with automatic transformation enabled, query and path parameters undergo implicit primitive type conversion according to their declared types, and the documentation notes that this implicit conversion depends on automatic transformation being enabled[6]; explicit conversion can also be done with `ParseIntPipe` and `ParseBoolPipe`. Implicit conversion turns the string `"1"` into the number `1`, and may yield `NaN` when parsing fails, so contract-sensitive interfaces should choose explicit conversion. `exceptionFactory` receives the array of validation errors and returns a custom exception, allowing a unified error structure at the entry point[6].
+
+Nested objects and arrays need extra declarations. Nested objects use `@ValidateNested()` together with `@Type()` to specify the target class, and array fields need validation enabled for each element (such as `each: true`); if this is missed, inner fields may skip validation and only surface during integration testing. Taking an order DTO as an example:
+
+```ts
+export class OrderLineDto {
+  @IsString()
+  @IsNotEmpty()
+  sku!: string
+
+  @IsInt()
+  @Min(1)
+  quantity!: number
+}
+
+export class CreateOrderDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ValidateNested({ each: true })
+  @Type(() => OrderLineDto)
+  lines!: OrderLineDto[]
+
+  @IsString()
+  @Length(1, 64)
+  addressId!: string
+}
+```
+
+DTOs handle shape and format. Rules that require querying the database or depend on current business state, such as uniqueness, state machine transitions, quotas, and inventory, belong in the service layer, because holding a repository in a validator couples validation with transactions and forces rule tests to connect to a database. The error structure should be stable: a unified format such as `{ code, message, fields }` can be agreed upon and generated by `exceptionFactory`, with the frontend rendering by field, callers branching on `code`, and message text adjusted separately.
+
+### 3.2 Division of Labor Among Pipes, Guards, and Interceptors
+
+The NestJS request lifecycle has a definite order: middleware runs first, then guards, then interceptors (before the controller), pipes, and the route handler; after the handler returns, the request passes through interceptors (after), and exceptions go to exception filters[5]. Resolution order also differs: guards and interceptors enter in global, controller, route order, and the interceptor return stream resolves last-in-first-out; exception filters go the other way, starting from the lowest-level route filter, then the controller and global filters[5]. Understanding the order is what lets you place cross-cutting logic in the right spot.
+
+| Component         | Execution position                    | Suitable responsibilities                   | Unsuitable responsibilities                        |
+| ----------------- | ------------------------------------- | ------------------------------------------- | -------------------------------------------------- |
+| Middleware        | Before guards                         | Request id, raw logging, CORS               | Permission checks, DTO validation                  |
+| Guards            | Before the handler                    | Authentication, roles, coarse tenant checks | Data-level permissions, business state checks      |
+| Interceptors      | Wrapping before and after the handler | Response mapping, timing, caching           | Modifying the request body, transaction control    |
+| Pipes             | Before parameters reach the handler   | Type conversion, format validation          | Database-backed checks, cross-field business rules |
+| Exception filters | After the handler throws              | Error contracts, logging, redaction         | Recovering business state, retries                 |
+
+This table separates responsibilities by execution position, avoiding scattering the same concern across multiple layers. Middleware sits close to the HTTP adapter layer and cannot access handler metadata, so it suits request identifiers and basic access logs; guards can see route and handler metadata, so they suit checking whether the user is logged in, whether roles match, and whether tenants match; interceptors wrap the handler call, so they suit unifying response shapes, recording timing, or read caching; pipes handle parameter fields; exception filters turn exceptions into external errors and logs, and do not take on recovery or retries.
+
+Permission checks are more robust in two layers. Guards do coarse-grained checks, such as whether the user is logged in and whether role and tenant match; the service verifies object ownership after loading the object. The OWASP API Security Top 10 lists "Broken Object Level Authorization" (BOLA) as an API risk: if the server relies on an object ID passed by the client to decide access, an attacker can access or modify other users' objects by substituting the ID, so every endpoint that receives an object ID and performs an operation should check object-level authorization[10]. When responsibilities beyond the guard are missing, horizontal privilege escalation hides between different users in the same tenant or with the same role.
+
+Transactions do not belong in interceptors. An interceptor wraps the handler call, whereas the transaction boundary belongs to the use case; the same use case may be invoked by a message consumer or a scheduled task, and putting the transaction in an HTTP interceptor means other entry points get no transaction and also stretches database connection hold time into response serialization. Keeping the transaction inside the service method, with interceptors handling observation and response transformation, gives a clearer division of responsibilities.
+
+### 3.3 Exception Filters and Error Contracts
+
+`HttpException` carries a status code; domain errors usually do not. A common approach is to define a set of domain exceptions and map them to HTTP statuses in a filter: a missing resource maps to 404, a state conflict to 409, a field format error is returned as 400 by the validation pipe, and a syntactically valid request that violates business state maps to 422. Mapping rules should be written into the team contract, so the same error does not return different statuses from different controllers.
+
+Error responses need to preserve a stable `code`. When returning free-text `message`, callers find it hard to distinguish insufficient inventory from a payment channel rejection, and the frontend finds it hard to write branches; separating `code`, `message`, and the necessary `fields` lets message text change while machine decisions stay stable. Responses should not contain stack traces or internal dependency information; logs should record the original exception, the cause chain, the request id, and key business identifiers, with 5xx keeping stack traces at error level and 4xx keeping only a summary at warn level, so ordinary parameter errors do not drown out alerts.
+
+When a filter needs to inject logging, configuration, or a tracer, register it as a module provider such as `APP_FILTER`, letting the container manage the instance and its dependencies; creating the filter directly with `new` at the entry point bypasses the container, leaving dependencies to degrade into global variables or manual passing. Filter levels resolve from the inside out, with route-level filters taking precedence over controller and global filters and able to override their logic; this rule is useful when investigating "why does this endpoint have a different error format"[5].
+
+### 3.4 The Responsibility Limit of Controllers
+
+A controller is suited to three things: extracting and converting parameters from the request, calling one use case, and mapping the result to a response object and status code. It is not suited to opening database transactions, assembling queries, judging business state, or returning ORM entities directly. A method exceeding twenty lines usually means use case orchestration has leaked into the protocol layer; this number is a reminder rather than a hard threshold, and the basis for splitting is still whether responsibilities are mixed.
+
+Protocol details such as pagination parameters, idempotency keys, and file uploads can be parsed in the controller, but after parsing they must be converted into input objects the domain understands. Passing the framework's `Request` object straight into a service binds the business layer to Express or Fastify, forcing a rewrite when changing platforms or adding a message entry point. Return values should be narrowed the same way: use a response object such as `OrderView` so the field scope is controllable and a single `select *` does not bring sensitive fields into the API; serialization and redaction happen here, and the business layer does not care about HTTP representation.
+
+Status codes are part of the contract. Creating a resource uses 201, an idempotent replay uses 200, an accepted but incomplete operation uses 202, and a state conflict uses 409; mixing 200 everywhere forces clients to guess the outcome from the response body, and retry logic is easily written wrong. Controller tests focus on the contract: status codes, response structure, error codes; business branches are left to service-layer unit tests, avoiding repeating every case at the HTTP layer.
+
+---
+
+## 4. Data Access
+
+Once business actions stay in the service layer, the service still has to read and write the database and call external payment or messaging systems. The data access layer has to answer three questions: how business code keeps its distance from a specific ORM, where a transaction starts and ends, and whether the query shape spirals out of control as data volume grows. When any one of these gets out of control, the fallout is often masked with caches and retries; repository responsibilities, transaction boundaries, queries and connection pools, and migrations and data contracts are the checkpoints for these problems respectively.
+
+### 4.1 Responsibility Boundaries of Repositories
+
+A repository is responsible for persistence: saving aggregates, querying by identifier, and performing the necessary queries and mapping. Discount calculation, state transitions, and permission filtering are business rules and belong in services or domain objects; writing rules into a repository forces tests to connect to the database and prevents the rules from being reused independently of the storage structure.
+
+The choice of return type involves trade-offs. Returning ORM entities directly saves a mapper in the short term, but over time it makes the business layer gradually depend on the ORM's fields, lazy loading, and association behavior, so switching ORMs or upgrading versions touches more code; returning domain objects requires a mapping layer, which adds code but isolates storage details inside the repository. Simple CRUD-heavy services can be pragmatic, letting repositories return persistence models and converging them with DTOs at the API layer; when domain rules are complex and cross-storage or cross-service access is needed, the investment in a mapping layer pays off more easily.
+
+Interface design should express query intent. When the same query appears in three or more use cases and each time needs different filter conditions added, that means callers are assembling queries and the repository interface does not express query intent; the intent should be folded into methods, such as finding an order by idempotency key, finding orders to close by timeout, or reading undelivered outbox entries by batch. That way query optimization, index adjustments, and test doubles each need to be handled in only one place.
+
+### 4.2 Transaction Boundaries and External Calls
+
+A transaction should wrap one complete business invariant. Creating an order and reserving inventory need to succeed or fail together; sending email, calling payment, and publishing messages involve network waits and cannot go inside a database transaction. A database connection is held for the duration of the transaction, so when an external service slows down, the connection pool is gradually exhausted by long transactions and the failure spreads from a single dependency to the whole process. This matches the overload cascade path described by Google SRE: resources are held by waiting requests, and health checks and normal requests start failing too[9].
+
+Consider the cost with an idealized calculation. Suppose a payment call takes 120ms on average, the transaction holds a connection for the entire duration of the external payment call, and the connection pool has only 10 connections, all used for this kind of request; using the relationship "concurrency = arrival rate × holding time", the pool's theoretical throughput ceiling is about 10 ÷ 0.120s ≈ 83 requests/second, and any requests beyond that can only queue outside the pool. If the payment service degrades to 600ms, the ceiling for the same 10 connections drops to about 10 ÷ 0.600s ≈ 16.7 requests/second. The numbers depend on assumptions, but the direction is clear: putting a network wait inside a transaction is equivalent to lending database connections to the latency of an external service.
+
+A more robust structure is a local transaction plus an outbox. The business table and the outbox table are written in the same local transaction; after the transaction commits, a background worker reads the outbox, delivers to the messaging system, and marks entries as done; failed deliveries can be retried, and a process crash after commit will not lose pending messages. External synchronous calls (such as payment charges) go outside the local transaction: first persist the order as `PENDING_PAYMENT`, then call the payment gateway, and on success update the status and write the event in a new local transaction. This way every transaction holds a database connection only for local writes, and network waits do not occupy connections.
+
+The outbox brings at-least-once delivery, so consumers need to be idempotent by business key, and payment failures or timeouts are cleaned up by compensation tasks; transaction boundaries and message semantics are a pair of constraints: solving only local consistency while ignoring duplicate delivery shifts the problem to consumers; doing only idempotency while messages may still be lost after commit leaves compensation without a basis. When reviewing a transactional method, one intuitive check is whether network calls, `await` on external clients, or message sends appear inside the transaction block, and whether connection holding time remains short.
+
+### 4.3 Query Shapes and N+1
+
+An N+1 query means first fetching a batch of parent records and then querying associated data separately for each record. Suppose a single SQL round trip (including network) takes 1.5ms, a page has 20 orders, and each order triggers another query for user information: that is 1 + 20 = 21 queries in total, taking about 21 × 1.5 = 31.5ms; if a page has 200 orders, that is 1 + 200 = 201 queries, taking about 201 × 1.5 = 301.5ms. The 1.5ms is an assumed value and depends on network and database load in practice, but the fact that query count grows linearly with page size will not disappear with index optimization.
+
+The fix is to merge per-record queries into a single join or a single batch query. A batch query usually first fetches the primary record IDs for the current page, then retrieves associated data in one go with `WHERE ... IN (...)`, and assembles it in memory; a join returns all fields at once but may multiply rows because of one-to-many relationships, so pagination and aggregation need care. Different ORMs' `include`, `relations`, or preload APIs may generate a join or may split into multiple queries; the basis for judgment should be the actual SQL in the logs, not inference from method names.
+
+Pagination style also affects query shape. Deep offsets such as `OFFSET 100000` require the database to scan and discard a large number of preceding rows, so paging cost rises with the offset; cursor-based pagination uses `(created_at, id) < (?, ?)` with `ORDER BY created_at DESC, id DESC` and a covering index to locate data after the end of the previous page each time. Cursor pagination needs a unique and stable sort key, usually a combination of time and primary key, and does not support arbitrary page jumps; when back-office administration needs random paging, deep offsets are still usable at small data volumes.
+
+Connection pool size can be estimated with Little's law: `L = λ × W`, where `λ` is queries per second and `W` is the average time a single query holds a connection. Suppose a single instance handles 200 requests per second and each request makes 3 database queries, then `λ = 200 × 3 = 600` queries/second; with an average query time of 12ms (0.012s), `L = 600 × 0.012 = 7.2`, so 8 connections would do; estimating with P95 of 40ms (0.040s) gives `L = 600 × 0.040 = 24`. The average level of 7.2 only describes the mean; configuring 10 connections for 12ms gives about 72% utilization, and tail and burst requests will queue; leaving 24 connections for P95 is more stable, but the database's total connection limit also needs checking: 3 replicas at 24 each is 72 connections, which must not exceed the quota left after the database reserves connections for other clients.
+
+If a single join or batch query reduces the query count per request to 1, the same 200 requests/second corresponds to `λ = 200`, giving `L = 2.4` at an average of 12ms and `L = 8` at P95 of 40ms, so the connection budget drops noticeably. The estimation formula depends on assumptions about arrival rate and holding time and applies only to capacity planning under steady traffic; slow queries, waits inside transactions, and traffic spikes will all push actual concurrency above the estimate. Only when SQL count, pool wait time, and the database connection limit are on the same checklist does capacity configuration have a basis.
+
+### 4.4 Migrations and Data Contracts
+
+Migrations need to be forward compatible, because during a rolling deployment old and new versions run side by side for several minutes. Directly adding a non-null column to an existing table, changing a column type, or renaming a column may lock the table and may also break reads and writes in the old version. The safe order is expand then contract: first add a nullable column, have old and new code write both and backfill data, add constraints and verify, switch the read path to the new column, and drop the old column after the old version is retired. Each step can be deployed independently, and on failure you can stop at the previous step or roll back only the code.
+
+Migration scripts should be reviewed together with data contracts. Before dropping a column, confirm no read path still uses it; before changing a field type, confirm data written by the old version still satisfies the new constraint; before changing enum values, check whether clients have exhaustive branches. SQL generated by migration tools must go through code review and be executed by a separate release step in production, not run automatically when each application replica starts: multiple replicas starting at once will race on the same migration action, failed replicas may exit, and the release outcome becomes unpredictable.
+
+A rollback plan must also be written in advance. Dropping columns, changing types, and irreversible data transformations are hard to roll back automatically and need backups, shadow tables, or dual-write windows; rolling back code cannot substitute for rolling back data. For deletion-type migrations, deletion can be split into three release cycles: stop writing, stop reading, and finally delete, giving each step an observation window.
+
+Before committing a migration, check four things: whether new columns are nullable first, whether the read path has been switched, whether old-version code can still read and write, and whether the backup or dual-write window needed for rollback is ready. Only when all four can be answered clearly is there a controllable path for old and new versions coexisting during a rolling deployment; data consistency introduced by splitting across processes needs to be recalculated at the service boundary.
+
+---
+
+## 5. Microservices and Messaging
+
+Once modules are deployed across processes, network calls, duplicate delivery, and partial failures become the norm, and local transactions plus an outbox cannot cover these cases on their own. Splitting into microservices addresses organizational boundaries and failure domains: it does not automatically eliminate code coupling, and splitting before boundaries are drawn clearly usually yields a set of distributed monoliths that share a database and a release window. Deciding whether to split, choosing a transporter, and implementing idempotency and compensation all come back to accounting for failure semantics.
+
+### 5.1 Criteria for Splitting
+
+A module worth making independent usually shows four kinds of signals: change frequency and release cadence differ noticeably; scaling needs or resource profiles differ greatly; failure domains need isolation; team boundaries and on-call responsibilities have already formed. At least two of the four should be hit for the independent deployment and independent scaling that splitting brings to plausibly cover the network calls and operational complexity; if you split only because the code looks messy, tidying module boundaries first is more worthwhile.
+
+<Flow
+  label="Decision path from monolith to microservices"
+  caption="First confirm module boundaries are stable and dependencies are one-way, then check change frequency, scaling differences, failure isolation, and team boundaries in order; only when at least two are hit does splitting yield lasting benefit."
+>
+  <FlowStep title="Module boundaries" note="Are dependencies one-way" tone="mint" />
+  <FlowStep title="Change frequency" note="Are they always released together" />
+  <FlowStep title="Scaling differences" note="Are resource profiles different" />
+  <FlowStep title="Failure isolation" note="Do failures need separating" tone="amber" />
+  <FlowStep title="Team boundaries" note="Is there independent on-call" />
+</Flow>
+
+The order in the diagram has practical meaning: the first step checks whether module boundaries are already stable, because when boundaries are shaky, modules split out will still frequently change interfaces across services; the next four steps correspond to the four kinds of signals above, and as more items are hit, the benefit of independent deployment and independent scaling becomes clearer. The diagram only gives the decision path; thresholds and weights need to be set by the team according to business risk.
+
+A counterexample is splitting by table. Starting one service each for the order table, order line table, and payment table means placing an order crosses three services and two network calls, turning consistency that a local transaction could guarantee into distributed coordination, with latency and failure rates rising together. Tables are storage units; service boundaries should be drawn around business capabilities and data ownership.
+
+The cost of splitting should be listed in advance: network calls and serialization, retries and idempotency, distributed tracing, integration test environments, version compatibility, and independent on-call, each of which requires ongoing investment. For small teams with limited headcount, maintaining infrastructure after splitting into multiple services may crowd out business development capacity; this is a risk judgment to be evaluated against the number of services and platform maturity rather than a statistic, and Section 9.2 accordingly lists teams lacking on-call and observability capabilities as an inapplicable scenario.
+
+### 5.2 Transporters and Message Semantics
+
+NestJS defines microservices as applications using a transport layer other than HTTP, with several built-in transporters and TCP as the default; message styles are divided into request-response and event-driven, declared by `@MessagePattern()` and `@EventPattern()` respectively[7]. Request-response mode has the caller wait for the service to receive the message and return a result, which suits interactions needing an immediate result; event-driven mode publishes an event without waiting for a response, which suits scenarios of "notify interested parties after it happens"[7].
+
+The difference between the two styles is most obvious in failure semantics. Synchronous calls bind caller and provider together in time, so a slow or unavailable downstream immediately turns into upstream latency or errors, requiring timeouts and degradation; event publishing removes temporal coupling, so the producer can commit the event and move on while consumers process it later, at the cost of eventual consistency, with messages possibly duplicated, delayed, or out of order, requiring consumer idempotency and compensation. When choosing, first ask whether the business can accept "the result is determined later", then compare throughput and latency.
+
+| Transporter | Typical role                     | Semantics to confirm when choosing                                                 | Main operational cost                      |
+| ----------- | -------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------ |
+| TCP         | Internal request-response        | Timeouts, reconnection, failure handling without persistence                       | Lacks built-in persistence and retries     |
+| Redis       | Lightweight events and broadcast | Offline subscription and message retention behavior need verification per scenario | Extra component and capacity planning      |
+| NATS        | Low-latency messaging            | Whether persistence and acknowledgment mechanisms meet business needs              | Cluster and persistence configuration      |
+| RabbitMQ    | Queues, routing, tasks           | Acknowledgments, retries, dead-letter queues, and consumer concurrency             | Queue and acknowledgment policy operations |
+| Kafka       | Logs, event streams, replay      | Partition keys, consumer offsets, rebalancing, and retention policies              | Partition and capacity planning            |
+| gRPC        | Strongly typed synchronous calls | Timeouts, retries, flow control, and contract evolution                            | IDL and compatibility management           |
+
+The table lists items to check when choosing and does not replace checking the official documentation for the specific middleware version; different transporters and deployment modes differ greatly in default behavior for persistence, acknowledgment, and redelivery, and whether the business can accept duplication, loss, or out-of-order delivery determines which configurations need to be confirmed. When choosing, determine failure semantics first, then look at peak throughput. When business volume has not yet approached the middleware's throughput ceiling, failure handling and operational capability often become constraints earlier than peak throughput; for high-throughput scenarios such as log collection and metrics pipelines, throughput and partition capacity should be given equal priority, with the ordering depending on business volume and acceptable failure semantics.
+
+### 5.3 Message Idempotency and Ordering
+
+At-least-once delivery means duplicates can come from producer retries, lost consumer acknowledgments, or duplicate delivery by the outbox worker. Consumers need to deduplicate by business key: payment callbacks can use the transaction number, and order events can use a combination of order number, event type, and version. The deduplication record and the business write go in the same local transaction, with a unique constraint ensuring the same business key takes effect only once; if the business action runs first and the deduplication record is written afterward, a crash in between leaves duplicate side effects.
+
+The choice of deduplication key has boundaries. Using only the message id is unreliable, because the producer may generate a new message id on resend while it is the same business event; using only the business identifier can also misjudge, since the same order goes through creation, payment, and closure events, so the event type or version needs to be included. When performing actions such as charging or issuing coupons against external systems, pass the same business idempotency key downstream so the downstream can also recognize duplicate requests.
+
+Ordering is usually guaranteed only within a partition or a single queue. Taking a messaging system that delivers by partition as an example, use the order number as the partition key so events for the same order land in the same partition and the consumer processes them in partition order; cross-order ordering has no business meaning and should not be relied on. A version field can help detect out-of-order or replayed messages: compare versions on update, and discard or log an alert when an old-version event arrives, avoiding changing a paid order back to pending payment.
+
+Failed consumption needs somewhere to go. Unlimited retries block the partition and keep consuming resources, while dropping outright loses data; usually retry count is limited with backoff, and after failure the message moves to a dead-letter queue or dead-letter topic, recording the failure reason, original message, and attempt count, to be handled by a compensation task or a human. Dead-letter counts, consumer lag, and retry counts need to go into monitoring, otherwise failures only show up as user-side status that never changes.
+
+Consumer acceptance points are concrete: the same business key delivered three times produces only one side effect, old-version events do not overwrite new state, and messages enter the dead-letter queue after reaching the retry limit and can be retrieved and replayed. Only when these scenarios are written as integration tests are idempotency and ordering more than paper agreements.
+
+### 5.4 Timeouts, Retries, and Compensation
+
+Every remote call needs a timeout, and the downstream timeout budget should be smaller than the upstream's remaining budget. Google SRE treats the deadline as a mechanism to limit how long a request waits and to avoid a service continuing to process requests the caller has already abandoned, and recommends propagating the same absolute deadline along the call chain so downstreams do not use overly long hard-coded timeouts[9]. For example, the client gives the order API 300ms, authentication, validation, and the database stage have used about 43ms, leaving the payment call only 257ms of remaining budget; setting the payment timeout within 200ms leaves time after a timeout to persist the status and return a response. An upstream with only 300ms while the downstream sets a 1s timeout is a typical budget inversion: the caller has long disconnected while the service is still holding a connection and waiting.
+
+Retries should be enabled only for idempotent operations or operations with an idempotency key; read requests and charges with an idempotency key can be retried, while write operations without an idempotency key should not be retried automatically. Retries need randomized exponential backoff with jitter and a per-request retry limit; official SRE material also recommends a process-level retry budget to prevent retries themselves from further crushing an already overloaded downstream[9]. A recalculable example: suppose downstream capacity is 500 requests/second and under normal conditions it receives 480 requests/second, of which 5% fail and are retried immediately; retries add 480 × 0.05 = 24 requests/second, bringing total traffic to 504 requests/second, already 4 requests/second over capacity; if failed requests keep being retried, the pressure keeps compounding. Backoff, jitter, retry budgets, and circuit breaking keep retry volume within a tolerable range.
+
+A circuit breaker is used to fail fast when a downstream is clearly unhealthy: after consecutive failures or the timeout ratio reaches a threshold, the breaker opens and returns failures directly during a cooldown window, then enters a half-open state to let a small number of probe requests through, recovering after they succeed. Circuit breakers are configured per dependency and paired with degradation or compensation strategies; when load approaches overload, SRE recommends load shedding or graceful degradation to protect core requests and avoid the server exhausting resources and failing health checks[9]. Circuit breaking and degradation are availability trade-offs with clear business consequences: requests that fail fast need corresponding states and follow-up handling.
+
+Long-running cross-service business processes are usually handled with compensation (Saga) rather than distributed transactions. Taking orders and inventory as an example, the order is first persisted as pending payment and inventory is reserved; after payment fails, compensation actions close the order and release inventory; if the payment result is unknown, a compensation task, once the order has stayed pending payment for more than 15 minutes, first queries the gateway for the final result using the payment idempotency key, and only after confirming no charge closes the order and releases inventory; if a late result shows the charge went through, it advances the order to paid or triggers a refund, avoiding releasing inventory while the result is unknown. Compensation actions themselves must be idempotent and retryable, because compensation messages can also be duplicated; during compensation the order is in an intermediate state, and the API contract needs to make this state clear to callers, not misreport "accepted" as "paid".
+
+Timeouts, retries, circuit breaking, and compensation all ultimately need to land in configuration and observability: which dependency has what deadline, what the retry budget is, how often the compensation task scans, and where to look up the reason after a failure. Without a carrier outside the code, these parameters cannot be rehearsed or adjusted.
+
+---
+
+## 6. Configuration, Logging, and Governance
+
+Whether cross-service calls and messaging mechanisms hold up in production depends on configuration, logging, health checks, shutdown order, and contract version management. After launch, code quality accounts for only part of the picture: whether configuration is validated at startup, whether logs can stitch a single request together, and whether traffic has been drained before exit all directly affect failure rates and recovery speed. Runtime governance has to deal with determinism at the instance level and at the contract level.
+
+### 6.1 Configuration Layering and Startup Validation
+
+Configuration usually comes in three layers: defaults, environment variables, and secrets. Defaults live in code so local development can start, and they carry no production-sensitive information; environment variables are injected by the deployment platform and suit values that change with the environment, such as ports, addresses, and feature flags; secrets come from a secret management service or mounted files and never enter the repository, the image, or the logs.
+
+| Layer                 | Source                             | Suitable Content                       | Main Risk                            |
+| --------------------- | ---------------------------------- | -------------------------------------- | ------------------------------------ |
+| Defaults              | Code                               | Local development, non-sensitive flags | Defaults misused in production       |
+| Environment variables | Deployment platform                | Ports, addresses, feature flags        | Typos, type errors                   |
+| Secrets               | Secret management or mounted files | Database passwords, third-party tokens | Rotation, permissions, and leak risk |
+
+The point of this table is separation of responsibilities: variable configuration goes in the environment, fixed rules go in code, and sensitive values go in secret management. Keep a single source for configuration. If the same timeout is written once in `.env`, once as a code constant, and once in database configuration, you cannot tell which one takes effect during troubleshooting; write the boundaries into the deployment specification and audit changes through release records. Editing `.env` by logging directly into the server means the change is overwritten on the next release, and the failure cannot be reproduced.
+
+At startup, validate that configuration exists, has the right type, and falls within its allowed range. The port must parse to a valid integer, timeouts must be positive, the connection string must include the database name, and enum flags must fall within the allowed list; failing to start outright when a value is missing or invalid is easier to diagnose than discovering the missing configuration on the first request. Validation failure logs should output only the field name and the reason, never the full secret or connection string. The configuration module can run schema validation at startup and feed the result into the release pipeline as a check.
+
+### 6.2 Structured Logging and Request Context
+
+Logs should use JSON lines with fixed fields: time, level, request id, route, status code, duration, error code, plus user or tenant identifiers where needed. Text logs are convenient to read locally but hard to filter and aggregate by field once they reach a search system; structured fields let the same set of queries be reused across services. Field naming should be unified first, for example always using `request_id` and `trace_id`, so the gateway, the application, and message consumers do not each use their own names and force you to write multiple conditions when searching.
+
+Request context is generated by middleware at the entry point as a request id and propagated through the asynchronous call chain via `AsyncLocalStorage`, so services and repositories do not need to pass it down layer by layer. The NestJS documentation also presents `AsyncLocalStorage`-based request-scoped storage as a lightweight alternative to request-scoped providers, letting business providers stay singletons[4]. Watch the context boundaries when using it: background tasks, message consumers, and long-lived connection callbacks need the context passed in explicitly or re-established, and must not rely on global state captured at creation time, or concurrent requests may leak data into each other.
+
+Logs should not record full request bodies or response bodies. Once phone numbers, addresses, tokens, and payment credentials enter the logging system, the longer the retention period, the greater the risk; when investigation is necessary, redact first and keep only the last four digits, a hash, or the field structure. Error logs should keep the cause chain, stack trace, request id, and key business identifiers; 4xx records a brief reason, 5xx records the full exception; the response body returns only stable error codes and safe messages. Log retention periods, access permissions, and redaction rules should be part of the security review.
+
+Once log fields and redaction rules are settled, you can write a fixed set of queries to verify observability: stitch a single call together by request id, count 4xx and 5xx by error code, and check whether sensitive fields appear in responses or logs. The field design is only truly in place once these queries run cleanly in a failure drill.
+
+### 6.3 Health Checks and Graceful Shutdown
+
+Health checks come in at least two kinds: liveness checks determine whether the process is still alive and needs a restart; readiness checks determine whether the instance can receive traffic. Liveness checks should not probe external dependencies such as the database, or a brief database blip will restart every instance at once and amplify the failure; readiness checks may check critical dependencies, but their timeouts must be short, and the check itself must not overwhelm the dependency or become a new failure point.
+
+Shutdown order needs to be written into the deployment configuration. After the process receives a termination signal, first make the readiness check return failure so the load balancer or service discovery stops forwarding traffic to the instance; wait for a window that covers the propagation time of traffic draining, then stop accepting new connections and close the HTTP server, and wait within the grace period for in-flight requests to finish; then close the database connection pool and the message consumers and producers. NestJS shutdown hooks are disabled by default and must be enabled explicitly with `enableShutdownHooks()`; on receiving a system signal or calling `app.close()`, it triggers `onModuleDestroy()`, `beforeApplicationShutdown()`, connection closing, and `onApplicationShutdown()` in order[8].
+
+The readiness switch must happen before connections close, so you need to mark readiness as failed in the signal handler or lifecycle hook before running the NestJS shutdown sequence; calling only `enableShutdownHooks()` without draining traffic first can close connections while traffic is still arriving. On an orchestration platform, configure the termination grace period, the preStop hook, and the traffic-draining timing against the platform documentation, and verify them in a release drill: observe 5xx responses, connection resets, and in-flight request completion while the instance exits, and confirm the wait window covers propagation delay.
+
+### 6.4 Versioning and Contract Governance
+
+HTTP interfaces need an explicit versioning strategy: URI versioning (for example `/v1` in the path) is intuitive and convenient for caching and gateway routing; header or media-type versioning keeps URLs stable but makes debugging and gateway configuration more complex. Pick one and write it into the specification; mixing two leaves clients unable to tell which version to call. Increment the version number only for breaking changes; compatible additions do not need a new version.
+
+DTOs and event structures are both contracts. Adding an optional field is usually compatible, while removing a field, renaming a field, changing a type, or tightening a value range can break callers; adding a new enum value can also break a client's exhaustive branches. Compatibility review must look at clients and downstream consumers, not just server-side type checking. Interface documentation such as OpenAPI can be generated from decorators and DTOs and updated alongside the code; maintain examples and descriptions separately, and treat the generated output as the source of truth for paths, parameters, and response structures to reduce drift between documentation and implementation.
+
+Breaking changes need a deprecation window. Keep the old version for at least one release cycle, monitor its call volume and callers, and retire it once the volume drops to zero; response headers can carry deprecation notices, and documentation should mark the migration path. If you delete an interface or event field outright, callers may only discover the 404 or parse failure after launch. Events and messages likewise need a version field, new fields should stay optional, and breaking changes should be published in parallel under a new event type or new version, retiring the old type only after old consumers have migrated.
+
+Compatibility review can require three pieces of evidence: a comparison of response examples before and after the change, a list of callers and the deprecation window, and monitoring of old-version call volume. With all three in place, removing a field or retiring a version has an actionable basis for the decision; otherwise the version number is just a label and cannot prevent clients from suddenly breaking.
+
+---
+
+## 7. Complete Example
+
+Module boundaries, dependency injection, the request pipeline, data access, message semantics, and governance rules each hold up on their own; only when they are placed in the same business flow do the mutual constraints among the latency budget, transaction boundaries, and failure semantics become visible. A single `POST /orders` order creation endpoint is enough to tie these constraints together, starting from input assumptions, passing through modules, ports, and use cases, and ending at the output contract and the latency budget calculation.
+
+### 7.1 Scenario and Constraints
+
+The endpoint accepts order lines, a shipping address, and an idempotency key, and returns an order identifier, status, and amount. The assumed constraints are as follows: the endpoint's end-to-end P95 target is no more than 300ms; the payment gateway is assumed to take 120ms on average, subject to actual measurement; orders and payments belong to two separate modules, and the payment implementation is replaceable; messages are designed for at-least-once delivery; and 3 replicas are deployed. These numbers are inputs to the budget discussion and must be recalculated once replaced with real measurements.
+
+The business rules converge to three. Repeated submissions with the same idempotency key return the same order without charging twice; insufficient stock returns 409 with error code `STOCK_SHORTAGE`; when the payment result is unknown or times out, the order stays pending payment and returns 202, and a compensation task queries the gateway result by idempotency key after 15 minutes, closing the order and releasing stock only after confirming no charge occurred; when the payment channel explicitly declines, the order is immediately compensated by closing it and releasing stock, returning 409 with `PAYMENT_DECLINED`. The order state machine has only three main states, `PENDING_PAYMENT`, `PAID`, and `CLOSED`, and all state changes are performed through conditional updates so that concurrent requests cannot revert the state to an old value.
+
+The budget is split into six stages: authentication 5ms, DTO validation 3ms, inventory query 12ms, order and outbox written in the same local transaction 23ms, payment call 120ms, and response serialization 7ms. Adding them gives `5 + 3 + 12 + 23 + 120 + 7 = 170ms`, which is the sum of the assumed stage means; the payment call is not inside the database transaction, and the local transaction contains only the inventory reservation, the order write, and the outbox record.
+
+What these constraints share is that they treat consistency requirements and response time separately: orders, inventory, and the outbox are guaranteed by the local transaction, the payment gateway result converges through the idempotency key and the compensation task, and endpoint latency is constrained by the staged budget. Fixing these boundaries first gives the modules and code that follow a clear object of acceptance.
+
+### 7.2 Modules, Ports, and Use Cases
+
+The payments module exports the `PAYMENT_PORT` token, the orders module depends on the `PaymentPort` interface, and the adapter is bound inside the payments module; `OrdersModule` imports `PaymentsModule`, and the orders service uses the payment capability through `@Inject(PAYMENT_PORT)`. The orders module is responsible for inventory reservation, order persistence, idempotency key lookup, and outbox writes, and does not depend directly on the payment SDK or the payment database.
+
+The use case executes in the following order: first look up an existing order by idempotency key and, if one exists, return the replay result directly; if not, validate and reserve inventory, create an order in `PENDING_PAYMENT` state, and write an `order.created` outbox record within one local transaction; after the transaction commits, call the payment gateway; if payment succeeds, use a conditional update in a new local transaction to change the order to `PAID` and write an `order.paid` outbox record; if payment is explicitly declined, close the order, release inventory, and write a closed event; if payment times out or the result is unknown, keep the order pending payment and return an accepted status, to be handled later by the compensation task.
+
+The idempotency key needs a database unique constraint. When two concurrent requests carry the same idempotency key, only one request can successfully insert the order; the other triggers a unique constraint violation on insert, which the repository or transaction adapter maps to `IdempotencyConflictError`, and after the transaction rolls back it re-reads the existing order by idempotency key and returns the replay result, while the payment call is performed by the request that inserted successfully. If the re-read after the conflict still finds no order (for example, the winning transaction rolled back), the service continues to throw the conflict and the caller retries with the same idempotency key. The idempotency key should also be bound to a request digest: the same key paired with different order lines or address returns a conflict, preventing an old order from being mistaken for the result of the current request. A replay request returns the existing order directly without calling payment again; for orders still in `PENDING_PAYMENT`, the compensation task queries the gateway's final result by idempotency key before advancing the state, avoiding duplicate charges or mistakenly releasing inventory.
+
+The payment adapter maps the gateway's business decline to `PaymentDeclinedError` and timeouts and network uncertainty to `PaymentTimeoutError`, so domain use cases do not parse HTTP status codes; insufficient inventory reservation throws `StockShortageError`, which the exception filter uniformly maps to 409 with `STOCK_SHORTAGE`. The critical path of the orders service is as follows:
+
+```ts
+export interface OrderResult {
+  order: OrderView
+  replayed: boolean
+  pending?: boolean
+}
+
+@Injectable()
+export class OrdersService {
+  constructor(
+    @Inject(ORDER_REPOSITORY) private readonly orders: OrderRepository,
+    @Inject(INVENTORY_PORT) private readonly inventory: InventoryPort,
+    @Inject(PAYMENT_PORT) private readonly payments: PaymentPort,
+    @Inject(EVENT_OUTBOX) private readonly outbox: EventOutbox,
+    @Inject(TRANSACTION_RUNNER) private readonly tx: TransactionRunner,
+  ) {}
+
+  async create(command: CreateOrderCommand): Promise<OrderResult> {
+    const existing = await this.orders.findByIdempotencyKey(command.idempotencyKey)
+    if (existing) {
+      return { order: OrderView.from(existing), replayed: true }
+    }
+
+    let order: Order
+    try {
+      order = await this.tx.run(async (trx) => {
+        await this.inventory.reserve(trx, command.lines)
+        const created = await this.orders.createPending(trx, command)
+        await this.outbox.enqueue(trx, 'order.created', { orderId: created.id })
+        return created
+      })
+    } catch (error) {
+      if (error instanceof IdempotencyConflictError) {
+        const existing = await this.orders.findByIdempotencyKey(command.idempotencyKey)
+        if (existing) {
+          return { order: OrderView.from(existing), replayed: true }
+        }
+      }
+      throw error
+    }
+
+    try {
+      const charge = await this.payments.charge({
+        orderId: order.id,
+        amount: order.total,
+        idempotencyKey: command.idempotencyKey,
+      })
+      const paid = await this.tx.run(async (trx) => {
+        const updated = await this.orders.markPaid(trx, order.id, charge.transactionId)
+        await this.outbox.enqueue(trx, 'order.paid', { orderId: order.id })
+        return updated
+      })
+      return { order: OrderView.from(paid), replayed: false }
+    } catch (error) {
+      if (error instanceof PaymentDeclinedError) {
+        const closed = await this.tx.run(async (trx) => {
+          const updated = await this.orders.closeAndRelease(trx, order.id, error.code)
+          await this.outbox.enqueue(trx, 'order.closed', { orderId: order.id, reason: error.code })
+          return updated
+        })
+        return { order: OrderView.from(closed), replayed: false }
+      }
+      if (error instanceof PaymentTimeoutError) {
+        return { order: OrderView.from(order), replayed: false, pending: true }
+      }
+      throw error
+    }
+  }
+}
+```
+
+The order write and the payment call are separated by the local transaction: when the payment gateway is slow or unavailable, the order has already been persisted in a definite state, and no database connection is held waiting on the network; the outbox worker reads undelivered records and retries sending, and duplicate deliveries are deduplicated by consumers on the business key. Global pipes, filters, and shutdown hooks are registered at the application entry point, and `DomainExceptionFilter` is provided through the container so that logging can be injected; `ValidationPipe` itself has no custom dependencies and can be bound uniformly at the entry point, whereas global components that need injected dependencies should be registered as in-module providers such as `APP_PIPE` and `APP_FILTER`. The controller maps status codes based on the replay flag, the accepted flag, and the order state.
+
+Module declarations and constructor injection must line up: `OrdersModule` binds `ORDER_REPOSITORY`, `INVENTORY_PORT`, `EVENT_OUTBOX`, and `TRANSACTION_RUNNER` in its own `providers` (token constants and interfaces are imported from contract files, and adapter classes stay in the infrastructure directory), and obtains the exported `PAYMENT_PORT` from `PaymentsModule` through `imports`; `OrdersService` is registered in the same module and can therefore see these dependencies. `AppModule` only imports `OrdersModule` and then registers the application-level `APP_FILTER`; putting `ORDER_REPOSITORY` in the root module would make it impossible for `OrdersService` to inject it because of module encapsulation, and registering it in both places would produce two adapter instances.
+
+```ts
+@Module({
+  imports: [PaymentsModule],
+  controllers: [OrdersController],
+  providers: [
+    OrdersService,
+    { provide: ORDER_REPOSITORY, useClass: DatabaseOrderRepository },
+    { provide: INVENTORY_PORT, useClass: DatabaseInventoryAdapter },
+    { provide: EVENT_OUTBOX, useClass: DatabaseEventOutbox },
+    { provide: TRANSACTION_RUNNER, useClass: DatabaseTransactionRunner },
+  ],
+  exports: [OrdersService],
+})
+export class OrdersModule {}
+
+@Module({
+  imports: [OrdersModule],
+  providers: [{ provide: APP_FILTER, useClass: DomainExceptionFilter }],
+})
+export class AppModule {}
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule)
+  app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }))
+  app.enableShutdownHooks()
+  await app.listen(3000)
+}
+
+bootstrap()
+```
+
+This wiring also verifies module visibility: the order-side dependencies are all declared inside `OrdersModule`, the payment token is exported by the imported module, and the root module has no duplicate bindings. With this declaration, `OrdersService` can resolve all dependencies at startup; if an adapter is mistakenly placed in the root module or registered twice in both places, you get either a dependency resolution failure or two instances.
+
+### 7.3 Output and Latency Budget
+
+The endpoint output is not just the response body; it also includes the combination of status code and order state.
+
+| Case                                 | Status code | Error code / key fields      | Order state             |
+| ------------------------------------ | ----------- | ---------------------------- | ----------------------- |
+| Created and charged successfully     | 201         | `orderId`, `status`, `total` | `PAID`                  |
+| Replay with the same idempotency key | 200         | the same `orderId`           | Existing state retained |
+| Payment timeout or unknown result    | 202         | `orderId`, `status`          | `PENDING_PAYMENT`       |
+| Insufficient stock                   | 409         | `STOCK_SHORTAGE`             | No order created        |
+| Payment explicitly declined          | 409         | `PAYMENT_DECLINED`           | `CLOSED`                |
+
+The status codes in the table distinguish success, idempotent replay, asynchronous acceptance, and business conflict. When retrying, the caller decides the next step based on the status code and `code` without parsing free text; 202 means the request has been accepted but the result is undetermined, and the compensation task may still close the order, so the client needs to query or subscribe to subsequent state. Using 201 and 200 for successful creation and idempotent replay respectively lets the caller tell whether a new order was created.
+
+The latency budget is calculated using the mean assumptions from Section 7.1: the sum of stage means is `Σ = 5 + 3 + 12 + 23 + 120 + 7 = 170ms`. To estimate the tail during planning, assume the tail of each stage and the overall tail scale by the same factor; taking a scaling factor of 1.4 gives an estimated end-to-end P95 of `1.4 × 170 = 238ms`, leaving `300 − 238 = 62ms` of headroom against the 300ms target. The 1.4 factor is a planning assumption, not a statistical guarantee; stage latencies may be correlated (for example, the database and payment are both affected by network jitter), so before launch you should measure the end-to-end P95 with load testing and replace this estimate with the measured value.
+
+Using the same model to look at sensitivity: the sum of stages other than payment is `5 + 3 + 12 + 23 + 7 = 50ms`; setting the estimate equal to 300ms gives an upper bound on the payment stage mean of `300 ÷ 1.4 − 50 ≈ 214.3 − 50 = 164.3ms`, leaving only about 44.3ms of room relative to the assumed 120ms. If the payment stage mean rises to 200ms, the stage sum becomes `50 + 200 = 250ms`, and the estimated P95 is `1.4 × 250 = 350ms`, exceeding the target by 50ms. At that point, adding more machines to the application will not shorten the payment wait on the serial chain; the available measures include turning payment into an asynchronous flow, returning 202 and a pending-payment state first, setting a shorter timeout for payment and preparing degradation, or renegotiating the P95 target agreed with the business side.
+
+With the payment call timeout set to 200ms, the worst-case wait can be capped: `5 + 3 + 12 + 23 + 200 + 7 = 250ms`, still within the 300ms target, and the branch after a timeout returns 202 and keeps the order pending payment. This cap only limits the blocking time of a single request; it does not eliminate the pending-payment orders and compensation work caused by timeouts. If the payment timeout rate stays high, the business needs to evaluate an asynchronous payment flow or renegotiate the target; it cannot be solved by continuing to raise the timeout.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+Real failures rarely occur inside an isolated component; they tend to surface at the seams between modules, transactions, messages, and budgets. From troubleshooting experience (an experiential judgment, not a statistical conclusion), NestJS production issues often arise from assembly relationships, connection pools, message semantics, and shutdown order rather than from the framework implementation itself; if a team already has mature observability and platform governance, the distribution of problems will differ. Only by mapping symptoms, causes, inspection methods, and metrics to one another can you quickly narrow the scope when an alert fires.
+
+### 8.1 Failure Mode Table
+
+| Symptom                                           | Possible Cause                                                                | Inspection Method                                                          | Fix and Prevention                                                        |
+| ------------------------------------------------- | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Startup reports dependency resolution failure     | Provider not exported, module not imported, or token mismatch                 | Look at the module name and token in the error                             | Add `exports` and `imports`, verify the `@Inject` token                   |
+| An injected value is `undefined` after startup    | Circular dependency, forward reference order, or `REQUEST` scope              | Search for `forwardRef`, barrels, and scope annotations                    | Extract a shared module, switch to events, or adjust scope                |
+| Endpoint P95 rises with concurrency               | Connection pool too small, transaction too long, or N+1 queries               | Look at pool wait time, slow queries, and SQL count per request            | Tune the pool per estimates, shorten transactions, merge queries          |
+| Memory keeps growing                              | Request scope spreading along the injection chain, unbounded cache            | Check the scope chain, heap snapshots, and cache limits                    | Switch to singletons and context storage, cap the cache                   |
+| Messages processed more than once                 | Consumer lacks deduplication, or deduplication is not in the same transaction | Check duplicate business keys, unique constraints, and side-effect records | Deduplicate by business key in the same transaction as the business write |
+| 502s during a release                             | Traffic not drained first, or shutdown grace period too short                 | Compare signals, readiness state, and shutdown logs                        | Fail readiness first, wait for propagation, then shut down the service    |
+| Configuration not taking effect on some instances | Multiple sources overriding, environment drift, or no restart                 | Compare startup logs and configuration summaries across instances          | Single source, startup validation, rolling restart                        |
+| Messages lost after transaction commit            | Sending messages directly outside the transaction, no outbox                  | Check send timing and the crash window                                     | Write to the outbox in the same transaction, deliver via background retry |
+
+The first two rows point to assembly problems, which are the cheapest to troubleshoot and the easiest to misdiagnose as framework defects; when startup fails, check the module name, exports, and tokens first rather than rushing to reinstall dependencies. The middle two rows point to resources and lifecycle; P95 rising with concurrency and continuous memory growth usually need to be reproduced under load testing or in a controlled environment, since simply enlarging the connection pool or changing scope online may just move the queueing to the next peak.
+
+The last four rows correspond to messaging, releases, configuration, and delivery respectively. Duplicate processing and release-time 502s often spike only within a window, so they need to be cross-checked against release records, message offsets, and consumer logs; configuration affecting only some instances is usually an override-order or no-restart issue; messages lost after commit are a send-timing problem rather than a message middleware problem, and the outbox binds message writes and the business commit into the same transaction.
+
+### 8.2 Troubleshooting Order
+
+Start troubleshooting from the most recent change: release records, configuration changes, traffic changes, then startup logs and the dependency graph, followed by request traces and message consumption. Startup errors are often flattened by the release system into "container not ready"; wiring startup logs into the pipeline lets you directly see the missing token or module. Once you confirm there is no assembly change, check the request entry point, the database, and downstream dependencies.
+
+Locate dependency problems along the error chain. Startup errors usually give the module name and provider token, and combining `exports`, `imports`, and `@Inject` lets you find the break; when `undefined` or circular-dependency signatures appear, check `forwardRef()`, barrel files, and `Scope.REQUEST` chains[2][4]. Static dependency graphs or cycle-detection tools can be added to CI to block new back edges before merge.
+
+For request problems, split the latency into three segments: entry handling, the database, and downstream HTTP or message calls. Interceptors or access logs record total latency, ORM logs record actual SQL and its duration, and the HTTP client records downstream latency; if the sum of the three is clearly less than the total, the time is going to queueing, event loop blocking, or garbage collection, which needs a profiler to confirm rather than adding more indexes. Look at P95 per route to avoid the global average being pulled down by high-frequency lightweight endpoints.
+
+For message problems, first look at consumer offsets, retry counts, and the dead-letter queue: a stalled offset may mean consumption failure or no new messages in the partition; rising retry counts indicate downstream anomalies; normal monitoring with wrong business data usually points to idempotency keys, transaction boundaries, or out-of-order events. For cross-service traces, try to correlate with a unified request id and tracing; without a tracing system, at least have logs carry the same request identifier and message identifier so you can jump from an alert to the specific request and consumption record.
+
+### 8.3 Monitoring Metrics
+
+Monitor at least six groups of metrics: HTTP route P95 latency and 5xx ratio; connection pool active connections and wait time; message backlog or consumer lag; end-to-end event processing latency; dead-letter count; and instance restart count. The first two groups correspond to user experience and database resources, the middle three to the message pipeline, and the last to process stability and release quality. Metrics need to be grouped by route, module, and dependency; global P95 and overall error rate get diluted by high-frequency lightweight endpoints and mask the degradation of a single slow use case.
+
+Alerts must be bound to executable actions. Rising connection pool wait time corresponds to checking slow queries and long transactions; message backlog corresponds to checking consumption failures, partitions, and downstream health; rising restart counts correspond to checking liveness probes and resource limits. Alerts without a clear action only train on-call staff to ignore notifications. Set an observation window after a release, for example comparing error rate, P95, restart count, and message lag within 30 minutes of launch, and triggering a rollback when thresholds are exceeded; adjust the window length to the release cadence. Google SRE's discussion of overload and cascading failures emphasizes that retry rate, latency, and resource saturation need to be observed together; a single healthy metric does not mean the system has not entered a positive feedback loop[9].
+
+---
+
+## 9. Acceptance and Boundaries
+
+Whether a structure is reasonable ultimately depends on whether it can be tested, operated, and replaced, not merely on whether the components can start. Acceptance needs a checklist whose items each point to code, tests, or operational configuration, and it also needs clarity on which projects are unsuitable for full governance and how governance costs accumulate over evolution.
+
+### 9.1 Acceptance Checklist
+
+The following checklist can go into architecture reviews, release checks, or quarterly retrospectives; each item should be able to point to evidence in code, tests, or operational configuration.
+
+- Each module's `exports` contains only its public API, and barrel files do not export internal implementations; cross-module dependencies go through public services or tokens and do not directly reference the other side's repository.
+- The module dependency graph is acyclic; every retained `forwardRef()` records its reason and exit condition, and barrel files do not create back edges.
+- Transaction boundaries sit inside service use-case methods, and no HTTP calls or message sends appear inside a transaction; cross-service events are written by the outbox together with the local transaction.
+- All consumers are idempotent by business key, with deduplication records in the same transaction as the business write; retry counts, dead-letter queues, and compensation tasks have clear ownership.
+- Configuration is validated at startup, has a single source, and secrets do not enter repositories, images, or logs; environment variable spelling and type errors surface at startup.
+- Liveness and readiness checks are separated, and readiness is not equivalent to liveness; on receiving a termination signal, fail readiness first, wait for traffic to drain, then close connections, and verify this with release drills.
+- Structured logs include request id, route, latency, and error code; 4xx and 5xx are graded separately, logs are redacted; error responses carry a stable `code` and no stack traces.
+- HTTP interfaces and event contracts have a versioning strategy and deprecation window, and compatibility reviews cover callers and downstream consumers.
+- Tests cover module assembly, unit tests for core use cases, and cross-module contracts; failure paths, idempotent paths, and timeout paths for payments or external dependencies have automated tests or drill records.
+- Latency budgets and connection pool sizing have calculations with stated assumptions, cross-checked against measured P95, database connection limits, and load test results.
+
+The checklist need not be fully automated for every small project, but unmet items should record the reason, owner, and due date and enter the ledger as known risks. With only a checklist and no tests, rules cannot stop new code from bypassing boundaries; with only tests and no checklist, teams tend to focus on coverage numbers and overlook runtime governance and failure semantics.
+
+### 9.2 Inapplicable Scenarios
+
+For internal tools maintained by three to five people, or CRUD services with only a handful of endpoints, the main value is fast delivery; introducing full layering, an outbox, microservice splitting, and a full governance suite makes fixed costs exceed the benefits. Simplified module boundaries, DTO validation, structured logging, and basic configuration validation are enough to cover the main risks; as change frequency and failure blast radius rise, it becomes more appropriate to introduce transaction boundaries, an outbox, and contract governance.
+
+Microservice splitting is inapplicable when the team lacks independent on-call capability. More services amplify failure combinations; without on-call, distributed tracing, and a joint debugging environment, cross-service failures become a troubleshooting nightmare. Establish observability and on-call first, then consider splitting; the benefits are more reliable that way.
+
+Request scope, long interceptor chains, and complex guards need caution in extreme low-latency scenarios. Each added wrapper adds object creation and async scheduling; services with single-digit millisecond P99 requirements should measure the cost of each layer before deciding whether request scope or generic interceptors are needed. For systems such as read-only reports, offline reconciliation, and internal admin backends, the benefit of modularization lies mainly in readability rather than scalability, and the maintenance cost of an outbox, a microservice gateway, and distributed tracing will exceed the benefits over the long term.
+
+Short tasks running on Serverless differ from the assumptions of long-lived processes: connection pools, background outbox workers, and long-lived connection consumers need to be converted to task or managed-service approaches; before migrating, confirm the platform's lifecycle limits to avoid applying a long-lived-process structure directly to an on-demand execution environment.
+
+To judge whether to apply full governance, look at four variables: team size, change frequency, failure blast radius, and whether operational and observability capabilities exist. When all variables are low, keep the structure simple and write basic validation and logging; when any one of them rises, introduce the corresponding boundary or governance mechanism.
+
+### 9.3 Governance Cost and Evolution
+
+The cost of modularization is concentrated up front: designing public interfaces, constraining dependency direction, establishing test layers, and maintaining tokens and contracts. The benefits appear later: modifying a feature is concentrated in one directory, replacing an implementation only changes the adapter, and troubleshooting can follow the module graph to find dependencies. Evaluating benefits with the team's own records—such as the number of directories touched by a change, regression scope, release frequency, and failure recovery time—is more convincing than intuition.
+
+The cost of splitting into microservices runs throughout: network calls, retries, idempotency, tracing, version compatibility, independent deployment, and operations. Splitting is worth it only when the benefits can be stated concretely, for example when a module needs independent scaling, releases noticeably more often than other modules, needs failure isolation, or the team already has independent on-call capability; splitting without a concrete driver usually only adds fixed cost.
+
+The evolution order favors a modular monolith first. Get boundaries, tokens, transactions, the outbox, and failure semantics right inside the monolith first, then split out modules by capacity, failure isolation, or team boundaries; if you split first and add boundaries later, the distributed environment amplifies the monolith's boundary mistakes into network calls and consistency problems. When splitting, stabilize contracts and data ownership first, then split deployment and databases; data splitting is usually the hardest step and the one most in need of dual writes, backfill, and verification.
+
+Governance should not stop at a one-time architecture review. Review module dependencies, circular references, the `forwardRef()` list, cross-module internal references, connection pool watermarks, and message backlog quarterly to judge whether boundaries need adjustment or someone has bypassed public interfaces; new cross-module calls and temporary patches should be recorded so they do not sit in the code waiting for the next incident.
+
+---
+
+## 10. Conclusion
+
+NestJS provides the container, the request pipeline, and module conventions, but the architecture is still determined by how they are used. Whether the module graph stays unidirectional, whether transactions are confined to the use-case layer, whether message consumption is idempotent by business key, whether configuration and shutdown order are correct, and whether interface and event contracts have a versioning strategy—these determine whether the system can still be modified and troubleshot as it scales. Decorator syntax is only the entry point; what needs long-term maintenance is these boundaries and failure semantics.
+
+The models and worked examples in this article all serve judgment: Little's Law shows how connection occupancy amplifies with latency, the latency budget shows which segment of a serial chain dominates the margin, and the N+1 and outbox examples show how query shape and send timing change resource occupancy. Parameters should be replaced with actual traffic, latency, and database limits, and rechecked in load tests and runtime monitoring; when assumptions no longer hold, the conclusions must be adjusted accordingly.
+
+Whether to split can be reduced to one judgment: make the monolith splittable first, then decide whether to split. The signs of splittability are that modules can be tested independently, dependencies flow in one direction, and failures can be recovered locally; if any one is missing, splitting only copies the existing problems into more processes. Folding the acceptance checklist, troubleshooting order, and monitoring metrics into routine reviews is more controllable than redesigning after an incident.
+
+---
+
+## References
+
+1. NestJS Documentation. Modules. [docs.nestjs.com/modules](https://docs.nestjs.com/modules)
+2. NestJS Documentation. Circular dependency. [docs.nestjs.com/fundamentals/circular-dependency](https://docs.nestjs.com/fundamentals/circular-dependency)
+3. NestJS Documentation. Custom providers. [docs.nestjs.com/fundamentals/custom-providers](https://docs.nestjs.com/fundamentals/custom-providers)
+4. NestJS Documentation. Injection scopes. [docs.nestjs.com/fundamentals/injection-scopes](https://docs.nestjs.com/fundamentals/injection-scopes)
+5. NestJS Documentation. Request lifecycle. [docs.nestjs.com/faq/request-lifecycle](https://docs.nestjs.com/faq/request-lifecycle)
+6. NestJS Documentation. Validation. [docs.nestjs.com/techniques/validation](https://docs.nestjs.com/techniques/validation)
+7. NestJS Documentation. Microservices. [docs.nestjs.com/microservices/basics](https://docs.nestjs.com/microservices/basics)
+8. NestJS Documentation. Lifecycle events. [docs.nestjs.com/fundamentals/lifecycle-events](https://docs.nestjs.com/fundamentals/lifecycle-events)
+9. Google SRE. Addressing Cascading Failures. Site Reliability Engineering, Chapter 22. [sre.google/sre-book/addressing-cascading-failures](https://sre.google/sre-book/addressing-cascading-failures/)
+10. OWASP. API1:2023 Broken Object Level Authorization. OWASP API Security Top 10. [owasp.org API1:2023](https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/)
+
+---
+
+## Appendix: Core Glossary
+
+The table below summarizes the terms that recur throughout the article along with their corresponding chapters, for quick reference; the specific mechanisms and boundaries are governed by the explanations in the corresponding chapters.
+
+| Term              | Meaning                                                                                                              | Related Chapters |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------- | ---------------- |
+| Module            | The unit that registers providers and controls visibility                                                            | Chapter 1        |
+| provider          | An object instantiated and injected by the container                                                                 | Chapter 2        |
+| Token             | The key used at runtime to locate a provider                                                                         | 2.2              |
+| Scope             | The instance lifecycle: singleton, request-scoped, or transient                                                      | 2.3              |
+| DTO               | A class describing input/output shape and carrying validation rules                                                  | 3.1              |
+| Guard             | A component that makes an allow/deny decision before entering a handler                                              | 3.2              |
+| Interceptor       | A component that wraps execution before and after a handler                                                          | 3.2              |
+| Port              | An interface and token defining a capability the domain needs, implemented by an adapter                             | 2.2, 7.2         |
+| Outbox            | A message table written in the same transaction as the business write and delivered asynchronously in the background | 4.2              |
+| Idempotency key   | A unique key identifying the same business operation, used for deduplication                                         | 5.3, 7.2         |
+| Compensation      | Releasing or undoing completed business actions after a long-running flow fails                                      | 5.4              |
+| Graceful shutdown | The exit order of draining traffic first, then shutting down the service                                             | 6.3              |
+| Cursor pagination | A pagination method that locates the next page by a stable sort key                                                  | 4.3              |

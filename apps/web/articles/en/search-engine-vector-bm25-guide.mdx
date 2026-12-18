@@ -1,0 +1,510 @@
+---
+title: 'Hybrid Retrieval: Designing a Search Engine with Vector Recall and BM25'
+summary: 'Split retrieval into three stages: recall, fusion, and reranking. Covers BM25 inverted indexes, term frequency saturation, and length normalization; vector index ANN, HNSW, and memory estimation; why the two score streams cannot be added directly; and the cost and evaluation methods of RRF, weighted fusion, and cross-encoder reranking. Includes a BM25 and RRF recomputation over 4 documents, HNSW memory and reranking token worked examples, plus failure troubleshooting, an acceptance checklist, and applicability boundaries.'
+category: 'Backend'
+tags: ['Search Engine', 'Vector Retrieval', 'BM25', 'Hybrid Retrieval', 'Recall']
+author: 'Max Zhang'
+date: '2024-06-22'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+What users type into a search box often mixes two kinds of needs: one is order numbers, error codes, model numbers, or clause numbers, where a single wrong character points to something else entirely; the other is natural-language descriptions such as "how long until my refund arrives" or "a camera suitable for beginners," where the relevant documents may not contain the words in the query. If a system relies on a single matching signal to handle all queries, it will repeatedly fail on one of these two kinds. A common engineering approach splits retrieval into two stages: recall selects a batch of candidates from the full corpus, and ranking or reranking refines the order within those candidates. Lexical matching and semantic matching play different roles here, and hybrid retrieval is precisely about the division of labor, fusion, and cost of the two recall paths.
+
+Whether hybrid retrieval pays off depends on the corpus, the query distribution, and the compute budget, not on whether vectors are used. Public evaluations illustrate this conditionality: BEIR evaluated 10 retrieval systems across 18 public retrieval datasets, covering lexical, sparse, dense, late-interaction, and reranking architectures; the results show that BM25 is a robust baseline, that reranking and late-interaction models perform better on average in the zero-shot setting but at significantly higher compute cost, and that dense and sparse retrieval models are more efficient yet lag on multiple tasks [8]. Another work, Dense Passage Retrieval, uses a simple dual-encoder to learn query and passage representations; across several open-domain question answering datasets, its top-20 passage retrieval accuracy is 9% to 19% higher in absolute terms than a strong Lucene-BM25 system [7]. Taken together, these two results show that lexical recall still has value in general scenarios, that dense recall can bridge differences in semantic expression, and that whether the two complement each other must be verified against actual queries and data.
+
+The scope of this article is limited to the retrieval pipeline itself: what queries lexical matching and semantic matching each handle, how BM25 scores using an inverted index and statistics, how a vector index trades off recall rate, latency, and memory, how the results of the two paths are fused, where reranking sits and how its cost is estimated, and finally evaluation, tuning, failure troubleshooting, and launch boundaries. Leaderboard comparisons of embedding models and product reviews of vector databases are out of scope; every dimension, latency, and memory figure in the text states its assumptions or shows the recomputation. Chapter 1 analyzes the signals of the two recall paths and their division of labor across queries; Chapters 2 and 3 break down the mechanisms of BM25 and vector indexes respectively; Chapters 4 and 5 discuss fusion and reranking; Chapters 6 through 8 cover evaluation, a complete worked example, and troubleshooting; Chapters 9 and 10 give acceptance boundaries and a summary.
+
+## 1. Signals of the Two Recall Paths
+
+The introduction noted that the payoff of hybrid retrieval depends on the query distribution and cost. To determine where those dependencies lie, we first need to see clearly what signal each recall path relies on, which queries it fails on, and how much latency and storage each consumes. This chapter discusses, in order, the differences between lexical and semantic matching, query types and the division of labor in recall, the composition of pipeline latency and cost, and the conditions under which a single recall path is already sufficient.
+
+### 1.1 Lexical Matching vs. Semantic Matching
+
+Lexical matching relies on an inverted index and term statistics to determine whether query terms appear in a document, and computes relevance from term frequency, document frequency, and field length. Its strength is literal precision: once a product model number, order number, error code, person's name, or regulatory clause number is rewritten with a synonym, its meaning shifts, so these queries need to match as-is. Lexical matching is also more interpretable, since ranking results can be traced back to specific term and field hits.
+
+Semantic matching first maps queries and documents into the same vector space with an embedding model, then compares cosine similarity or inner product. It handles differences in expression: a user writes "how do I get my money back" while the document says "refund process"; the two share no terms, yet dense representations may still bring them close. The Dense Passage Retrieval work shows that in passage retrieval for open-domain question answering, dense representations based on a dual-encoder architecture can clearly outperform BM25-based sparse systems [7], which is the direct motivation for bringing vector recall into the retrieval pipeline.
+
+The two kinds of signal fail in asymmetric ways. Lexical matching tends to miss recall when faced with synonymous rewrites, abbreviations, or cross-language expression; semantic matching may assign very high similarity between "refund" and "return," and may also be insensitive to negation, numeric ranges, and model-number details. One leans toward literal coverage, the other toward semantic proximity, so combining them creates room for complementarity, but combining them also stacks the maintenance cost and latency of two sets of indexes.
+
+Whether it is worth maintaining two sets of indexes has to go back to the query logs. First count what proportion of queries are exact-identifier queries versus natural-language questions, then observe them stratified by frequency or business value: head high-frequency queries are often already well served by rules, dictionaries, or manual curation, so the incremental gain of hybrid retrieval has to be sought mainly in long-tail queries. Sampling should retain head, long-tail, and zero-result queries alike; otherwise the evaluation set will be dominated by popular queries, showing an apparent improvement while the real gain concentrates in a few scenarios.
+
+### 1.2 Query Types and Recall Division of Labor
+
+Starting from query intent, common queries can be divided into four types: navigational, exact, exploratory, and question-answering. Navigational queries seek a specific page or entry point; exact queries carry a number, model number, or error code; exploratory queries describe a broad need; question-answering queries ask about a fact or process in a single natural-language sentence. Table 1 lays out the typical input, preferred recall channel, and main risk for each type side by side, so routing rules can be checked row by row during design.
+
+| Query Type         | Typical Input                          | Preferred Recall Channel           | Main Risk                                            |
+| ------------------ | -------------------------------------- | ---------------------------------- | ---------------------------------------------------- |
+| Navigational       | Brand name plus "official site"        | BM25 plus click weight             | Knockoff or impersonating pages taking the top spots |
+| Exact              | Order number, model number, error code | BM25 exact fields                  | Incorrect tokenization, case and symbols             |
+| Exploratory        | "a camera suitable for beginners"      | Vector recall primarily            | Semantic drift, overly broad recall                  |
+| Question-answering | "how long until my refund arrives"     | Both paths in parallel plus fusion | Missed negation conditions and numeric ranges        |
+
+The division of labor in the table is a tendency, not a hard rule. Although navigational queries are usually dominated by lexical matching, the page name a user types may contain spelling deviations or colloquial abbreviations, and click weights plus a lightweight synonym table can fill that gap. Exact queries are more sensitive to field mapping, normalization, and the tokenization dictionary, and the ranking model plays a limited role. Exploratory queries need to expand semantic boundaries, but overly broad recall dilutes the effective results at the top; question-answering queries contain both topic terms and differences in expression, so either path alone easily misses, and they are suited to parallel recall followed by fusion to decide the order.
+
+<Matrix
+  label="Matching query types to recall strategies"
+  caption="Moving right along the horizontal axis means higher semantic ambiguity; moving up along the vertical axis means higher precision requirements. Queries in the upper-left region go through the field and lexical channel first, the lower-right region relies mainly on vector recall, and the middle region runs both paths in parallel and then fuses them."
+  xLabel="Semantic ambiguity"
+  yLabel="Precision requirement"
+>
+  <MatrixItem x={0.12} y={0.92} title="Order number" note="BM25 exact fields" tone="mint" />
+  <MatrixItem x={0.32} y={0.72} title="Model number" note="BM25 plus synonyms and normalization" />
+  <MatrixItem x={0.48} y={0.62} title="Navigational" note="Lexical plus click weight" />
+  <MatrixItem x={0.7} y={0.45} title="Question-answering" note="Both paths in parallel plus fusion" tone="amber" />
+  <MatrixItem x={0.88} y={0.2} title="Exploratory" note="Vector recall primarily" />
+</Matrix>
+
+The positions in the matrix are for communicating query strategy, not exact coordinates. Order-number and model-number queries in the upper left demand the highest literal consistency, and a tokenization or normalization error directly makes them unfindable; navigational and question-answering queries in the middle often need both literal constraints and semantic expansion; exploratory queries in the lower right are the most semantically ambiguous and impose weak constraints on "a certain word must appear." Placing a query in the wrong region is hard to fix later by tuning fusion weights: an order number sent into the vector channel may recall documents with similar number structure but no relevance, while a purely natural-language question sent only through the lexical channel easily misses synonymous expressions.
+
+Query classification can start with rules: queries containing consecutive digits, uppercase letter combinations, quotation marks, or explicit number formats go to the exact channel; queries containing interrogative words and of longer length get the vector channel added; the rest go to the default hybrid channel. Rules need to be replayed against historical logs first to check false positives and misses, then thresholds adjusted gradually. The complexity of a classifier can come later, provided the input format, tokenization rules, and field mapping of each channel are defined clearly first.
+
+### 1.3 Orders of Magnitude for Latency and Cost
+
+The latency of a hybrid retrieval can be written as a combination of the serial and parallel relationships among its stages:
+
+T_total = T_analyze + max(T_bm25, T_vec) + T_fuse + T_rerank(N) + T_queue
+
+Here T_analyze is query analysis time, T_bm25 and T_vec are the times of the two recall paths, which when run in parallel wait on the slower one, T_fuse is deduplication and fusion, T_rerank(N) is the time to rerank N candidates, and T_queue is queueing and scheduling wait. This formula explains why the candidate count affects tail latency: when the two recall paths add a small number of candidates, the recall stage changes little, but if the reranking stage scores candidates one by one, its time grows approximately linearly with N.
+
+Take a set of clearly stated assumed parameters: query analysis 2 ms, BM25 recall 12 ms, vector recall 15 ms, fusion 3 ms, and reranking scoring each candidate serially at 1 ms, ignoring queueing for now. Substituting into the formula gives T_total = 2 + 15 + 3 + N = 20 + N ms. With N = 50 it is about 70 ms, and with N = 200 it is about 220 ms; the extra 150 ms all comes from reranking. These numbers are only arithmetic results under the stated assumptions, and the actual timings of a real system must be obtained by load testing, but the proportional relationship suggests that under a low latency budget, controlling the reranking candidate count and per-candidate cost usually pays off more readily than swapping the recall model.
+
+Index maintenance cost sits on the other side. The inverted index occupies disk and grows with document volume, positional information, and field count; the graph structure of a vector index usually needs to reside in memory, and replicas multiply memory usage. Query-side and document-side costs must be accounted for separately: the former varies with traffic, the latter with corpus size, and when the document volume is large the latter's absolute cost may be higher. Latency monitoring cannot look only at the mean either; tail latency is often triggered by the slower recall path, reranking queueing, or garbage collection, so budget planning should leave a P99 margin.
+
+### 1.4 Conditions for Single-Path Recall
+
+The conditions for using BM25 alone are fairly clear: queries are dominated by exact identifiers and short terms, the corpus size is manageable on a single machine or a small number of shards, the team lacks the capacity to maintain a vector index and an embedding model pipeline, or the product has explicit requirements for result interpretability. E-commerce SKU search, log and code search, and internal ticket-number lookup usually meet these conditions. The BEIR evaluation also shows that BM25 is a robust baseline [8]; establishing a lexical baseline before introducing a complex pipeline gives later changes something to compare against.
+
+The conditions for using vector recall alone are equally specific: queries are almost all natural language, users care about semantic proximity rather than literal consistency, and exact-identifier queries are rare. FAQ question answering, knowledge base semantic search, and "similar article recommendation" are closer to this category. Note that dense models do not necessarily stably outperform lexical baselines in cross-domain zero-shot settings [8], so whether to keep only vectors should be decided by evaluation results on your own query set.
+
+When neither set of conditions is fully met, hybrid retrieval has its opportunity. The judgment can start with sampling: draw a batch of queries from the logs stratified by query type, compute recall@10 for BM25 and vector recall separately, and compare the overlap ratio of the two paths' relevant document sets. If one path is already close to the ceiling of that evaluation set and the other recovers very few unique relevant documents, the gain from hybrid retrieval will be thin; if the two paths each recover different fragments, fusion may improve coverage. Here you need both perspectives, "share of unique relevant documents" and "candidate overlap rate"; looking only at the absolute metric of one path easily leads to misjudgment.
+
+Single-path recall has one more advantage that is often overlooked: interpretability. BM25 can point out which terms were hit, which field they came from, and how the weights were computed, whereas vector recall usually only gives a similarity value. For user-facing search products and internal systems that need to audit the basis of a hit, explanatory power is sometimes more important than recovering a small number of additional results; in such scenarios, vector recall is better suited as a supplementary channel, with lexical hits and rule-based filtering carrying the main basis.
+
+## 2. Inverted Index and BM25
+
+The previous chapter explained the signals of lexical matching and semantic matching and when they need to run in parallel; the main scoring function of the lexical path is BM25. This chapter starts from the structure of the inverted index, breaks BM25 into its three parts—inverse document frequency, term frequency saturation, and length normalization—and then discusses parameters, tokenization, and phrase handling, as well as the queries on which it fails.
+
+### 2.1 Structure of the Inverted Index
+
+An inverted index starts from terms and records which documents each term appears in, how many times it appears, and at what positions. At query time, the system first tokenizes and normalizes the query, then retrieves the posting list for each term, merges the document sets by term, and invokes the scoring function. Compared with a forward document-to-term mapping, the inverted structure means the system does not have to scan all documents; it only needs to visit documents that contain the query terms.
+
+A posting list usually stores document IDs, term frequencies, and position lists. Document IDs are often delta-encoded and combined with block compression; position lists are used for phrase queries, proximity matching, and highlighting. Omitting position information reduces disk usage, but the system can no longer determine whether two terms appear adjacent to each other. The query cost of an inverted index is closely tied to posting list length: high-frequency function words have very long posting lists, which are often shortened through stopword lists, term-cost ordering, or early pruning to avoid pointless traversal; low-frequency terms have short lists and often higher discriminative power, making them the main contributors to ranking.
+
+Many full-text engines organize the index into immutable segments: newly written documents first enter a new segment, and once a segment is flushed to disk it is no longer modified; deletions are first recorded as markers, and invalid documents are cleaned up when segments are merged in the background. This structure avoids rewriting the entire index on every write, at the cost of a brief visibility delay in search results. The total document count N, the number of documents containing a term n(q), the term frequency tf, and the document length |D| that BM25 needs all come from these index statistics, so tokenization, field settings, and document boundaries directly affect scoring results.
+
+### 2.2 Scoring Mechanism of BM25
+
+BM25 computes a contribution for each term in the query separately, then sums the contributions into a document score. The Okapi system's work on TREC-3 gave an early form of this ranking function[1], and later implementations developed different IDF variants. The IDF uses the form given in the Lucene 9.11.1 BM25Similarity documentation[2], and the full scoring formula combines IDF, term frequency saturation, and length normalization[2][3]:
+
+`IDF(q) = ln(1 + (N - n(q) + 0.5) / (n(q) + 0.5))`
+
+`BM25(D, Q) = Σ_{q ∈ Q} IDF(q) × tf(q, D) × (k1 + 1) / [tf(q, D) + k1 × (1 - b + b × |D| / avgdl)]`
+
+Here N is the total number of documents in the index, n(q) is the number of documents containing term q, tf(q, D) is the number of occurrences of q in document D, |D| is the length of document D measured in terms, and avgdl is the average length of all documents. k1 controls how quickly term frequency growth saturates, and b, between 0 and 1, controls the strength of length normalization. The Lucene documentation also states that its default parameters are k1 = 1.2 and b = 0.75, and gives the IDF formula above[2]; Elastic's BM25 series also explains IDF, term frequency saturation, and field length as the main components of the formula[3].
+
+Inverse document frequency measures the discriminative power of a term. As the number of documents a term appears in, n(q), decreases, IDF increases, and the boost from matching it rises accordingly; for a term that appears in every document, its IDF is pushed close to 0. When a query contains a product model number that exists in only a few documents, that term's contribution is noticeably higher than that of common terms, so exact queries benefit.
+
+Term frequency saturation addresses the problem of scores rising linearly as term frequency increases. Both numerator and denominator contain tf; as tf grows from small to large, the whole fraction gradually approaches the upper bound k1 + 1 rather than rising linearly forever. The marginal gain of a term repeated ten times in a document is far lower than that of its first occurrence; this compression suppresses keyword stuffing and makes whether a term matches more important than stacking term frequencies.
+
+Length normalization prevents long documents from gaining an advantage simply because they naturally contain more terms. The ratio |D| / avgdl in the fraction compares document length with average length, and b controls the strength of the penalty. Long documents have more opportunities to match query terms; without normalization, long articles, list pages, and directory pages easily crowd out short, precise documents. Over-normalizing, however, suppresses reasonable expanded expressions in short documents, so b needs to be chosen based on the corpus length distribution.
+
+### 2.3 Roles of k1 and b
+
+The two parameters emphasize different things. As k1 increases, the saturation point of term frequency growth moves later, so terms repeated many times can keep raising the score; as k1 decreases, term frequency quickly approaches the upper bound, and ranking cares more about whether a term matches. When b equals 0, document length is ignored entirely, and long documents get more matching opportunities; when b equals 1, scores are scaled fully by the ratio of document length to average length, and short documents benefit relatively. Lucene's defaults of k1 = 1.2 and b = 0.75 are a starting point for many systems[2], and Elastic's BM25 series also notes that the default k1 in Elasticsearch is 1.2[3].
+
+To see the saturation curve clearly, fix the document length equal to the average length; then the normalization factor 1 - b + b × |D| / avgdl equals 1, and the term frequency factor becomes tf × (k1 + 1) / (tf + k1). Table 2 shows the computed results for two k1 values; every number can be recomputed directly from this expression.
+
+| Term frequency tf | Term frequency factor at k1 = 1.2 | Term frequency factor at k1 = 2.0 |
+| ----------------: | --------------------------------: | --------------------------------: |
+|                 1 |                            1.0000 |                            1.0000 |
+|                 2 |                            1.3750 |                            1.5000 |
+|                 5 |                            1.7742 |                            2.1429 |
+|                10 |                            1.9643 |                            2.5000 |
+
+Table 2 quantifies the saturation process: as tf goes from 1 to 2, the factor increases by 0.375 at k1 = 1.2; from 5 to 10, it increases by 0.190. At k1 = 2.0, the same growth intervals produce increments of 0.5 and 0.357, showing that a larger k1 lets long-tail term frequencies retain more influence. The factors in the table compare only the term frequency part and do not include IDF or length differences; comparing absolute scores across different k1 values is meaningless—what matters is the change in ranking on the same evaluation set.
+
+Parameter tuning needs support from an evaluation set. With queries, documents, and tokenization configuration fixed, start from the defaults as a baseline, change one parameter at a time, and record nDCG@10, recall@10, and performance by query segment. If tokenization, field weights, and k1 and b are adjusted at the same time, metric changes cannot be attributed; a more common practice is to fix tokenization and field mapping first, then confirm whether the parameters still have room for adjustment. When document length distributions are similar and repeated query terms have clear meaning, the defaults are often sufficient; only when evaluation shows that a specific query type is consistently harmed is it worth expanding the parameter search. A common empirical starting point is to try k1 between 1.2 and 2.0 and b between 0.5 and 0.9 in small steps; this range is engineering experience rather than a universal interval, and before going beyond it you should check the score distribution and segmented evaluation results. The tuning order here is an engineering recommendation; specific values should be based on reproducible experiments.
+
+### 2.4 Tokenization, Normalization, and Phrases
+
+Chinese retrieval has to solve tokenization before it reaches BM25. Character-level segmentation gives high recall, but terms have weak discriminative power and the index bloats; word-level segmentation gives better precision, but runs into out-of-vocabulary words and boundary ambiguity. Common approaches are word-level tokenization supplemented by character bigrams for recall, or adding domain words on top of dictionary-based segmentation. Product names, model numbers, place names, industry terms, and internal abbreviations are often absent from general dictionaries; adding these words to a custom dictionary usually improves recall for exact queries more directly than tuning k1 and b.
+
+Normalization maps different spellings of the same object to the same index term, including case, full-width and half-width forms, traditional and simplified characters, number formats, punctuation, and hyphens. If the index side and the query side do not use the same rules for iPhone versus iphone, full-width versus half-width letters, or numbers with thousands separators versus plain digits, content that clearly exists can fail to be found. Normalization also loses information: treating "3.5 inch" and "3.5 inches" as the same expression is usually beneficial, but removing hyphens or decimal points from model numbers can mix different products together. Rules are best configured per field: titles and body text can be lenient, while model number, order number, and error code fields need to preserve symbol differences.
+
+Phrase queries rely on position information in posting lists. BM25 scores only by whether terms appear and by their statistics; it does not check word order. Treating "refund time" as two independent terms will recall documents that discuss refunds but never mention time. When contiguous phrase matching is needed, position filtering is usually added at the recall stage, or phrase matches are added as an extra feature for weighted reranking. Position filtering is stricter than pure term matching and narrows recall, so whether to enable it depends on query intent.
+
+### 2.5 Failure Scenarios of BM25
+
+The first class of lexical recall failure comes from vocabulary mismatch. The user writes "give money back" while the document says "refund"; the user writes "laptop" while the document says "portable computer"; without synonym expansion or semantic representation, not a single posting list matches. The second class is negation and conditional constraints, such as "alcohol-free hand sanitizer": the term "alcohol" still matches in the document, and BM25 cannot tell from term frequency that "free" restricts the following word. The third class is numeric and range conditions: "under 500 CNY", "within three days", and "after 2023" require structured fields, range filtering, or numeric parsing, which term frequency statistics cannot express directly. The fourth class is word order and intent: "cat bites dog" and "dog bites cat" contain the same terms but mean different things, and the bag-of-words assumption discards order and syntactic relations.
+
+These failure scenarios mark out the opportunity for vector recall, and also its boundaries. Semantic matching can alleviate synonymous expressions and some word order problems, but it is equally poor at negation, exact numbers, and range filtering. A hybrid system needs to add mechanisms for each specific failure type: synonyms and dictionaries repair vocabulary gaps, field filtering handles numbers and codes, vector recall covers semantic paraphrases, and cross-encoder reranking handles finer semantic judgments. Only by viewing these responsibilities separately can you determine which layer should handle a given class of failure.
+
+## 3. Vector Index
+
+Chapter 2 explained BM25's gaps on vocabulary mismatch and some word order problems; vector recall converts semantic similarity into distance in vector space to fill these gaps. Introducing vectors also brings new problems: how to generate comparable vectors, how to find near neighbors within acceptable latency, how to estimate memory, and how filtering, multi-tenancy, and updates coexist with the index. This chapter covers these mechanisms.
+
+### 3.1 Vectorization and Similarity
+
+An embedding model encodes a piece of text into a fixed-length vector, with dimensionality determined by the model architecture and commonly ranging from several hundred to over a thousand dimensions; higher dimensionality can express more patterns while raising the storage and distance computation cost per vector. Queries and documents are usually encoded separately by the same model, and the similarity of the two vectors is then compared; this two-tower structure was used in Dense Passage Retrieval to learn dense representations of queries and passages[7]. The advantage of the two-tower design is that document vectors can be computed offline and indexed, and at query time only the query itself is encoded; the cost is that query and document do not interact during encoding, leaving fine-grained word order and conditional judgments to later reranking.
+
+Similarity is commonly measured by cosine similarity, which is equivalent to the inner product of L2-normalized vectors. Only when the same normalization is used before indexing and at query time does the inner product stay consistent with cosine; if document vectors are not normalized, the dot product is skewed by vector length, and long texts or vectors with larger values more easily receive high scores. The model, normalization method, and dimensionality need to be recorded in index metadata, and the query side and document side must stay on the same version; mixing vectors from two versions makes similarity meaningless.
+
+Chunking strategy also affects vector quality. Splitting by paragraph preserves relatively complete semantic units, but a paragraph may exceed the model's maximum input length; splitting with a fixed-length sliding window may cut off conditional clauses and subjects. Chunks that are too coarse mix multiple topics into one vector, while chunks that are too fine lose context; at the retrieval stage you can recall with small chunks and then use the parent paragraph or the whole document as the reranking unit. Once the chunking rule changes, the vector distribution changes with it, and the existing index needs to be rebuilt; when rolling out a new chunking scheme or a new model, the old index cannot continue to accept new query vectors.
+
+### 3.2 ANN Indexes and HNSW
+
+Exact nearest neighbor search compares the query vector against every vector in the index one by one, and the computation grows linearly with the number of documents. Approximate Nearest Neighbor (ANN) indexes accept a small recall loss to bring query time into an acceptable range. HNSW (Hierarchical Navigable Small World) is a commonly used graph index: it organizes vectors into a multi-layer proximity graph, with sparse nodes in upper layers for long-distance jumps and dense nodes in lower layers for fine local search; a query starts from an entry point in the upper layer and descends layer by layer looking for closer neighbors until it converges at the bottom layer. The HNSW paper combines this hierarchical navigable small-world graph with a neighbor selection heuristic and reports better performance than earlier vector methods and logarithmic-complexity scaling[4].
+
+Index parameters determine graph structure and query behavior. Weaviate's documentation explains the main HNSW parameters as follows: maxConnections (often written M) controls the maximum number of connections per element, with layer zero allowing 2 × maxConnections connections; efConstruction trades off build speed against index search speed, and a higher value lengthens import time while allowing a smaller ef setting later; ef (also often called efSearch at query time) is the size of the dynamic candidate list during queries, and a higher value improves both recall and query latency[5]. In practice, a larger M means each node keeps more connections, which usually improves recall and graph connectivity while increasing memory usage and build overhead; the specific value should be based on recall@k, latency, and memory budget on the evaluation set. Table 3 compares the structural characteristics and costs of several common vector index types.
+
+| Index type | Build and memory characteristics                      | Query behavior                                       | Applicable scenarios                         |
+| ---------- | ----------------------------------------------------- | ---------------------------------------------------- | -------------------------------------------- |
+| flat       | Stores only raw vectors, simple to build              | Compares one by one, latency grows with scale        | Small datasets, evaluation baselines         |
+| HNSW       | Stores vectors and a multi-layer graph, higher memory | Graph-based neighbor search, low latency             | General online vector retrieval              |
+| IVF        | Vectors plus cluster centers, tunable parameters      | Selects clusters first, then searches within buckets | Large batches, parameter tuning acceptable   |
+| PQ         | Compressed code representation, low memory usage      | Approximate comparison in compressed space           | Memory-constrained, precision loss tolerable |
+
+This table describes typical trade-offs; actual behavior depends on data scale, vector distribution, parameter settings, and implementation. HNSW recall is not a fixed value: if ef or efSearch is set too small, queries return quickly but may miss the correct neighbors; if set too large, query latency rises. Before launch, measure the recall@k and latency curves on a batch of annotated queries, then choose the query parameters. IVF and PQ are not free substitutes either: the number of clusters, number of probed buckets, and compression codebook affect recall, and they need to be compared with HNSW on the same evaluation set.
+
+### 3.3 Index Parameters and Memory
+
+Capacity estimation starts with two parts: the vectors themselves and the graph structure. Suppose the number of vectors is n = 1,000,000 and the dimensionality is d = 768, using float32 (4 bytes per dimension); then a single vector occupies 768 × 4 = 3,072 bytes, and the vectors total 1,000,000 × 3,072 = 3,072,000,000 bytes, or 3.072 GB (decimal) or about 2.86 GiB (binary). If HNSW uses M = 16, each node in layer zero has at most 2M = 32 edges, and edges are stored as 4-byte integers, then an upper-bound estimate for graph edge memory is 1,000,000 × 32 × 4 = 128,000,000 bytes, about 0.128 GB or 122 MiB. Adding the two parts gives about 3.20 GB (decimal), or about 2.98 GiB.
+
+This number is still a low estimate. It does not include edges in upper layers, entry points, document ID mappings, metadata, deletion markers, memory allocator fragmentation, or temporary buffers during queries; leaving headroom for these items, planning capacity at 4 GB per replica is a convenient assumption to continue calculating with. Two replicas come to about 8 GB and three replicas about 12 GB, all measured as index resident memory and excluding OS cache and other services. Replicas mainly improve concurrent query capacity and fault tolerance; a single HNSW search still consumes CPU, so adding replicas does not make an individual query faster and instead adds synchronization and memory cost.
+
+Quantization is one way to reduce memory. int8 quantization compresses each dimension from 4 bytes to 1 byte, so the vectors for the same 1 million 768-dimensional items drop from 3.072 GB to 768,000,000 bytes, or 0.768 GB, about a quarter of the original; graph structure and metadata do not shrink by the same proportion, so total memory falls by less than three quarters. Quantization introduces numerical error, and the recall loss needs to be measured on an evaluation set; product quantization (PQ) splits vectors into subspaces and encodes them as codewords, giving a higher compression ratio and a larger precision loss. When memory is insufficient, OS paging or runtime garbage collection can make latency jump from milliseconds to seconds, so capacity planning should be calculated together with peak concurrency and replica count.
+
+### 3.4 Filtering, Multi-Tenancy, and Updates
+
+Vector retrieval often carries filter conditions, such as restricting to a tenant, category, or time range. Filtering before ANN search is called pre-filtering, and filtering after candidates are returned is called post-filtering. Post-filtering takes the top-k first and then removes documents that do not satisfy the condition; when the filter field is highly selective, very few results may remain after filtering, requiring a larger k or accepting insufficient recall. Pre-filtering narrows the candidate space first, but the filter condition may fragment HNSW's adjacency relationships, making graph search slower or causing it to miss near neighbors. A common engineering compromise is to take an enlarged candidate window and then filter, or to build partitioned indexes or specialized filtered graph structures for highly selective filter fields.
+
+Multi-tenant scenarios are suited to partitioning or sharding by tenant. When all tenants share one index, every query must carry a filter condition and verify isolation, which both adds query overhead and easily causes cross-tenant data leakage if a condition is omitted. When there are many tenants, you can shard by tenant size, merging small tenants into shared partitions with mandatory filtering and giving large tenants dedicated indexes; record the tenant mapping in index metadata and inject the tenant condition uniformly at the query entry point to reduce the chance of business code forgetting to pass it.
+
+Vector updates are more expensive than field updates in an inverted index. Modifying a document requires recomputing its vector and inserting it into the graph; deletions usually write a marker first and are cleaned up later by background merging or rebuilding; frequently updated corpora suffer write amplification and a mix of old and new query results. For frequently updated content, you can lower the batch write frequency, shorten the visibility delay window, or leave fields that need real-time updates to the inverted index and structured filtering, building vector indexes only for stable content. Whichever strategy is used, the index build batch, embedding model version, and chunking rule should all be recorded in version information to support rollback and reproduction.
+
+## 4. Hybrid and Fusion
+
+By the end of Chapter 3, the system can obtain an ordered candidate list from each of the two paths, BM25 and vector; the next step is to turn the two lists into one. The difficulty of fusion is not in the loop code but in the fact that the two paths' scores have no common scale, and adding them directly mistakes one path's numeric range for relevance. This chapter first looks at the parallel recall pipeline, then explains why scores are incomparable, and the applicable conditions for RRF, weighted fusion, and learning to rank.
+
+### 4.1 Parallel Recall Pipeline
+
+After a query enters the system, query analysis runs first, including tokenization, normalization, field identification, and any necessary query type determination, followed by parallel execution of BM25 and vector retrieval. After each path returns its top-k candidates, the fusion module deduplicates by document ID and merges ranks, takes the top N and hands them to the reranking model, and finally the reranker outputs the top M. Figure 1 draws this pipeline as sequential nodes; in the implementation, the BM25 and vector nodes execute in parallel, and the fusion node must wait for both results or fall back on timeout.
+
+<Flow
+  label="Query pipeline for hybrid retrieval"
+  caption="Between query analysis and fusion there are two parallel recall branches, BM25 and vector; the diagram arranges them in processing-stage order. The candidate count k for each path, the candidate count N sent to reranking after fusion, and the final return count M all affect latency and quality."
+>
+  <FlowStep title="Query analysis" note="Tokenization, normalization, fields, and query type" />
+  <FlowStep title="BM25 recall" note="Lexical candidates top-k" tone="mint" />
+  <FlowStep title="Vector recall" note="Semantic candidates top-k" tone="mint" />
+  <FlowStep title="Fusion and deduplication" note="Merge ranks, take top N" />
+  <FlowStep title="Reranking output" note="Precisely rank top M" tone="amber" />
+</Flow>
+
+What tends to go wrong in Figure 1 is the candidate count and timeout handling. When the two paths run in parallel, total recall latency is still determined by the slower path; if one path times out, you can set a degradation rule that continues the downstream pipeline with the results already returned by the other path, or returns conservative candidates, to avoid failing the entire request. The candidate counts for the two paths need to be configured separately: a larger k for BM25 covers exact-term recall, and a larger k for vector covers semantic neighbors, but the size of the union after fusion and deduplication should be controlled, otherwise reranking cost rises linearly with the candidate count. Taking the top N after fusion and then reranking is a direct way to control tail latency.
+
+### 4.2 The Problem of Incomparable Scores
+
+BM25 scores have no fixed upper bound. They are determined jointly by the number of query terms, each term's IDF, term frequency, and document length: the same document's score under different queries cannot be compared across queries, and changing the corpus or tokenization changes the numerator and denominator. Cosine similarity usually falls between -1 and 1, but the actual distribution varies with the embedding model, corpus, and segmentation method, and which interval the values cluster in needs to be measured in practice. The two kinds of scores differ in value range, distribution shape, and sensitivity to query length; adding them directly lets the path with the larger numeric scale dominate the ranking.
+
+Normalizing each path's scores can mitigate the scale difference, but it cannot automatically establish comparability. Min-max normalization maps the lowest score among the current candidates to 0 and the highest to 1, but the lowest and highest are determined by the candidate set, so the same document's normalized score drifts as the candidate pool changes; z-score normalization assumes the score distribution has an estimable mean and variance, whereas the tails of real retrieval scores are often skewed, and the estimate becomes less stable as the candidate count shrinks. Another difference comes from query length: long queries have more additive terms in their BM25 score, while vector similarity is relatively insensitive to query length, so when weighting raw scores, long queries systematically favor BM25.
+
+Rank-based fusion sidesteps the score-scale problem by using only each document's rank in each path's list. Rank is a relative quantity, so two lists of different lengths can still be merged; the cost is losing the confidence information carried by the scores. If a path's first-place result leads by a large score margin, rank-based fusion treats it the same as a first-place result with a narrow lead. In practice, you usually look at both the score gap and the rank gap before deciding whether weighting or candidate truncation is needed.
+
+### 4.3 RRF Fusion
+
+Reciprocal Rank Fusion (RRF) is a commonly used rank-based fusion method. For a document d and each result list r, define:
+
+`RRF(d) = Σ_{r ∈ R} 1 / (k + rank_r(d))`
+
+where R is the set of result lists participating in fusion, `rank_r(d)` is document d's rank in list r, counted from 1, and k is a smoothing constant. Elasticsearch's documentation states that RRF is used to combine multiple result sets with different relevance metrics into one result set without tuning; the rank_constant parameter defaults to 60, and rank_window_size controls the candidate window size from each path that participates in fusion[6]. When k is large, the contribution gap between ranks is compressed, so documents ranked slightly lower also receive similar scores; when k is small, weight is more concentrated on top ranks. 60 is a common default, but the specific value should still be compared across different k on your own query set.
+
+One intuitive property of RRF is that it rewards "ranking high on both paths." Taking k = 60 as an example, a document ranked first on only one path gets 1 / 61, about 0.01639; a document ranked second on both paths gets 1 / 62 + 1 / 62, about 0.03226, higher than a single-path first place. This mechanism biases the fused result toward documents that appear consistently on both paths, reducing the impact of an accidental high score on one path. Its blind spot comes from the same assumption: RRF assumes the two paths are similarly reliable, does not use score differences, and does not distinguish which path is more authoritative for a given query type; when BM25 is clearly more reliable for exact queries, equal-weight fusion may still push the lexical first place down. If you need to express channel reliability, you can add routing weights on top of RRF, or switch to calibrated weighted fusion.
+
+### 4.4 Weighted Fusion and Learning to Rank
+
+Weighted fusion multiplies each path's score by a weight and adds them, and the weights can be configured by query type: raise the BM25 weight for exact queries, and raise the vector weight for exploratory and question-answering queries. Its precondition is that the two paths' scores have been calibrated to a comparable scale; normalization, quantile mapping, or probability conversion all need to be validated on a fixed evaluation set. If weights are tuned only from the feel of a few online queries, they easily break when the candidate distribution changes or the corpus is updated. Weighted fusion is fairly interpretable—when something goes wrong you can inspect each path's contribution separately—but the weights themselves are parameters awaiting validation.
+
+Learning to Rank (LTR) hands more features to a model to learn, such as both paths' ranks and scores, field hits, document length, recency, and historical clicks or conversions. It can serve as a ranking function after fusion, or replace the fixed formula as the final ranking layer. LTR needs labeled data or trustworthy interaction logs, and the cold-start phase often lacks training samples; click logs also suffer from position bias, since results ranked higher naturally get more clicks, and using them directly as labels mistakes popularity for relevance. When labeled data is insufficient or the evaluation set is not yet stable, fixed-weight fusion is easier to reproduce and explain; LTR is better suited to a stage where reliable labels already exist, the sample size is sufficient, and online bias can be continuously monitored.
+
+## 5. Reranking
+
+The fusion discussed in Chapter 4 determines which candidates enter the top ranks, but fusion itself usually uses only ranks or coarse-grained scores and cannot examine word order, negation, and conditions between query and document in detail. The reranking layer rescores candidates with a more expensive model, pushing the most relevant results to the front. This chapter discusses where reranking sits in the pipeline, how cross-encoders work, how much computation one reranking pass consumes, and how to evaluate the gains.
+
+### 5.1 Position of Reranking
+
+Reranking happens after fusion and before returning results. The input is tens to hundreds of candidates, and the output is the final top M to display; it does not add new candidates, only changes the ordering. The recall stage usually uses a two-tower structure, where query and document are encoded separately and then compared by vector or lexical score, so document representations can be precomputed; if the reranking stage uses a cross-encoder, it concatenates query and document and feeds them into the same model, letting the attention layers interact between the two, which yields higher accuracy and higher per-candidate cost. Nogueira and Cho's BERT reranking work concatenates query and passage and scores relevance; the paper reports that it achieved state-of-the-art results at the time on the TREC-CAR dataset and improved MRR@10 by 27% over the previous best on the MS MARCO passage retrieval task[9].
+
+Table 4 compares the cost structure of several common reranking configurations. The candidate counts in the table are only configuration examples; actual latency under different models, input lengths, and hardware needs load testing.
+
+| Option                    | Candidate count and input | Cost characteristics                                  | Applicable scenarios                               |
+| ------------------------- | ------------------------- | ----------------------------------------------------- | -------------------------------------------------- |
+| No reranking              | 0 reranking candidates    | Only recall and fusion cost                           | Extremely tight latency budget                     |
+| Lightweight cross-encoder | e.g., 50 candidates       | Moderate per-candidate cost, grows linearly with N    | General site search                                |
+| Larger cross-encoder      | e.g., 100 candidates      | High per-candidate cost, more visible queuing         | Question answering, knowledge base precise ranking |
+| Multi-stage reranking     | 50 first, then top 10     | Two stages of cost add up, more complex configuration | High precision requirements for top ranks          |
+
+When choosing an option, look first at the pipeline budget, then at whether the candidates already contain enough relevant documents. If the recall stage did not put the correct document into the candidate set, no reranking model, however strong, can select it; if the candidate set already contains the correct answer, increasing the candidate count or switching to a larger model is what may improve top-rank ordering. Multi-stage reranking first narrows to a small candidate set with a cheaper model, then precisely ranks with a more expensive model; it suits scenarios with many candidates and a moderate latency budget, but each stage must separately record its candidate count and elapsed time, to avoid misattributing recall or fusion problems to reranking.
+
+### 5.2 Cross-Encoders
+
+A cross-encoder puts query and document into the same input sequence, lets the model's internal attention mechanism observe terms on both sides simultaneously, and then outputs a relevance score. Compared with vector similarity that encodes separately and then compares, it can more directly model the correspondence between query terms and document fragments, word order, and conditional modifiers, and judges negation and qualifying conditions more finely. The cost is that document vectors cannot be precomputed as with two towers; every candidate requires an online joint forward pass over query and document, so the candidate count and document length directly determine reranking cost.
+
+Model effectiveness is affected by the training data distribution. General reranking models perform well on open-domain text, but business terminology, internal abbreviations, product categories, and industry expressions are often outside their training distribution; domain fine-tuning with business-labeled data usually improves ranking on a specific corpus more than simply switching to a larger general model, and this judgment needs to be validated on your own evaluation set. Negative samples during training or fine-tuning also affect the decision boundary: randomly drawn negatives are often too easy, while selecting documents from BM25 or vector recall candidates that are not labeled relevant but look similar as hard negatives helps the model learn subtle differences. Negative sample labels must come from human annotation or cleaned business signals; exposure logs must not be used directly as relevance labels, otherwise position bias gets learned into the model.
+
+Cross-encoders also have input length limits. Long documents get truncated, and key conditions may fall just beyond the truncation point; splitting documents into fragments matching the model length, scoring them in parallel and taking the highest score, or feeding only the title, abstract, and passages containing query terms, are all common approaches. Whichever approach is used, input length and concatenation format should be recorded as part of the model configuration and kept consistent with production during evaluation, otherwise offline scores cannot be reproduced.
+
+### 5.3 Reranking Cost
+
+Reranking cost first depends on the total number of tokens fed to the model. Suppose a query sends N candidates to the model, each candidate document is truncated to L_doc tokens, and the query itself takes L_query tokens; ignoring tokenizer special symbols and batch padding, the model input per query is approximately:
+
+Tokens_per_query = N × (L_doc + L_query)
+
+Taking N = 100, L_doc = 256, and L_query = 20, each query needs about 100 × (256 + 20) = 27,600 tokens. If the service peak is 20 QPS, that corresponds to about 20 × 27,600 = 552,000 tokens of model input per second. This example can be used to estimate inference resources and batch size; actual throughput also depends on model size, sequence length distribution, hardware, batching strategy, and queuing, so token counts cannot be treated directly as millisecond latency.
+
+The formula shows three ways to reduce cost: reduce the candidate count N, shorten the per-candidate input length L_doc, or switch to a smaller or distilled model. Each changes ranking quality, and how much to cut and whether it is worth it needs to be quantified under the previous chapter's evaluation framework. Batching can merge multiple candidates or requests into larger matrix operations, improving throughput and amortizing per-call cost, but as batch size grows, the time spent waiting to fill batches and queuing increases, making tail latency in online services more likely to rise; offline jobs can fill batches fully, while online retrieval needs to leave headroom for queuing. Only by converting each query's reranking token count and average elapsed time into per-query cost, then comparing against offline evaluation ranking gains and online experiment business metrics, can you judge whether reranking is worth extending to all traffic.
+
+### 5.4 Evaluating Reranking Gains
+
+When evaluating reranking gains, first fix the recall and fusion results, change only the reranking switch, model, or candidate count, and compare nDCG@10 and MRR on the same batch of queries. If the recall strategy is changed at the same time, the metric change mixes two factors, recall and reranking, and you cannot tell which layer the gain comes from. Offline metric improvements also do not guarantee online improvements: reranking may push results users were used to clicking further down, and click-through rate may actually drop in the short term; changes in result positions, abstract display, and users' adaptation to ranking changes all affect online behavior. Online experiments should run long enough for the traffic scale to cover different day types, and observe clicks, conversions, downstream behavior, and query rewrite rate at the same time.
+
+Reranking helps different query types unevenly. Head navigation queries are often already ranked well by lexical matching, leaving limited room for reranking gains; long-tail question-answering and exploratory queries have uneven recall candidate quality, so reranking more easily widens the gap. Evaluation should therefore be stratified by query type, looking at nDCG and latency for each stratum separately, not just the overall average. Reranking also amplifies bias in training data: if popular documents and results with heavy historical exposure are continuously pushed to the front by the model, obscure but relevant documents have a harder time getting exposure; diversity constraints, position debiasing, or manual rules may be needed. The ranking quality improvement of a reranking model needs to be evaluated together with its additional computational cost[8], and the gains table should list quality metrics, latency, and per-query cost together.
+
+## 6. Evaluation and Tuning
+
+Chapter 5 left the question of whether reranking is worth it to an apples-to-apples comparison; that comparison method depends on stable metrics and an evaluation set. This chapter first defines recall@k, MRR, and nDCG@k, then discusses how to sample and annotate the evaluation set, and finally gives the steps for tuning in pipeline order, along with the order of checks to follow when offline results and online behavior disagree.
+
+### 6.1 Three Core Metrics
+
+The recall layer cares whether the candidate set contains the relevant documents; the ranking layer cares whether the relevant documents are ranked near the top. Table 5 lists the focus and limitations of four common metrics, covering both the recall and ranking stages.
+
+| Metric      | Focus                                                   | Applicable layer           | Main limitation                                            |
+| ----------- | ------------------------------------------------------- | -------------------------- | ---------------------------------------------------------- |
+| recall@k    | How many relevant documents the top k candidates cover  | Recall, candidate set      | Ignores the order within the candidate set                 |
+| MRR         | How high the first relevant document ranks              | Q&A, navigation            | Looks only at the first relevant document                  |
+| nDCG@k      | Graded relevance ranking quality of the top k positions | Overall ranking, reranking | Depends on graded annotation and inter-annotator agreement |
+| precision@k | Proportion of relevant documents among the top k        | Exact queries              | Ignores rank differences among relevant documents          |
+
+recall@k is defined as the ratio of the number of relevant documents in the top k results to the total number of relevant documents, and is suited to measuring how much the recall layer misses. MRR takes the reciprocal of the rank of the first relevant document and is very sensitive to Q&A and navigation queries that have only one correct answer; when a query has multiple relevant documents, it cannot reflect the positions of the second and later ones. nDCG@k normalizes DCG@k by the ideal ranking. Denote the relevance grade at position `i` as `rel_i`; divide by `log2(i + 1)` and sum over the top k positions to get `DCG@k = Σ_{i=1..k} rel_i / log2(i + 1)`, where `i` starts at 1 and `rel_i` typically takes values from 0 to 3; then normalize by the maximum score `IDCG@k` obtained when the same set of relevant documents is sorted in descending order of relevance, giving `nDCG@k = DCG@k / IDCG@k`. A higher relevance grade means the document satisfies the query to a greater degree, and earlier positions receive higher weight. precision@k counts only the proportion of relevant documents among the top k positions and does not distinguish whether they land at position 1 or position k.
+
+A metric is meaningful only when it maps to a pipeline layer. To judge whether recall misses documents, look at recall@k; to judge whether fusion improves the order, compare MRR or nDCG@k on a fixed candidate set; to judge the gain from reranking, likewise fix the recall and fusion results. Overall averages mask differences between query types, so an evaluation report should give results stratified at least by exact, navigational, exploratory, and Q&A query types, and state the sample size; when a stratum has too few samples, its metrics are suitable only for observation and should not be used to tune parameters.
+
+### 6.2 Building the Evaluation Set
+
+The evaluation set is sampled from real query logs and stratified by query type, ensuring each stratum has enough samples. Sampling can include recently added queries, queries related to business-priority pages, and online zero-result queries, so the evaluation set does not cover only historically popular requests. High-frequency duplicate queries can first be deduplicated or truncated by frequency to prevent a few queries from dominating the overall score; at the same time, keep some long-tail queries to observe how new strategies perform on the real distribution.
+
+Relevance annotation needs clear grading criteria and examples. Three-level annotation (fully satisfies, partially satisfies, irrelevant) is usually easier to keep consistent than five or more levels; pair each level with a few real documents as examples, and state how negation conditions, time ranges, and numeric constraints are judged. Annotating 10 to 20 documents per query is recommended, covering different ranks and relevance grades so that only the top results are not examined; this number is an engineering recommendation and can be adjusted for query complexity and annotation budget. In engineering practice, 200 to 500 queries can serve as a reference size for an initial evaluation set; the specific number depends on the metric differences to be detected, ranking variance, and annotation budget. When the sample size is small, offline metrics fluctuate widely and cannot support fine-grained parameter tuning. These size recommendations are empirical starting points, not statistically universal minimum sample sizes.
+
+Inter-annotator agreement determines whether the evaluation set is trustworthy. Draw a subset of queries and have two annotators label them independently, compare the disagreement rate and discuss each case, revise the annotation guidelines and add boundary examples if necessary, and then extend to the full set. New annotators start with a calibration set; the guidelines, annotation version, and query set itself must all be versioned and stored, and every change to the dictionary, model, or ranking parameters is evaluated against the same version, because an evaluation set that cannot be reproduced makes historical results incomparable. The evaluation set also needs periodic updates: retire pages that have been taken down and outdated business questions, and add newly emerging query types, but keep the old version when updating so trends can be reviewed.
+
+### 6.3 Tuning Order
+
+Tuning proceeds from upstream to downstream along the retrieval pipeline: tokenization and field mapping, recall parameters and candidate count, fusion parameters, reranking configuration. Upstream errors cap what downstream stages can achieve—if business terms never enter the dictionary and model-number fields are split incorrectly, BM25 cannot even recall the relevant documents, and later adjustments to k1, b, or fusion weights are all working on a crippled candidate set. Once a stable evaluation set is in hand, first confirm that tokenization results, field weights, and filter conditions match expectations, then evaluate recall@k at the recall layer and confirm candidate coverage meets the target, and only then compare fusion and reranking on a fixed candidate set.
+
+Change only one variable per experiment, and record the configuration, evaluation set version, and each metric in the same experiment table. When comparing RRF's k value and routing weights, the input candidate set must stay identical; otherwise a change in rank cannot be attributed to fusion rather than recall. When comparing reranking candidate counts or models, freeze the recall and fusion outputs. The experiment table should contain at least the change item, tokenization and index version, model version, recall@k, nDCG@10, MRR, stratified results, and latency data. Keeping only the better results without recording failed configurations makes later staff repeat the same trial and error, and makes it impossible to tell whether a gain is just evaluation-set noise.
+
+### 6.4 Consistency Between Offline and Online
+
+Offline evaluation uses fixed queries and fixed annotations, while online faces live traffic, index updates, and user behavior. Discrepancies usually come from several sources: the query distribution shifts and the evaluation set does not cover new hot topics; the document index or embedding model version differs between offline and online; online results are affected by position, snippets, and display styling, so click behavior disagrees with offline relevance judgments; and there is a gap between annotation guidelines and real user satisfaction. When troubleshooting, first check whether the index version, model version, tokenization configuration, and evaluation set version are consistent, then check whether the composition of query types has shifted, and only afterward consider metric definitions or annotation quality.
+
+Online evaluation needs a control group, bucketed by user or query hash, to avoid mixing traffic from old and new versions. Observed metrics can be divided into result-quality signals and experience signals: result-quality signals include zero-result rate, click depth, the proportion of follow-up query rewrites, and the relevance rate from manual spot checks; experience signals include latency and error rate. Click-through rate is heavily affected by position—results ranked higher naturally get more exposure—so compare clicks at the same position between control and experiment, or combine with deeper conversion, dwell, and task-completion signals. Only when the offline evaluation set is updated periodically and online experiments keep a rollback-ready configuration can the two lines of evidence cross-check each other.
+
+## 7. Complete Example
+
+Chapter 6 gave the metrics and the tuning order, but the connections between the formulas are still worth walking through with a small corpus that can be computed by hand. This chapter uses 4 documents to demonstrate BM25 scoring, a hypothetical vector recall, and RRF fusion; all BM25 and RRF values can be recomputed with the code in the text. The corpus is deliberately kept very small, to verify the arithmetic at each step, and does not represent performance on a real corpus.
+
+### 7.1 Scenario and Constraints
+
+The documents have already been split into terms on spaces, and the query is "refund timeliness". Using the formulas from Chapter 2, the BM25 parameters are k1 = 1.2 and b = 0.75; the BM25 and vector paths each take the top 4 candidates; fusion uses RRF with k = 60; and the final output returns the top 3. The term sequences of the four documents are: D1 "refund policy arrival timeliness", D2 "refund process application review", D3 "funds original route return expected days arrival", D4 "invoice issuance process header".
+
+Four fixed assumptions define the calculation: tokenization results are fixed, with no additional stopword removal; term matching is by exact whole-term equality, with no substring matching; document length is counted in terms, giving lengths of 4, 4, 6, and 4 for the four documents, a total of 18, and an average length avgdl = 18 / 4 = 4.5; and ties in term frequency are broken by ascending document number. The vector recall ranks are assumed to be D3, D1, D2, D4; this order is used only to demonstrate how fusion exploits the other path's signal and does not represent the output of any real embedding model. Acceptance checks three points: the hand-computed BM25 results match the code output; the RRF ranks can be explained by the formula; and truncated documents have a clear business remediation path.
+
+### 7.2 BM25 Scoring
+
+The query contains two terms, "refund" and "timeliness". The documents containing "refund" are D1 and D2, so df = 2; the only document containing "timeliness" is D1, so df = 1; the total number of documents is N = 4. Substituting into the IDF formula from Chapter 2:
+
+IDF(refund) = ln(1 + (4 - 2 + 0.5) / (2 + 0.5)) = ln(2) ≈ 0.6931
+IDF(timeliness) = ln(1 + (4 - 1 + 0.5) / (1 + 0.5)) = ln(3.3333) ≈ 1.2040
+
+D1 has length 4, so its length normalization factor is 1 - 0.75 + 0.75 × 4 / 4.5 = 0.9167. Both terms have term frequency 1 in D1, so the term frequency factor is (1.2 + 1) × 1 / (1 + 1.2 × 0.9167) = 2.2 / 2.1 ≈ 1.0476. Thus "refund" contributes 0.6931 × 1.0476 ≈ 0.7262 and "timeliness" contributes 1.2040 × 1.0476 ≈ 1.2613, for a total of about 1.9875. D2 also has length 4 and matches only "refund", for a total score of 0.7262; D3 and D4 contain no query terms and score 0 by the formula. Table 6 summarizes the results to four decimal places, with scores computed from unrounded values and then rounded.
+
+| Document | Length | Refund contribution | Timeliness contribution | BM25 total | Rank |
+| -------- | -----: | ------------------: | ----------------------: | ---------: | ---: |
+| D1       |      4 |              0.7262 |                  1.2613 |     1.9875 |    1 |
+| D2       |      4 |              0.7262 |                       0 |     0.7262 |    2 |
+| D3       |      6 |                   0 |                       0 |     0.0000 |    3 |
+| D4       |      4 |                   0 |                       0 |     0.0000 |    4 |
+
+D1's lead comes not only from matching two terms but also from the fact that "timeliness" appears only in D1, with an IDF of about 1.2040, clearly higher than the 0.6931 of "refund", which appears in both D1 and D2. If the query contains a product model number that appears in only a single document, its weight further suppresses the influence of common terms, which is why exact queries usually perform stably under BM25. D3 is about funds returning by the original route and arrival time, semantically close to "how long does a refund take to arrive", yet it scores 0 because it contains neither "refund" nor "timeliness"; this relevant document is exactly what vector recall is left to supply.
+
+The following Python code implements the same formula over term lists and can be run locally to recompute the results above:
+
+```python
+import math
+
+
+def bm25(query, docs, k1=1.2, b=0.75):
+    n = len(docs)
+    avgdl = sum(len(doc) for doc in docs) / n
+    df = {term: sum(1 for doc in docs if term in doc) for term in query}
+    scores = []
+    for doc in docs:
+        score = 0.0
+        for term in query:
+            tf = doc.count(term)
+            if tf == 0:
+                continue
+            idf = math.log(1 + (n - df[term] + 0.5) / (df[term] + 0.5))
+            norm = 1 - b + b * len(doc) / avgdl
+            score += idf * tf * (k1 + 1) / (tf + k1 * norm)
+        scores.append(score)
+    return scores
+
+
+docs = [
+    "refund policy arrival timeliness".split(),
+    "refund process application review".split(),
+    "funds original route return expected days arrival".split(),
+    "invoice issuance process header".split(),
+]
+print([round(s, 4) for s in bm25(["refund", "timeliness"], docs)])
+```
+
+The output should be `[1.9875, 0.7262, 0.0, 0.0]`. This code computes document by document and is suitable for checking a small corpus; real systems use the inverted index of a full-text engine or database for term statistics and scoring and do not need to implement the inverted structure themselves. A real pipeline also tokenizes, normalizes, and removes stopwords first, and may assign different field weights to titles and body text; these steps change document frequency, document length, and term frequency, so the numbers must be recomputed under the real configuration.
+
+### 7.3 Fusion and Output
+
+The vector retrieval is assumed to return the ranks D3, D1, D2, D4. D3 has no lexical match but is semantically closest to "how long does a refund take to arrive"; D1 matches both terms and ranks second on the vector path; D2 and D4 rank third and fourth. Using the RRF formula with k = 60, each rank contributes 1 / (60 + rank), and the results for the four documents are listed in Table 7.
+
+| Document | BM25 rank | Vector rank | RRF calculation |    Score | Final rank |
+| -------- | --------: | ----------: | --------------- | -------: | ---------: |
+| D1       |         1 |           2 | 1/61 + 1/62     | 0.032522 |          1 |
+| D3       |         3 |           1 | 1/63 + 1/61     | 0.032266 |          2 |
+| D2       |         2 |           3 | 1/62 + 1/63     | 0.032002 |          3 |
+| D4       |         4 |           4 | 1/64 + 1/64     | 0.031250 |          4 |
+
+After fusion, D1 stays first, D3 rises from third under BM25 to second, D2 drops to third, and D4 is truncated outside the top 3 returned. D1 and D3 differ by only about 0.000256, a relative gap of less than 1%; D1 is about 4.1% higher than fourth-place D4 (with D4 as the base). This distribution shows that RRF rewards documents that rank high on both paths: D3 has no lexical match but ranks first on the vector path, and combined with its third place under BM25 it overtakes D2, which ranks lower on both paths. If the business requires covering invoice-related questions, D4's truncation should not be forced by increasing RRF weights but addressed by adding an entry point in query classification or the synonym layer.
+
+The same fusion logic can be written as the following code:
+
+```python
+def rrf(rankings, k=60):
+    scores = {}
+    for ranking in rankings:
+        for rank, doc_id in enumerate(ranking, start=1):
+            scores[doc_id] = scores.get(doc_id, 0.0) + 1.0 / (k + rank)
+    return sorted(scores.items(), key=lambda item: item[1], reverse=True)
+
+
+rankings = [["D1", "D2", "D3", "D4"], ["D3", "D1", "D2", "D4"]]
+print([(doc, round(score, 6)) for doc, score in rrf(rankings)])
+```
+
+The output order should be D1, D3, D2, D4, with scores of approximately 0.032522, 0.032266, 0.032002, and 0.031250. This example also illustrates the scope and boundaries of RRF: it sums the two paths' ranks with equal weight, implicitly assuming the two paths are similarly reliable; when the business judges BM25 to be clearly more reliable on exact queries, routing weights or candidate-set adjustments are needed, and the ranks in the example should not be treated as a general conclusion.
+
+## 8. Failure Modes and Troubleshooting
+
+The worked example in Chapter 7 can be recomputed under fixed assumptions, but production systems often exhibit vague symptoms such as "can't find it," "results are off," or "it got slower." The root causes of hybrid retrieval are spread across four layers: tokenization, indexing, fusion, and reranking. This chapter organizes common failure modes into a table, then gives a troubleshooting order from parsing to reranking and the monitoring metrics that need long-term observation.
+
+### 8.1 Failure Mode Table
+
+Table 8 lists possible causes, inspection methods, and remediation directions by symptom, covering common faults from lexical parsing to operational governance.
+
+| Symptom                                  | Possible Cause                                            | Inspection Method                                            | Remediation Direction                         |
+| ---------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------- |
+| Exact query returns nothing              | Tokenization splits incorrectly, target field not indexed | Inspect tokenization results and inverted lists              | Custom dictionary, add exact-match field      |
+| Results are all near-synonym pages       | Vector channel weight too high                            | Inspect ranks from each path separately                      | Adjust weights, add exact-match channel       |
+| Fusion performs worse than a single path | The two candidate sets overlap heavily                    | Compute overlap rate and documents relevant to only one path | Reduce complexity, keep a single path         |
+| Too few results after filtering          | Post-filtering truncates candidates                       | Compare candidate counts before and after filtering          | Pre-filter or widen the candidate window      |
+| New documents can't be found             | Index not refreshed, vectors not written                  | Check index time against document time                       | Refresh index, complete the write pipeline    |
+| Latency suddenly doubles                 | Candidate count increased, ef parameter raised            | Inspect per-stage latency and candidate counts               | Reduce candidate count, lower ef              |
+| Relevance drops after a model change     | Query and document vectors use different versions         | Check model version and vector dimensions                    | Rebuild the index in full                     |
+| Multi-tenant data cross-talk             | Filter condition omitted                                  | Spot-check cross-tenant queries                              | Partitioned indexes, enforce filter injection |
+
+The first two problem types in the table fall on the lexical layer and recall routing. Tokenization that shreds model numbers and fields that aren't indexed will make exact queries fail outright; adjusting the dictionary, field mapping, or normalization rules usually resolves this without touching the fusion formula. Near-synonym pages dominating the top ranks means the vector channel's influence has overwhelmed literal constraints; first check query routing and the weights of the two paths, then decide whether to make the exact field a filter condition.
+
+The middle rows point to fusion and index maintenance. When the two candidate sets overlap heavily, fusion only reorders the same batch of documents while adding complexity without reducing it; too few candidates after filtering is often truncation caused by taking top-k first and filtering afterward; new documents that can't be found require walking the write pipeline to check whether inverted segment refresh, vector model calls, and index commits are complete. The last rows in the table are operational and governance issues: doubled latency may come from changes in candidate count or the ef parameter, inconsistent model versions put query vectors and document vectors in different spaces, and multi-tenant cross-talk usually stems from a filter condition that wasn't passed through. These problem types rarely surface in small offline evaluation samples and must be found through online monitoring, version checks, and auditing.
+
+### 8.2 Troubleshooting Order
+
+Troubleshooting starts with query parsing. Print the raw query, tokenization results, normalization results, field recognition, and routing decision to confirm the system is processing what the user actually entered; when parsing or routing is wrong, all downstream recall and reranking work on the wrong input. Once parsing is confirmed correct, look at the two recall paths: run BM25 and vector retrieval separately, record each path's top-k, the number of candidates entering fusion, and recall@k, and determine whether one path is empty, both are low, or one path was truncated by filter conditions.
+
+Next, check fusion by comparing rank changes before and after fusion and identifying relevant documents that fusion pushed down or pulled up; if the two paths' top-k are nearly identical, fusion cannot produce new candidates, and at that point you should return to query routing or recall strategy rather than continuing to tune RRF's k value and weights. Verify reranking last: hold the fusion results fixed, toggle only the reranking switch or model, and compare nDCG@10; if reranking brings no improvement, the candidate set may lack the correct answer, or the model may not match the business corpus. The entire troubleshooting process needs to preserve the scene: write the query, parsing results, candidates and scores from both paths, fusion ranks, reranking results, and index and model versions into the logs together; keeping only the final returned list means the next reproduction has to rerun everything from scratch.
+
+### 8.3 Monitoring Metrics
+
+Long-term monitoring should cover at least six categories of numbers: zero-result rate, recall@k on offline samples, nDCG@10 on offline samples, per-stage latency, index freshness, and cost per query. Zero-result rate and latency are availability signals that update frequently and change quickly; offline recall@k and nDCG@10 run periodically to track quality trends; index freshness measures the time gap between a document change and its becoming searchable; cost per query converts the resource consumption of recall, reranking, and model calls into a per-query expense. The first few items focus on quality and availability, while the last two help control operations and economics; you can't look at only one side.
+
+Zero-result rate is best broken down by query type. Zero results on an exact query may mean the identifier genuinely doesn't exist, tokenization split it wrong, or field filtering is too strict; zero results on an exploratory query more likely mean the recall scope is too narrow or there are too many filter conditions. Mixing the two in one alert makes it hard for on-call staff to judge whether to check the index or tune weights. Latency should also be recorded per stage—query analysis, BM25, vector, fusion, reranking—and you should watch P95 or P99 tail latency; recording only total time makes it impossible to locate which stage slowed down. Cost should be grouped by query type: question-answering queries may frequently trigger reranking, navigation queries mainly consume lexical retrieval, and a blended average hides waste in one traffic category.
+
+## 9. Acceptance and Boundaries
+
+Chapter 8 broke production failures into checkable signals; distilling those signals into pre-launch checklist items prevents a system from looking effective only on demo queries. This chapter gives the acceptance checklist for hybrid retrieval, inapplicable scenarios, and the evolution order and cost-recording approach. These are engineering implementation recommendations; specific thresholds should be set in light of business goals, traffic scale, and risk tolerance.
+
+### 9.1 Acceptance Checklist
+
+Before launch, verify the following items one by one; each should have a corresponding evaluation record or configuration record, not just a verbal confirmation:
+
+- Queries are stratified by type, and exact queries have an independent lexical channel and field mapping.
+- The tokenization dictionary covers business terms, and the index side and query side use the same normalization rules.
+- BM25's k1 and b have been validated on the evaluation set, with before-and-after comparison records for changes.
+- The vector index's recall@k meets the agreed target, and the ef parameter matches the latency budget.
+- The overlap rate of the two candidate sets and the proportion of documents relevant to only one path have been measured, and fusion brings incremental gains.
+- RRF or weighted fusion has been compared on the same candidate set, with no ranking regression introduced.
+- The reranking candidate count matches the latency budget, and gains are validated separately by query type.
+- Monitoring covers zero-result rate, per-stage latency, index freshness, and cost per query.
+- Index, tokenizer, embedding model, fusion, and reranking configurations all have version records.
+
+Beyond the checklist, degradation paths also need to be rehearsed. Disabling the vector channel, switching fusion back to a single path, turning off reranking, or rolling back to an older index version should all be completable within a controllable time, and you should verify that results remain usable after degradation; hybrid retrieval depends on more components than a single path, and any new dependency can become a failure point. Degradation drill records should sit alongside normal launch monitoring metrics so that on-call staff know which stage to shut off in an emergency and what will be lost after the switch.
+
+### 9.2 Inapplicable Scenarios
+
+When the document count is small and queries are mostly exact matches, the complexity of hybrid retrieval may not pay off. For site search with only a few thousand documents, a database full-text index or lightweight BM25 often already meets the need, while maintaining an embedding model, a vector index, and two-path fusion adds deployment and troubleshooting cost. Be cautious when the latency budget is very tight as well: two-path recall plus reranking usually takes longer than single-path lexical retrieval, and if the product requires results within a very short time, spending the budget on tokenization, field weights, and caching is more realistic.
+
+When annotated data is insufficient, don't rush into learning to rank or complex fusion. Without a stable evaluation set, weights and models can only be tuned by intuition, and after launch you can't tell whether a change in effectiveness comes from the model, traffic fluctuation, or an index update. Scenarios with explicit requirements for result explainability also need to reassess the vector channel's position: finance, healthcare, and government services may need to provide the basis for a hit, audit ranking reasons, or meet specific regulatory requirements; lexical matching and rule-based filtering make the basis easier to explain, and vector recall can serve as a supplement but requires extra records of model version and similarity information. Where specific compliance obligations are involved, business and compliance staff should confirm them; the discussion in this section does not constitute legal or compliance advice.
+
+### 9.3 Evolution and Cost
+
+A more prudent evolution order is to first complete BM25, tokenization, field mapping, and basic normalization, and establish a reusable evaluation set; after confirming the single-path baseline, introduce vector recall and compare the coverage and overlap of the two paths; then introduce RRF or simple weighted fusion; only when there is enough annotated data and evidence of gains should you consider cross-encoder reranking and learning to rank. Validate each step with the same version of the evaluation set, confirm that the new component's gains exceed the latency, cost, and maintenance complexity it brings, and then move to the next step. Public retrieval evaluations also show that the gains of different model architectures vary with task and data [8]; there is no fixed upgrade path that holds for all corpora.
+
+Cost accounting splits into a query side and a document side. The query side includes the compute consumption of query analysis, two-path recall, fusion, and reranking, which varies with peak traffic and candidate count; the document side includes index construction, re-vectorization, storage, and replica memory, which varies with document count and model version. When the document count is large or the embedding model is replaced, the document-side rebuild cost often needs to be scheduled further in advance than a single query optimization. Models and configurations must be versioned with a rollback path preserved: any change to the embedding model, tokenizer, BM25 parameters, field weights, fusion parameters, reranking model, or index build batch will change the final ranking; without version records, you can't reproduce old results when a regression appears in production, nor determine which change the problem started with.
+
+Before considering larger models, query understanding, synonym tables, business rules, field weights, and recency weighting can often improve relevance at lower cost. These basics don't conflict with hybrid retrieval: they can narrow intent during query analysis, handle numbers and permissions during filtering, and supply business features during reranking. Getting these deterministic measures right first, then deciding whether to introduce more complex models based on evaluation gaps, usually makes the source of gains easier to explain.
+
+## 10. Conclusion
+
+Chapter 9 reduced acceptance conditions, degradation paths, and inapplicable scenarios to executable checklist items. Looking back over the whole article, the engineering structure of hybrid retrieval can be reconstructed as several layers of mutually constraining mechanisms: the inverted index and BM25 handle exact matching with term statistics, and their IDF, term frequency saturation, and length normalization determine how rare terms and term frequency exert their influence; the vector index supplements semantically similar documents through embedding representations, at the cost of complexity from ANN parameters, memory, filtering, and updates; fusion only redistributes ranks over existing candidates, and RRF uses reciprocal ranks to sidestep incomparable scores, but it doesn't add recall and doesn't distinguish the reliability of the two paths; reranking refines the order of the top ranks at a linearly growing token cost, and its gains need to be validated separately by query layer and online behavior.
+
+The public results and worked examples in the article each have their own scope. BEIR's zero-shot evaluation and the Dense Passage Retrieval experiments show that BM25 and dense retrieval each have strengths and weaknesses on different tasks [7][8], and conclusions from one dataset can't be extrapolated directly to all corpora; the BM25 and RRF numbers in Chapter 7 rest on explicit assumptions such as four documents, fixed tokenization, and k1 = 1.2, b = 0.75, k = 60, and must be recomputed when the corpus or parameters change; the HNSW memory in Chapter 3 and the reranking token counts in Chapter 5 are capacity estimates under given parameters, and actual deployment must also account for upper-layer graphs, metadata, batching, and queuing.
+
+The key point of this approach lies in the order: first establish tokenization, fields, the lexical baseline, and the evaluation set, then measure the coverage and overlap of two-path recall, introduce fusion once complementarity is confirmed, and finally use reranking when annotation and latency budget support it. Keep version records and rollback paths for every change; offline metrics, online signals, and degradation drills together form the basis for launch. The references list the public sources cited in this article; specific implementation parameters and thresholds should still be validated against your own data and runtime environment.
+
+## References
+
+1. Robertson, S. E., Walker, S., Jones, S., Hancock-Beaulieu, M. M., Gatford, M. Okapi at TREC-3. Proceedings of the Third Text REtrieval Conference (TREC-3), NIST, 1994, p. 109. [NIST TREC-3 Proceedings](https://trec.nist.gov/pubs/trec3/t3_proceedings.html)
+2. Apache Lucene. BM25Similarity (Lucene 9.11.1 core API). [Lucene 9.11.1 API Documentation](https://lucene.apache.org/core/9_11_1/core/org/apache/lucene/search/similarities/BM25Similarity.html)
+3. Connelly, S. Practical BM25 — Part 2: The BM25 Algorithm and its variables. Elastic Blog, 2018-04-19. [Elastic Blog](https://www.elastic.co/blog/practical-bm25-part-2-the-bm25-algorithm-and-its-variables)
+4. Malkov, Y. A., Yashunin, D. A. Efficient and robust approximate nearest neighbor search using Hierarchical Navigable Small World graphs. arXiv:1603.09320, 2018 (v4). [arXiv:1603.09320](https://arxiv.org/abs/1603.09320)
+5. Weaviate. Vector index. Weaviate Documentation. [Weaviate Docs](https://docs.weaviate.io/weaviate/config-refs/indexing/vector-index)
+6. Elastic. Reciprocal rank fusion. Elasticsearch Reference. [Elasticsearch Reference](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/reciprocal-rank-fusion)
+7. Karpukhin, V., Oğuz, B., Min, S., Lewis, P., Wu, L., Edunov, S., Chen, D., Yih, W. Dense Passage Retrieval for Open-Domain Question Answering. arXiv:2004.04906, 2020 (v3). [arXiv:2004.04906](https://arxiv.org/abs/2004.04906)
+8. Thakur, N., Reimers, N., Rücklé, A., Srivastava, A., Gurevych, I. BEIR: A Heterogenous Benchmark for Zero-shot Evaluation of Information Retrieval Models. arXiv:2104.08663, 2021 (v4). [arXiv:2104.08663](https://arxiv.org/abs/2104.08663)
+9. Nogueira, R., Cho, K. Passage Re-ranking with BERT. arXiv:1901.04085, 2020 (v5). [arXiv:1901.04085](https://arxiv.org/abs/1901.04085)
+
+## Appendix: Core Glossary
+
+| Term                      | Explanation                                                                                                                   | Role in the Retrieval Pipeline                                        |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Inverted index            | An index structure mapping terms to the list of documents containing them and their statistics                                | Supports querying and scoring for lexical recall                      |
+| BM25                      | A lexical scoring function combining inverse document frequency, term frequency saturation, and document length normalization | The main ranking basis for exact and keyword queries                  |
+| IDF                       | Inverse document frequency, measuring how rare a term is in the corpus                                                        | Explains why rare-term hits carry higher weight                       |
+| Term frequency saturation | Nonlinear compression in which score increments decrease as term frequency rises                                              | Suppresses score inflation from keyword stuffing                      |
+| ANN                       | Approximate nearest neighbor search, trading a small recall loss for query speed                                              | Enables large-scale vector recall within acceptable latency           |
+| HNSW                      | An ANN index structure based on multi-layer proximity graphs                                                                  | The core knob for tuning recall, latency, and memory usage            |
+| RRF                       | A rank fusion method that sums reciprocal ranks across paths                                                                  | Merges multi-path results when scores are incomparable                |
+| recall@k                  | The proportion of all relevant documents covered by the top k candidates                                                      | Measures whether the recall layer misses relevant documents           |
+| nDCG@k                    | A graded relevance metric discounted by position and normalized                                                               | Measures overall ranking quality and reranking gains                  |
+| Cross-encoder             | Concatenates query and document and scores them jointly, with higher per-candidate cost                                       | Used in the fine-ranking stage after fusion                           |
+| Hybrid retrieval          | A retrieval architecture that runs lexical and vector recall in parallel, then fuses and reranks                              | Balances exact identifiers against differences in semantic expression |

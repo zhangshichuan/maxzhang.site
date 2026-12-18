@@ -1,0 +1,726 @@
+---
+title: 'Agent Platform Deployment: Compose, Gateway, and Troubleshooting'
+summary: 'Break the Agent platform into six service types: gateway, Web, API, database, Redis, and sandbox. Explain image layering and immutable tags, Compose health checks and dependency conditions, port and network isolation, Nginx configuration for SSE and WebSocket, and volume and secret management. Use two reproducible worked examples on memory and logs to explain capacity, and include deployment order, troubleshooting, and go-live acceptance.'
+category: 'DevOps'
+tags: ['Docker Compose', 'Nginx', 'Sandbox Network', 'Deployment', 'Troubleshooting']
+author: 'Max Zhang'
+date: '2027-01-13'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+When an Agent platform goes live, a single machine runs the page service, task API, event push, database, cache, and sandbox containers created on demand. Once the page opens and tasks can be submitted, the deployment work is far from over: whether data survives a container restart, whether the event stream gets buffered while the model thinks for a long time, whether the sandbox container and debug port records can be reclaimed after the browser disconnects from VNC (Virtual Network Computing), and whether the system can return to the previous version when an upgrade fails. Most of these problems show up in service dependencies, network boundaries, and entry configuration, and have little to do with how Dockerfile instructions are written.
+
+This article discusses Docker Compose deployment combinations on a single machine or a small number of servers, and does not cover Kubernetes, CI/CD platform selection, or cloud provider comparisons. The discussion centers on the topology of six service types, images and tags, Compose startup and dependency semantics, ports and network partitioning, gateway handling of SSE (Server-Sent Events) and WebSocket, persistence and secrets, resource capacity, the complete deployment order, and troubleshooting. To avoid repeated explanations later, the article calls the single external entry point the gateway, the browser and execution environment started temporarily per task the sandbox, and persistent storage whose lifecycle is managed by Docker a named volume.
+
+For the basic syntax of containers and Compose, see [Frontend Containerization: Docker, Compose, and k3d in Practice](/posts/docker-k3d-frontend-guide). This article focuses on the long-lived connections, per-task execution environments, and cross-layer dependencies that an Agent platform adds. The following chapters proceed in the order of actual deployment decisions: first establish service boundaries and request paths, then discuss images, orchestration, networking, entry, data, and capacity, and finally combine the configuration into a verifiable example with troubleshooting and acceptance criteria. The judgment running through the whole article is this: deployment reliability comes from writing dependency order, reachable scope, and failure recovery into checkable configuration; a single startup command cannot replace these conventions.
+
+---
+
+## 1. Service Topology
+
+With the boundary of a single-machine deployment established, the first questions to answer are what services exist, who depends on whom, along what path requests flow, and where the differences between development and production live. Once these relationships are settled, images, Compose files, and gateway rules have stable objects to describe.
+
+### 1.1 Six Service Types
+
+An Agent platform usually contains six service types. The gateway handles TLS (Transport Layer Security) termination, routing, and rate limiting, and is the only component that maps ports to the public network; Web serves pages and static assets and, when necessary, handles server-side rendering (SSR); API (Application Programming Interface) handles task scheduling, tool calling, and sandbox lifecycle, and holds the data layer connections; Postgres stores tasks, sessions, and audit records; Redis handles event stream distribution, locks, and short-lived cache; the sandbox starts an independent browser or execution container per task and destroys it when the task ends.
+
+Web and API are deployed separately so that a page release does not interrupt running tasks. Web calls the API to fetch data and does not connect to the database directly; the API holds the database and Redis connections and also holds the permission to create sandboxes. Once permissions are confined to the API side, the database port does not need to appear on the entry network, and even a compromised page container cannot obtain database credentials.
+
+The sandbox is not a resident service. Its image is built and pushed to the local registry during deployment, and the API creates the container when a task starts and destroys it when the task ends. The Compose file can keep a debug sandbox service for manual startup during development; production traffic does not pass through it, so that the state of a debug container is not mistaken for production state.
+
+| Service  | Responsibility boundary             | Runtime form     | Base image example | Container ports        |
+| -------- | ----------------------------------- | ---------------- | ------------------ | ---------------------- |
+| gateway  | TLS, routing, rate limiting         | Resident         | nginx:alpine       | 80, 443                |
+| web      | Pages, static assets, SSR           | Resident         | node:22-alpine     | 3000                   |
+| api      | Tasks, tools, sandbox orchestration | Resident         | python:3.12-slim   | 8000                   |
+| postgres | Tasks, sessions, audit              | Resident         | postgres:16        | 5432                   |
+| redis    | Event stream, locks, cache          | Resident         | redis:7-alpine     | 6379                   |
+| sandbox  | Browser and execution environment   | Created per task | Custom image       | 8080, 9222, 5900, 5901 |
+
+This table is a checklist of service boundaries, not a complete port mapping table. The base image tags are examples only; pin them to specific patch versions at deployment time and verify them in staging. Container ports indicate where a service listens inside the container network; host mappings and reachable scope are covered uniformly in Chapter 4. Putting responsibility, runtime form, and ports on the same row helps check whether a new service crosses an existing boundary, for example whether the page container has suddenly started accessing the database directly.
+
+### 1.2 Dependency Direction
+
+Dependencies stay unidirectional: the gateway calls Web and API, Web calls API, API accesses Postgres and Redis and is responsible for creating and connecting to sandboxes; the sandbox depends on images, networks, and task parameters, and does not call back into the API or database. Once dependencies form a cycle, startup order and failure recovery lose a clear starting point, a restart of one component may propagate around the cycle, and eventually no one can say which one should be recovered first.
+
+Dependency direction also determines the visible scope of failures. When Postgres is unavailable, the API's readiness check fails, the gateway removes the task API from routing or returns an error, and pages can still be served by Web; when sandbox startup fails, session and message reads and writes still work, and what is affected is execution-type tools. Writing down the impact scope in advance lets you first determine which layer the problem lies in during troubleshooting, instead of starting from the gateway's 502 and guessing one by one.
+
+Startup order and readiness are two different things. Compose's `depends_on` is responsible for creating and starting containers according to dependencies; under ordinary startup semantics it waits for the container to enter the running state, but does not wait for the service to accept requests. Only after conditions and health checks are configured does the dependent wait until its counterpart is healthy or has completed successfully[1]. During runtime the database may still restart, so the application connection pool needs to be able to rebuild connections; passing a check at startup does not mean the connection remains valid afterward.
+
+When adding a service, update the topology first: which network it joins, whom it calls, who calls it, and which features are affected when it fails. A cycle or an isolated node on the diagram usually exposes a problem earlier than a miswritten configuration.
+
+### 1.3 Request Path
+
+The browser connects to the gateway first. Page and static asset requests go to Web, ordinary API requests go to API, task progress and streaming text take a separate event stream path, and the VNC screen takes the WebSocket path. Each path has different timeouts, buffering, and connection lifetimes; once they are mixed into the same location, the gateway can only apply one set of parameters, and the result is often that the event stream gets buffered or the WebSocket is disconnected early while idle.
+
+File uploads are submitted to the API's `/api/uploads/` path and do not go through Web. Requests on this path have large bodies and take a long time, so the gateway disables request buffering separately and sets a size limit; putting uploads and ordinary JSON requests in the same location easily produces 413 errors or lets request bodies pile up in gateway memory. If uploads are changed to direct browser-to-object-storage transfers, presigned URLs and cross-origin resource sharing (CORS) configuration are needed, and the gateway no longer handles upload request bodies; the example in this article uses the path through the API. The sandbox screen enters through the gateway's WebSocket path; after the API validates the token and confirms the user's ownership of the sandbox, it connects to the corresponding sandbox container's websockify port over the `sandbox` network. Browser control of the sandbox uses CDP (Chrome DevTools Protocol), which is likewise accessed only by the API within the `sandbox` network. For debugging on the host side, ports can be temporarily bound to the loopback address and accessed through an SSH tunnel; the browser and gateway use HTTPS or encrypted WebSocket (WSS, WebSocket Secure), while the gateway-to-upstream leg remains plain HTTP or WebSocket.
+
+Splitting paths by timeout requirements is the basic basis for gateway configuration. Ordinary APIs use a shorter read timeout, while the event stream and VNC use a longer read timeout, each with its own buffering and connection limits; only by logging access per location can you see how many concurrent connections long-lived connections occupy.
+
+<Flow
+  label="Service boundaries crossed by a task request"
+  caption="The browser establishes TLS/WSS connections only with the gateway; the gateway routes page requests to Web and API and event stream requests to API by path; the API accesses the data layer and connects to sandboxes, and neither the data layer nor sandboxes are exposed to the public network."
+>
+  <FlowStep title="Browser" note="HTTPS / WSS" />
+  <FlowStep title="Gateway" note="TLS / routing / rate limiting" tone="mint" />
+  <FlowStep title="Web and API" note="Pages / tasks / event stream" />
+  <FlowStep title="Sandbox" note="CDP / VNC / tools" tone="amber" />
+</Flow>
+
+The diagram above merges the two request branches into one reading order: page requests usually stop at Web, tasks and event streams enter the API, and execution-type operations are then forwarded by the API to the corresponding sandbox. Postgres and Redis sit behind the API and do not appear directly on the path reachable from the browser. The basis for splitting locations is precisely the timeout and buffering requirements of each hop in the diagram; Chapters 4 and 5 expand on network boundaries and gateway parameters respectively.
+
+### 1.4 Environment Separation
+
+Development and production share the same service definitions. The base compose file describes image names, service dependencies, and health checks, while the production environment uses override files to adjust port mappings, replica counts, resource limits, and secret sources; sharing image names and check commands on both sides prevents a situation where the development environment starts but production fails to start because of different configuration.
+
+Environment variables are split by service; a single large file containing all variables is not handed to every container. Web needs the API address and site configuration, the API needs the database, Redis, model keys, and sandbox parameters, and Postgres needs only the initialization account and password. Each service receives only the variables it needs, which also limits the blast radius when variables leak or are accidentally printed to logs.
+
+A single-machine deployment also needs to reserve a migration path. Database volumes, object storage, and image registries can all be migrated to external services while application containers remain stateless; if uploaded files are written to the container's writable layer, they are lost when the container is rebuilt or scaled out. Confining stateful components to the data layer means that when Postgres or object storage is later replaced with a managed service, the application layer only needs to change connection configuration.
+
+<Layers
+  label="Deployment boundaries of the Agent platform"
+  caption="Four layers of boundaries from entry to data: the gateway is the only entry, the application layer is rebuildable, sandboxes are created per task, and the data layer persists independently; cross-layer access relies on explicit ports and credentials, and both failures and cleanup are checked layer by layer."
+>
+  <Layer title="Gateway" note="TLS / routing / rate limiting" tone="mint" />
+  <Layer title="Application" note="Web / API / background tasks" />
+  <Layer title="Sandbox" note="Created per task / isolated network" />
+  <Layer title="Data" note="Postgres / Redis / object storage" tone="amber" />
+</Layers>
+
+The four-layer structure corresponds to different failure costs. Rebuilding the gateway only affects the connection entry; application containers are stateless and recover state from the data layer after a rebuild; sandboxes are destroyed when tasks end and are not included in backups; the data layer needs independent volumes, backups, and restore drills. Cross-layer communication is tightened according to the boundaries in the diagram: the gateway does not enter the data network, the application layer does not write uploaded files into the container's writable layer, and debug port records and container metadata are cleaned up after a sandbox ends. Cleanup and troubleshooting are likewise checked layer by layer: first confirm which layer the impact stops at, then decide whether to rebuild a container, fix routing, or restore data.
+
+---
+
+## 2. Images and Builds
+
+Once service boundaries and runtime forms are settled, the next step is to freeze each service into a rollback-capable image. The image determines what needs to be copied when the container starts and what identity it runs as, and also determines whether a rollback can restore an exact version. The goal of the build stage is to make dependency installation, runtime files, and tags reproducible; size budgets serve as input to disk planning and need to be replaced with measured values.
+
+### 2.1 API Image
+
+The API image is based on `python:3.12-slim`. During the build, copy the dependency manifest and lock file first, run `uv sync --frozen --no-dev`, and then copy the source code. Docker reuses the build cache in instruction order, so when the dependency manifest has not changed, changing a line of business code does not require reinstalling dependencies; this mechanism affects rebuild time more directly than reducing the number of layers. Development dependencies stay in the build stage, while the runtime image keeps the lock file and production dependencies, so environment differences can be traced back to specific versions.
+
+After installation, switch to a non-root user and make the working directory owned by that user. The container does not keep compilers or package managers, which reduces the attack surface and prevents accidental installation of new dependencies at runtime. The health check calls the application's own `/health` endpoint, which checks database and Redis connections rather than only process liveness; slim images do not have `curl` or `wget` by default, so write the liveness logic based on the Python standard library into `/app/healthcheck.py` inside the image and have Compose's `test` call it directly, avoiding extra packages installed just for health checks.
+
+The image build context excludes `.env`, test data, `node_modules`, `.git`, and local database files via `.dockerignore`. Baking developer machine configuration into the image produces connection errors that are hard to locate after switching environments; temporary export files from migrations are not placed in the image either. Build logs retain the base image digest and lock file hash, so when startup differences appear, specific dependency versions can be compared.
+
+### 2.2 Web Image
+
+The Web image uses a two-stage build, with both the build stage and the runtime stage using `node:22-alpine`. The build stage installs dependencies and runs the build; the runtime stage copies only the build output and production runtime dependencies, so source code, build cache, and `devDependencies` do not enter the final image. TanStack Start's build output is in the `.output` directory, and the runtime stage starts the service entry with Node; content-hashed static assets can be given long cache lifetimes while the entry HTML stays uncached, preventing users from continuing to reference old assets after a release. The routing rules in Chapter 5 follow this conclusion. The runtime image includes a liveness script `/app/healthcheck.mjs` based on Node's built-in http module, which requests port 3000 on localhost and checks for a 200 status code; Compose calls the script entry directly.
+
+The runtime stage also uses a non-root user. The service inside the container listens on port 3000 and joins the edge network without being mapped to the host; when local debugging needs a temporary mapping, use a separate override file or `docker compose run`, and do not write debug ports into production configuration. The API address and site name are injected at runtime through environment variables rather than hardcoded at build time, so the same image can be promoted from staging to production. Build cache is shared across stages, so dependency installation does not need to rerun every time; Web and API use the same batch tag at release time and switch together on rollback, avoiding a mismatch between the page and the new API version.
+
+### 2.3 Sandbox Image
+
+The sandbox image contains Chromium, Xvfb, x11vnc, websockify, Supervisor, and fonts. The browser depends on system libraries, so the base image is usually `debian:bookworm` and is larger than the API image; Chinese fonts, CA certificates, and timezone data need to be preinstalled, otherwise pages may display garbled text or certificate verification may fail when accessing HTTPS sites. After installation, clean up the apt cache and temporary files, and mount the browser cache directory as a writable volume so that runtime cache does not bloat the container's read-only layer.
+
+Image layers are ordered by frequency of change: system dependencies, fonts, and the display stack go first, while startup scripts and application configuration go later. Reinstalling the browser every time a script changes noticeably increases build time; placing startup scripts in later layers improves cache hit rates. Pin the Chromium version in the image tag, because automatic browser updates change rendering and protocol behavior; run the toolchain test cases in staging once before upgrading.
+
+At startup, the sandbox runs a self-check to confirm that Chromium can start, the Xvfb display is ready, and websockify is listening; only after all three pass does it report availability to the API. The self-check is also written into the image's health check and run locally once after the build completes; leaving problems to surface on the first task makes troubleshooting far more expensive.
+
+### 2.4 Tags and Caching
+
+Image tags use a date plus commit digest, for example `2026.12.31-a1b2c3`, with `latest` serving only as a convenience alias. Deployment files reference specific tags or image digests, so a rollback only requires switching tags without rebuilding. Branch names move, and the same tag may point to different commits on different dates; only with immutable tags or digests can deployment records restore the version that was actually running at the time.
+
+The build cache is stored in the image registry or buildx cache and shared between CI and the deployment server. The server compares image digests before pulling and skips the pull when the digest has not changed; pulling `latest` every time makes both restart time and content unpredictable. The image registry needs a retention policy, for example keeping the most recent thirty versions and all production tags while cleaning up the rest by age; once old versions fill the disk, new images fail to pull and the recovery process may be held up as well.
+
+| Image   | Base image example | Initial size budget (assumption) | Build verification points                                    |
+| ------- | ------------------ | -------------------------------- | ------------------------------------------------------------ |
+| api     | python:3.12-slim   | 350 MB                           | Dependency layer cache, non-root startup, health endpoint    |
+| web     | node:22-alpine     | 300 MB                           | Two-stage output complete, port 3000 listening               |
+| sandbox | debian:bookworm    | 1.4 GB                           | Browser, display stack, and websockify self-check            |
+| gateway | nginx:alpine       | 60 MB                            | nginx config test, config and certificates mounted read-only |
+
+The sizes in the table are initial budgets for estimating build cache and image registry space, not measured values. Before going live, record actual sizes with `docker image ls` and recalculate based on machine disk capacity and the number of retained copies; the sandbox image contains the browser and display stack and accounts for the largest share of the table, so prioritize its historical versions when cleaning up old images. Build verification points describe checks that must pass before pushing, not properties that are automatically present once the build succeeds.
+
+---
+
+## 3. Compose Orchestration
+
+Once the images are ready, the next step is to put them into a single Compose definition and add health checks, startup conditions, volumes, and log limits. A file that only specifies `image` and `ports` can get containers running, but it cannot say when a service is available, where data lives, or whether the scene is preserved after a failure. It is therefore better suited to demos than to serving as a deployment baseline.
+
+### 3.1 Service Definitions
+
+For each service, spell out the image, restart policy, environment file, networks, and logging options. Use `unless-stopped` for `restart`, so a manually stopped container is not brought back automatically; development environments can use `no` to avoid repeated restarts during debugging. Reserve port mappings for the gateway only, and omit `ports` on other services; when you need local access to the database, bind to the loopback address with a prefix such as `127.0.0.1:5432:5432` and connect through an SSH tunnel. Writing `0.0.0.0:5432:5432` exposes the database on every network interface, and cloud provider security groups and host firewalls may not catch configuration changes.
+
+Use the `json-file` log driver consistently, and limit the size and number of files. The rotation example in the Docker documentation uses `max-size: 10m` and `max-file: 3`[5]; with these two parameters, a single container retains at most about 30 MB of log files. The default configuration does not rotate, so a container that repeatedly logs errors can fill the disk within hours. Log collection and local rotation are two separate things; Section 7.4 calculates their capacity separately.
+
+Service names must be stable. If you rename a service with a prefix, environment variables, gateway configuration, monitoring dashboards, and troubleshooting commands all have to change with it; once a name is live, treat it as an interface and route changes through the release process. Set the time zone inside containers to UTC uniformly and convert to the user's time zone in the presentation layer, so database logs and application logs align on the same timeline. Pass images through required variables, such as `WEB_IMAGE` and `API_IMAGE`; when a variable is missing, `docker compose config` errors out, avoiding a silent empty tag.
+
+### 3.2 Health Checks
+
+Health checks should check dependencies, not just ports. The API's `/health` returns database and Redis status, Web checks the page entry point, Postgres uses `pg_isready`, Redis uses `redis-cli ping`, and the gateway checks its local `/healthz`. Keep check commands lightweight: use `SELECT 1` for the database probe and `PING` for the cache probe, and put time-consuming external dependency checks in a separate readiness endpoint so periodic probes do not turn into business load. To avoid differences in whether the base image ships `curl` or `wget`, wrap HTTP probes in a script inside the image or a read-only mounted script; the check commands in the table are script entry points. The gateway script requests the local `/healthz`, the Web script requests `/` on local port 3000, and the API script requests `/health` on local port 8000; return 0 when the status code is 200 and non-zero otherwise.
+
+`start_period` gives a service time to start. Connection pool warm-up after migration, model client initialization, and configuration loading may take more than thirty seconds; failures during this period do not count toward retries. Without `start_period`, a slow-starting service may be judged unhealthy before it finishes initializing. Set the interval, timeout, and retry count per service; Docker waits the interval after one check completes before running the next, so the timeout should be shorter than the interval, letting the check finish before the next round begins and updating status in time. Retrying three or five times before marking a service unhealthy filters out single network blips. The output of the check command is stored in the container's health check record and can be reviewed with `docker inspect`; you cannot judge service availability solely from the container process still running. Once a container is marked unhealthy, `docker compose ps` and `docker inspect` show the health status and failure records; the ordinary Compose `restart` policy only takes effect when a container exits or stops and does not automatically restart a container because it is unhealthy, while dependents at startup cannot start because of the `service_healthy` condition[1].
+
+| Service  | Check command                   | Interval | Timeout | Retries | start_period |
+| -------- | ------------------------------- | -------- | ------- | ------- | ------------ |
+| gateway  | /scripts/gateway-healthcheck.sh | 5s       | 2s      | 3       | 10s          |
+| web      | node /app/healthcheck.mjs       | 10s      | 3s      | 3       | 20s          |
+| api      | python /app/healthcheck.py      | 10s      | 3s      | 3       | 30s          |
+| postgres | pg_isready -U app -d app        | 10s      | 3s      | 5       | 20s          |
+| redis    | redis-cli ping                  | 10s      | 2s      | 3       | 10s          |
+
+The interval, timeout, and retry count in the table are starting parameters and need to be adjusted based on actual startup time and database latency. The interval determines how long it takes to detect a failure, the timeout determines how long a single check occupies, and `start_period` determines whether a slow-starting service can get through initialization safely; record the rationale after adjusting, so the next change does not casually inflate the timeout and mask a real dependency failure.
+
+### 3.3 Dependency Conditions
+
+The long syntax of `depends_on` supports waiting for a state condition before starting a dependent service. The Compose documentation lists three conditions: `service_started` waits for the dependency container to start, `service_healthy` waits for the dependency's health check to pass, and `service_completed_successfully` waits for a one-off task to exit successfully[1]. The short syntax only guarantees startup order; when the database process has just come up and is not yet accepting connections, the API may still report connection refused. Writing key dependencies as health conditions makes startup errors stop at a clear dependency.
+
+Make database migration a separate one-off service. It shares the same image as the API, runs `alembic upgrade head`, sets `restart` to `no`, and exits after success; the API depends on the migration service completing successfully and also on Postgres and Redis being healthy, so if migration fails the API does not start and the deployment stops at the release stage rather than taking traffic with an old table schema. Multiple API replicas running migrations at the same time would contend for locks or create tables repeatedly; splitting out a separate one-off service also eliminates this concurrency problem.
+
+Restart policies need to be read together with dependency conditions. After the API exits because the database restarted, the `restart` policy brings the container back up; the example in the Compose documentation also supports declaring `restart: true` on a dependency, so that when the dependency is restarted by a Compose operation, the dependent is restarted along with it[1]. This addresses restart order and does not replace reconnection and backoff retry at the application layer. When migration fails, keep the logs and exit code, and have the deployment script stop based on them rather than continuing to start subsequent services.
+
+### 3.4 Volumes and Networks
+
+Use named volumes for data and reserve bind mounts for configuration and certificates. Named volumes have their lifecycle managed by Docker, with more stable paths and permissions; bind mounts depend on host directories, and after moving to another machine a uid mismatch may cause Postgres to fail at startup outright. Prefix production volume names with the environment, such as `prod_pg_data` and `dev_pg_data`, or rely on a separate Compose project name for isolation, so cleanup scripts do not accidentally delete another environment's data.
+
+Split networks by purpose: `edge` holds the gateway, Web, and API; `data` holds the API, Postgres, and Redis; `sandbox` holds the API and sandboxes. Set `internal: true` on the `data` network; according to the Compose networking reference, this creates a network isolated from the outside[3]. Configure the `sandbox` network separately to limit the connectivity scope of sandbox containers. The gateway connects only to `edge`; it does not need access to the database and should not have the ability to create sandboxes. Putting the gateway on the data network would let a single misconfigured route expose the database directly.
+
+Both volumes and networks must be written into backup and cleanup scripts. Backing up only the database and not the upload directory means attachments return 404 after restore; deleting only containers and not cleaning up networks and volumes leaves same-named networks and orphaned volumes after repeated deployments. Write volume naming, mount points, and retention policies into the runbook so that when someone else takes over maintenance they do not have to guess which volume can be deleted; for networks shared across projects, spell out the purpose and owner, otherwise later maintainers cannot tell when it is safe to delete them.
+
+---
+
+## 4. Networking and Ports
+
+With the way services collaborate over networks and volumes settled, ports and reachability still need finer conventions. Container ports, host ports, and public reachability are three different layers; get any one wrong and the symptom shows up as connection timeouts or 502s. Sandboxes also need to join the network per task and manage debug ports, which differs from how long-running services are managed.
+
+### 4.1 Port Allocation
+
+Understand ports in three layers. The container port is where the process listens inside the container network namespace, the host port is the mapping Docker publishes on the host, and public reachability is determined jointly by the listen address, port mapping, and external firewall. The port table below gives the allocation conventions for this design; these port numbers are design choices, not requirements imposed by a protocol or framework, and when implementing, update firewalls and monitoring items from the same table.
+
+| Service  | Container port | Host mapping                                         | Reachability                        | Purpose                                    |
+| -------- | -------------- | ---------------------------------------------------- | ----------------------------------- | ------------------------------------------ |
+| gateway  | 80, 443        | 80, 443                                              | Public                              | HTTPS and WSS entry point                  |
+| web      | 3000           | None                                                 | edge network only                   | Pages and static assets                    |
+| api      | 8000           | None                                                 | edge, data, sandbox                 | Tasks, event stream, sandbox orchestration |
+| postgres | 5432           | None                                                 | data network only                   | Tasks, sessions, and audit                 |
+| redis    | 6379           | None                                                 | data network only                   | Event stream, locks, and cache             |
+| sandbox  | 8080           | None, temporarily mapped to 127.0.0.1 when debugging | sandbox network only                | Sandbox internal interface                 |
+| sandbox  | 9222           | None, temporarily mapped to 127.0.0.1 when debugging | sandbox network only                | CDP control port                           |
+| sandbox  | 5900           | None                                                 | Container loopback (inside sandbox) | Raw VNC port                               |
+| sandbox  | 5901           | None, temporarily mapped to 127.0.0.1 when debugging | sandbox network only                | websockify proxy                           |
+
+Only the gateway maps to the public network. Web, API, the database, and Redis all listen inside the container network; when local debugging is needed, bind the host port to `127.0.0.1` and access it through an SSH tunnel, avoiding exposing ports directly to the public network. Processes inside containers need to listen on the container NIC's `0.0.0.0`, otherwise other containers on the same network cannot reach them; binding to `127.0.0.1` belongs on the host mapping side. The two mean different things, and confusing them produces the common failure where "the service inside the container is fine, but the gateway cannot connect." The normal access path for a sandbox is the API connecting over the `sandbox` network to the sandbox container's ports 8080, 9222, and 5901, without going through a host mapping; `127.0.0.1` inside the API container points to the API itself and cannot reach an address bound on the host loopback. The "temporarily mapped when debugging" entries in the table are only for operators troubleshooting from the host through an SSH tunnel.
+
+The port table should go into version control along with the code. If the documentation says one thing and Compose says another, troubleshooting starts with time spent reconciling them; generate firewall rules and monitoring items from the same table so there is only one entry point for changes. Before a new service requests a port, first confirm whether it really needs a host mapping; ports reachable over the container network should not be published to the host.
+
+### 4.2 Container Networks
+
+The `edge` network handles incoming external requests, the `data` network handles database and cache traffic, and the `sandbox` network handles task execution. With the three networks separated, even a compromised Web container cannot connect directly to Postgres; even if a sandbox container knows the database service name, it cannot resolve the target on a network it has not joined. With `internal: true` set on the `data` network, Compose creates a network isolated from the outside[3]; data-layer containers have no default outbound internet access, reducing the risk of the database being used to initiate outbound connections.
+
+The API connects to `edge`, `data`, and `sandbox` at the same time and is the only service spanning all three networks. The more networks a service spans, the greater its privileges, so the API's external exposure needs to be limited and the Docker interface it can access protected; the gateway connects only to `edge`, does not need database access, and should not have the ability to create sandboxes.
+
+Network isolation addresses reachability, not trust within the same network. Containers on the same network can still reach each other, so database accounts and Redis access control still need to be allocated per service; treating network isolation as a substitute for credential management means that once an application container is compromised, lateral access is still possible. Use network aliases sparingly and stick to service names uniformly, so DNS (Domain Name System) records are easy to match against application configuration during troubleshooting; avoid casually deleting networks that already carry running containers, since deletion disconnects containers that are still running.
+
+### 4.3 Sandbox Ports
+
+When a sandbox is created, the API attaches the sandbox container to the `sandbox` network and writes the container id, task id, the container's address on the sandbox network (or a resolvable container name), and the creation time into the task metadata. The API and the sandbox are on the same `sandbox` network, and the connection target is the sandbox container port: internal interface 8080, CDP control 9222, websockify 5901. These processes listen on `0.0.0.0` inside the container, and the API accesses the container address directly without going through a host port mapping. The raw VNC port 5900 is connected to only by websockify inside the sandbox container, listens on the container loopback, and is not exposed to the container network or published on the host; Docker's port publishing forwards traffic to the container network address and cannot reach a container loopback listener, so debugging VNC from the host should connect to the websockify port 5901 (using a client such as noVNC), or enter the sandbox container's network namespace to access its loopback 5900.
+
+The host port pool is for debug mappings and does not participate in normal calls. The default deployment does not publish sandbox ports; when you need to view the screen from the host with a debugging tool or browser, the API can request a debug port mapping from Docker bound to `127.0.0.1`, write the correspondence between host port and task into metadata, and let operators access it through an SSH tunnel. The debug ports that can be mapped are the three listening on `0.0.0.0`: 8080, 9222, and 5901; 5900 stays on the container loopback and is not published. Taking `5900` to `5999` as an example, there are 100 slots in total: if each sandbox requests one debug port, the limit is 100; if it requests all three debug mappings 8080, 9222, and 5901 at once, rounding down gives at most 33. When no host mapping is requested by default, normal concurrency is not constrained by this port pool; alert when remaining slots fall below twenty percent (fewer than 20), and reclaim leaked mappings in time.
+
+Debug mapping allocation needs mutual exclusion. When two tasks request the same port at the same time, the later metadata write overwrites the earlier mapping; use a Redis atomic operation or a database unique constraint to claim the slot, and retry the next port on failure. The release operation must be idempotent; when a container has exited but the mapping record remains, the next allocation skips that port. A reconciliation task periodically compares running containers against the mapping table and cleans up orphaned records. The port and lease table keeps the container id, task id, sandbox network address, debug port (if any), allocation time, and release time, so leaks can be traced back to a specific task.
+
+### 4.4 DNS and Service Discovery
+
+Compose provides internal DNS for services, so other containers can reach them by service name without writing IP addresses[2]. The API connects to `postgres:5432` and `redis:6379`, and the gateway connects to `web:3000` and `api:8000`. After a container restarts or is recreated, its IP may change while the service name stays the same; writing IPs into configuration or upstream blocks means requests go to the old address after the container is recreated.
+
+When Nginx resolves names depends on how it is written. When `proxy_pass` uses a fixed upstream name, Nginx resolves it once at startup; after the API container is recreated and gets a new IP, the old address may remain in memory, requiring a gateway reload, or you can switch to a variable plus `resolver 127.0.0.11 valid=10s` so Docker's embedded DNS refreshes periodically. `valid=10s` is a compromise parameter: after a container is recreated, the old address lingers for at most about ten seconds, and setting it shorter increases DNS queries; adjust the actual value based on container recreation frequency and request volume.
+
+Distinguish the causes of resolution failures. A misspelled service name, a container not joined to the same network, and a target service not started may all show up in logs as name resolution failures or connection refused. During troubleshooting, run `getent hosts api` inside the gateway container, check container status with `docker compose ps`, then confirm the target service is listening on the container NIC address, and finally check the upstream name in the gateway configuration; separating these three steps makes the direction of the fix much clearer.
+
+---
+
+## 5. Nginx Gateway
+
+Now that it is clear which services a request can reach, the next step is to handle how the single entry point, Nginx, distributes requests to the corresponding upstreams and maintains correct behavior under long-lived connections and uploads. The core of gateway configuration is not the number of locations but whether each path's timeout, buffering, and connection upgrade semantics match the backend.
+
+### 5.1 Route Partitioning
+
+Partition locations by path: `/` goes to Web, `/api/` goes to API, `/api/uploads/` handles uploads separately, `/events` goes to the event stream, `/vnc/` goes to WebSocket, and `/healthz` is returned locally by the gateway. Static resources such as images are served along with Web's `/` path; cache headers and hotlink protection are handled by site rules in Web or the application layer and are not expanded separately in the gateway skeleton. Set timeouts and buffering separately for each path so that one set of defaults does not cover all traffic; for general Nginx container configuration, see [Frontend Containerization: Docker, Compose, and k3d in Practice](/posts/docker-k3d-frontend-guide). Here we focus on the long-lived connections and sandbox paths that the Agent platform adds.
+
+Proxy paths must keep prefixes consistent. When using `proxy_pass` without a URI, `/api/tasks` is forwarded to the upstream as `/api/tasks` unchanged, so the API's routes need to be mounted under the `/api` prefix; if the gateway strips the prefix while the application also registers routes at the root path, or if both sides strip it or it gets stripped twice, the result is a 404. Write the prefix convention into interface tests, and check both the gateway and the backend whenever routes change.
+
+Static resources and HTML use different caching strategies. JavaScript and CSS with content hashes can be given a one-year long cache, while the entry HTML is fetched from the origin every time; if HTML is cached too, users will keep loading the old page after a release, referencing deleted resources, which shows up as a blank screen or script errors. Keep old paths for one version after a route change, and remove them once clients have finished upgrading; location matching prefers the longest prefix, so use regular expressions as sparingly as possible. Run `nginx -t` before every gateway configuration change and reload only after it passes; reload starts new workers without directly interrupting existing connections.
+
+| Path          | Upstream      | Key Configuration                                         | Typical Failure Symptom                       |
+| ------------- | ------------- | --------------------------------------------------------- | --------------------------------------------- |
+| /             | web:3000      | Long cache for static resources, no cache for HTML        | Page references old resources after release   |
+| /api/         | api:8000      | Read timeout 30 seconds, keep request buffering           | 504 or timeout interruption                   |
+| /api/uploads/ | api:8000      | Disable request buffering, read/write timeout 300 seconds | 413 or upload interruption                    |
+| /events       | api:8000      | Disable buffering and compression, long read timeout      | Events arrive in batches or disconnect midway |
+| /vnc/         | api:8000      | Upgrade and Connection headers, long read timeout         | Handshake 502 or frozen screen when idle      |
+| /healthz      | Gateway local | Disable access log                                        | False health check result                     |
+
+This table puts paths, upstreams, key configurations, and failure symptoms together, so during configuration review you can directly check whether each path has a corresponding failure plan. The `/api/uploads/` prefix is longer than `/api/`, so Nginx's longest-prefix matching selects the upload location first, while ordinary APIs still go through `/api/` with request buffering kept on. The 30 seconds, 300 seconds, and long read timeout in the table are starting parameters; the rationale for specific values is explained in Sections 5.2 and 5.4.
+
+### 5.2 SSE Proxying
+
+SSE uses a single HTTP long-lived connection to receive events continuously. Nginx enables `proxy_buffering` by default, so responses first enter a buffer, are written to temporary files when memory is insufficient, and are then handed to the client[8]; SSE events are usually small and irregularly spaced, and the buffering layer causes multiple events to accumulate at the gateway and arrive in batches, so the streaming output the frontend sees turns into a single burst. The corresponding approach is to set `proxy_buffering off` in the event stream location so responses are forwarded to the client as they arrive[8], and to explicitly disable `proxy_cache` and `gzip` to avoid the cache and compression layers reintroducing batching. On the application side you can also set the `X-Accel-Buffering: no` response header, which Nginx uses to enable or disable response buffering[8]; writing both places lets you confirm during troubleshooting which layer is taking effect.
+
+The read timeout determines whether a long-lived connection can survive a silent period. The default value of `proxy_read_timeout` is 60s, and it only counts the time between two consecutive read operations, not the total duration of the entire response[8]. Model thinking, tool execution, or human waiting may exceed sixty seconds without a new event, and the gateway will close the connection; you can relax the event stream location's read timeout to cover the longest silent interval, for example 3600 seconds, which is a starting point that needs calibration against the task's longest silent time. You can also have the application send a comment-line heartbeat every fifteen seconds so that the interval between consecutive reads is far below the default sixty seconds; the heartbeat interval, the gateway read timeout, and the upper bound on task silence need to be checked together, since adjusting any one parameter alone may just move the problem to the next layer.
+
+Event stream connections also need a lifetime limit. If the connection is not closed after a task ends, the gateway keeps occupying workers and file descriptors; the server should actively close after the `done` event, and the client should not reconnect after receiving it. On reconnect after a disconnect, the client carries the highest processed event sequence number as a cursor, and the API resumes from the cursor to avoid duplicates or omissions; only by counting connections per location in the gateway access log can you tell how much concurrency long-lived connections occupy.
+
+### 5.3 WebSocket Proxying
+
+The WebSocket handshake switches protocols via the Upgrade mechanism on HTTP/1.1. Upgrade and Connection are hop-by-hop headers, and Nginx reverse proxying does not forward these two headers from the client request to the upstream by default[7]; the upstream never receives the upgrade request, the handshake cannot complete, and the symptom is a 502 or an immediately closed connection. The configuration needs to explicitly pass Upgrade and Connection, and follow the Nginx documentation example to use `map` based on `$http_upgrade`: upgrade when the upgrade header is present, close otherwise[7].
+
+The proxy protocol version needs to be set explicitly. The Nginx proxy module defaults to HTTP/1.1 starting from 1.29.7 and to 1.0 in earlier versions; the documentation notes `proxy_http_version 1.1` in the WebSocket example for versions before 1.29.7[8][7]. Keeping the explicit configuration maintains compatibility with older versions and makes the configuration intent independent of a specific Nginx version's defaults.
+
+After the handshake succeeds and the upstream returns 101, the connection enters tunnel mode[7]. The read timeout still applies at this point: the Nginx documentation states that by default the connection is closed when the upstream has not transmitted data for sixty seconds, and this can be extended with `proxy_read_timeout`[7]. The VNC panel may be idle for a long time, and too short a timeout makes the screen suddenly freeze; set a longer read timeout for `/vnc/`, or have the frontend send pings periodically. The gateway's `/healthz` only indicates that the Nginx process is available, not that the upstream websockify is available; probe VNC availability separately at the API layer, or return explicit status codes when the handshake fails: 401 for an invalid token, 403 for no permission, and 502 for an unavailable upstream. The frontend uses these to decide whether to log in again, indicate no permission, or retry later; the handshake log records the upstream address and status code, so check there first when you see a 502.
+
+Long-lived connections also need separate rate limiting. Ordinary APIs are rate-limited by request count, while WebSocket is rate-limited by concurrent connections; a single user opening many VNC panels can exhaust backend file descriptors, and limiting concurrency keeps the failure contained to a single user.
+
+### 5.4 Timeouts and Buffering
+
+Upload endpoints need request buffering disabled. The example in this article sets the upload path to `/api/uploads/`, whose prefix is longer than `/api/` and is therefore matched first under longest-prefix matching; `proxy_request_buffering off` forwards the request body to the upstream as it arrives, whereas the default `on` reads the entire request body before forwarding[8]. Also set `client_max_body_size`, for example 50m, so that requests over the limit get a 413 at the gateway layer instead of the application reading an oversized file and then rejecting it; the upload location's read and write timeouts can be relaxed to 300 seconds so that slow large files are not cut off midway by the default sixty seconds. The Nginx documentation points out one exception: if the original request body uses HTTP/1.1 chunked transfer encoding and the proxy does not enable HTTP/1.1 or HTTP/2, the request body is still buffered[8]; configuring `proxy_http_version 1.1` handles this exception, and the upload path needs to be rechecked whenever the proxy protocol version is changed later. If you switch to direct browser uploads to object storage, delete this location and use presigned URLs with cross-origin resource sharing (CORS) configuration instead.
+
+Ordinary JSON APIs keep a shorter read timeout, for example thirty seconds, and keep response buffering to improve throughput; the event stream and VNC are relaxed separately to 3600 seconds. Sharing the long timeout across all locations lets stuck ordinary requests occupy connections for a long time; sharing the short timeout cuts long-lived connections midway through task execution. Write the timeout values in comments with their rationale so the next change has something to compare against.
+
+Keepalive connection reuse can be enabled between the gateway and upstreams. Task list polling creates a new TCP connection each time, accumulating a large number of TIME_WAIT states on the host; configure keepalive in the upstream block and set an empty Connection header for ordinary HTTP requests so the upstream reuses connections; the WebSocket location sets Connection based on the upgrade header and cannot use the empty value. Below is a configuration skeleton covering the upgrade header map, upstream keepalive, API and upload paths, long-lived connection paths, and the local health check:
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+upstream web_upstream {
+    server web:3000;
+    keepalive 16;
+}
+
+upstream api_upstream {
+    server api:8000;
+    keepalive 32;
+}
+
+server {
+    listen 443 ssl;
+    server_name agent.example.com;
+    ssl_certificate /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+
+    client_max_body_size 50m;
+    set $gateway_proto http;
+
+    location / {
+        proxy_pass $gateway_proto://web_upstream$request_uri;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Connection "";
+    }
+
+    location /api/ {
+        proxy_pass $gateway_proto://api_upstream$request_uri;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Connection "";
+        proxy_read_timeout 30s;
+    }
+
+    location /api/uploads/ {
+        proxy_pass $gateway_proto://api_upstream$request_uri;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Connection "";
+        proxy_request_buffering off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+
+    location /events {
+        proxy_pass $gateway_proto://api_upstream$request_uri;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+        gzip off;
+        proxy_read_timeout 3600s;
+    }
+
+    location /vnc/ {
+        proxy_pass $gateway_proto://api_upstream$request_uri;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 3600s;
+    }
+
+    location = /healthz {
+        access_log off;
+        return 200 'ok';
+    }
+}
+```
+
+In the configuration, `map` generates the Connection value for WebSocket, `/api/uploads/` disables request buffering and relaxes read and write timeouts to 300 seconds, `/events` disables proxy buffering, caching, and compression and relaxes the read timeout, `/vnc/` passes through Upgrade and Connection, and ordinary paths use an empty Connection header so connections can be reused with the upstream. The example stores the upstream protocol in the `$gateway_proto` variable with a default value of `http`; if internal TLS is enabled between the gateway and upstreams, only this one place needs to change; `$request_uri` preserves the original path and query parameters. Service names in the upstream block are resolved when Nginx starts, so the gateway needs a reload after the API container is rebuilt; if you want automatic refresh by TTL, follow Section 4.4 to change the upstream target to a variable that directly references the service name together with a resolver, in which case the upstream block is no longer used. Run `nginx -t` before going live to verify syntax and certificate paths.
+
+---
+
+## 6. Persistence and Secrets
+
+Once ingress traffic is handled, the deployment must also answer how the data and runtime credentials it leaves behind are preserved. Task records, events, uploaded files, and sandbox artifacts have different lifecycles, so their storage locations and retention policies should be decided separately.
+
+### 6.1 Data Volumes
+
+Postgres uses a named volume to store its data directory, Redis enables AOF (Append Only File) to persist the event stream and locks, and uploaded files go to object storage or a dedicated named volume. The sandbox working directory is temporary data: it is deleted when the task ends and is excluded from backups. Task artifacts are copied to a persistent volume or object storage on completion, and the API then records the path. If uploaded files are written to the container's writable layer, they are lost when the container is recreated, and backup scripts cannot find them either.
+
+Volume permissions must match the image user. The Postgres image runs as a non-root user, and bind-mounting to a host directory often fails at startup because the uid does not match; named volumes have their permissions initialized by Docker, while bind mounts require chowning the directory to the image user in advance. Volumes should be labeled with their purpose and retention policy: the database volume is kept long-term, image and upload volumes are versioned by business release, and temporary task output volumes are kept for, say, seven days, with a cleanup task deleting expired data and recording the count.
+
+Volumes must be individually migratable and recoverable. A database volume can be packed up and restored on another machine, and upload volumes are synchronized through object storage; if the database and uploaded files share one volume, recovery can only roll them back together and cannot restore one category of data on its own. Volume mount points, retention policies, and cleanup commands belong in the runbook so that a different maintainer does not have to ask around; check volume usage regularly so that volumes do not keep growing after their containers have been deleted.
+
+### 6.2 Database Migrations
+
+Migrations run during the deployment phase, not concurrently at application startup. Multiple API replicas running migrations at the same time will contend for locks or create tables twice; use a one-shot migrate service declared in the same compose file, with the API starting only after it succeeds[1]. If a migration fails, the container exits with a non-zero status, the API's `service_completed_successfully` condition is not met, and the deployment stops at the release stage.
+
+Back up before migrating. A failed schema change can be handled by switching back to the old image, but corrupted data can only be recovered from a backup; backup files carry timestamps and image versions, and restore drills run on a fixed schedule. Migration scripts use an expand-and-contract approach that is forward compatible: add the new field and dual-write first, then have the new code read the new structure, and finally drop the old field in the next release. During a rolling release, old and new versions may coexist, and dropping a field immediately breaks the old version; split the drop across two releases so the rollback window remains valid.
+
+Migration scripts must be repeatable. Check whether a field exists before adding it, use `IF NOT EXISTS` when creating indexes, and a rerun after a partial failure will not stop because the object already exists; adding an index to a large table locks it, so schedule it for off-peak hours and set a statement timeout. Include the migration history table in backups so that after a restore you know which version the database is at; keep the migration exit code and output in the deployment logs so you can tell whether a migration was not run, failed, or succeeded.
+
+### 6.3 Secret Injection
+
+Secrets come from environment files or Compose secrets; they are not baked into images, committed to the repository, or passed in through build arguments. Set the environment file's permissions to 600, keep it outside the deployment directory, and have the deployment user read it; Compose authorizes secrets per service, and containers read them through environment variables or a file interface, with secrets never printed to logs. The Compose secrets documentation explicitly recommends the secrets mechanism over injecting environment variables directly: secrets are mounted as files at `/run/secrets/<secret_name>`, a service can access them only after declaring them explicitly, and this avoids environment variables being visible to all processes or leaking accidentally into debug logs[4]. Compose secrets are implemented as a bind mount of a single file and support Linux containers only; the application needs to support a `*_FILE` style of reading, or a startup script must read the file and export it into the process environment.
+
+Model API keys, database passwords, and object storage credentials are authorized separately. One key that opens every service means a leak affects all resources; create least-privilege accounts per service so that rotation only changes the corresponding location. After the database password changes, the API connection pool needs to be rebuilt; after the model key changes, the old key should expire after a period. Write the rotation steps into the operations manual so that nobody has to hunt for the place to change things when a leak occurs.
+
+| Variable         | Purpose                   | Sensitive | Source or default              |
+| ---------------- | ------------------------- | --------- | ------------------------------ |
+| DATABASE_URL     | Database connection       | Yes       | Secret injection, no default   |
+| REDIS_URL        | Event stream and locks    | Yes       | Secret injection, no default   |
+| MODEL_API_KEY    | Model calls               | Yes       | Secret injection, no default   |
+| SANDBOX_IMAGE    | Sandbox image tag         | No        | agent-sandbox:2026.12          |
+| SANDBOX_PORT_MIN | Host port lower bound     | No        | 5900                           |
+| SANDBOX_PORT_MAX | Host port upper bound     | No        | 5999                           |
+| PUBLIC_BASE_URL  | Page and callback address | No        | Environment config, no default |
+| LOG_LEVEL        | Log level                 | No        | info                           |
+
+This table defines the configuration interface between services. Sensitive items are passed only through the secret channel, while non-sensitive items can be given in the environment file or an override file; image tags and port ranges are not sensitive, but changes to them also affect deployment results and should be saved alongside the version record. The environment file does not go into the image or into the backup archive.
+
+### 6.4 Backup and Restore
+
+Postgres takes a full backup daily and archives transaction logs hourly; the archive interval determines the recovery point objective, for example with hourly archiving the worst case loses the last hour of data, and businesses with stricter recovery point requirements need a shorter archive interval or synchronous replication. Redis AOF can tolerate a small amount of loss, and the event stream also keeps an authoritative record in the database, so rebuilding the cache does not affect task state. Uploaded files are versioned in object storage or synchronized daily, and the deletion policy matches the application's data retention policy.
+
+Backups must be verified as restorable. Seeing a backup file generated does not prove the restore procedure works; restore on a temporary machine on a fixed schedule and check the table count, the latest task records, and attachment paths. Restore data before applications: restore Postgres and object storage first, then start the API and Web; doing it the other way around lets the API run migrations against an empty database and alter the schema that is about to be restored. Keep at least one backup copy on another machine or in object storage, with encrypted transfer; name files with date and version so that recovery requires no guesswork.
+
+Write the recovery time as a checkable threshold, for example no more than four hours from starting the restore to passing the smoke check; if it is exceeded, optimize the restore steps or increase the backup frequency. The rollback window is tied to the backup strategy: only if the old image can start and read the restored data structure can you switch back quickly when a release fails; if a migration has already dropped a field the old version depends on, rollback degrades to restoring a backup, and downtime increases significantly.
+
+---
+
+## 7. Resources and Capacity
+
+Once the recovery path for data and secrets is settled, resource capacity becomes the next quantifiable constraint. The resident services of an agent platform use limited resources; the sandboxes started per task are the main variable. This chapter gives worked examples for memory, CPU, ports, and disk, and explains how to recalculate when the assumptions change; capacity planning needs to compute the resident part and the sandbox part separately.
+
+### 7.1 Memory Budget
+
+Memory settings involve two concepts: the reservation is the memory a service needs to run stably, and the limit is the maximum it is allowed to use. The limit is higher than the reservation to absorb page rendering or request peaks; a limit that is too low gets the container killed by the kernel at peak, which shows up as containers repeatedly exiting and the gateway returning 502. The Docker documentation notes that when a Linux host runs out of memory it triggers the OOM (Out Of Memory) mechanism to kill processes, and adjusts the daemon's OOM priority so that containers are more likely to be killed than the Docker daemon[6]; setting a reasonable limit for each service therefore both protects the host and confines failures to a single container.
+
+The table below gives memory parameters for each service in MB; the values are assumptions for capacity derivation, not measurements of any actual deployment. After launch, sample resident memory and peaks with `docker stats` and replace these parameters.
+
+| Service  | Memory reservation | Memory limit | Notes                                                 |
+| -------- | ------------------ | ------------ | ----------------------------------------------------- |
+| gateway  | 128 MB             | 256 MB       | Connections and certificate cache                     |
+| web      | 256 MB             | 512 MB       | SSR and static asset cache                            |
+| api      | 512 MB             | 1024 MB      | Connection pool, task scheduling, streaming responses |
+| postgres | 512 MB             | 1024 MB      | Shared buffers and sorting                            |
+| redis    | 128 MB             | 256 MB       | Event stream, locks, and cache                        |
+| sandbox  | 1536 MB            | 2048 MB      | Browser and display stack, per task                   |
+
+The five resident services sum to 128 + 256 + 512 + 512 + 128 = 1536 MB in reservations and 256 + 512 + 1024 + 1024 + 256 = 3072 MB in limits. Sizing by reservations underestimates peaks, while sizing by limits keeps the host close to full load for long periods, evicts page cache, and raises database disk read latency; a reasonable approach is to plan by reservations plus some headroom while treating limits as runaway protection. Sandbox memory is calculated separately; the worked example in Section 7.3 uses the 1536 MB reservation and 2048 MB limit.
+
+### 7.2 CPU and Concurrency
+
+CPU limits need to distinguish weight from quota. Weight determines the relative share under contention, while quota caps how much CPU a container may consume over a period; the Docker runtime documentation expresses these two kinds of control through different CPU parameters[6]. With only weight set, a sandbox pegging the CPU still lets other containers get time slices, but latency rises; with a quota set, a single sandbox uses at most the agreed number of cores, and behavior is more predictable. A quota that is too low queues browser rendering, which shows up on the frontend as sluggish responses, and needs to be tuned against container CPU metrics.
+
+Set the API worker count according to CPU cores. On a four-core machine, start with two to four workers; beyond the database connection pool limit, additional workers only queue on the database side. Server-side rendering in Web is mostly short tasks, so it can use slightly more workers; sandboxes reserve a 0.5-core quota, allowed to use it fully during rendering peaks and yielding CPU when idle; Postgres CPU is most sensitive to migrations, analytical queries, and event archiving, so reserve one core for the database to avoid it waiting for scheduling during API peaks. Different parameters use different units: the Docker runtime's `--cpus` expresses the quota in available CPU cores, equivalent to a microsecond combination of `--cpu-period` and `--cpu-quota`; `--cpu-shares` expresses relative weight[6]. The corresponding fields in Compose use the same units; after changing them, inspect the rendered result with `docker compose config` to avoid unit mistakes that disable limits or fail config validation.
+
+Monitor CPU usage and throttling counts per container. When a quota is saturated, first determine whether model calls, browser rendering, or migration tasks are responsible, then decide whether to raise the quota, limit concurrency, or stagger execution; without per-container CPU metrics, the host's total usage cannot tell you which service is causing the queueing.
+
+### 7.3 Sandbox Capacity
+
+The sandbox concurrency ceiling is determined by whichever of memory, CPU, ports, or disk hits its limit first. Here is a worked example with a set of explicitly stated parameters: the host has 32 GB of memory, the system, page cache, and other services reserve 8 GB in total, leaving 24 GB. The memory calculation in this section uses the binary convention of 1 GB = 1024 MB (consistent with the GiB in 7.4): 32 GB = 32,768 MB, the 8 GB reservation = 8,192 MB, leaving 24,576 MB; with a safe utilization of 70%, memory available to sandboxes is (32,768 − 8,192) × 0.70 = 17,203.2 MB; each sandbox reserves 1536 MB (the 1.5 GB in the 7.1 table), and using floor for rounding down, the supported count is floor(17,203.2 ÷ 1536) = 11, because 11 × 1536 = 16,896 MB does not exceed 17,203.2 MB, while 12 × 1536 = 18,432 MB already does. If GB and MB are mixed across conventions, for example treating 1536 MB as 1.536 GB at 1 GB = 1000 MB, the result becomes floor(16,800 ÷ 1536) = 10; the scheduler and the capacity table need to fix on the same convention.
+
+The CPU side needs the same check. With an 8-core host and a 0.5-core quota per sandbox, the theoretical ceiling is 8 ÷ 0.5 = 16. On the port side, distinguish two cases as in Section 4.3: the default deployment does not publish host debug ports and is not constrained by the 5900–5999 port pool; if each sandbox temporarily occupies one debug host port, the ceiling is 100; if it occupies three debug ports at once (8080, 9222, 5901), the ceiling is floor(100 ÷ 3) = 33. Both 100 and 33 are above the memory-constrained 11, so capacity is still determined by memory. If the host specification, reservation, or per-sandbox memory changes, recalculate the same way; for example, when memory doubles, check again whether CPU or ports become the new bottleneck.
+
+Capacity also needs failure headroom. 80% of 11 sandboxes is 8.8, so once 9 are running you can consider the safe threshold exceeded and reject new tasks or trigger scaling; if individual sandboxes leak memory or pages misbehave, the actual usable count falls below the nominal ceiling. The scheduler should also consider task type: pure API tasks that do not start a browser use less than 200 MB (an assumption that needs calibration by measurement), and charging them a uniform 1.5 GB underestimates the supported count and makes the scheduler reject tasks too early; judging by remaining memory and task weight is more accurate than looking only at the running count.
+
+### 7.4 Logs and Disk
+
+Log capacity needs to distinguish local rotation from centralized collection. Locally, Docker's `json-file` driver supports `max-size` and `max-file` rotation, with a documentation example of 10m per file and 3 files retained[5], corresponding to at most about 30 MB per container; with 20 sandboxes running concurrently, local log files total at most about 600 MB. This cap constrains local disk, not the rate at which logs are produced per minute; rate data still has to be sent to a collector or written to another partition.
+
+Here is a worked example with stated assumptions: a single sandbox produces 0.5 MB of logs per minute, so 0.5 × 60 = 30 MB per hour; with 20 sandboxes running concurrently for an hour, the total produced is 30 × 20 = 600 MB/hour. If each sandbox outputs at full speed, a single container fills the 30 MB rotation cap in about an hour, and at a rate of 30 MB/hour the local files cover a log window of about one hour; if troubleshooting needs a longer local history, increase the file size or the number of retained files, or rely on centralized logging. Suppose all logs are sent to a 20 GB centralized storage partition: at 1 GB = 1024 MB, 20 × 1024 = 20,480 MB, which retains 20,480 ÷ 600 ≈ 34.1 hours; at 1 GB = 1000 MB it is 20,000 ÷ 600 ≈ 33.3 hours. To retain seven days requires 600 × 168 = 100,800 MB, about 100.8 GB (decimal) or 98.4 GiB (binary); at that point you need to enlarge the partition, shorten retention, lower the log level, or sample by task.
+
+Disk also has to account for image cache, database volumes, and uploaded files. An image cache of 40 GB, a database volume of 50 GB, and uploaded files growing with business volume are likewise planning parameters to be replaced with measurements; alerting at 80% disk usage and refusing new tasks above 90% are operational policy thresholds that can be adjusted according to write speed and the space needed for recovery. Debug logging is off by default and enabled with sampling per task during troubleshooting, so that all tasks do not output debug logs at once and flood both the collector and the disk.
+
+---
+
+## 8. Complete Example
+
+The previous chapters discussed service boundaries, images, orchestration, networking, the gateway, storage, and capacity parameters separately. Next, combine these decisions on a single eight-core, 32 GB memory server to form an inspectable reference deployment. The domain names, certificates, image tags, and secrets in this text need to be replaced according to the actual environment; the configuration shows the structure and verification path, not a real record of some production environment.
+
+### 8.1 Pre-Deployment Checks
+
+Before deployment, first confirm the basic conditions: the domain name resolves to the target server, ports 80 and 443 are reachable, and the Docker Engine and Compose plugin can normally execute `docker version` and `docker compose version`. Check remaining disk space, memory usage, existing containers, and port listeners; the port occupancy check covers both IPv4 and IPv6, to avoid checking only one type and missing a conflict. Review existing data volumes and image tags, and confirm there is a usable database backup before this release.
+
+Prepare the environment file for each service, filling in the database password, Redis credentials, model key, and site address; set the file permissions to 600, place it outside the deployment directory, and reference it through compose's `env_file`. Sensitive values can also be switched to the Compose secrets injection from Section 6.3. Pin image tags to specific versions, and save this release's and the previous release's tags in the deployment record; pull the new images first, since the pull phase does not affect the live service, and enter the replacement process only after the pull completes. Keep the check script idempotent: repeated execution does not modify data or create accounts repeatedly, each step outputs its result, and on failure it stops in place and returns a non-zero exit code; run `docker compose config` to render the configuration and confirm that variable substitution, volume paths, and health checks match expectations. Write the check items into a Makefile or deployment script so new members do not need to run commands from memory; write the check results to the deployment log, and on failure save them together with the environment information.
+
+### 8.2 Compose File
+
+The Compose file below defines six services: gateway, web, api, migrate, postgres, and redis; the sandbox image is created by the API at runtime and is not placed in the production compose file. Only the gateway publishes host ports; the API joins the edge, data, and sandbox networks; the data network sets `internal: true`; log rotation is reused across all services through a YAML anchor; the addresses and tags of the application images (web, api, and the migrate service) are provided by required variables, while gateway, postgres, and redis are pinned to specific version tags. To roll back an application version, switch `WEB_IMAGE` and `API_IMAGE`; to roll back an infrastructure image, modify the pinned tag accordingly.
+
+```yaml
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: '10m'
+    max-file: '3'
+
+services:
+  gateway:
+    image: nginx:1.27-alpine
+    ports:
+      - '80:80'
+      - '443:443'
+    volumes:
+      - ./nginx/agent.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./scripts:/scripts:ro
+      - ./certs:/etc/nginx/certs:ro
+    networks:
+      - edge
+    depends_on:
+      web:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', '/scripts/gateway-healthcheck.sh']
+      interval: 5s
+      timeout: 2s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    logging: *default-logging
+
+  web:
+    image: '${WEB_IMAGE:?set WEB_IMAGE}'
+    env_file:
+      - ./env/web.env
+    networks:
+      - edge
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'node', '/app/healthcheck.mjs']
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+    logging: *default-logging
+
+  api:
+    image: '${API_IMAGE:?set API_IMAGE}'
+    env_file:
+      - ./env/api.env
+    networks:
+      - edge
+      - data
+      - sandbox
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ['CMD', 'python', '/app/healthcheck.py']
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    logging: *default-logging
+
+  migrate:
+    image: '${API_IMAGE:?set API_IMAGE}'
+    command: ['alembic', 'upgrade', 'head']
+    env_file:
+      - ./env/api.env
+    networks:
+      - data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: 'no'
+    logging: *default-logging
+
+  postgres:
+    image: postgres:16-alpine
+    env_file:
+      - ./env/postgres.env
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks:
+      - data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U app -d app']
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+    logging: *default-logging
+
+  redis:
+    image: redis:7-alpine
+    command: ['redis-server', '--appendonly', 'yes']
+    volumes:
+      - redis_data:/data
+    networks:
+      - data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 2s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    logging: *default-logging
+
+volumes:
+  pg_data:
+  redis_data:
+
+networks:
+  edge:
+  data:
+    internal: true
+  sandbox:
+```
+
+The file's structure can be read along four threads: service dependencies are expressed through `depends_on` conditions, with the API waiting for Postgres and Redis to be healthy and for the migration to complete successfully[1]; port publishing appears only on the gateway, while other services merely join networks; logging, restart policies, and health checks align service by service with Chapter 3, with the gateway and web liveness probes performed by `/scripts/gateway-healthcheck.sh` in the read-only mounted directory and `/app/healthcheck.mjs` inside the image respectively, so confirm the script has executable permission before mounting; data volumes are declared together at the bottom of the file. The upstream blocks in the nginx configuration use service names; after an API or web container is rebuilt, reload the gateway as described in Sections 4.4 and 5.4. If you want to avoid manual reloads, you can change the upstream target to a variable that directly references the service name together with a resolver, and verify path concatenation in the staging environment.
+
+### 8.3 Startup Order
+
+The startup script advances in dependency order and does not rely on fixed-duration `sleep`. The script first pulls images according to the image tags in the deployment record, then starts Postgres and Redis and polls `docker compose ps` until they are healthy; next it runs the migration service and confirms the exit code is zero; then it starts the API and waits for `/health` to pass; after that it starts the web service and waits for the page entry check to pass; finally it starts or reloads the gateway and sends one smoke request. Set a wait limit for each step, for example two minutes; on timeout, output `docker compose ps` and the last two hundred lines of logs from the relevant containers, and exit with a non-zero code so the deployment script stops.
+
+When migration fails, keep the logs and exit code and do not continue starting the API; if the gateway has already started but the upstream is not ready, health checks and dependency conditions prevent an incomplete startup, keeping traffic away from a half-finished system. When a release fails, keep the old image tags and use the same compose file to switch the application image variables or restore the pinned infrastructure image tags to return to the old version; because upstream service names are resolved at startup, the gateway needs a reload after rolling back or rebuilding an upstream container. Whether rollback is feasible depends on the migration compatibility in Section 6.2; if this release deleted fields that the old version depends on, restore the corresponding database backup before rolling back. Do not use `docker compose down -v` during deployment, to avoid deleting named volumes along the way.
+
+### 8.4 Verification Path
+
+Verification first covers the normal path. Visit the home page and check static assets and the login redirect, call the gateway's `/healthz` and the API's `/health`, and confirm that the database and Redis return normal status; subscribe to the event stream with `curl -N`, observe the rhythm at which events arrive one by one, and confirm they are not pushed in batches; upload a file close to the size limit and confirm that `/api/uploads/` can complete the forwarding without buffering the request body. During a low-load period, hold a long connection for more than ten minutes and confirm that the default sixty-second read timeout has been overridden; put the executable verification of disconnection and reconnection in the staging environment: temporarily lower the `proxy_read_timeout` for `/events` and `/vnc/` to 60s or 120s, pause longer than that time and observe the connection drop, then confirm the client recovers by carrying a cursor or re-handshaking, and restore the 3600s configuration after verification. Create a sandbox task and record the sandbox network address, tool calls, and artifact download; open the VNC panel and confirm the handshake returns 101 and the screen is operable, then after disconnecting confirm the lease is released (if a debug mapping was requested, also confirm the host port record is released), and start the next task to verify that resources can be reused.
+
+Verification also covers restart and failure paths. Restart the gateway and API and confirm that task records, uploaded files, and unread state are all still there; disconnect the database, use an invalid token, and make the sandbox process listen only on the container loopback address, then confirm the UI returns a clear error and the logs contain the requestId and upstream address, rather than leaving only a 502 at the gateway. Push sandbox concurrency above the safety threshold in Section 7.3 (in the 32 GB example, nine running instances), and confirm that the scheduler rejects new tasks or triggers scaling according to policy and returns a clear message from the API; in a debug management operation, first fill the 5900–5999 debug port pool and then request a mapping, and confirm that the debug API or script returns a port exhaustion error and logs it, while normal task creation is unaffected by that port pool. Write the above checks into a script and run it automatically after release, writing key results to the release record; switch traffic fully to the new version only after verification passes, and keep the old version running on failure.
+
+---
+
+## 9. Failure Troubleshooting and Acceptance
+
+Once the configuration is deployable and the verification path is clear, you still need a sequence to follow when a failure occurs. This chapter organizes the troubleshooting order, the mapping from common symptoms to causes, observability metrics, and the boundaries that determine when to keep using Compose and when to switch approaches. The goal of troubleshooting is to confirm the scope of impact and the layer where the root cause lives as quickly as possible, avoiding repeated container restarts without evidence.
+
+### 9.1 Troubleshooting Order
+
+First, look at container status. Run `docker compose ps` to confirm whether a service is running, healthy, restarting, or exited. restarting means the process keeps exiting; check logs and exit codes first. exited means the startup command, dependency conditions, or a one-off task failed; judge using `docker compose ps -a` and the exit code. Health status itself also needs checking: a container that is running but stays unhealthy will block services that depend on it.
+
+Next, look at logs. Filter the last two hundred lines by service; database connection refused, port already in use, insufficient permissions, and migration failures usually leave clear errors in the startup logs. A gateway 502 is only the result seen at the entry point and cannot distinguish an upstream that has not started, a wrong upstream address, or a refused connection; reading the upstream logs first saves a round of guessing. When logs carry a requestId, use the same requestId to correlate gateway and API records and confirm which layer the request stopped at.
+
+The third step is checking the network. Inside the gateway container, resolve the upstream service name, for example `getent hosts api`, then test whether the target port is reachable. A misspelled container name, a service not joined to the same network, and a target process listening on the container loopback address all manifest as connection failures, but the fixes differ: the first corrects the service name, the second adds the network declaration, and the third changes the process listen address to the container NIC address. While checking, also verify the network as rendered by `docker compose config`, rather than only what is written in the source file.
+
+Finally, check the application and the health check itself. When a health check depends on the database, a slow database makes the check time out and the container status becomes unhealthy; `docker compose ps` and `docker inspect` show the failure records. A plain Compose `restart` policy takes effect only when the container exits or stops, and does not automatically restart a container that is unhealthy. During startup, dependents that declare `service_healthy` cannot start because of this[1]; during runtime, if the dependent has already started, the failure surfaces through API errors and logs. Check the container health check logs and database latency, and if necessary relax the check timeout or fix the database; manually restarting the container alone cannot resolve a dependency failure. If the deployment additionally mounts a daemon tool that automatically restarts unhealthy containers, write that premise into the operations notes and first confirm it will not mask database failures. Write the check result of each step into the failure record, and save the re-verification command together with the conclusion, so the next occurrence of the same problem can start from the corresponding step.
+
+### 9.2 Failure Modes
+
+Failure modes are ordered by the symptom the user or operator sees first, making it easy to trace back from the phenomenon to the cause. The same symptom may have multiple sources; for example, SSE events arriving in batches may come from gateway buffering or from application-layer batching. First use `curl -N` to observe the arrival rhythm, then combine response headers and gateway configuration to decide which layer to change.
+
+| Symptom                         | Possible Cause                                                                            | How to Check                                                                                                      | Fix and Prevention                                               |
+| ------------------------------- | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| API cannot reach the database   | Database not ready, wrong connection string                                               | Check API logs and `pg_isready`                                                                                   | Fix dependency conditions, verify the connection string          |
+| Sandbox port unreachable        | Process not listening on 0.0.0.0, not joined to the sandbox network, wrong container port | From the API container, test the sandbox container address on 8080, 9222, 5901; verify network and listen address | Fix listen address and network attachment, verify the port table |
+| Host debug port unreachable     | Bound only to 127.0.0.1, SSH tunnel not established                                       | Check from the host and from both ends of the tunnel                                                              | Establish an SSH tunnel, verify the temporary mapping record     |
+| SSE events arrive in batches    | Gateway buffering, caching, or compression not disabled                                   | Observe arrival rhythm with `curl -N`                                                                             | Disable proxy buffering, caching, and gzip                       |
+| WebSocket handshake 502         | Missing Upgrade or Connection header                                                      | Check the handshake request and gateway logs                                                                      | Add upgrade header mapping, check websockify                     |
+| Long connection drops when idle | Read timeout shorter than the silence interval                                            | Compare timeout configuration with disconnect time                                                                | Relax the read timeout or add heartbeats                         |
+| Docker socket permission        | API user has no access to the Docker interface                                            | Check API startup logs and group permissions                                                                      | Adjust permissions or switch to a controlled proxy               |
+| Volume permission denied        | uid mismatch, wrong directory owner                                                       | Check container logs and directory permissions                                                                    | Switch to a named volume, chown to the image uid                 |
+| Container repeatedly OOM        | Memory limit too low, page or task too large                                              | Check `docker stats` and exit code                                                                                | Raise the limit, limit concurrency or page size                  |
+| Migration failure               | Lock conflict, SQL error, disk full                                                       | Check migrate exit code and database logs                                                                         | Restore the backup, fix the migration script                     |
+
+The check methods in the table correspond to reproducible commands or observation methods; after fixing, re-verify with the same method and record the result. A restart can restore the surface state while the root cause remains in the configuration or data; write the re-verification command into the failure record so that when the same problem recurs you can jump straight to the check item. On migration failure, first confirm whether the backup is usable, then decide whether to retry the migration or roll back the version.
+
+### 9.3 Observability Metrics
+
+Observability metrics are organized around symptoms users can perceive. Google SRE summarizes the four golden signals for user-facing services as latency, traffic, errors, and saturation, and recommends that alerting rules express clear failure symptoms to reduce over-reliance on root causes[9]. The Agent platform adds dimensions related to tasks, long connections, and sandboxes on top of this: container restart counts and health status, request rate grouped by path and status code, API 5xx ratio, latency by route, event stream connection count, running sandbox count and port utilization, container memory and CPU quota utilization, and disk utilization.
+
+Metrics must be grouped by service, instance, and path to allow drill-down. When total 5xx rises, first determine which service, which instance, and which path, then compare against the change record for the same time window; with only a single aggregate curve, troubleshooting still starts from zero. Retaining logs for seven days and metrics for thirty days are retention parameters that can be adjusted in the deployment, chosen according to disk capacity and troubleshooting needs; log fields should include at least requestId, taskId, sandboxId, and upstream address. The gateway records status codes and durations, the API records tool calls and sandbox operations, and the two sides are correlated through requestId. Traces are sampled on demand, avoiding storing full call chains for every request.
+
+Alerts are graded by symptom and impact. Repeated container exits, disk utilization above threshold, and database connection failures are high priority; a single 502 or a single client reconnect is low priority, aggregated before notification. Alert notifications carry a dashboard link and the most recent change record, so the on-call person knows what was just released while opening the panel; without a change record, an anomalous metric can only be traced by memory.
+
+### 9.4 Acceptance and Boundaries
+
+Before launch, verify the following conditions item by item; each corresponds to a class of mechanism described earlier:
+
+- The health checks of the gateway, Web, API, Postgres, and Redis return the expected status, and the container status is healthy.
+- Only the gateway maps public ports; the database and Redis cannot be reached directly from outside, and the data network is configured as internal.
+- When the migration service fails, the API does not start, and the deployment script returns a non-zero exit code and preserves logs.
+- SSE events arrive one by one, and after a disconnect the client reconnects with a cursor and can resume.
+- The upload endpoint is forwarded through `/api/uploads/`; exceeding `client_max_body_size` returns 413, and slow uploads complete within the read/write timeouts.
+- The WebSocket handshake returns 101, and under the production configuration an idle connection stays open for ten minutes; in the staging environment, verify idle disconnect and reconnect with a short read timeout of 60s or 120s, and confirm the production configuration is 3600s.
+- After restarting the gateway and API, tasks, attachments, and unread state remain intact.
+- Sandbox containers join the sandbox network per task, and the API can reach 8080, 9222, and 5901 through the container address; debug port mappings (if any) are cleaned up after the task ends, and the next task can reuse resources.
+- Log rotation and disk thresholds take effect, and disk utilization does not keep rising after long-running operation.
+
+Scope and boundaries need to be written down in advance. For single-user local operation with no sandbox and no long connections, you can run only the Web and API containers, use SQLite for the database, and use a development server for the gateway; introducing Compose, Nginx, and Postgres adds maintenance cost with limited benefit. Internal tools without multi-tenancy and public access can omit TLS and rate limiting, but backup, migration, and health checks still need to be kept.
+
+Once the platform exceeds one machine, port allocation, volume management, and release order become the bottleneck first; when you need cross-node scheduling, zero-downtime rolling releases, or stronger isolation, you should move to an orchestration system or managed services, because continuing to layer scripts on Compose only shifts complexity onto the operations staff. Another boundary is Docker interface permissions: the API being able to create sandbox containers means it needs access to the Docker socket or a controlled proxy; a process that directly mounts the Docker socket has very high privileges on the host, so if the threat model does not trust the API or tenants, the sandbox runtime should be placed on a separate host, a virtual machine, or a stronger isolation runtime, and the interfaces the API can call should be restricted.
+
+---
+
+## 10. Conclusion
+
+Returning to the start of deployment, the difficulties of an Agent platform are distributed across service dependencies, sandbox lifecycle, network boundaries, and gateway long connections. Images solve reproducibility, Compose solves startup order and resource constraints, networking and ports determine reachability, Nginx timeouts and buffering determine whether long connections work, and volumes, migrations, secrets, and backups determine whether recovery is possible after a failure. Only when these mechanisms are written into configuration and scripts does the deployment have stability.
+
+Starting successfully on one machine is only the starting point. Data is still there after a restart, the event stream can resume from a cursor after a disconnect, VNC can reconnect after going idle, and an old version can be switched back to when an upgrade fails; only when these conditions are met at the same time is the deployment complete. The parameters and thresholds in the capacity examples need to be replaced according to the actual machine, task type, and observed data; when parameters change, recalculating with the formulas in this article is more reliable than reusing the default numbers.
+
+For basic container and Compose configuration, see [Frontend Containerization: Docker, Compose, and k3d in Practice](/posts/docker-k3d-frontend-guide); for the design of metrics, traces, and alerting, see [APM and Observability: Designing Metrics, Traces, and Alerting](/posts/apm-performance-monitoring-guide).
+
+---
+
+## References
+
+1. Docker Docs. Control startup and shutdown order in Compose. [Docker Docs](https://docs.docker.com/compose/how-tos/startup-order/)
+2. Docker Docs. Networking in Compose. [Docker Docs](https://docs.docker.com/compose/how-tos/networking/)
+3. Docker Docs. Define and manage networks in Docker Compose. [Docker Docs](https://docs.docker.com/reference/compose-file/networks/)
+4. Docker Docs. Manage secrets securely in Docker Compose. [Docker Docs](https://docs.docker.com/compose/how-tos/use-secrets/)
+5. Docker Docs. JSON File logging driver. [Docker Docs](https://docs.docker.com/engine/logging/drivers/json-file/)
+6. Docker Docs. Resource constraints. [Docker Docs](https://docs.docker.com/engine/containers/resource_constraints/)
+7. Nginx. WebSocket proxying. [nginx.org documentation](https://nginx.org/en/docs/http/websocket.html)
+8. Nginx. Module ngx_http_proxy_module. [nginx.org documentation](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)
+9. Google SRE. Monitoring Distributed Systems. Site Reliability Engineering, Chapter 6. [Google SRE Book Chapter 6](https://sre.google/sre-book/monitoring-distributed-systems/)
+
+---
+
+## Appendix: Core Glossary
+
+| Term                     | Explanation                                                                   | Role in Deployment                                                             |
+| ------------------------ | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| Service topology         | The relationship among services, dependency direction, and request paths      | Determines startup order and failure propagation scope                         |
+| healthcheck              | A periodic availability check executed inside the container                   | Prevents sending requests to a service that is not ready                       |
+| start_period             | A time window during startup in which check failures are not counted          | Prevents slow-starting services from being restarted repeatedly                |
+| edge network             | The container network facing entry traffic                                    | Isolates entry access for the gateway, Web, and API                            |
+| internal network         | A container network isolated from the outside with no external egress         | Prevents the data layer from actively accessing the external network           |
+| SSE (Server-Sent Events) | An HTTP long connection over which the server pushes events one way           | Transmits task progress and streaming text                                     |
+| Upgrade header           | The protocol upgrade declaration used in the WebSocket handshake              | When missing, the handshake fails and returns 502                              |
+| Cursor                   | The highest event sequence number the client has processed                    | The starting point for reconnect and resume after a disconnect                 |
+| Named volume             | Persistent storage whose lifecycle is managed by Docker                       | Data remains after the container is recreated                                  |
+| Migration service        | A container that executes database schema changes only once                   | Avoids concurrent migrations across replicas                                   |
+| OOM (Out Of Memory)      | The container exceeds its memory limit and is killed by the kernel            | Manifests as repeated restarts and 502                                         |
+| Rollback window          | The period during which the old version can still start and read current data | Determines whether a failed release can quickly switch back to the old version |

@@ -1,0 +1,577 @@
+---
+title: 'Vue Reactivity System: Architectural Differences from React Fiber'
+summary: 'Explains the architectural differences between Vue 3 and React in terms of update granularity, dependency tracking, and scheduling models: how Vue uses Proxy, a dependency graph, and a microtask queue to narrow the scope of updates, why React needs Fiber, reconciliation, and optional concurrent rendering, and compares the default overhead, observation methods, and applicable boundaries of the two using a set of recomputable list update cost models.'
+category: 'Frontend'
+tags: ['Vue', 'React', 'Fiber', 'Reactivity', 'Render Scheduling', 'Dependency Tracking']
+author: 'Max Zhang'
+date: '2021-04-10'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+A UI update can be broken down into two consecutive questions: after state changes, which parts need to be recomputed; and when those computations run, and whether they can be split apart or paused. The first question determines the trigger scope, the second determines when the main thread is occupied. Most of the architectural differences between Vue and React can be explained along these two lines. Vue 3 creates reactive objects through Proxy, records which state was read during component rendering, and after state changes hands the affected component updates to the microtask queue; React marks components through state updates, re-executes component functions and compares the old and new element trees, then uses Fiber to organize tree traversal into work units that can be paused and resumed.
+
+The scope of this article is limited to the update model itself, including dependency tracking, reconciliation, Fiber, scheduling, list diff, performance observation, and selection boundaries. Template syntax, component API style, state management libraries, and build tools are not on the main line and are mentioned only when they affect update behavior. Before reading, you need to be familiar with the basic concepts of the component tree, the virtual DOM, and the browser event loop; terms such as dependency collection, reconciliation, Fiber, time slicing, and long tasks are defined where they first appear. The version comparison is based mainly on Vue 3's reactivity implementation and React 18's public documentation and source code: React 17 represents the stable behavior of default synchronous rendering, while React 18, while retaining the synchronous default path, opens Fiber's interruptible capability to applications through concurrent features[10]; performance metrics follow the current Core Web Vitals definitions, and explain the change in responsiveness metrics from FID to INP after 2021[14].
+
+The article proceeds from mechanism to application. Chapter 1 breaks down the cost of a single update and compares the pull and push models; Chapter 2 goes into Vue's Proxy, dependency graph, render effects, and microtask scheduling; Chapter 3 explains React's reconciliation, Fiber linked list, and double buffering; Chapter 4 places the browser frame budget, Vue microtasks, and React time slicing on the same timeline; Chapter 5 discusses list keys, diff, and common misconceptions; Chapter 6 gives observation definitions for render counts, framework profilers, and user metrics; Chapter 7 compares the two frameworks using a list cost model with explicitly stated assumptions that can be recalculated item by item; Chapter 8 organizes failure modes and troubleshooting order; Chapter 9 discusses selection and scope boundaries; Chapter 10 summarizes the conclusions.
+
+---
+
+## 1. Two Approaches to the Update Problem
+
+Chapter 0 limited the problem to two things: "what to update" and "when to update." This chapter first breaks the time of a single update into stages that can be optimized separately, then contrasts React's pull model with Vue's push model to show how update granularity determines the default cost of each.
+
+### 1.1 The Cost of Updates
+
+A UI update usually goes through four stages: executing the component function or render function, comparing and patching the virtual DOM, operating on the real DOM, and the browser completing style calculation, layout, and painting. The first three stages are dominated by framework or application code, the last by the browser. The virtual DOM provides an in-memory description of the UI; the renderer traverses the old and new trees to find differences and applies them to the real DOM. This process is called patch or diffing in the Vue documentation and reconciliation in the React documentation[3][8].
+
+Lumping these four stages into one total time makes it easy to attribute browser layout and painting time to the framework, and easy to overlook the execution of the component function itself. A more actionable way to observe is to estimate the workload by stage: component execution cost grows roughly with the number of components executed; virtual DOM comparison cost grows with the number of nodes involved in the comparison; DOM operation cost grows with the number of nodes that actually change; and layout and painting cost depends on the region affected by the change, style complexity, and device performance. The four quantities grow from different sources, and the optimization techniques differ accordingly.
+
+For example, in the list example later, assume the execution cost of each row component is b = 0.03 ms. When a parent component state change causes all 1,000 rows to re-execute, the component function calls alone produce 1,000 × 0.03 = 30 ms of work; within the same frame there is also reconciliation, DOM updates, and browser painting. These numbers are assumed parameters, used to illustrate that the component execution term becomes a calculable, amplifiable part of the overhead when the subtree is large. If the per-row component overhead drops by an order of magnitude, the pressure from the same trigger scope drops accordingly.
+
+### 1.2 Pull and Push
+
+React uses a pull model. A state update marks a component through `setState` or a Hook's update function; React re-executes component functions starting from the marked position, then compares the old and new element trees to find the changes that need to be committed to the DOM. The React Fiber documentation describes this choice as pull: computation can be deferred until necessary, and the framework decides which work is relevant to the current UI[9]. The pull model puts the work of "finding changes" at update time, at the cost of recomputing component output during the update.
+
+Vue uses a push model. When a component renders, it reads reactive data, and the read operation registers the current render effect as a dependency; when the data changes, the trigger notifies the effects in the dependency set to re-execute, and the component update task enters the scheduling queue[2]. The push model records "who read this state" during the render phase and reduces change notification to a lookup in the dependency set, at the cost of maintaining proxy objects and the dependency graph.
+
+| Dimension               | Pull model (React)                                              | Push model (Vue 3)                                                        |
+| ----------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Change discovery        | Re-execute and compare old and new trees at update time         | Record dependencies read during rendering, notify effects on change       |
+| Trigger unit            | The component holding the state and its default subtree         | The render effects of components that read that state                     |
+| Main overhead           | Component execution, reconciliation, and commit                 | Proxy interception, dependency recording, and in-component patch          |
+| Optimization techniques | Split components, memoization, concurrent features              | Narrow the scope of state reads, reduce unnecessary reactive layers       |
+| Typical risk            | Synchronous rendering of a large subtree blocks the main thread | A single large component can still occupy the main thread for a long time |
+
+This table summarizes the default way of working; it does not mean the two models cannot borrow from each other. React can change the actual execution scope through external subscriptions, memoization, and concurrent features; Vue can also control patch cost inside a component through splitting and virtualization. The value of the table is in explaining that the two default paths place cost in different places: the pull model entrusts accuracy to computation at update time, the push model entrusts accuracy to recording at render time. Only by understanding this can you judge which item the optimizations in later chapters actually change.
+
+### 1.3 Update Granularity
+
+The default update unit of both frameworks is the component, but the rules for "when a component is scheduled to execute" differ. A Vue component instance creates a reactive render effect; whichever reactive properties the template or render function reads become dependencies of that effect, and when a property changes, only the component render effects that read that property are added to the queue[2]. React, by default, re-executes nested child components along with the parent when the parent re-renders, unless mechanisms such as `React.memo` prevent unnecessary re-renders[11].
+
+"Component-level updates" can easily lead people to think Vue skips the virtual DOM. Vue still creates vnodes and compares old and new vnodes inside the component to update the real DOM; Vue's advantage is excluding unrelated components' execution from the trigger scope, while at compile time generating optimizations such as static hoisting, patch flags, and tree structure flattening for templates to reduce runtime comparison work[3]. What React's `React.memo` skips is the re-execution of the component function body; the parent's reconciliation process still traverses child nodes and compares whether props have changed[11].
+
+The granularity difference propagates into state design and code organization. When React places state in a common parent, re-executing the parent drives nested child components by default; the optimization direction is usually lifting state down, splitting components, and then using `memo`, `useMemo`, and `useCallback` to stabilize prop references[11]. When Vue places state near the component that uses it, dependency landing points can be more concentrated; if the whole list object is passed to a child component and a field is read inside the child, the dependency is still recorded at that read location. Both frameworks encourage keeping state close to its consumers; only the default behavior differs, and so do the places you need to watch when writing code.
+
+### 1.4 Two Kinds of Cost
+
+The push model has to maintain a dependency graph. The dependency graph is organized by target object, property key, and effect set; effects that read a property need to be recorded, and on change they need to be looked up and triggered[2]. The more reactive objects and properties there are, the more entries and memory the dependency graph uses; proxy interception also adds a layer of overhead to every property access. In exchange, after a state change there is no need to re-execute unrelated components from the top of the component tree.
+
+The pull model bears repeated execution and comparison. Even if only one node ultimately changes, the parent component and child components that are not skipped may still re-execute, and then go through reconciliation to confirm the difference; using `memo` can skip the function body, but prop comparison and parent reconciliation still happen[11]. In addition, memoization depends on stable references; creating new objects or functions during rendering invalidates the comparison, which is also why React optimization code more easily ends up with "wrote memo but got no benefit"[11].
+
+Which cost to choose depends on the shape of change in the application. If the UI is driven by many independent small states and changes land on only a few components, the component execution saved by the push model is usually more valuable; if the UI consists of a few large structures that change frequently and long renders need to be split to keep input responsive, the pull model combined with Fiber and concurrent features provides more direct control points. This judgment has boundaries: when all rows share the same state and change together, Vue's trigger scope also expands to the whole list, and in-component patch still happens; when component execution is cheap and browser layout and painting dominate the cost, the gap between the two frameworks is diluted by other stages. Recognizing these boundaries requires first seeing clearly how the dependency graph works on the Vue side.
+
+---
+
+## 2. Vue's Dependency Tracking
+
+Chapter 1 attributed the benefits of the push model to "notifying only the components that read the state" and the costs to proxies and the dependency graph. This chapter takes that chain apart: how Proxy intercepts reads and writes, how dependencies are collected, how component rendering becomes an effect, how triggering enters the microtask queue, and which operations sever the reactive connection.
+
+### 2.1 Proxy Interception
+
+Vue 2 used getters/setters to intercept property access, constrained by browser support at the time; Vue 3 uses Proxy for reactive objects and getters/setters for `ref`[2]. An object wrapped by Proxy has a different reference from the original object: `reactive(raw)` returns a proxy of the original object, only reads and writes on the proxy are tracked, and directly mutating the original object does not trigger updates; calling `reactive` repeatedly on the same original object returns the same proxy, which guarantees consistency of state references[1].
+
+The proxy intercepts operations such as property reads, writes, deletions, and existence checks, and calls the dependency tracking and triggering functions on the read and write paths[1][2]. Nested objects are wrapped on demand: `reactive` deeply converts objects, but nested objects are wrapped into proxies only when accessed[1]. Arrays, `Map`, and `Set` are also collection types supported by `reactive`[1]; when reading collection elements and iterating, dependency tracking records the corresponding operations, and the tracking types listed in the Vue documentation include get, has, and iterate, while the trigger types include set, add, delete, and clear[2].
+
+The proxy is only the entry point; the core logic of reactivity lives in the dependency graph and the scheduler. The interceptor registers the current effect on reads and finds subscribers on writes, handing them to the scheduling logic; neither action by itself decides when to refresh the UI. Another practical constraint comes from the runtime environment: Vue 3 targets browsers that support native ES2016, and the official FAQ explicitly states that IE11 is not supported and recommends Vue 2 when compatibility with older browsers is needed[5]. Therefore, before adopting Vue 3's Proxy approach, you need to confirm the capability boundaries of the target browsers; build tools cannot fully downgrade Proxy interception into ordinary property access.
+
+### 2.2 Dependency Collection
+
+The dependency graph is usually described as a three-level mapping: the outermost level is a `WeakMap` keyed by the target object; the inner level is a `Map` keyed by property name; the innermost level is a `Set` holding the effects that have read that property[2]. The point of using `WeakMap` is that when the target object is no longer referenced elsewhere, entries in the dependency graph can be reclaimed along with the object, so the tracking relationship itself does not keep the object in memory indefinitely. The `Set` ensures that when the same effect reads the same property multiple times, only one record is kept, avoiding duplicate triggering[2].
+
+Collection happens while the effect executes. The implementation has a global current-effect pointer, `activeEffect`, which points to the effect itself before the wrapper function runs and is cleared after it finishes; when a property read triggers `track`, if there is a current effect, it is added to the set corresponding to the target object and property key[2]. On triggering, `trigger` follows the same path to find the set and calls each effect in it[2].
+
+```js
+const targetMap = new WeakMap()
+let activeEffect = null
+
+function track(target, key) {
+  if (!activeEffect) return
+  let depsMap = targetMap.get(target)
+  if (!depsMap) {
+    depsMap = new Map()
+    targetMap.set(target, depsMap)
+  }
+  let dep = depsMap.get(key)
+  if (!dep) {
+    dep = new Set()
+    depsMap.set(key, dep)
+  }
+  dep.add(activeEffect)
+}
+
+function trigger(target, key) {
+  const dep = targetMap.get(target)?.get(key)
+  if (!dep) return
+  for (const effect of dep) effect()
+}
+```
+
+This code keeps the main structure and omits dependency cleanup, recursion guards, and scheduling logic, so it cannot be used in production as is. It still illustrates a key point: dependencies are established dynamically by read behavior at execution time, and the same piece of logic may read different fields under different conditions. If an effect does not clean up dependencies left by an old branch before re-executing, a field that is no longer read after a branch switch will still trigger updates, producing the phenomenon of "unrelated data changed, yet the component re-rendered." A real implementation needs to manage the dependency set before re-running, ensuring the subscription relationship matches the most recent execution.
+
+### 2.3 Component Render Effects
+
+A Vue component instance creates a reactive effect to render and update the DOM, which is close in spirit to `watchEffect`[2]. A component updates the DOM more efficiently than rewriting HTML directly; the specific mechanism involves vnode comparison and patching during the render phase[2][3]. On the first render, when the render function executes, the reactive data accessed by the template registers that render effect as a subscriber; after the data changes, the effect re-executes, generates new vnodes, and hands them to the patch process[2][3].
+
+The effect's lifecycle is bound to the component instance. After a component mounts, it starts tracking dependencies; after it unmounts, it must stop reacting, otherwise a destroyed component could still be woken up by data changes in the dependency graph. For conditionally rendered and conditionally read fields, the dependency set changes with the render branch; the cleanup problem mentioned in the previous section matters just as much in the component scenario, because it directly affects whether the trigger scope is accurate.
+
+Ordinary effects and render effects also differ in execution order and context. Render effects need to be coordinated with the update order of parent and child components, to avoid a child component re-executing after the parent has already finished patching; this leads to the scheduler's handling of task enqueueing and ordering. Dependency collection answers "who needs to update"; the scheduler answers "in what order and at what time to update."
+
+### 2.4 Triggering and Scheduling
+
+After a property change triggers `trigger`, Vue does not synchronously execute component rendering; instead it hands the component update task to the scheduler. The scheduler's `queueJob` stores tasks in a queue and uses a queued flag on the task to prevent the same task from being enqueued twice; the queue is ordered by increasing task id, and components receive an id at creation time. Parent components are created before child components, so the parent's id is smaller, and on flush the parent executes before the child; update tasks for child components that were unmounted during the parent's update can also be skipped[6]. The insertion position in the source code is determined by binary search, and the comment explains the significance of this ordering for parent-child updates and unmount skipping[6].
+
+The flush timing is controlled by microtasks. When no flush is in progress, `queueFlush` attaches `flushJobs` to the `then` callback of `Promise.resolve()`, and `nextTick` returns the current flush promise, or an already-resolved promise when there is no flush[6]. Multiple state mutations within the same synchronous block trigger only one queue flush; the DOM update completes in that microtask, after which the browser gets its next rendering opportunity. `flushJobs` executes the tasks in the queue in order, invokes post-flush callbacks, clears the queue and the queued flags, and resets the current flush promise[6].
+
+<Flow
+  label="Vue 3's chain from data mutation to DOM update"
+  caption="Dependencies are collected during render; after data is mutated, the subscribed effects for the corresponding properties enter the queue, tasks are sorted by id and flushed in a microtask, and then the in-component patch runs."
+>
+  <FlowStep title="Mutate data" note="Proxy set triggers trigger" />
+  <FlowStep title="Locate subscribers" note="Find the effect set by target and key" />
+  <FlowStep title="queueJob" note="Deduplicate and insert into the queue by id" tone="mint" />
+  <FlowStep title="Microtask flush" note="flushJobs runs the update tasks" />
+  <FlowStep title="patch" note="Compare old and new vnodes and update the DOM" tone="amber" />
+</Flow>
+
+The diagram strings together the steps from a state mutation to a DOM update, and three design choices in it are worth understanding against the source code. The trigger phase no longer scans the entire component tree; it locates the subscription set by target object and property key. The scheduling phase merges duplicate tasks within the same round and orders them by parent-child relationship. The execution phase still performs virtual DOM comparison inside the component; dependency tracking has not replaced patching[3][6]. Together these three choices explain Vue's default behavior: local updates wake fewer components, but if a single component contains a large subtree, the flush still runs to completion within one microtask. Microtask scheduling suits batched writes and does not provide the ability to slice a single long task, which becomes the boundary discussed in Chapter 4.
+
+### 2.5 Boundaries and Limitations
+
+The reactive connection depends on access to and reads/writes of proxy properties, so operations that change references sever the connection. `reactive` accepts only object types, including objects, arrays, `Map`, and `Set`, and cannot wrap primitive values directly; primitives are usually wrapped with `ref` and read/written through `.value`[1]. Reassigning the entire reactive object to a new object means the tracking relationships on the old proxy cannot migrate automatically, and the template or effects may keep reading the old reference; a variable used to declare state should retain the same proxy reference[1].
+
+Destructuring causes a similar problem. Destructuring a primitive-valued property from a `reactive` object into a local variable means the local variable no longer passes through the source object's getter/setter or Proxy interception, so subsequent mutations do not trigger dependencies[1][2]. If what is destructured is an object reference, mutating the object's internal properties through that reference can still trigger the source object's reactivity, because the object itself is still a proxy[2]. This detail is often obscured by the blanket statement "destructuring loses reactivity"; in practice, the judgment depends on whether what you get from destructuring is a primitive value or a proxy object.
+
+If only shallow reactivity is needed, `shallowRef` and `shallowReactive` can turn off deep conversion, so only root-level access or replacement triggers updates, which suits large immutable structures or external state integration[1]. `markRaw` marks an object as never to be converted into a proxy and returns the object itself, which suits large immutable data or third-party instances that do not need reactivity[15]; since reads and writes do not go through a proxy, mutating a marked object does not trigger dependency updates, and if the UI depends on changes to its contents, the application layer needs to notify explicitly or replace the outer reference. The table below summarizes the results of common operations, where "Yes" means the operation goes through the proxy and can trigger the corresponding dependencies, and "No" means the operation bypasses the tracking path.
+
+| Operation                                                  | Triggers reactive update | Notes                                                                                 |
+| ---------------------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------- |
+| Mutating an existing property of a reactive object         | Yes                      | Goes through Proxy's write interception                                               |
+| Adding or deleting a property of a reactive object         | Yes                      | Trigger types include add and delete                                                  |
+| Mutating a reactive array element or collection contents   | Yes                      | Arrays, Map, and Set are supported collection types                                   |
+| Destructuring a primitive-valued property of `reactive`    | No                       | The local variable no longer goes through the source object's read/write interception |
+| Replacing the entire reactive object with a new proxy      | No                       | Tracking relationships on the old reference do not migrate to the new object          |
+| Directly mutating an original object that is not proxied   | No                       | Only reads and writes on the proxy are tracked                                        |
+| Mutating an internal property via `shallowRef`             | No                       | The shallow API tracks only replacement of the root `.value`                          |
+| Mutating an internal property of a `markRaw`-marked object | No                       | The object is never converted into a proxy, so reads and writes bypass tracking       |
+
+These limitations do not mean you should avoid `reactive`; they define the basic rules of state design: keep proxy references stable, use `ref` when primitive values need to be reactive, and deliberately choose shallow reactivity for large immutable data. When compatibility with old environments that lack Proxy is required, Vue 3's approach does not apply[5]. With these boundaries understood, we can turn to the React side: in the pull model, after a state update, component execution and reconciliation identify what changed, and Fiber determines how that work is organized.
+
+---
+
+## 3. React's Reconciliation and Fiber
+
+Vue records dependencies during rendering, so a state change can be traced directly to a component; React takes another route, where a state update triggers the component to execute again, and a reconciliation process then compares the old and new element trees. This chapter first explains the default scope of re-rendering and memoization, then explains the reconciliation rules, Fiber's linked-list structure, double buffering, and why these structures become the prerequisite for scheduling capability.
+
+### 3.1 setState and Re-rendering
+
+React represents the UI as a component tree. A change in state or props triggers a render: React calls the component function to obtain a new element tree, then compares it with the previous result; by default, when a parent component re-renders, the child components nested inside it also re-render[11]. Both function components and class components follow this default path; the difference is that function components store state through Hooks, while class components update state through the instance and `setState`.
+
+The batching behavior of state updates changed in React 18. The React documentation states that before automatic batching, only multiple state updates inside React event handlers were merged; updates in Promises, `setTimeout`, and native event handlers were not merged by default. After React 18 introduced automatic batching, multiple state updates in these scenarios are also merged into a single re-render[10]. Batching reduces the number of renders for the same input, but it does not change the basic model of "re-executing the component and comparing changes from the element tree."
+
+`React.memo` provides a skip entry point for the default re-render: when props have not changed, the wrapped component skips re-rendering; the default comparison uses `Object.is` on each prop in turn, and arrays, objects, and functions are compared by reference, so objects or functions created during rendering are judged as changed[11]. The documentation also cautions that `memo` is only a performance optimization, and component behavior should not depend on it for correctness; when props are a new reference every time, `memo` is essentially ineffective, and it needs to be combined with `useMemo`, `useCallback`, or a restructured component to stabilize references[11].
+
+### 3.2 The Reconciliation Process
+
+Reconciliation compares the old and new element trees and decides which nodes to reuse and which to update, insert, or delete. The optimal complexity of a general tree-editing algorithm is very high, so React uses a heuristic algorithm based on two assumptions to keep the complexity at O(n): elements of different types produce different trees; developers can use `key` to hint which child elements remain stable across renders[8]. These two assumptions let React compare child nodes in order within the same level, without attempting to search across levels for matches.
+
+When the root element type changes, React destroys the old tree and builds a new one, and the component state on the old tree is lost; within the same level, nodes of the same type with matching `key` are reused, while nodes whose type or key does not match are rebuilt[8]. A key in a list is therefore not just a performance hint but part of component identity: when array indices are used as keys, insertion or sorting shifts the keys of subsequent elements as a whole, so components that could have been reused are treated as new nodes or reused incorrectly, and component state such as uncontrolled inputs may become misaligned[8].
+
+Reconciliation and commit are separate phases. The React Fiber documentation distinguishes the two as the reconciler and the renderer: the reconciler computes which parts of the tree have changed, and the renderer updates the actual rendering target based on the result[9]. React 18's concurrent rendering further explains that the render phase can start, pause, resume, or even be abandoned, but DOM modifications wait until the whole tree has been evaluated, ensuring that even if rendering is interrupted, the screen never shows a half-updated state[10]. This distinction is the foundation for understanding Fiber and time slicing.
+
+### 3.3 The Fiber Linked List
+
+Recursive rendering of a component tree can be imagined as a chain of function calls: each component function calls its child components as it executes, and the call relationships are held by the JavaScript call stack. Once recursion begins, the call stack runs until it is empty; there is no way to save the call progress like an ordinary object and yield the main thread midway. Fiber's core idea is to reimplement a component-oriented call stack: each Fiber node corresponds to a unit of work and stores the component type, inputs, outputs, and tree relationships; Fiber nodes are connected by three fields, `child`, `sibling`, and `return`, where `child` points to the first child node, `sibling` points to the next sibling node, and `return` points to the parent node, equivalent to the return address of a stack frame[9].
+
+This representation rewrites the recursive tree as a linked-list traversal. The work loop processes the current node; when it needs to descend into a child, it advances along `child`; after the child is processed, it visits siblings along `sibling`; when those are done, it returns to the parent along `return`. Because the traversal position is stored in the Fiber object, the scheduler can pause after processing a unit of work, hand control back to the browser, and later resume from the saved position without waiting for the entire tree's call stack to empty[9]. The Fiber documentation summarizes this capability as incremental rendering: splitting rendering work into chunks and spreading them across multiple frames; it also supports pausing, abandoning, or reusing work when new updates arrive, and assigning priorities to different work[9].
+
+The linked-list structure solves "whether work can be paused and resumed," but it does not specify "when to pause" and "which item to do first." Those policies belong to the scheduler; and for paused work to be picked up again, a mechanism for preserving the state of two trees is also needed, which is double buffering.
+
+### 3.4 Double Buffering
+
+React maintains at most two Fiber nodes per component instance: `current` corresponds to the committed node currently on screen, and `workInProgress` corresponds to the working node being built; the two form the current tree and the work tree respectively. The two nodes of the same component reference each other through the `alternate` field, and when creating a new working node, React tries to reuse the existing alternate node to reduce object allocation[9]. When an update begins, React builds the work tree starting from the current tree, and the computation can advance node by node; once complete, a single commit switches the screen to the new tree.
+
+Double buffering guarantees the atomicity of the commit. While the work tree is being built, `current` still represents the complete, usable UI on screen; even if concurrent rendering pauses or abandons the work tree midway, the current UI does not become half new and half old. The React 18 documentation states that concurrent rendering defers DOM modifications until the whole tree has been evaluated, thereby keeping the UI consistent when rendering is interrupted[10]. This is similar to Vue comparing old and new vnodes at the component level: both need to retain the old UI description to compute differences; the difference is that React's double buffering operates at the whole-tree level and serves interruptible traversal across components, whereas Vue's patch scope usually falls within the subtree of the triggered component[3][9].
+
+Double buffering also carries a cost. Each component instance may have both a current node and a working node at the same time, and node objects, effect flags, and priority information all need to be maintained; implementation and debugging complexity is higher than direct recursion. Fiber is therefore a structure with runtime cost that serves scheduling goals; it cannot be treated as a zero-cost performance switch.
+
+### 3.5 Why Fiber Is Needed
+
+Putting React's updates back in the context of a single-threaded browser makes Fiber's motivation straightforward. When a large component tree is rendered synchronously and recursively, once execution begins, the main thread must complete component function calls, reconciliation, and DOM operations continuously, and cannot handle input or animation during that time; the larger the component tree, the longer the continuous time a single update occupies. Fiber splits work into interruptible units of work, allowing the scheduler to check between units whether to yield the main thread, and to abandon stale work or prioritize more urgent work when new updates arrive[9].
+
+A distinction must be drawn between structural capability and default behavior. React 17's default rendering is a synchronous transaction; before concurrent features were added in React 18, updates were still rendered as a single, uninterrupted synchronous transaction, and only when concurrent features are used does rendering enter the interruptible concurrent rendering path[10]. Therefore, the claim that "using Fiber means it won't lag" skips the layer of whether scheduling policies are enabled. Fiber provides the structural foundation for capabilities such as concurrent rendering, transition updates, and Suspense; whether rendering is actually interruptible and which updates can be interrupted depends on whether the application uses the corresponding features and how it divides update priorities.
+
+The React 18 documentation also notes that concurrent rendering is close to a breaking change in behavior, because components may be interrupted or replayed between attempts, and some components need adjusted effect code or additional tests before they can be enabled safely[10]. This explains Fiber's runtime cost: beyond implementation complexity, there are semantic changes developers need to understand. Placing this capability and its cost on the timeline of the next chapter allows a direct comparison with Vue's microtask scheduling.
+
+---
+
+## 4. Scheduling and Priority
+
+Chapter 3 explained how Fiber makes rendering work pausable and resumable; pausability only provides the structural precondition, and what actually affects the experience is how work coexists with the browser's frame budget. This chapter first establishes the time constraints within a frame, then compares Vue's microtask queue, React's concurrent rendering, and how the two handle priority.
+
+### 4.1 Browser Frame Budget
+
+A screen with a 60 Hz refresh rate produces a new frame every 1000 ÷ 60 ≈ 16.67 ms. Within one frame period, the browser needs to handle input events, execute JavaScript, compute styles, lay out, paint, and composite; if a JavaScript task on the main thread holds execution for a long time, input callbacks and painting are delayed. web.dev defines tasks on the main thread longer than 50 ms as long tasks, and calls the portion of a task exceeding 50 ms the blocking period[13]. 50 ms is the threshold for diagnosing long tasks, not the per-frame budget; at 60 Hz the total time available per frame is about 16.67 ms, and style, layout, and painting must still be subtracted.
+
+The time constraint can be compared directly using task length and frame period. A continuous task of T = 50 ms spans 50 ÷ 16.67 ≈ 3.00 frame periods at 60 Hz; during this time, new input events must queue until the task ends, and the browser has no opportunity to commit a new frame. Splitting the same 50 ms into five 10 ms tasks, yielding the main thread in between, leaves the total computation unchanged, but the browser can handle input and painting between tasks, improving both the long-task metric and input latency. This example shows that scheduling discussions need to focus on continuous occupancy time and where tasks yield; total workload alone cannot explain the experience.
+
+This also sets up the divergence between the two frameworks: Vue merges updates in the same round into a microtask and executes them continuously, which suits completing a batch of small and medium updates quickly; React uses Fiber and concurrent features to split long renders into interruptible units of work, attempting to preserve the opportunity to respond to input while rendering is not yet complete. The two strategies give different answers to "when to yield the main thread."
+
+### 4.2 Vue's Microtask Queue
+
+Vue 3's component update jobs enter the same queue, deduplicated by `queueJob`, ordered by increasing job id, and flushed via `flushJobs` triggered by a Promise microtask[6]. `nextTick` returns the current flush Promise or an already resolved Promise, allowing the caller to continue executing code after the DOM update; the documentation also presents `nextTick` as a global API for waiting for DOM updates to complete[1][6]. Modifying multiple reactive fields consecutively within the same synchronous event handler schedules only one flush, and the update order is determined by queue order, with parent components executing before child components[6].
+
+Microtasks run after the current task ends and before the browser's next rendering opportunity, so a batch of updates in the same round is usually completed together before the next frame is painted, and the UI does not show intermediate states. This design is very well suited to high-frequency local updates: when an input event modifies multiple fields at once, the component merges the updates into one, dependency tracking has already narrowed the set of components that execute, and the queue handles merging and ordering. The queue's ordering rule comes from component id, not a user-declared update priority; in the scheduler source of the verified version, the main queue is a single job queue inserted by id, with no separate priority tiers for different interaction types[6].
+
+The limitations are equally clear. A microtask flush runs through the entire queue in one continuous stretch; if a single component contains a huge subtree or expensive computation, the scheduler will not split it midway through component execution, nor will it yield the main thread for input events; once this round exceeds the frame budget, the browser still has to wait for the entire microtask to finish. `nextTick` solves "wait for the update to complete," not "split a long update into shorter pieces." When the main thread needs to be yielded, the problem goes beyond Vue's core scheduler and requires component splitting, virtualization, moving computation off the render path, or browser scheduling APIs.
+
+### 4.3 React's Time Slicing
+
+Time slicing divides rendering work into multiple small segments, checking at the boundary after each segment whether to yield the main thread so the browser has an opportunity to handle input and painting. This capability relies on Fiber's interruptible traversal: a recursive call stack cannot save progress midway, whereas the Fiber linked list stores the current position in node objects, so the scheduler can pause after a unit of work ends and later resume from the same position[9]. The React Fiber documentation lists incremental rendering as a primary goal, namely splitting rendering work into chunks and spreading them across multiple frames[9].
+
+React 18 exposes concurrent rendering as an optional capability. The documentation explains that concurrent rendering lets React start rendering an update, pause midway, and later continue, or even abandon in-progress work when a new update arrives; to keep the UI consistent, DOM modifications still wait until the whole tree has been evaluated[10]. When concurrent features are not used, React 18 updates still execute as synchronous transactions, consistent with earlier versions[10]. Therefore, enabling time slicing depends on concurrent features; Fiber provides the interruptible structural foundation.
+
+Slice length is a trade-off. If slices are too small, the scheduling overhead of yielding and resuming takes a larger share; if slices are too large, a single segment may still approach or exceed the frame budget, and input latency improves only marginally. React's scheduling implementation must choose an internal work budget between the two, and the specific value changes with implementation and version; what application developers can control is update priority, component workload, and whether concurrent features are enabled[9][10]. Time slicing also does not reduce total computation; it changes how long tasks are arranged on the main thread. Moving expensive computation off the render path still requires application-level handling.
+
+### 4.4 Priority and Starvation
+
+React 18 introduced transitions to describe the difference between urgent and non-urgent updates. Direct interactions such as input, clicks, and key presses are urgent updates; switching from one view to another, filtering results, and rendering a costly list can be marked as transition updates. `startTransition` marks the state updates within it as non-urgent; when a more urgent input arrives, the transition render is interrupted, and React discards the unfinished old work and handles the latest update[10]. This provides a framework-level mechanism for "keeping the input box responsive while the result list updates later."
+
+Priority scheduling needs to handle the problem of low-priority work being continuously interrupted. If the user types continuously, transition updates are repeatedly interrupted by new input and restarted, and low-priority results may be delayed for a long time; if a transition contains content that needs immediate feedback, the experience actually gets worse. The documentation's typical usage is to treat the input box's own state update as an urgent update and put updates to derived content such as filtered results into `startTransition`[10]. This shows that priority needs to be assigned to specific update types: developers must judge which state changes are immediate feedback and which can be deferred, and avoid putting critical feedback into a transition that can be discarded.
+
+Vue 3's core scheduler uses a single queue ordered by id, with no built-in transition priority tiers[6]. Achieving an effect like "input responds first, heavy results later" in a Vue application usually relies on splitting components and state: let the input box and the result list read different reactive state so that the result list's patch scope does not cover the input; use debouncing, chunking, or moving work off the main thread for heavy computation. In the scheduler source of the verified version, priority control has not entered the main queue model, and the application layer needs to arrange update order through component boundaries and state splitting[6]. The table below compares the two scheduling paths side by side.
+
+| Dimension          | Vue 3 Scheduling                                               | React 18 Scheduling                                                                               |
+| ------------------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Execution timing   | Batched flush via microtask queue                              | Synchronous transaction by default; interruptible rendering when concurrent features are used     |
+| Interruptibility   | Jobs in the queue execute continuously without yielding midway | Fiber supports pausing, resuming, or abandoning at unit-of-work boundaries                        |
+| Batching           | Deduplicated and merged within the same round of tasks         | Automatic batching merges multiple state updates                                                  |
+| Priority           | Main queue ordered by job id, no built-in transition tier      | Urgent and transition updates are distinguished; transitions can be interrupted by urgent updates |
+| Suitable scenarios | Local, small-to-medium continuous updates                      | Large renders that need to keep input responsive                                                  |
+
+The table presents the default designs of the two schedulers and React 18's optional path; it does not mean the implementation details contain only these rows. Putting scheduling differences back into the component update scenario also requires looking at how lists and keys affect actual comparison and movement.
+
+---
+
+## 5. List and Component Updates
+
+Scheduling is concerned with when updates execute, while lists put update scope, key reuse, diffing, and DOM movement into a single scenario. This chapter uses lists as a cross-section to compare the identity role of keys, Vue's keyed diff implementation, and React's reconciliation rules, and to clear up several common misconceptions.
+
+### 5.1 key and diff
+
+A key is an identity hint for sibling nodes. When React compares child elements, it uses the key to match the same node between the old and new lists; matched nodes can reuse their Fiber and DOM, unmatched new nodes are created, and old nodes are deleted[8]. Vue's list rendering uses an in-place patch strategy by default: if the data order changes, Vue updates each element in place with the new content at the corresponding index; only when a stable key is provided can Vue track node identity and reuse and reorder existing elements[4]. Both sides support keys, but their default behavior differs: Vue emphasizes in-place updates when keys are missing, while React may produce incorrect reuse or state misalignment without stable identity[4][8].
+
+Key values should be unique and stable among sibling nodes at the same level, typically using the data record's ID directly[8]. The React documentation specifically warns that using array indices as keys can work when the list does not reorder, but reordering becomes slower and may misalign component state, for example when the value of an uncontrolled input follows the wrong row[8]; the Vue documentation likewise recommends providing keys in lists that contain components or stateful DOM[4]. Keys must also be bound to the correct element: when Vue's `v-for` is used on a template fragment, the key needs to be placed on the `<template>` container[4].
+
+| Scenario                   | Recommended key     | Consequence of missing a stable key                             |
+| -------------------------- | ------------------- | --------------------------------------------------------------- |
+| Static list, no reordering | Index is acceptable | Little impact when there are no insertions or deletions         |
+| Insertable, deletable      | Business-unique ID  | Subsequent node identities shift, component state may misalign  |
+| Sortable, filterable       | Business-unique ID  | Nodes are rebuilt or incorrectly reused, DOM movement increases |
+| Paginated loading          | Business-unique ID  | Data across pages may incorrectly reuse old nodes               |
+
+Behind this table is a single rule: the key determines identity matching, which in turn determines the reuse of component instances and DOM nodes; it does not prevent a parent component from re-executing because of its own state changes, nor does adding a key mean reconciliation can be skipped[8][11]. Once the role of keys is understood, we can look at how the two frameworks compute differences when stable keys are present.
+
+### 5.2 Vue's patch
+
+Vue's renderer first decides whether nodes can be reused based on the type and key of the old and new vnodes, then updates attributes, events, and children according to node type[3]. For a keyed child list, `patchKeyedChildren` in the Vue 3 source first syncs the common prefix from the head, then the common suffix from the tail; for the remaining part it builds a map from new node keys to indices, traverses old nodes to find reusable items, records the relationship between new and old indices, and deletes nodes that do not exist in the new list[7]. If a change in the relative order of nodes is detected, the source calls `getSequence` to compute the longest stable subsequence and places nodes from back to front, so that nodes outside that subsequence produce move operations while the rest keep their relative positions[7].
+
+Compiler optimizations and runtime diffing together reduce the work of list updates. The Vue template compiler marks static nodes and hoists static subtrees, attaches patch flags at dynamic bindings, and collects dynamically flagged descendants within a block into a flat array, so updates traverse only the flattened block tree and skip static parts[3]. These optimizations rely on the compiler's knowledge of template structure, which is an advantage of Vue as a "compile plus runtime" framework; they do not change the worst-case traversal requirements of keyed diff.
+
+Vue's patch therefore has two layers of cost that need to be considered separately. The longest increasing subsequence reduces the number of DOM moves, while node matching, old/new index mapping, and traversal still scale with list size; the trigger scope reduces the number of scheduled components, but if a component receives an entire new list, patch still processes the list nodes[3][7]. Mixing the two layers leads to the mistaken belief that dependency tracking can replace diffing, or that compiler optimizations can turn arbitrary list updates into constant cost.
+
+### 5.3 React's Reconciliation
+
+React's child reconciliation happens within the same level. For lists, React matches old and new children by key, reuses matched Fibers, creates new nodes, and deletes old nodes; without keys it compares by position, and once types differ it rebuilds the subtree[8]. The heuristic rules of reconciliation mean that moving across levels does not preserve component instances, because React only compares children at the same level[8]. The Fiber architecture organizes this reconciliation work as a traversal of the work tree; the current tree and the work tree are linked through alternate, and unfinished work can pause at scheduling boundaries[9].
+
+By default, a parent component's state update re-executes the parent and its nested children; a row component wrapped in `React.memo` skips its function body when props are unchanged, but the parent still has to traverse children and compare props[11]. This is why adding `memo` to every row can significantly reduce component executions without necessarily bringing the cost of a large list update down to the same order as the number of triggered components: reconciliation visits and prop comparisons still occur per child element, unless virtualization or structural splitting reduces the number of mounted children[11]. If list data comes from an external subscription and only subscribed rows update, the trigger scope may shrink; this is a change brought by the state architecture and cannot be attributed directly to `memo`.
+
+### 5.4 Common Misconceptions
+
+The first misconception equates Vue's reactivity with "no diff needed." Vue still creates vnodes and uses patch to compare old and new trees; dependency tracking determines which components are scheduled for update, compiler optimizations reduce the nodes that need comparison, and there is no shortcut inside a component that skips the virtual DOM[2][3].
+
+The second misconception equates Fiber with "automatically no jank." Fiber's unit-of-work structure provides the basis for interruption and scheduling, but React 18 only enters interruptible rendering when concurrent features are used; updates that do not use concurrent features still execute as synchronous transactions[9][10]. Fiber also does not make a single pure computation faster; what it changes is whether work can yield the main thread at boundaries.
+
+The third misconception holds that keys can optimize render counts. Keys determine node identity and reuse; when a parent component re-renders, keyed child components still participate in reconciliation; whether keys are stable affects node reuse, DOM movement, and whether component state is correct[8][11].
+
+The fourth misconception holds that `memo` always improves performance. `memo` compares each prop with `Object.is` by default, and objects, arrays, or functions newly created during rendering make the comparison fail; comparison itself also has a cost, and the benefit is limited when component rendering is very light[11]. The React documentation recommends using memoization only when a component frequently re-renders with the same props and its rendering logic is expensive[11].
+
+The fifth misconception describes Vue's updates as node-level. Vue's trigger unit is the component render effect, and the virtual DOM subtree inside a component still goes through patch; the so-called fine granularity means dependency tracking excludes unrelated components from scheduling, while comparisons inside components still occur[2][3].
+
+The sixth misconception treats concurrent rendering as React 18's default behavior. React 18's concurrent rendering must be enabled by concurrent features, and some components may need adjustments to effects and state logic in concurrent mode; the documentation recommends migrating gradually with Strict Mode and testing[10]. By distinguishing trigger scope, component execution cost, and main-thread blocking time, these mechanisms will not be conflated; the next chapter turns these differences into observable metrics.
+
+---
+
+## 6. Performance Observation
+
+Chapter 5 cleared up several concepts—trigger scope, execution cost, and node reuse—and performance judgments need to turn these concepts into repeatable observations. This chapter explains render counts, Vue Devtools, React Profiler, and a unified metric definition, providing measurement conventions for the cost model in Chapter 7.
+
+### 6.1 Render Counts
+
+Render counts record how many times each component executes under which interactions, and whether those executions occur during initial mount or subsequent updates. Counting is the most direct way to observe trigger scope: recording the component name and a timestamp at the entry of a component function or render function shows whether an input triggered the parent component, the entire list, or a single row component. Counts need to correspond to a fixed sequence of operations, such as "type one character in the input box," "update one row's state," or "toggle the filter condition," otherwise numbers from different runs are not comparable.
+
+Counts only answer the scope question and cannot represent total cost. A component function may execute once and do only a little string concatenation, or it may contain expensive computation; after Vue's render effect re-executes, there is still an in-component patch, and React's component function call is accompanied by reconciliation and commit[3][8]. Only by observing render counts together with timing can we judge whether an optimization reduces the main overhead. Logs and instrumentation in production have their own cost and need sampling or should be enabled only in development builds, so that observation tools do not change the behavior of the object under test.
+
+### 6.2 Vue Devtools
+
+The components panel in Vue Devtools is suitable for observing the component tree, props, state, and update scope. After modifying a reactive field, observing which components re-render directly verifies whether dependency tracking narrows updates to the expected components. When further confirmation of dependencies is needed, Vue provides the component debugging hooks `onRenderTracked` and `onRenderTriggered` in development mode; the callback arguments include the target object, type, and key of the dependency event, which can show which properties were tracked during component rendering and which modification triggered the re-render[2].
+
+The tool's resolution needs to be understood honestly. Vue Devtools' component-level view can show which components participated in an update, but in-component patch details, individual function call timings, and browser paint timings are not fully presented; to confirm script time, long tasks, and the distribution of rendering and painting, combine it with the browser Performance panel and observe main-thread tasks and frame times on the same timeline[13]. When using Devtools, first fix the operation script and clear old records, then map observations to the number of page interactions, to avoid counting leftover logs from the previous operation in the current sample.
+
+### 6.3 React Profiler
+
+React provides the `<Profiler>` component for programmatically measuring the rendering performance of a subtree. It takes an `id` and an `onRender` callback; whenever a component in the wrapped subtree updates and commits, React calls the callback with `phase`, `actualDuration`, `baseDuration`, `startTime`, and `commitTime`[12]. `phase` distinguishes mount, update, and nested update; `actualDuration` is the time spent rendering that subtree and its descendants in the current update, and `baseDuration` estimates the cost of re-rendering the entire subtree without optimization based on the most recent render times of the components in the tree; comparing the two shows whether `memo` and `useMemo` reduced actual render time[12].
+
+The Profiler panel in React DevTools provides a similar interactive render analysis view, suitable for locating which commit and which component took up the main render time[12]. Two points are easy to misread in use: `<Profiler>` is enabled by default in development builds, production profiling is not enabled by default in production builds, and a dedicated profiling build is needed to collect production data[12]; the callback time measures React's work rendering the subtree, while browser layout, paint, and compositing happen after commit and need to be viewed together with the browser Performance panel and long task metrics[12][13]. In addition, `<Profiler>` itself adds some overhead to the wrapped subtree, and this must be counted as observation cost when measuring production behavior.
+
+### 6.4 Metric Definitions
+
+It is clearer to divide observation into three layers: render counts answer update scope, framework timing answers the computation cost of a component or subtree, and user metrics answer whether input and paint are blocked. All three need to be viewed together; looking at any one alone easily leads to one-sided conclusions. For example, if component executions decrease but each execution becomes more expensive, framework time may rise; if framework time decreases but layout thrashing is triggered after commit, users still feel jank.
+
+Long tasks are a main-thread-level metric. Tasks longer than 50 ms are marked as long tasks in the Chrome performance profiler, and the task's total duration minus 50 ms is the blocking period; the longer the blocking period, the more likely user interactions feel unresponsive because the main thread is occupied[13]. Core Web Vitals provides itemized metrics aimed at real users: Largest Contentful Paint (LCP) measures loading performance, with a good threshold of within 2.5 seconds; Interaction to Next Paint (INP) measures interactivity, with a good threshold of no more than 200 ms; Cumulative Layout Shift (CLS) measures visual stability, with a good threshold of no more than 0.1; the official recommendation is to evaluate at the 75th percentile and separately for mobile and desktop[14]. In 2024, INP became a stable Core Web Vitals metric and replaced First Input Delay (FID), so current data should use INP as the responsiveness metric[14].
+
+| Metric                             | Observation tool                    | Question answered                    | Notes                                                         |
+| ---------------------------------- | ----------------------------------- | ------------------------------------ | ------------------------------------------------------------- |
+| Render counts                      | Component counters, debug hooks     | How large is the update scope        | Distinguish mount from update, watch instrumentation overhead |
+| React `actualDuration`             | `<Profiler>`, React DevTools        | Time for React to render the subtree | Not enabled in production builds by default                   |
+| React `baseDuration`               | `<Profiler>`                        | Estimated cost without memoization   | Used to compare with `actualDuration`                         |
+| Component-level update observation | Vue Devtools, render tracking hooks | Which components re-executed         | In-component patch details require Performance                |
+| Long tasks and blocking period     | Performance panel, Long Tasks       | Whether input and paint are blocked  | Threshold 50 ms, blocking period is the excess                |
+| INP, LCP, CLS                      | Real user monitoring, CrUX          | Actual user experience               | 75th percentile, grouped by device type                       |
+
+This table shows that each metric serves a different question and does not require collecting all data in every investigation. Grouping and percentiles reflect experience better than site-wide averages: list pages and static pages have different update patterns, and mixing them in an average masks slow pages; averages also dilute a small number of severely janky interactions, so observing the 75th percentile and higher percentiles is more meaningful[14]. With these definitions in place, the worked examples in the next chapter can clearly distinguish assumed parameters, formula calculations, and items that need measurement.
+
+---
+
+## 7. Complete Example
+
+Chapter 6 established the observation metrics; this chapter uses the same order list to build a reproducible cost model. All timing parameters in the model are explicitly labeled assumptions, used to show how trigger scope enters the formula; they do not represent benchmark results for any real device or version, and readers should replace the symbols in the formulas with their own measurements.
+
+### 7.1 List Scenario
+
+Assume the page displays N = 1,000 order rows, each rendered by a row component containing 20 text and status fields; a timer modifies the `status` field of one row every 100 ms; the page also contains a search box that accepts user input. Keep the data, browser, and operation sequence consistent across comparisons, use browser developer tools to throttle the CPU by 4x to simulate a low-to-mid-range device, and record component function execution counts, script time, and long tasks. To make each run comparable, the data content is fixed, the update target is fixed to the same row, and the observation window is fixed to 20 consecutive state updates.
+
+| Parameter                                      | Symbol | Value             | Assumption Notes                                                      |
+| ---------------------------------------------- | ------ | ----------------- | --------------------------------------------------------------------- |
+| Number of list rows                            | N      | 1,000 rows        | One row component per row                                             |
+| Fields per row                                 | —      | 20                | Text and status labels                                                |
+| Update frequency                               | f      | Once every 100 ms | Only one row's `status` is modified each time                         |
+| Row component execution cost                   | b      | 0.03 ms/row       | Assumed parameter for the agreed device and 4x CPU throttling         |
+| Single-row patch cost                          | p      | 0.02 ms/row       | vnode comparison and attribute updates, excluding layout and painting |
+| React per-child reconciliation comparison cost | d      | 0.004 ms/element  | key and props comparison, excluding row component function execution  |
+| React parent component execution cost          | a      | 0.03 ms/run       | Execution cost of the parent component holding the list state         |
+| 60 Hz frame period                             | F      | 16.67 ms/frame    | Derived from 1000 ÷ 60, rounded to two decimal places                 |
+
+The assumptions in the table must be read together with their invalidation conditions. b, p, d, and a all depend on component implementation, data structures, and device performance; if a row component contains expensive computation, b will be far greater than 0.03 ms; if DOM updates trigger extensive layout, p will underestimate the actual cost; if the parent component is not memoized, a may also be larger. The model counts only component function execution, child element comparison, and single-row patching, excluding GC, scheduler overhead, style computation, layout, and painting; these omitted items may account for a significant share of total browser time. Only when these parameters and invalidation conditions are written down clearly do the comparison results have a reproducible basis.
+
+### 7.2 Vue Version
+
+The Vue version puts the order array in a `reactive` object; the row component reads the fields of its own row, and the timer modifies only the `status` property of the target row. Dependency collection happens when the row component renders, and the target row's render effect subscribes to that row's fields; when the modification occurs, only that row's render effect enters the scheduling queue, and the other 999 rows are outside the trigger scope.
+
+```js
+import { reactive } from 'vue'
+
+const state = reactive({ orders: [] })
+
+function updateOne(id, status) {
+  const order = state.orders.find((item) => item.id === id)
+  if (order) {
+    order.status = status
+  }
+}
+```
+
+The row component still has to compare and patch its own row internally, so the framework-side cost of a single update consists of that row component's execution plus the single-row patch. Using the parameters from Section 7.1, the cost of a single-row update in Vue is:
+
+T_Vue = 1 × b + 1 × p = 0.03 + 0.02 = 0.05 ms
+
+Here the component function execution count is 1, corresponding to the triggered row component. The initialization phase also has the cost of setting up reactive proxies: `reactive` creates proxies only when nested objects are accessed, and wrapping is triggered when the row component first renders and reads fields [1]; if 1,000 rows mount at once and read 20 fields per row, the first render processes proxies and dependency records proportional to the number of visible rows and fields. When rendering 1,000 rows in bulk, this initialization work must be counted toward first-screen cost; using virtualization to mount only the few visible rows can reduce both initialization and subsequent update work.
+
+### 7.3 React Version and Comparison
+
+The React version puts the order array in the parent component's state. When the timer updates one row, the parent component generates a new array via mapping, creating a new object only for the target row while the remaining rows keep their original references; after the parent component re-renders, all row components re-execute by default. After adding `React.memo` to the row component, the props references of unchanged rows remain stable, the `Object.is` comparison passes, and the row component function body is skipped; the target row's object reference changes, so only that row re-executes [11].
+
+```jsx
+const Row = React.memo(function Row({ item }) {
+  return (
+    <li>
+      {item.name}: {item.status}
+    </li>
+  )
+})
+
+function OrderList({ initialOrders }) {
+  const [orders, setOrders] = React.useState(initialOrders)
+
+  function updateOne(id, status) {
+    setOrders((current) => current.map((item) => (item.id === id ? { ...item, status } : item)))
+  }
+
+  return (
+    <ul>
+      {orders.map((item) => (
+        <Row key={item.id} item={item} />
+      ))}
+    </ul>
+  )
+}
+```
+
+Without `memo`, the parent component executes once, each of the 1,000 row components executes once, and React also performs reconciliation comparison on 1,000 child elements; with `memo`, the parent component still executes once, the 1,000 child elements still participate in reconciliation and props comparison, and the row component function body executes only once. Using the assumed parameters:
+
+T_React_no_memo = a + N × b + N × d + p = 0.03 + 1,000 × 0.03 + 1,000 × 0.004 + 0.02 = 34.05 ms
+
+T_React_with_memo = a + N × d + 1 × b + p = 0.03 + 4 + 0.03 + 0.02 = 4.08 ms
+
+T_Vue = 0.05 ms
+
+| Implementation          | Component Function Execution Count | Cost Formula          | Script Time (per assumed parameters) |
+| ----------------------- | ---------------------------------- | --------------------- | ------------------------------------ |
+| Vue single-row update   | 1                                  | 1 × b + 1 × p         | 0.05 ms                              |
+| React default (no memo) | 1,001                              | a + N × b + N × d + p | 34.05 ms                             |
+| React with memo         | 2                                  | a + N × d + 1 × b + p | 4.08 ms                              |
+
+Every number in the table can be recomputed from the parameters in Section 7.1. React with `memo` has a component function execution count of 2: the parent component executes once, and the changed row component executes once; the remaining 999 rows undergo only props comparison and reconciliation, with no function body execution. Against the 60 Hz frame period, 34.05 ÷ 16.67 ≈ 2.04, so a single update on the default path spans about two frame periods; if this happens on every update, input and animation will keep waiting on the main thread. The model also yields a testable threshold: with the other parameters unchanged, for React with `memo` to stay within the single-frame budget F, we need a + N × d + b + p ≤ 16.67, i.e., 0.03 + 1,000 × d + 0.03 + 0.02 ≤ 16.67, which gives d ≤ 0.01659 ms/element; when d exceeds this value, reconciliation alone will fill a frame even if most row component function bodies are skipped.
+
+A further sensitivity calculation: if virtualization reduces the mounted row count from 1,000 rows to V = 20 rows, the cost of React with `memo` becomes a + V × d + b + p = 0.03 + 20 × 0.004 + 0.03 + 0.02 = 0.16 ms, a difference of 0.11 ms from Vue's 0.05 ms; the lower d is, the smaller this gap; the higher the row component execution cost b, the greater the benefit 999 × b of React skipping 999 row component executions. The model's assumptions need to be re-evaluated in the following situations: when component execution cost is far below or close to reconciliation cost, the benefit of skipping function bodies is drowned out by the N × d reconciliation cost; if Vue reads the entire array in a single component or parent component, it may also trigger a larger scope of component execution and patching; if React splits state into independently subscribing child components, the trigger scope shrinks; browser layout and painting, batching, and concurrent features are not counted, so real total time may be higher or lower than the model. With these conditions stated, the model can be used to locate cost sources, while the specific numbers still need to be replaced with actual measurements.
+
+<Compare label="Default update models of Vue and React" caption="Compares trigger scope and scheduling under the default paths; real projects can change these default costs through component splitting, memoization, virtualization, and concurrent features.">
+  <CompareItem label="Vue 3" title="Dependency push and microtask flushing">
+
+Vue collects dependencies when a component renders, and after data changes it notifies the render effects that read that data. Update tasks enter the microtask queue, where tasks of the same kind are deduplicated and sorted by id, completing the in-component patch before the browser's next render.
+
+Components still use a virtual DOM internally; what dependency tracking narrows is the scope of components that get scheduled.
+
+  </CompareItem>
+  <CompareItem label="React 18" title="Pull-based reconciliation and optional concurrency" tone="mint">
+
+React marks components through state updates, re-executes the parent component and its nested subtree by default, and then reconciles by comparing the old and new element trees. React 18's concurrent features let rendering pause and resume at work-unit boundaries, but the application must explicitly enable them.
+
+Fiber and double buffering provide the structural foundation; the default synchronous path does not automatically perform time slicing.
+
+  </CompareItem>
+</Compare>
+
+The `<Compare>` component puts the differences between the two default paths into a single comparison card: on the Vue side, cost starts from dependency recording and lands on the triggered component and the in-component patch; on the React side, cost starts from parent component execution and lands on subtree reconciliation and optional interruptible scheduling. The worked example in Chapter 7 covers only one set of parameters; the next chapter organizes the symptoms corresponding to parameter changes, reference invalidation, and scheduling misuse.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+Chapter 7 broke a single update down into several computable pieces of work: component execution, reconciliation, and patch. In real projects, jank and incorrect updates usually show up as one of these pieces being abnormally amplified, or as reactive references and scheduling assumptions being broken. This chapter maps symptoms to causes, gives a troubleshooting order, and lists optimization techniques, so that mechanism-level judgment can be turned into executable inspection steps.
+
+### 8.1 Failure Mode Table
+
+The table below lists common symptoms related to the update model, along with possible causes, inspection methods, and directions for fixes. The table is meant to narrow the troubleshooting scope, not to replace concrete measurement; the same symptom may come from several causes stacked together, and each needs to be confirmed one by one in the order given in Section 8.2.
+
+| Symptom                                             | Possible Cause                                                  | Inspection Method                                                     | Fix Direction                                                         |
+| --------------------------------------------------- | --------------------------------------------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Input jank but CPU usage is not high                | Large component renders synchronously, long task blocks         | Check long tasks and blocking periods in the Performance panel        | Split components, virtualize, move heavy computation out of rendering |
+| Vue view does not update after a field is modified  | Destructured a primitive-valued property or used the raw object | Check whether the proxy reference and the read location are preserved | Keep the `reactive` reference stable; use `ref` for primitives        |
+| Vue update scope exceeds expectations               | Component reads the whole list or unrelated fields              | Use render tracking hooks to inspect dependency events                | Narrow the read scope, split state and components                     |
+| React list state is misaligned                      | Using array index as key                                        | Check whether keys stay stable across reordering                      | Use a business-unique ID, check where the key is bound                |
+| React `memo` does not take effect                   | props are new objects or new functions on every render          | Check props references and component execution counts                 | Stabilize references, use `useMemo` or `useCallback` when needed      |
+| React update still executes the whole list          | State lives in a top-level parent, children are not split       | Check component execution counts and where state lives                | Push state down, split child components, virtualize                   |
+| Behavior changes after enabling concurrent features | Transition updates get interrupted, effects replay              | Compare the default synchronous path with the concurrent path         | Check effect purity, add tests, migrate gradually                     |
+| First-screen render exceeds budget                  | Too many rows or component instances mounted initially          | Check first-screen component count and loading metrics                | Pagination, virtual lists, lazy loading and code splitting            |
+
+These symptoms fall into three categories. The first relates to reactive boundaries: destructuring in Vue, replacing a reference, or directly mutating the raw object cuts off dependencies, which shows up as "the data changed but the view does not move"; for this kind of problem, first confirm whether the read goes through the proxy. The second relates to execution scope: placing React state too high in the parent, or having a Vue component read the whole list, both widen the trigger scope, which shows up as abnormal component execution counts; you need to distinguish "the function executes many times" from "a single execution is expensive." The third relates to main-thread time: very large components, heavy computation, or effects replaying after concurrent features are enabled show up as long tasks, input delay, or behavior changes; when inspecting, combine the browser Performance panel with the framework Profiler, and avoid guessing from source code alone[10][12][13].
+
+### 8.2 Troubleshooting Order
+
+Troubleshooting starts with reproduction. Fix the data size, update frequency, browser version, CPU throttling multiplier, and action sequence so that the problem recurs under the same conditions; if it cannot be reproduced for now, first add render counts, long-task observation, and Profiler recordings, and avoid adding `memo` or rewriting the state structure without evidence. The closer the reproduction environment is to the target user's device, the more useful the observations; hot reload and unminified code on a dev server are not suitable for judging production update overhead.
+
+Next, confirm the update scope. Whether one action triggers the parent component, a child component, or the whole list can be seen directly from render counts; on the Vue side, check whether the component reads the whole list, whether it destructures `reactive` properties, or whether it reassigns the proxy variable[1][2]; on the React side, check whether state is placed too high in the parent, whether the list is re-executed as a whole, and whether `memo` props are new references every time[11]. Fixing scope problems is usually more effective than fine-tuning timings, because the render count determines how many rounds of reconciliation and patch will repeat afterward.
+
+After confirming scope, look at the time distribution. On the Vue side, use component debugging hooks to locate dependencies and trigger events, and observe in the Performance panel whether a single refresh forms a long task; on the React side, use `<Profiler>` or React DevTools to compare `actualDuration` with `baseDuration`, judge render time and memoization effectiveness, then switch to the browser Performance panel to inspect layout and paint after commit and long tasks[2][12][13]. If framework render time is very short but users still feel jank, the problem may lie in post-commit layout and paint, resource loading, or non-framework scripts; if long tasks are concentrated inside one component, virtualization and component splitting are more direct than adjusting queue order.
+
+Finally, check scheduling and version behavior. Confirm whether updates are batched in the same round, whether React concurrent features are used, whether transition updates are repeatedly interrupted by input, and whether the test environment and production build use the same root API and configuration[6][10]. Change one variable at a time, record render counts, framework time, and long tasks before and after the change, and move on to the next optimization only after confirming the metrics actually improved. Recording results in the same table prevents attributing an improvement to the wrong change.
+
+### 8.3 Optimization Techniques
+
+Optimization on the Vue side centers on narrowing the reactive scope and reducing the cost of a single patch. Placing state near the component that reads it, instead of having the parent read the whole list and pass it down through props, aligns dependency locations with component boundaries; use `shallowRef` or `shallowReactive` when deep conversion should be skipped, which suits large immutable structures and external state integration[1]; third-party instances or large immutable data that definitely do not need reactivity can use `markRaw` to skip the proxy, and modifying their internal properties will not trigger updates, so the application layer must manage when to notify[15]. The template compiler already handles static hoisting, patch flags, and tree flattening, so the application side does not need to reimplement static skipping; focus on component granularity and where state is read[3]; if a single component's render is itself heavy, microtask scheduling will not yield the main thread in the middle of the component, so split components, virtualize lists, or move heavy computation out of the render path.
+
+Optimization on the React side centers on reducing execution scope and stabilizing props. Push state down to the component that actually uses it and split child components so that parent updates no longer drag along unrelated subtrees; wrap components that frequently re-render with the same props and are expensive to render in `React.memo`, and use `useMemo` and `useCallback` to stabilize object and function references passed to children[11]. Memoization only reduces function body execution or repeated computation; parent reconciliation and props comparison still happen, so long lists also need virtualization; for large non-urgent updates, transitions can mark them as interruptible updates, but immediate feedback such as input boxes should not be put into transitions[10].
+
+Techniques that apply to both frameworks are virtualization and reducing continuous main-thread occupancy. Virtualization reduces the number of mounted rows from N to the number of rows in the visible area V, so component execution, reconciliation, DOM nodes, and paint area all drop together; moving expensive computation out of the render path, splitting long tasks, or using Workers can reduce long tasks and blocking periods[13]. After each optimization, verify with the metrics from Chapter 6: did render counts drop, did `actualDuration` or component time drop, did long tasks and INP improve; if the metrics do not change, the bottleneck may be in layout and paint, the network, or other scripts, and adding more `memo` will only increase maintenance cost. The boundaries of these optimization techniques also determine what to look for when choosing a framework.
+
+---
+
+## 9. Acceptance and Boundaries
+
+Chapter 8 gave the troubleshooting and optimization process, but selection and acceptance still need to answer another question: under what conditions are these mechanism differences worth the cost of migration or optimization, and under what conditions are they overshadowed by other factors. This chapter discusses selection judgment, scope and boundaries, and conclusions.
+
+### 9.1 Selection
+
+Selection can start by looking at the application's main update shape. If the interface consists of many mutually independent small states, and after a user action usually only a few components need to change, Vue's dependency tracking reduces the number of executed components by default, and developers get a smaller trigger scope by placing state near its consumers; if the interface often renders large splittable structures while needing to keep input and animation responsive, React's `memo`, state splitting, and concurrent features provide more direct runtime tools that can mark large updates as transitions and allow interruption[10][11]. This is a judgment about default behavior, not an absolute conclusion about framework capability; both kinds of applications can achieve a similar experience through architectural adjustments.
+
+Versions and runtime environments also change the judgment. Vue 3 targets browsers that support native ES2016, and the official FAQ states that IE11 is not supported, so compatibility with old browsers leaves only Vue 2 or other options[5]. React 18's concurrent features need to be paired with concurrent usage and the new root API; if existing code is upgraded without enabling concurrent features, it still runs on the synchronous path; migration also needs to check whether effects and tests adapt to interruptible rendering[10]. Writing these constraints into the selection record is more reliable than comparing abstract performance slogans.
+
+Before making a formal decision, build a minimal prototype, run it with the heaviest page in the target business and realistic data sizes, and compare three sets of observations: component execution counts, framework render time (React uses `actualDuration` and `baseDuration`, Vue uses render tracking hooks and the Performance panel), and long tasks and INP on the target device or under CPU throttling[2][12][13][14]. The prototype should cover the worst interactions, such as typing to filter a large list, opening a large form, and switching tabs that contain many child components; after testing, record the parameters and environment under which the conclusion holds, because changes in device, data size, component implementation, or framework version can all change the result.
+
+### 9.2 Boundaries
+
+When the page is small and updates are infrequent, the default differences between the two frameworks are overshadowed by first-screen loading, bundle size, team familiarity, and ecosystem support. In that case, choosing based on the update model yields limited benefit; a more reasonable basis is whether the team can maintain it stably, whether dependency upgrades go smoothly, and whether the target browsers are supported. The model and worked examples here serve to explain boundaries; they cannot replace measurement for a specific project.
+
+When heavy computation exists inside a single component, neither Vue's dependency tracking nor React's time slicing can make that computation itself faster. Vue's scheduler does not split execution in the middle of a component render; Fiber's work unit boundary also cannot interrupt a component function that is executing synchronously, and can only check yield conditions between work units[9][10]. Feasible fixes are moving pure computation out of the render path, using Workers, splitting the algorithm, or reducing the data volume; splitting components helps scheduling but cannot replace algorithm and architecture changes.
+
+Server-side rendering and static pages only defer the update problem to the client takeover stage. The first-screen HTML is output by the server, and the client still has to complete hydration and build the first update path; Vue's compiler markers can speed up node matching during hydration, and React also provides capabilities such as streaming server-side rendering, but both pay the first-screen and takeover costs[3][10]. For such pages, evaluating the actual user experience with LCP, INP, and CLS is more meaningful than comparing client-side diff alone[14]. The update model only starts to dominate the experience after the client becomes interactive.
+
+Observation itself has boundaries. Render counts indicate trigger scope, and `actualDuration` indicates React render time; neither includes browser layout and paint; long tasks and blocking periods depend on device performance, and CPU throttling is only a simulated condition; lab data and the real user distribution may differ, and real user monitoring should observe percentiles grouped by page and device[12][13][14]. When tuning, guard against generalizing a single lab improvement into a conclusion for all users.
+
+### 9.3 Conclusion
+
+Returning to the question at the start of the article: Vue does not make interruptible scheduling its core path; its default update model concentrates most of the cost in dependency tracking and in-component patch, and the microtask queue already covers common local batched update scenarios. Vue's core scheduler processes tasks in a single queue sorted by id, leaving priority and long-task splitting to application structure, virtualization, and browser scheduling[6]. React's pull model re-executes from the component that owns the state and reconciles the subtree by default; when the component tree is large, continuous rendering blocks the main thread; Fiber rewrites recursive traversal into pausable linked-list work units, and only together with double buffering and React 18's concurrent features does it make transition updates and interruptible rendering possible[9][10].
+
+The trade-off between the two is not at the syntax level. Vue trades proxies, a dependency graph, and compiler optimizations for a smaller default trigger scope, at the cost of memory for proxies and dependency records and continuous execution inside a single component; React trades reconciliation, Fiber, and memoization for more flexible control points, at the cost of subtree reconciliation and memoized reference management. When choosing, putting the update shape, the heaviest page, browser versions, team maintenance capability, and real measurements together reduces the risk of mistaking framework preference for an architectural conclusion.
+
+---
+
+## 10. Closing Remarks
+
+The discussion has run from update cost, dependency tracking, reconciliation, and scheduling all the way to selection boundaries; these issues can ultimately be gathered into one main thread: after state changes, how to determine which parts need updating, and how those updates get along with the browser main thread. Vue 3 records dependencies during rendering, and after reactive data is modified it schedules only the render effects of components that read that data, merging and ordering tasks with a microtask queue; React drives component re-execution through state updates, compares old and new element trees with reconciliation, and then uses Fiber's interruptible work units and double buffering to support concurrent rendering and transition updates. Fiber does not make pure computation automatically faster, and dependency tracking does not eliminate virtual DOM comparison inside components; what they change is the trigger scope, the way work is organized, and the arrangement of main-thread occupancy.
+
+The cost model in Chapter 7 showed how parameters affect conclusions. Component execution cost, reconciliation comparison cost, per-row patch cost, and list size together determine the gap between the two frameworks, and browser layout and paint plus scheduling overhead further change the actual experience; when the numbers come from assumptions, the conclusions hold only under those assumptions. Only by replacing the model's parameters with measurements on real devices, and cross-validating with render counts, framework time, long tasks, and INP, can mechanism understanding be turned into reliable judgment.
+
+Versions and ecosystems are still changing. Vue 3's browser support boundary, how React 18's concurrent features are enabled, and the Core Web Vitals update from FID to INP all remind readers to check the date and scope of applicability of the material; the official documentation, source code, and specification pages listed at the end provide the factual sources verified when this article was written, and can be consulted directly against the original material in later reading.
+
+---
+
+## References
+
+1. Vue.js. Reactivity Fundamentals. [vuejs.org/guide/essentials/reactivity-fundamentals.html](https://vuejs.org/guide/essentials/reactivity-fundamentals.html)
+2. Vue.js. Reactivity in Depth. [vuejs.org/guide/extras/reactivity-in-depth.html](https://vuejs.org/guide/extras/reactivity-in-depth.html)
+3. Vue.js. Rendering Mechanism. [vuejs.org/guide/extras/rendering-mechanism.html](https://vuejs.org/guide/extras/rendering-mechanism.html)
+4. Vue.js. List Rendering. [vuejs.org/guide/essentials/list.html](https://vuejs.org/guide/essentials/list.html)
+5. Vue.js. Frequently Asked Questions. [vuejs.org/about/faq.html](https://vuejs.org/about/faq.html)
+6. Vue core source: runtime-core scheduler. [github.com/vuejs/core/blob/main/packages/runtime-core/src/scheduler.ts](https://github.com/vuejs/core/blob/main/packages/runtime-core/src/scheduler.ts)
+7. Vue core source: runtime-core renderer (raw main branch). [raw.githubusercontent.com/vuejs/core/main/packages/runtime-core/src/renderer.ts](https://raw.githubusercontent.com/vuejs/core/main/packages/runtime-core/src/renderer.ts)
+8. React. Reconciliation. [legacy.reactjs.org/docs/reconciliation.html](https://legacy.reactjs.org/docs/reconciliation.html)
+9. Andrew Clark. React Fiber Architecture. [github.com/acdlite/react-fiber-architecture](https://github.com/acdlite/react-fiber-architecture)
+10. React Team. React v18.0. [react.dev/blog/2022/03/29/react-v18](https://react.dev/blog/2022/03/29/react-v18)
+11. React. memo. [react.dev/reference/react/memo](https://react.dev/reference/react/memo)
+12. React. Profiler. [react.dev/reference/react/Profiler](https://react.dev/reference/react/Profiler)
+13. web.dev. Optimize long tasks. [web.dev/articles/optimize-long-tasks](https://web.dev/articles/optimize-long-tasks)
+14. web.dev. Web Vitals. [web.dev/articles/vitals](https://web.dev/articles/vitals)
+15. Vue.js. Reactivity API: Advanced. [vuejs.org/api/reactivity-advanced.html](https://vuejs.org/api/reactivity-advanced.html)
+
+---
+
+## Appendix: Core Glossary
+
+| Term                           | Explanation                                                                                 | Role in the update model                                                                 |
+| ------------------------------ | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Dependency tracking            | Records which reactive data a component reads during rendering                              | Determines the trigger scope of Vue's update side effects                                |
+| Side effect                    | A function or render logic that needs to re-execute after a dependency changes              | Vue component rendering connects to dependencies through side effects                    |
+| Scheduler                      | The component that decides when update tasks are enqueued and in what order they execute    | Affects batched updates and main-thread occupancy                                        |
+| Reconciliation                 | Compares the old and new element trees and determines reuse, creation, update, and deletion | The core process of React updates and list key matching                                  |
+| Fiber                          | React's interruptible unit of work and linked-list structure                                | The structural basis for time slicing, concurrent rendering, and transition updates      |
+| Double buffering               | Maintains the current tree and the work tree simultaneously, linked via alternate           | Ensures the UI stays consistent when rendering is interrupted                            |
+| Time slicing                   | Splits render work into small segments and yields the main thread at boundaries             | Reduces long tasks blocking input and painting                                           |
+| Microtask                      | A queue that executes after the current task ends and before the next render opportunity    | The timing for Vue to batch-flush update tasks                                           |
+| key                            | The identity marker of sibling nodes, used for matching and reuse                           | Determines list node reuse, movement, and state ownership                                |
+| Longest increasing subsequence | Finds the longest sequence that can keep its relative order as list indices change          | Vue keyed diff reduces DOM moves                                                         |
+| Pull and push                  | Recompute and compare on update, or record dependencies during render and then notify       | The starting point for understanding the default model differences between React and Vue |
+| Long task                      | A task on the main thread lasting more than 50 ms                                           | A metric for whether input and painting are blocked                                      |
+| INP                            | Interaction to Next Paint, measuring interaction response latency                           | The responsiveness metric in current Core Web Vitals                                     |

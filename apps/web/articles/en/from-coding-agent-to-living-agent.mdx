@@ -1,0 +1,577 @@
+---
+title: 'Long-Running Agents: Architectural Differences Between Coding Agents and Living Agents'
+summary: 'Compare coding agents and long-running agents within the same runtime shell: how state is classified and persisted, what triggers a run, how tool permissions are narrowed, where recovery starts after a failure, and where humans should intervene. Use a daily build inspection agent to tie together state, triggers, approvals, and recovery, and provide two recomputable parameter examples for scheduling frequency and state growth, along with public sources.'
+category: 'AI'
+tags: ['Agent', 'Long-Running', 'Memory', 'Scheduling', 'Security Boundaries', 'Durable Execution']
+author: 'Max Zhang'
+date: '2025-12-06'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+Starting with coding agents is a common path into agents: you state the requirement in a terminal, the agent reads the repository, edits code, runs tests, and a human reviews the diff before the session ends. This experience easily breeds an intuition—hang the same agent off a timer and it becomes a resident assistant. In practice, context discarded when the session ends, in-memory state that vanishes on process restart, and the missing approvals and stop-losses during unattended operation all surface as new engineering problems. Stretching a single task into a continuously running timeline requires redesigning precisely these parts that sit outside the model.
+
+The subject of this article is an agent that maintains state across multiple runs and keeps working to plan without step-by-step human instruction, which the article calls a Living Agent. The term describes a runtime form, not a specific product or framework. By contrast, a Coding Agent represents another common form: it organizes context around a single request, completes the work and delivers the result within a session, and then ends. In its discussion of agent systems, Anthropic distinguishes workflows (Workflow, where predefined code paths orchestrate models and tools) from agents (Agent, where the model dynamically decides its own flow and tool use) [1]; when this dynamic decision-making persists across multiple runs, the responsibilities borne by the runtime shell expand accordingly.
+
+The scope is limited to architecture and operations: how state is classified and persisted, what triggers a run, how tool permissions are narrowed, where recovery starts after a failure, and at which points humans retain approval and exit channels. Model selection, prompt techniques, and comparisons of specific vendors' capabilities are out of scope. To give the discussion a reliable reference, the article cites public engineering material: Google SRE's chapters on monitoring and postmortems [3][4], NIST's profile on managing risks for generative AI [5], LangGraph's documentation on persistence and interrupts [6][7], Temporal's explanation of durable execution [8], and AWS's analysis of exponential backoff and jitter [9]; Anthropic's discussion of context engineering [2] is used to explain why the context window cannot serve as long-term state storage. These sources provide mechanism-level grounding; each system still needs to validate against its own constraints.
+
+The article proceeds component by component: Chapter 1 contrasts the two runtime models; Chapters 2 through 6 discuss state, triggers, tool permissions, failure recovery, and the human-machine boundary respectively; Chapter 7 strings the components together with a daily build inspection agent; Chapters 8 and 9 give failure troubleshooting, a launch checklist, cost examples, and scope and boundaries; Chapter 10 closes the article.
+
+---
+
+## 1. Two Runtime Models
+
+Chapter 0 defined a Living Agent as an agent that maintains state across multiple runs, but did not say exactly which components differ from those of a Coding Agent. Treating both as "a model that calls tools" obscures the engineering effort in the runtime shell; only after separating lifecycle, cost, and capability requirements can we see which components need to be rebuilt. This chapter first draws the boundary between the two forms, then compares them across lifecycle, cost structure, and capability requirements, providing a reference for the design decisions in later chapters.
+
+### 1.1 Conversational vs. Resident
+
+A Coding Agent starts from a single human request, reads files in the code repository, edits code, runs tests, and ends the session after delivering a diff or merge request. The task goal is defined by that request, and the context is discarded when the session closes; the next task usually starts fresh, carrying only the necessary historical information. A Living Agent has no corresponding delivery endpoint: it is woken by time or events, reads the state left by the previous run, performs a small piece of work and writes it back, then sleeps. A scope of responsibility replaces the task description as its boundary, for example "summarize build health every workday" or "follow up on unclosed build failures."
+
+To judge which category a system is closer to, look at whether waking up requires the conclusion of the previous run. If it depends on the previous cursor, deduplication records, or budget, it is long-running; if it starts from scratch on the current input every time it wakes, it is still a one-off task whose trigger has merely changed from manual to scheduled or event-based. This criterion also explains why wrapping a script in a timer does not automatically produce a Living Agent: the script can execute repeatedly, but it has no continuable state and no boundary of responsibility.
+
+In Anthropic's taxonomy, workflows orchestrate models and tools through predefined code paths, while agents let the model dynamically decide the flow and tool use [1]. A Living Agent usually contains agentic local decisions, and also needs a workflow-style fixed shell to constrain when it runs, what it may touch, and what to do on error. Discussing the two under one word easily blurs responsibility: the model makes choices in the current context, and the shell keeps those choices consistent, traceable, and stoppable across runs.
+
+### 1.2 Lifecycle Differences
+
+A Coding Agent's lifecycle covers one session: start, execute, deliver, destroy. A crash midway means the current task failed, and a human can re-initiate it. A Living Agent's lifecycle is a timeline: after run N fails, run N+1 still arrives, and state cannot disappear with the process. This introduces two new classes of problems: after a process restart, in-memory cursors, budgets, locks, and pending approvals must be recoverable from external storage; and the interval between two runs may be shorter than a single execution time, so the next run is triggered before the previous one has finished, requiring locks or queues to order the runs.
+
+Runs happen during unattended hours, which changes how errors are discovered. A Coding Agent's work process is covered by human eyes, and errors are often seen before delivery; a Living Agent's errors must be surfaced before the next run by its own budget caps, circuit breaking, and alerting, or be discovered by a human in the next day's summary. The test scope must expand accordingly: a single end-to-end case can accept a conversational task, but restart recovery, duplicate triggers, and state corruption each require their own constructed scenarios for verification. Temporal summarizes this requirement as Durable Execution, that is, guaranteeing that code still progresses to completion after a process or machine failure [8]; whether or not a dedicated platform is adopted, this kind of semantics must be explicitly implemented in the state write and recovery paths.
+
+The timeline also extends the lifespan of state. Within a single session there is no need to distinguish "progress of this task" from "events already processed in history"; in long-running operation they must be stored separately, otherwise a re-run will reprocess old input. The state classification in Chapter 2 unfolds from here.
+
+### 1.3 Cost Structure Differences
+
+A Coding Agent's cost varies with task complexity and session length and is settled per task; a Living Agent's total cost is determined jointly by per-run cost, run frequency, and number of days. Let the per-run cost be c and the number of runs per day be N; then the daily cost is N × c. Running 288 times a day versus 3 times a day differs by a factor of 96 at the same per-run cost; here 3 is a simplified daily average that ignores weekend differences, and the specific parameters, the workday-based recalculation, and the computation appear in Section 9.3. This multiplicative relationship shows that scheduling frequency is itself a cost design variable: reducing the unit price of a single call can hardly offset the order-of-magnitude difference that frequency brings.
+
+Idle time also incurs cost. A polling agent still calls the model when there are no new events, and storage, monitoring, logs, and alerting carry relatively fixed daily overhead; an event-driven design with a scheduled fallback ties the number of runs to the number of events, at the cost of needing a fallback task to cover lost events. Whether switching to event-driven is worthwhile requires comparing the model calls saved against the added maintenance cost of the event channel, deduplication, and fallback; it cannot be judged by call unit price alone.
+
+Failure retries change the worst-case bill. When a Coding Agent fails once, a human usually decides whether to restart; a Living Agent retries automatically per policy, and the retry cap, backoff interval, and circuit-breaking conditions together determine how many extra runs a single fault can amplify into. If a tool fails repeatedly and triggers a large number of retries while the budget counts per call, total consumption can easily exceed expectations. This is why Chapter 5 discusses the total budget together with circuit breaking.
+
+### 1.4 Capability Requirement Differences
+
+The two forms overlap in their demands on model capability but differ greatly in their demands on the runtime shell. A Coding Agent relies more on long context, code editing, and a test execution environment; a Living Agent relies more on persistent state, reliable scheduling, narrowed permissions, and observability. The model can be the same, yet the surrounding components need a different design.
+
+| Dimension        | Coding Agent                                          | Living Agent                                             |
+| ---------------- | ----------------------------------------------------- | -------------------------------------------------------- |
+| Lifecycle        | One session, ends on delivery                         | A continuous timeline, continuing by cycle               |
+| State            | Mainly the context window, discarded with the session | Mainly external storage, recoverable across runs         |
+| Trigger          | Initiated by a human                                  | Schedule, events, queues, and their combinations         |
+| Failure handling | Human decides whether to restart                      | Automatic retry, escalation, circuit breaking, safe mode |
+| Permissions      | Current repository and workspace                      | Split by tool and resource, tiered credentials           |
+| Cost             | Settled per task                                      | Accumulates by run count and days                        |
+
+Each row in the table corresponds to a set of design decisions in later chapters. Hanging a Coding Agent directly on cron (a scheduled expression) leaves exactly the shell in the right column of this table missing: without deduplication, duplicate delivery caused by network jitter becomes duplicate operations; without locks, two overlapping runs read the same stale state at once; after a process restart, in-memory progress disappears and the agent can only scan from the beginning; without approval and auditing for write operations, it is hard to reconstruct the judgment at the time after an error. Anthropic recommends starting from simple, composable patterns [1], and this advice applies equally to Living Agents: first fill in the four minimal components of state, triggers, permissions, and recovery, then consider complex orchestration.
+
+---
+
+## 2. State and Memory
+
+The comparison in Chapter 1 shows that the biggest structural difference between a Living Agent and a Coding Agent is that state must survive across processes and runs. Which information needs to be kept, which carrier stores each kind, when it is written, and how long it is kept determine whether the agent can resume from the previous progress after a restart, and also whether the state store becomes a new source of failure. This chapter proceeds in four steps: state classification, persistence carriers, write strategy, and forgetting and compression.
+
+### 2.1 State Classification
+
+The state a Living Agent needs to keep goes well beyond "user preferences." By purpose it falls into four categories: task state describes what is currently being handled, such as an alert ID, build ID, or draft identifier; event state records which inputs have already been processed, such as the time cursor of the last successful run, fingerprints of seen events, and retry counts; semantic state is facts distilled from history, such as service owners and the criteria for known intermittent failures; runtime state constrains the resources and safety boundaries of the current run, including budget, locks, retry counts, and pending approvals.
+
+| Category       | Example content                                   | How long it must live                  | Consistency requirement                        | Common carrier                      |
+| -------------- | ------------------------------------------------- | -------------------------------------- | ---------------------------------------------- | ----------------------------------- |
+| Task state     | Current cursor, in-progress draft                 | At least across one run                | Written atomically with the checkpoint         | Relational database                 |
+| Event state    | Processed fingerprints, deduplication window      | Covers the replay and postmortem cycle | Unique constraint, prevents duplicate writes   | Relational database                 |
+| Semantic state | Owners, failure conclusions, service descriptions | May be valid long-term, needs expiry   | Updatable, retains provenance                  | Relational database or documents    |
+| Runtime state  | Budget, locks, retry counts, pending approvals    | Strictly covers one run's lifecycle    | Strong consistency, carries holder information | Relational database or lock service |
+
+The point of classification is that data with different lifespans and consistency requirements need not be crammed into the same store. Task state and runtime state require strong consistency and suit a transactional database; event state relies on a unique index as the final line of defense; semantic state is referenced by retrieval and summaries and needs provenance and expiry times; logs and long text are raw material that can be rebuilt or archived, placed in object storage and referenced by path. Merging the four categories into a single JSON file makes cleanup, concurrency, and migration awkward: changing the structure of one field may make the whole file unreadable, and when two processes write at once, the later writer overwrites everything the earlier writer wrote.
+
+The context window cannot replace these stores. In its discussion of context engineering, Anthropic treats context as a finite resource and points out that as context grows, the model exhibits diminishing marginal returns and distracted attention [2]. Even if the model supports a very long context, stuffing months of event details and state into it is expensive and unstable; reading only the state fragments relevant to the current task on each run is how context is meant to be used.
+
+<Loop
+  label="One run loop of a Living Agent"
+  center="Run loop"
+  caption="Trigger, read state, execute, write back, and evaluate make up one run; the next run continues from the written-back state without starting over."
+>
+  <LoopNode title="Trigger" note="Schedule / event" />
+  <LoopNode title="Read state" note="Cursor / dedup / budget" />
+  <LoopNode title="Execute" note="Tools / budget" tone="mint" />
+  <LoopNode title="Write back" note="Result / checkpoint" tone="amber" />
+  <LoopNode title="Evaluate" note="Success / retry / escalate" />
+</Loop>
+
+The loop in the figure summarizes the relationship between a run and state: the trigger wakes the agent, the agent reads the cursor and deduplication records, calls tools within budget, writes results and checkpoints back to external storage, and an evaluation step then decides success, retry, or escalation. The arrow back to the trigger indicates that the next run continues from the written-back state. If any step in the loop fails to write back state, the next run can only rely on the model context or rescan, and both efficiency and correctness decline.
+
+### 2.2 Persistence Carriers
+
+The minimal usable persistence scheme is three tables in a relational database: a run record table storing each run's start and end, cursor, budget, and result; an event deduplication table with a unique index on the business key; and an approval table storing drafts, impact scope, and handling status. A relational database provides transactions, unique constraints, and time-range queries, enough to support a team-level agent.
+
+Files suit artifacts humans read directly, such as daily summaries, failure reports, and decision records; they do not suit concurrency control, because when multiple processes write the same file, the last write overwrites the previous content. A vector store suits semantic retrieval, recalling historical conclusions by similarity, but it depends on an embedding model and index rebuilding and does not suit being the sole source of truth: after the embedding model changes or the index is rebuilt, recall results may change or even be temporarily unavailable. The sound structure is to keep facts in a relational database and derive the vector index from the facts, so it can be rebuilt at any time.
+
+LangGraph's persistence documentation offers a comparable layering: a Checkpointer saves a thread's graph state as checkpoints for session continuation, human-in-the-loop flows, time travel, and fault tolerance; a Store saves cross-thread application data such as user preferences and shared facts [6]. This division resembles the state classification above: in-thread checkpoints correspond to task and runtime state, cross-thread storage corresponds to semantic state; business deduplication and auditing involving external side effects still need separate tables and unique constraints.
+
+When choosing a carrier, ask three questions in order: does this state need transactions and unique constraints; does it need time-range queries or batch cleanup; does it need to be read directly by humans. A "yes" points to a relational database, a table with a time index, and a file, respectively. Start with simple combinations and split only when query performance or concurrency bottlenecks appear; there is no need to introduce multiple stores from the outset.
+
+### 2.3 Write Strategy
+
+The choice of write timing determines recovery capability after a crash. Writing the result after the action completes is simple to implement; if the process crashes between the completion of the side effect and the write, the action that already happened has no record, and recovery will either repeat it or miss it. Writing an intent record before the action executes adds one record but lets recovery identify actions that "may already have happened."
+
+A stable order is: write an intent record with an idempotency key, call the external tool, write back the result, and advance the task state to the next checkpoint. The intent record contains at least the run ID, idempotency key, tool name, parameter digest, and timestamp; after successful execution, update the state; on recovery, if a record with "intent but no result" is found, reconcile with the external system using the same idempotency key, or retry through an interface that supports idempotency. Take creating an issue as an example: the idempotency key can be the draft identifier, and the external system returns the existing issue for that key, avoiding two duplicate records after a network timeout.
+
+The division of labor between checkpoints and the intent log must be kept clear. LangGraph's Checkpointer saves a thread's graph state as checkpoints so that after an interrupt or fault the flow can resume from the saved point [6][7]; it solves the recoverability of flow state. Whether the external world has already executed a write operation still has to be confirmed through business idempotency keys and the intent log; the two cannot substitute for each other. The recovery capability a framework provides reduces the work of re-orchestrating, while auditing, deduplication, and approval records remain the application's own responsibility.
+
+Writes must also account for structural evolution. State structures change, and old records do not migrate automatically; without a version number, code months later reading an old JSON cannot tell what the fields mean. Tag each state record with a structure version number (schema_version), validate the version at startup or recovery, and run migration scripts independently before a version upgrade while keeping backups. For duplicate writes, use upsert (update if present, insert if absent) together with a unique key so that retried writes with the same run ID produce a consistent result, avoiding a unique-key conflict being treated as a second failure.
+
+### 2.4 Forgetting and Compression
+
+State that only grows causes three problems: slower queries, rising cost, and stale facts contaminating judgment. Retention policy is set by purpose: deduplication records are kept until the business confirms old events will no longer be replayed; run logs are kept for 30 to 90 days, covering one fault postmortem and traceability window; semantic summaries are compressed and updated monthly or quarterly. These values are starting configurations and need adjustment according to the business's compliance retention requirements and postmortem cycle.
+
+A common compression method is summarize-and-discard: distill a week or a month of run records into a few conclusions with provenance, write them into semantic state, then delete the detailed entries. Summaries are lossy in themselves, so raw records must be kept for a sufficiently long window, at least covering one fault postmortem; compressed conclusions must carry the source run IDs so that raw records can be consulted when disputes arise. The context characteristic mentioned in Section 2.1 applies again here: the model can read only a limited amount on each run, and stuffing all history into the prompt does not make judgment more accurate; loading the latest summary and relevant entries per task is more reliable [2].
+
+Forgetting also serves a corrective role. If the agent remembers a stale owner, a decommissioned service, or an intermittent failure that has already been fixed, it will make wrong judgments on that basis. Semantic state should carry an effective time, provenance, and expiry time; on expiry it enters a review list rather than remaining in effect by default. Cleanup tasks run independently of the agent, with dry-run (count first, delete nothing), affected-row counts, and audit records; the agent itself can read audits and state but does not delete history directly, preventing a single erroneous call from erasing the basis for accountability.
+
+The four categories of state and the write rules discussed in this chapter assume that runs are always triggered on time. In reality, triggers may be delayed, duplicated, or entirely missing, and whether the next run happens is not decided by the state store. Chapter 3 turns to triggers and scheduling, discussing how to wake the agent reliably and handle concurrency and missed runs.
+
+---
+
+## 3. Triggers and Scheduling
+
+Chapter 2 assumed that runs happen on time and that readable, writable state is ready for each run. The wake-up mechanism is responsible for making that assumption hold: trigger frequency determines cost and detection latency, while concurrency control and deduplication determine whether state gets overwritten by two runs at once. This chapter compares three trigger methods, then addresses idempotent deduplication, time budgets and concurrency, and failures of the scheduler itself.
+
+### 3.1 Three Kinds of Triggers
+
+Time-based triggers start runs on a fixed schedule via cron expressions, suited to predictable periodic work such as daily build inspections, weekly dependency audits, and monthly permission reviews. Their latency is measured in minutes to hours; if a failure occurs between two runs, it is not discovered until the next wake-up. Event-based triggers are invoked or pushed by external systems when state changes, suited to scenarios that need timely response, such as a build failure, an alert being raised, or a merge request being opened; they depend on the reliability of upstream delivery, and once an event is lost there will be no run, so a time-based fallback is needed. Queue-based triggers write pending tasks to a queue for worker processes to consume, suited to batch tasks with backlogs that need concurrency and load smoothing; the cost is that duplicate delivery and ordering issues require extra handling.
+
+| Trigger Method | Typical Latency               | Main Risk                                               | Applicable Scenarios                |
+| -------------- | ----------------------------- | ------------------------------------------------------- | ----------------------------------- |
+| Time-based     | Minutes to hours              | Empty runs, missed time windows                         | Periodic inspections, daily reports |
+| Event-based    | Seconds to minutes            | Lost events, duplicate delivery                         | Alert response, build failures      |
+| Queue-based    | Seconds (depends on queueing) | Backlog, out-of-order processing, duplicate consumption | Batch processing, concurrent tasks  |
+
+Real systems often combine all three: event-based triggers provide timeliness, time-based triggers provide a fallback, and queues handle short-term backlogs. After combining them, the same failure may arrive once through the event channel and once through the time-based scan, so the deduplication key must be validated uniformly at the position closest to execution; otherwise the same failure will be handled multiple times.
+
+### 3.2 Idempotency and Deduplication
+
+Message delivery often uses at-least-once semantics, so duplicates cannot be fully avoided, and deduplication depends on a stable business key. Alert IDs, build IDs, and merge request IDs plus commit hashes can all serve as business keys; timestamps, random identifiers, or strings containing stack fragments change with each delivery, and using them as keys is equivalent to having no deduplication at all.
+
+The deduplication table needs a unique index, and an insert conflict means the event has already been processed. Querying first and then inserting only at the application layer is unreliable: two concurrent runs may both find "not present," then each write and execute. The database's unique constraint is the last line of defense, while application-layer checks serve to reduce wasted work.
+
+The deduplication window must cover the longest replay period. After a failure or network delay, an upstream system may redeliver old events hours or even days later; if the window is shorter than this period, old events will be treated as new ones. If the window is too long, the deduplication table keeps growing and cleanup pressure rises. Set the window according to the maximum redelivery interval observed in the business, with some margin, usually configured in days. Besides the key and time, the deduplication table should also record a summary of the processing result; when a duplicate event arrives, return the existing result directly to avoid calling the model or tools again, which is also a common practice for idempotent interfaces.
+
+### 3.3 Time Budget and Concurrency
+
+Each run needs a wall-clock limit. Runs that exceed the limit are canceled, the current checkpoint is recorded, and the held lock is released; the next run can decide whether to continue or mark the task as failed based on whether the task is splittable. Without a wall-clock limit, a stuck downstream request holds the lock for a long time, subsequent runs can only skip or pile up, and the state cursor stays where it is.
+
+Concurrency control uses a single-flight lock: the same repository, the same alert source, or the same resource allows only one run at a time. Lock granularity is divided by resource; a single global lock makes unrelated tasks block each other, while overly fine granularity makes write operations on shared resources conflict concurrently. The lock records the holder's run ID, acquisition time, and expiration time (TTL), so troubleshooting can directly locate the lock-holding run; after a process crash, the lock is released via its expiration time to avoid permanent deadlock.
+
+Adding random jitter to trigger times can flatten downstream peaks. Suppose 60 scheduled tasks are all configured to start at 09:00, giving an instantaneous request volume of 60; spreading the start offsets randomly across 09:00 to 09:05 yields an average of about 0.2 requests per second, significantly lowering the peak, at the cost of some tasks starting a few minutes later. The jitter magnitude is set according to the maximum delay the task can accept; you cannot miss a business time window just to smooth the downstream.
+
+### 3.4 Scheduling Failures
+
+The scheduler itself can fail. Container restarts, missed task registration, timezone misconfiguration, and daylight saving time transitions can all cause a run not to happen, and the agent receives no exception notification. The detectable signal is "last success time": the run record writes a timestamp after each success, and monitoring compares the current time with that timestamp, alerting when there is no success record for more than two scheduling cycles. For tasks that run daily, an alert triggers when there is no success record for about 48 hours; agents without scheduled tasks cannot use this metric and need to switch to event backlog or heartbeat detection.
+
+The handling strategy after a missed run must be decided in advance. Catching up faces stale data, while skipping leaves a coverage gap; the choice depends on task semantics: reconciliation and compliance tasks usually catch up and annotate the data time, while summary tasks can skip and note the gap in the next summary. The strategy is written into configuration and run records to avoid implementers deciding on the fly. Timezones are declared explicitly in configuration rather than relying on the container's or runtime's default timezone; cron expressions carry timezone information, and trigger times are checked against expectations before and after daylight saving time transitions.
+
+The scheduling layer exposes three metrics—"next scheduled time," "last start time," and "last success time"—which are more diagnostically valuable than exposing only run counts: the scheduled time shows whether the task is registered correctly, the start time shows whether the scheduler triggered, and the success time shows whether execution actually completed. When the three diverge, the fault location can be identified quickly. Chapter 4 discusses which tools the agent can call after a run is woken up, under what identity it calls them, and which actions must stop and wait for a human decision.
+
+---
+
+## 4. Tools and Permissions
+
+Chapter 3 resolved when to wake up and how to avoid duplicate runs; the capability boundary after wake-up is jointly defined by tools, credentials, and approvals. Tool descriptions define what actions the agent can initiate, credentials determine which resources those actions can affect, and approvals and auditing limit consequences and leave a traceable basis. This chapter unfolds across these four layers, discussing the tool allowlist, credential tiers, approval points, and auditing in turn.
+
+<Layers
+  label="Four-layer structure of a long-running agent"
+  caption="Scheduling handles wake-up, state handles continuity, tools handle actions, and auditing handles traceability; if any layer is missing, the run cannot close the loop."
+>
+  <Layer title="Schedule" note="cron / events / locks" tone="mint" />
+  <Layer title="State" note="cursor / dedup / budget" />
+  <Layer title="Tools" note="allowlist / credentials" />
+  <Layer title="Audit" note="intent / result / approval" tone="amber" />
+</Layers>
+
+The four layers correspond from top to bottom to wake-up, continuity, action, and traceability: the scheduling layer starts runs at the right time and maintains the single-flight lock; the state layer stores the cursor, deduplication records, and budget so each run continues from the last; the tool layer limits the scope of actions through an allowlist and per-tool credentials; the audit layer records intent, parameters, results, and approvers so actions can be replayed. If any layer is missing, the loop breaks: without scheduling there is no run, without state there is no continuity, without tools there is no output, and without auditing there is no way to explain what happened after an incident. The following subsections proceed from tools to auditing; scheduling and state were covered in the previous two chapters.
+
+### 4.1 Tool Allowlist
+
+The default tool set should be mostly read-only. Reading logs, repositories, alerts, and metrics has a low cost of error, and the loss from missing a read is limited; write operations change external state and should be authorized on demand and require approval by default. Anything outside the allowlist is denied by default; the tool registry validates tool names and versions at startup, and old runs that reference removed tools fail immediately rather than discovering it halfway through execution.
+
+The number of tools needs restraint. Each tool's description consumes context, and the probability of the model choosing incorrectly among more tools also rises; an inspection agent does not need the ability to create repositories or modify permissions, and providing these tools does not improve task completion but instead expands the surface for misuse. Tool descriptions must state side effects clearly: writing only "update issue" is not enough for the model to judge boundaries; it needs to explain which fields will be modified, whether others will be notified, and whether it can be undone. When descriptions are vague, the model easily mixes read-only queries with write operations, or calls modification interfaces without approval.
+
+The allowlist must be versioned. When tools are added, removed, or have parameter changes, the version number changes accordingly, and run records state the tool set version used. Versioning lets auditing reconstruct which tools were available at the time of a given run, and makes it easy to confirm after permissions are tightened that old runs will no longer call decommissioned tools.
+
+### 4.2 Credential Tiers
+
+Credentials are distributed per tool; the agent holds multiple tokens with limited permissions rather than a single general-purpose token covering all resources. A credential for reading logs cannot write issues, and a credential for writing issues cannot modify repository settings, so the impact of a single credential leak or misuse is confined to the corresponding tool.
+
+Tokens use short validity periods and are renewed through a refresh mechanism. Writing long-lived tokens into configuration files or environment variables means rotation requires a restart, and the exposure window after a leak is hard to compress; fetching short-lived tokens from a secret management service at runtime shortens the exposure window to tens of minutes and makes rotation transparent to the agent. Downstream systems create a dedicated service account for the agent rather than reusing an individual's account, so audit logs can distinguish whether an action came from the agent or a person, and the agent's credentials can be revoked separately when staff leave or change roles. Token identifiers are written into downstream audit logs so that anomalous calls can be traced to a specific instance and issuance batch.
+
+### 4.3 Approval Points
+
+Approval points are set according to the cost of error for each action. Reading and generating summaries need no approval; actions that are reversible but visible to others and require extra cleanup, such as creating an external issue or sending a notification message, are suited to requesting confirmation before execution; actions that are irreversible or have a large blast radius, such as modifying configuration and permissions, deleting resources, or merging code, are left to humans, with the agent only providing suggestions.
+
+| Action Type                       | Default Delegation Level | Approval Requirement  | Notes                                         |
+| --------------------------------- | ------------------------ | --------------------- | --------------------------------------------- |
+| Read logs, metrics, repositories  | Autonomous               | None                  | Read-only, errors can be detected immediately |
+| Create external issue             | Approval                 | One confirmation      | Can be closed, but notifies others            |
+| Send external message             | Approval                 | Per-item confirmation | Cannot be recalled once sent                  |
+| Modify configuration, permissions | Disabled                 | Human execution       | Affects the scope of subsequent runs          |
+| Delete resources, merge code      | Disabled                 | Human execution       | Irreversible or costly to roll back           |
+
+The approval flow must be able to pause and resume. LangGraph's interrupt mechanism allows pausing at specified points in graph execution and saving state, then continuing after external input arrives[7]; this provides the implementation basis for approval: the agent calls an interrupt before creating an issue, writes the draft, impact scope, and rationale into the approval table, and resumes from the saved point once the approval decision arrives, without rerunning the analysis. The framework solves the pause-and-resume mechanism; who the approver is, how long the timeout is, and what the default action is are still determined by application configuration.
+
+Approvals should be batched and have timeouts. Popping up a confirmation for every failure discovered quickly fatigues the approver, who eventually approves without reading the content; merging similar operations within the same run into a single approval, with an attached list of objects, counts, and impact scope, makes confirmation meaningful. Unattended approvals default to abandonment after timeout rather than automatic approval; the timeout duration and notification recipients are written into configuration, and the task remains suspended until someone handles it or explicitly cancels it.
+
+### 4.4 Auditing
+
+Audit records must cover intent, parameters, results, and approvers. Recording only the final result makes it impossible afterward to judge why the agent chose that action; recording only intent makes it impossible to confirm whether the action actually occurred. A replayable audit must at minimum link the run ID, a summary of the inputs read, the tools called and their parameters, the returned results, the approval decision, and the state writes.
+
+Auditing uses append-only writes: the agent can read but cannot modify or delete existing entries; when a correction is needed, append a correction record and preserve the original trace. After writing, periodically export to independent storage, with a retention period covering fault tracing and compliance requirements. Separating auditing from state has another benefit: state may be compacted due to migration or cleanup, while audit records are preserved as independent evidence and can be cited directly in incident postmortems and accountability determinations. The failure recovery discussed in Chapter 5 frequently uses this record set, especially the "intent present, result absent" troubleshooting path.
+
+---
+
+## 5. Failure and Recovery
+
+Chapter 4 narrowed the consequences of a single action through allowlists, credentials, and approvals, but long-running agents still encounter network jitter, downstream unavailability, process crashes, and configuration errors. Recovery capability depends on whether state is persisted, whether actions are idempotent, and whether failures are correctly classified; if any of these three conditions is missing, a restart may bring duplicate side effects or silent loss. This chapter first distinguishes failure types, then discusses checkpoints, retry budgets, and escalation and circuit breaking.
+
+### 5.1 Failure Classification
+
+Failures are divided into four categories by recoverability. Transient failures include network jitter, downstream rate limiting, and brief timeouts, which retries or backoff can usually get past; permanent failures include insufficient permissions, nonexistent resources, and data structure mismatches, where retries will not change the result and the run must stop and hand off to the owner; unknown results mean the request was sent but no response was received before timeout, and the downstream may already have executed, so recovery must reconcile by idempotency key; policy violations mean the agent attempted to call a tool outside the allowlist or crossed a budget boundary, which must immediately trigger circuit breaking and alerting.
+
+| Failure Type     | Typical Manifestation                               | Handling                                | State After Recovery                   |
+| ---------------- | --------------------------------------------------- | --------------------------------------- | -------------------------------------- |
+| Transient        | Timeout, 429, connection reset                      | Exponential backoff retry               | Keep current step                      |
+| Permanent        | 403, 404, schema mismatch                           | Stop and escalate to owner              | Record failed step                     |
+| Unknown result   | Request timed out but downstream may have executed  | Query or reconcile by idempotency key   | Advance based on reconciliation result |
+| Policy violation | Calling unauthorized tool, out-of-bounds parameters | Immediate circuit breaking and alerting | Enter safe mode                        |
+
+Classification must be written explicitly into the code's error types rather than relying on error text matching. Downstream prompt text changes with versions, while error codes, status codes, and exception types are more stable; define a handleable enum for each failure category, then let the scheduling layer decide retry, escalation, or circuit breaking by type. Durable execution platforms such as Temporal guarantee that workflows continue advancing after process or machine failures[8], but business errors and policy violations are still classified by the application itself; the platform resuming execution does not mean it makes retry decisions on the application's behalf.
+
+### 5.2 Checkpoints
+
+Checkpoints are placed after actions with side effects and before the next decision. Recovery continues from the last confirmed checkpoint, repeating at most one unconfirmed action, which can be safely absorbed with an idempotency key; if the checkpoint is placed before the action, recovery may skip steps that have already completed, leaving state inconsistent with the external world.
+
+Checkpoint granularity is one action with side effects. Writing a checkpoint at every step makes write cost exceed execution cost; read operations can be merged into adjacent checkpoints, while write operations are recorded separately. Checkpoints store structured fields, such as the cursor, processed fingerprints, tool call result identifiers, and budget balance, rather than substituting the model's natural-language summary: a summary may omit fields or rewrite values, making reconciliation impossible on recovery. Checkpoints also carry version numbers, and migration is completed before the state structure is upgraded, avoiding the discovery on recovery that old records cannot be read.
+
+LangGraph's checkpointer saves the thread's graph state and supports continuing from the interrupt point[6][7]; in a custom implementation, checkpoints, the intent log, and business state may live in different tables, and the write order must guarantee consistency: the intent record precedes the external call, and the external result and task progress are written back in the same transaction. Transaction boundaries cannot span external systems, so only idempotency keys and reconciliation can cover the intermediate window, which is also why Section 2.3 separated out the intent log.
+
+### 5.3 Retry Budget
+
+Retries must be constrained by three limits simultaneously: count, wall-clock time, and Token consumption. Suppose an agent is configured to retry at most 3 times per run, with total elapsed time not exceeding 10 minutes and model calls not exceeding 60,000 Tokens; when any condition triggers, it stops and saves progress. Limiting only the count lets slow requests drag three retries past an hour; limiting only the time still lets high-frequency small requests exhaust the Token budget. All three limits are configurable policy parameters that need to be set according to task duration and downstream rate limiting policy.
+
+Backoff uses exponential growth plus random jitter. Fixed-interval retries cause multiple instances to retry at the same moment when the downstream recovers; exponential backoff pushes pressure later, and jitter breaks up synchronized retry moments. In analyzing client retries, the AWS Architecture Blog points out that exponential backoff only slightly relieves contention, and only adding random jitter significantly spreads retries and reduces contention[9]. An easy-to-implement parameter example is to take the wait time for the nth retry as a random value between 0 and 2^n × 1 second: n = 1, 2, 3 correspond to the 1st, 2nd, and 3rd retries, and the initial request plus 3 retries makes 4 attempts, with a single request timeout of 30 seconds. The wait upper bounds are 2 seconds, 4 seconds, and 8 seconds, totaling 14 seconds; the timeout upper bound for 4 attempts is 4 × 30 = 120 seconds, and the worst case totals 14 + 120 = 134 seconds, still within the 10-minute budget.
+
+Consecutive failures must trigger circuit breaking. When the same tool fails consecutively up to a threshold, for example 3 times, it is temporarily removed from the available set, or the run is degraded to read-only mode; continuing to retry spreads a local failure to more runs. The budget accumulates per run, not per single call; multiple model calls within one run share the same Token limit; when the budget is exhausted, new calls stop and the current progress and reason for incompletion are written back.
+
+### 5.4 Escalation and Circuit Breaking
+
+The escalation path must be defined in advance: whom to notify, what information to carry, and what you want the recipient to do. A notification that only says "agent run failed" requires the recipient to dig through logs themselves, and escalation loses its meaning. Effective information includes the run ID, the failed step, the error type, the last success time, the number of retries attempted, and a suggested action (retry, roll back, or human takeover).
+
+The landing point of circuit breaking is safe mode: all write tools are disabled, while read, analysis, and reporting capabilities are retained. The agent can still provide information without continuing to produce side effects; safe mode is recorded as an explicit state in configuration and run records rather than implemented by temporarily deleting credentials or modifying code, and there is a clear operational path for recovery. A master switch is used for stopping the bleeding early in an incident: a single management interface or environment variable can stop all scheduling and runs without waiting for a new release.
+
+There is a temporal relationship between escalation and stopping the bleeding. When an incident occurs, first stop the system from expanding the impact, then locate the cause; the master switch and safe mode handle the former, while auditing and run records support the latter. Without either, the team can only choose between "keep running" and "completely delete the deployment," both of which are costly. Chapter 6 hands this trade-off to delegation levels, notification rules, and accountable owners, discussing at which points humans should retain decision authority.
+
+---
+
+## 6. Human-Machine Boundary
+
+The retries, circuit breaking, and escalation in Chapter 5 all ultimately point to a human decision: which actions can be released automatically, which anomalies need notification, and who handles things when they go wrong. Authorization for a long-running agent can be viewed as a continuous spectrum, from providing suggestions only to autonomous execution within defined limits, with each level corresponding to a different cost of error and intensity of monitoring. This chapter discusses delegation levels, notification design, accountability, and exit mechanisms, establishing where humans sit for the complete example in Chapter 7.
+
+### 6.1 Delegation Levels
+
+Four delegation levels cover most scenarios: suggestion mode outputs analysis and plans without executing actions; approval mode requests confirmation before execution, and the agent executes after confirmation; notification mode executes directly and informs afterward, allowing a person to revoke or roll back within an agreed time limit; autonomous mode no longer notifies item by item for low-risk, reversible actions. Which level to choose depends on three attributes: whether the action is reversible, whether errors can be detected promptly, and whether the scope of impact is controllable. Creating a local draft is reversible and its impact is confined internally, so it can be autonomous; creating an external issue will be seen by others, so it suits approval; deleting data and modifying permissions are hard to roll back, so the agent should be prohibited from executing them directly.
+
+| Delegation Level | Agent Behavior                          | Human Role                          | Example Actions                            |
+| ---------------- | --------------------------------------- | ----------------------------------- | ------------------------------------------ |
+| Suggestion       | Outputs analysis, does not execute      | Decides and executes                | Permission changes, code merges            |
+| Approval         | Prepares action, waits for confirmation | Confirms item by item or in batches | Creating external issues, sending messages |
+| Notification     | Informs after execution                 | Reviews and revokes afterward       | Updating internal labels, adding comments  |
+| Autonomous       | Executes directly                       | Spot-checks and handles anomalies   | Reading, summarizing, generating drafts    |
+
+Delegation levels are set per tool, not for the agent as a whole. The same agent can autonomously read logs, create issues after approval, and be prohibited from modifying permissions; granting only one level for the whole agent either makes the scope too broad or blocks even read-only inspection. Levels are written into tool descriptions and runtime configuration; the model prepares actions based on the descriptions, and the approval interface displays the operations to be executed based on the same configuration. LangGraph's interrupt mechanism provides execution support for pausing and resuming at the approval level[7], while the notification and autonomous levels rely more on idempotency keys, rollback paths, and post-hoc auditing.
+
+### 6.2 Notification Fatigue
+
+The value of a notification depends on whether the recipient acts on it. If a routine "all normal" message is sent every day, recipients will gradually ignore that channel, including the genuinely anomalous items within it; only by notifying when there is an anomaly that needs handling does the channel retain its signal value. Google SRE similarly emphasizes in its monitoring chapter that paging should be reserved for problems requiring immediate human intervention, with other problems handled through tickets or email reminders according to severity[3].
+
+Notifications are graded by blocking severity: problems that affect service or data correctness and require immediate handling are notified immediately; problems that need handling the same day but are not urgent go into tickets or daily reports; trend changes go into weekly reports. Grading rules are written into configuration, rather than letting the model judge urgency on its own each time. When the same fault appears on consecutive days, merge it into a single notification with the first occurrence time, number of days it has persisted, and current status, avoiding repeating the same message every day. Notification routing must match the on-call schedule, with nighttime alerts sent to the person actually on call; otherwise the grading exists only in documentation.
+
+### 6.3 Accountability
+
+An agent cannot bear responsibility; responsibility falls on the people who configure and operate it. Every long-running agent needs a clear owner, responsible for tool permissions, approval rules, failure escalation, and eventual decommissioning; an agent without an owner has no one who can make the call to disable and roll back when something goes wrong. NIST AI 600-1, published by NIST for generative AI, is a cross-industry companion profile to the AI Risk Management Framework AI RMF 1.0[5]; applied to a single agent, permissions, approvals, and reviews likewise need to be assigned to specific people.
+
+The owner is written into configuration and monitoring: alerts go to the owner, permission changes are approved by the owner, and periodic reviews are confirmed by the owner. When the owner changes, a handover is performed: the new owner re-confirms tool permissions, approval rules, budget, and exit procedures rather than inheriting everything by default; an agent's permissions follow its responsibilities, and must be re-evaluated when responsibilities change. Key decisions are recorded: why write permission was granted to this agent, why the retry limit was set to 3, why daily triggering was chosen—these judgments, along with dates and owners, are recorded in configuration changes or a decision log so they remain traceable after a change of personnel.
+
+### 6.4 Exit Mechanisms
+
+An agent needs an executable decommissioning path: stop scheduling, revoke credentials, archive state, and notify stakeholders. Pausing and permanent decommissioning must be distinguished: pausing retains state and scheduled tasks and can be resumed at any time; permanent decommissioning reclaims credentials and external resources, and state is archived according to the retention policy and then cleaned up. Before decommissioning, confirm item by item that no side effects remain, including whether scheduled tasks have truly stopped, whether tokens have been invalidated, whether subscribed events and registered webhooks (callback URLs) have been removed, and whether resources it created still remain in external systems. If a deployment is deleted but subscriptions are retained, events will continue to accumulate and may be processed all at once after redeployment.
+
+The exit process itself is also a safety mechanism. When an agent behaves anomalously, quickly disabling it and reclaiming permissions is more urgent than post-hoc analysis; only by writing the decommissioning steps into a checklist and rehearsing them once in advance can they be executed in order during an incident. The rehearsal scope covers dependents: notify teams that receive the agent's output, and confirm that accounts and keys in external systems are invalidated in sync. Chapter 7 combines the components from the previous six chapters into a complete example, in which the owner, approvals, locks, and exit conditions all map to concrete configuration.
+
+---
+
+## 7. Complete Example
+
+Chapters 2 through 6 each gave design points for state, triggers, permissions, recovery, and the human-machine boundary. These components only reveal their dependencies on one another when combined within a single task. This chapter walks through the design process using a daily build inspection agent: it reads the last 24 hours of build results and failure logs from repositories, generates a summary, and prepares issue drafts. The scale is small enough to implement within a single service while covering the main components discussed earlier.
+
+### 7.1 Requirements and Constraints
+
+The agent's input is the last 24 hours of build results, failure log snippets, and open issues from three repositories. It is triggered by a scheduled run at 09:00 each workday, and also receives build failure events, with event-triggered runs estimated at an average of 2 per day; ignoring the difference between workdays and weekends, the daily average is about 3 runs. This simplified daily average parameter and the workday-based recalculation are covered in Section 9.3. The output includes a build health summary; for suspected newly appearing failures, it prepares an issue draft and enters approval rather than creating the issue directly. The agent's goal is to reduce repetitive troubleshooting; automatic fixing is out of scope.
+
+The constraints are written as checkable conditions: read-only by default, with issue creation requiring approval; a single run makes no more than 60,000 tokens of model calls and takes no more than 10 minutes of wall-clock time; only one run is allowed per repository at a time; two consecutive failures stop the agent and notify the owner. These five constraints correspond to the design of budget, approval, concurrency, and escalation, and each has a corresponding checkpoint in the code. Three repositories, 2 to 4 failures per day, and about half of them being known intermittent failures are all assumed parameters of the example task, used to illustrate how data scale affects deduplication and summarization; replace them with the repository's actual conditions in deployment.
+
+Writing constraints as executable conditions is more reliable than writing them in documentation. The token limit and wall-clock limit are checked by the runner before each model call using run_id, the concurrency limit is implemented by a lock, approval points are declared in tool configuration, and the escalation threshold is triggered by the runner when the consecutive failure count reaches 2. If budget checks are only written in configuration and never enter the runner, token overruns and approval bypasses often only surface during incident postmortems.
+
+### 7.2 State Structure
+
+State is divided into four tables: the run record table stores each run's start and end time, status, token consumption, and elapsed time by run_id, for per-run budgeting and auditing; the event deduplication table uses (repo, event_id) as a unique index and writes processed events, processing time, and run_id only when the final business transaction commits, leaving no record for uncommitted or budget-aborted events, with a window covering the upstream replay period; the failure fingerprint table stores each fingerprint's first appearance time, most recent appearance time, occurrence count, and corresponding issue; the pending approval table stores draft title, body, impact scope, and status. The persisted business state fragment can be serialized into the following structure, with field types adjusted to the actual database:
+
+```json
+{
+  "schema_version": 4,
+  "last_success_at": "2025-12-05T09:04:12+08:00",
+  "cursor": { "repo": "web", "build_id": 8412 },
+  "seen_failures": [
+    {
+      "fingerprint": "web:test:e2e-timeout",
+      "first_seen": "2025-11-28",
+      "last_seen": "2025-12-05",
+      "count": 4
+    }
+  ],
+  "pending_approval": {
+    "draft_id": "draft-2025-12-05-01",
+    "repo": "web",
+    "title": "E2E timeout recurring on main",
+    "status": "waiting"
+  }
+}
+```
+
+The fingerprint is composed of repository, stage, and error type, for example `web:test:e2e-timeout`, and does not use the full log or stack trace; otherwise two runs of the same failure would generate two fingerprints, distorting both deduplication and counting. `cursor` records the last processed build number as the primary boundary for incremental fetching; `last_success_at` records the last successful run time, used for missed-run detection and the lookback window for late-arriving events; the division of labor between the two is covered in Section 7.3. Pending approval items store the draft and its context so the approver can judge impact scope without digging through logs. Full logs are stored in object storage, with the object path and a text summary kept in state; otherwise a single run writing large log blocks would quickly bloat the database and slow down queries by repository and fingerprint. Run-level budget is not placed in this persisted state: run_id, deadline, and this run's token consumption belong to a single run and are recorded in the run record table, starting from 0 each run, so that a previous run's consumption does not block subsequent runs from their budget. The fingerprint table has a unique index on the fingerprint column, the run record table is indexed by repository and start time, the event deduplication table has a unique index on (repo, event_id), and the pending approval table is indexed by status; these indexes cover the high-frequency query paths.
+
+### 7.3 Flow of a Single Run
+
+The steps of a single run are fixed: acquire the lock, read state, fetch failure events by cursor and lookback window, read-only filter events not yet processed, cluster by fingerprint and distinguish first occurrence from recurrence, generate a summary, then in a single transaction write the event deduplication records, pending approval drafts, fingerprint counts, cursor, and success watermark, and finally release the lock. Issue creation after approval is completed by a separate execution path: read the approval item, first write an intent record, then call the external interface, and write back the issue number and result. Both paths share the run identifier and idempotency key, and both can recover from checkpoints after a crash. The pseudocode below omits external interface details while preserving control flow, run-level budget, event deduplication, and transaction boundaries:
+
+```python
+RUN_TOKEN_BUDGET = 60000
+RUN_WALL_LIMIT_S = 600
+LOCK_TTL_S = 660        # 600-second wall-clock limit plus 60 seconds of cleanup margin
+LOOKBACK_S = 900        # lookback window for late-arriving events
+
+def run(repo):
+    run_id = new_run_id()
+    lock_token = acquire_lock(repo, owner=run_id, ttl_seconds=LOCK_TTL_S)
+    if lock_token is None:
+        return "skipped: locked"
+    started = monotonic()
+    deadline = started + RUN_WALL_LIMIT_S
+    tokens_used = 0
+    try:
+        record_run_start(run_id, repo)      # new run record, budget starts from 0
+        state = load_state(repo)
+        events = fetch_failures(
+            repo,
+            after_build_id=state["cursor"]["build_id"],           # primary incremental boundary
+            since=iso_minus_seconds(state["last_success_at"], LOOKBACK_S),  # late-event lookback
+        )
+        candidates = filter_unprocessed_events(repo, events)  # read-only filter, no write to dedup table
+        if candidates:
+            clusters = cluster_by_fingerprint(candidates)[:3]
+            known = {item["fingerprint"] for item in state["seen_failures"]}
+            for c in clusters:
+                c["recurring"] = c["fingerprint"] in known   # only mark first occurrence or recurrence, no filtering
+            remaining_tokens = RUN_TOKEN_BUDGET - tokens_used
+            remaining_s = deadline - monotonic()
+            if remaining_tokens <= 0 or remaining_s <= 0:
+                raise RunBudgetExceeded("budget or deadline exhausted")
+            summary = summarize(
+                clusters,
+                budget_tokens=remaining_tokens,
+                timeout_s=remaining_s,
+            )   # check remaining tokens and deadline before each model call
+            tokens_used += summary["tokens_used"]
+            draft = build_issue_draft(summary)
+        with transaction():
+            if candidates:
+                record_event_dedup(repo, candidates, run_id)   # persisted in the same transaction as state
+                state["seen_failures"] = merge_counts(state["seen_failures"], candidates)
+                state["cursor"] = {
+                    "repo": repo,
+                    "build_id": max(
+                        state["cursor"]["build_id"],
+                        max(e["build_id"] for e in candidates),
+                    ),
+                }
+                save_pending_approval(draft, idempotency_key=draft["draft_id"])
+            state["last_success_at"] = now_iso()
+            save_state(repo, state)
+        record_run_end(run_id, "ok", tokens_used, elapsed_ms(started))
+        return "ok"
+    except RunBudgetExceeded as exc:
+        record_run_end(run_id, "stopped", tokens_used, elapsed_ms(started), reason=str(exc))
+        return "stopped: budget-or-deadline"
+    finally:
+        release_lock(repo, lock_token)     # only the holder can release
+```
+
+Several choices in this sequence need explanation. Budget belongs to a single run: `tokens_used` is a local variable of this run, `record_run_start` inserts a new row in the run record table, and the deadline is `started + 600` seconds; `summarize` checks both remaining tokens and remaining wall-clock time before each model call, raising `RunBudgetExceeded` when exceeded, and the run record is marked `stopped` while retaining the last success watermark, so incomplete progress is never written as success. The lock TTL is set to 660 seconds, greater than the 600-second wall-clock limit, leaving cleanup margin; `release_lock` verifies `lock_token` (holder and fencing token), so when a lock expires and a new run takes over, a late old run cannot mistakenly delete the new holder's lock.
+
+The division of labor between cursor and time watermark is as follows: `cursor.build_id` is the primary boundary for incremental fetching, and upstream returns events with build numbers greater than that value, avoiding rescanning historical builds each time; `last_success_at` is the success watermark, used for missed-run detection and late-event lookback, and fetching uses `last_success_at − LOOKBACK_S` as the time boundary, unioned with the cursor condition. `filter_unprocessed_events` performs a read-only query against the event deduplication table, excluding `(repo, event_id)` already committed in previous transactions, and deduplicates by `event_id` within the current batch; it does not reserve events in advance. Deduplication records, drafts, fingerprint counts, cursor, and `last_success_at` are committed in the same database transaction; old events that arrive beyond the lookback window are outside automatic coverage and require manual rescan or backfill.
+
+Event-level deduplication and fingerprint-level statistics are handled separately: `filter_unprocessed_events` removes the same event already committed in the deduplication table, while a fingerprint already present in `seen_failures` does not cause a new event to be dropped. All candidate events enter `cluster_by_fingerprint` and `merge_counts`, so occurrence counts accumulate and `last_seen` updates; the `known` set is only used to mark each cluster as first occurrence or recurrence, for the summary and draft to decide whether to create a new issue. When the same fingerprint appears once on each of two consecutive days, the two days' `event_id` values differ, so the second still enters clustering, `count` increases from 4 to 5, and recurring clusters also participate in ranking the top three clusters. `cluster_by_fingerprint` keeps the top three clusters by occurrence count and impact scope, which both controls context length and focuses the summary on the failures most worth handling.
+
+Transaction boundaries determine recovery behavior. If the summary raises `RunBudgetExceeded` due to budget or deadline, or the process crashes before the transaction commits, the deduplication table has no new records for this run's events, and `seen_failures`, `cursor`, and `last_success_at` keep their original values; the next run fetches the same batch of events again by the old cursor and lookback window and processes them normally. After a successful commit, deduplication records, counts, cursor, and watermark become visible together, and only duplicate deliveries already committed earlier are excluded; because the cursor advances only by successfully committed candidate events, the build numbers corresponding to already-committed duplicate events are already included in the cursor, so there is no omission or regression. The draft and state are written in the same transaction, and duplicate draft generation is absorbed by the draft_id idempotency key. Lock release is placed in `finally`, so exception paths do not leave a long-held lock; a failed lock acquisition returns skipped, and a failed fetch does not advance the cursor or watermark, so the next round fetches again.
+
+The execution path after approval is implemented separately: read the draft from the pending approval table, write an intent record with draft_id, then call the issue creation interface; if the interface supports an idempotency key, pass draft_id directly, and on success write the issue number back to the approval item. During recovery, when a record with "intent but no result" is found, first query by draft_id whether the issue exists; if it exists, backfill the result, and only if it does not exist call again.
+
+### 7.4 Verification and Canary Rollout
+
+Before launch, run in shadow mode: the agent triggers as usual, reads data, and generates summaries and drafts, but does not create issues or send notifications. People compare the shadow output item by item against their own troubleshooting conclusions for the day, recording misses and false positives stratified by severity; counting only totals would mask "missing the single most severe one." Running shadow mode for two weeks is a starting recommendation; the actual duration depends on how often failures occur, and sparse events require a longer observation window.
+
+Canary rollout proceeds repository by repository. First enable the issue-creation approval flow on a single repository, observe for a period, then expand to a second repository; different repositories have different build durations and failure modes, and enabling everything at once makes problem attribution difficult. Acceptance focuses on four metrics: duplicate issue rate, miss rate, approval wait time, and per-run cost. Metric thresholds are set from the shadow-period baseline and written into configuration; if any metric crosses its threshold, first fall back to read-only or narrow the scope, and pause expanding permissions. Chapter 8 discusses these metrics and how to troubleshoot related failures.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+The example in Chapter 7 showed how the components cooperate on the happy path; in real operation, failures more often come from peripheral links such as scheduling configuration, deduplication key design, locks, and state writes, and the model itself is rarely the primary suspect. This chapter organizes common failure modes by symptom, then gives the troubleshooting order, observability metrics, and postmortem method as a runtime inspection manual.
+
+### 8.1 Failure Mode Table
+
+| Symptom                                   | Possible Cause                                                                      | How to Check                                              | Direction for Fix                                                                |
+| ----------------------------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Agent never runs                          | Wrong cron time zone, task not registered, master switch not on                     | Check the scheduler's next run time and task list         | Declare the time zone explicitly, add the registration, verify the master switch |
+| The same failure creates duplicate issues | Unstable deduplication key, deduplication window shorter than the redelivery period | Compare fingerprints, event IDs, and arrival times        | Switch to a business key, extend the window, use a unique index as a fallback    |
+| Run hangs and never ends                  | No wall-clock cap, no downstream timeout, lock not released                         | Check run duration distribution and lock records          | Set an overall timeout and per-request timeouts, add a TTL to the lock           |
+| Write operations repeat after restart     | No intent log or idempotency key, blind re-run on recovery                          | Check records that have "intent but no result"            | Write intent first, reconcile by idempotency key on recovery                     |
+| State keeps growing                       | No retention policy, details and summaries stored together                          | Count table rows, bytes, and growth rate                  | Add a TTL, clean up details after summarizing, externalize large logs            |
+| Approvals pile up for a long time         | Approval granularity too fine, notifications unclear                                | Check approval count, wait time, and approval rate        | Merge similar items, attach impact scope, default to reject on timeout           |
+| Permissions suddenly fail                 | Token expired without refresh, service account disabled                             | Check downstream 401/403 and token issue times            | Add refresh and expiry monitoring, formalize rotation                            |
+| A tool outside the allowlist was called   | Tool registry not converged, version not validated                                  | Check tool names and versions in the audit                | Deny by default outside the allowlist, validate at startup                       |
+| Cost exceeds budget                       | Unbounded retries, too much context or log stuffed in                               | Break down per-run tokens and retry counts                | Set an overall budget, trim context, externalize logs                            |
+| Notifications go unanswered               | Noisy channels, routing inconsistent with the on-call roster                        | Check notification frequency, ignore rate, and recipients | Merge and deduplicate, grade by blocking severity, bind an owner                 |
+
+The most insidious item in the table is "write operations repeat after restart." It usually does not raise an error immediately; it may only surface days later in business data as duplicate issues or duplicate charges. The intent log and idempotency key need to be implemented in the first version; leaving them for later means early operation carries this gap the whole time. Most of the other items produce early signals in monitoring metrics or approval records, and the key is whether each signal has an assigned check action and owner.
+
+### 8.2 Troubleshooting Order
+
+Troubleshooting starts with scheduling, then checks locks, state, and tools in order, with the model last. Reversing the order makes it easy to look for scheduling or state problems in the model's output. The scheduling layer confirms whether the task is registered, whether the next scheduled time is correct, and whether the last success time is within the expected range; the lock layer checks whether a residual lock exists and whether the holder and TTL are reasonable; the state layer verifies whether the cursor advances, whether the deduplication table is written, and whether the budget is being accumulated incorrectly; the tool layer checks credential validity, timeout settings, and return structure; the model layer then looks at the prompt, context, and output.
+
+Record one log entry with the run ID at the entry of each layer; recording only the final result makes it impossible to distinguish "never triggered," "triggered but fetch failed," and "execution completed but write-back failed." The scheduler showing a successful run does not mean the business step completed either: the container may exit immediately after starting, or hang while pulling the image. Checking the first and last log entries in the run record is more reliable than looking at the scheduler status. There is a quick check for locks: if it still cannot run after a restart and the logs show it was skipped, first check whether the lock record has an abnormal expiry time; for state troubleshooting, prioritize comparing the gap between the cursor and the upstream event list.
+
+### 8.3 Observability Metrics
+
+Monitoring should cover at least seven metrics: run count, success rate, average and tail latency (usually P50 and P95 percentiles), token cost, approval wait time, duplicate action rate, and state size. The first three reflect health, the middle two reflect economics and human burden, and the last two reflect correctness and sustainability. Google SRE summarizes basic monitoring for user-facing services as the four golden signals of latency, traffic, errors, and saturation[3]; these are suited to observing whether the service layer is overloaded or timing out. Task-level success rate, approval wait, and duplicate actions need their own definitions and cannot be replaced by the golden signals.
+
+| Metric                | Definition                              | Starting Threshold (assumption, calibrate against baseline) | Alert Destination |
+| --------------------- | --------------------------------------- | ----------------------------------------------------------- | ----------------- |
+| Run success rate      | Successful runs / scheduled runs        | Below 95% for two consecutive periods                       | owner             |
+| Duplicate action rate | Duplicate writes / total writes         | Investigate whenever greater than 0                         | owner and ticket  |
+| Approval wait         | Median time from submission to handling | Remind after 4 hours                                        | approver          |
+| Per-run cost          | Token cost / run                        | Remind at 80% of budget cap                                 | owner             |
+| State size            | Total bytes of state tables             | Postmortem when monthly growth exceeds the preset cap       | owner             |
+| Run duration          | P50 and P95 from start to finish        | Check when P95 approaches the wall-clock cap                | owner             |
+| Run count             | Successful starts grouped by trigger    | Check when below the planned count                          | owner             |
+
+The thresholds in the table are a set of assumed starting points given to illustrate the definitions; reset them with shadow-period data before deployment. Group metrics by repository, trigger, and tool; blended averages hide persistent failures in a single repository. Bind each alert to an owner and a handling procedure, and attach the run ID of the most recent failure so the recipient can locate it directly. SRE monitoring practice emphasizes that alerts should point to problems requiring human intervention[3]; alerts that go unhandled for a long time or repeatedly misfire need their thresholds adjusted or merged to keep the channel trustworthy. Metrics should also support drill-down by run ID: aggregate values show that an anomaly exists, and the trace of a single run shows where it is.
+
+### 8.4 Postmortems
+
+A postmortem answers five questions: what happened, why it was not detected earlier, who needs to be notified, how to roll back, and how to prevent recurrence. The first two questions align facts and timeline; the last three produce actions. Postmortem conclusions must turn into checkable changes, such as adjusting a deduplication key, adding a cache timeout, tightening the approval scope, or changing the schedule time; each change states an owner and a due date, and the next postmortem checks whether it was completed.
+
+Store postmortem records in the state store or a separate repository, linked by failure fingerprint and run ID; before a run, the agent can read historical conclusions for the same fingerprint on demand, but does not put the entire postmortem text directly into every context. Google SRE's postmortem culture emphasizes blameless postmortems, focusing attention on the system conditions that contributed to the incident and on actionable follow-ups, and storing postmortem documents in a team or organizational repository for others to consult[4]; blameless means not blaming individuals, while facts and responsibility boundaries still need to be written clearly. The recommended deadline for starting a postmortem is within 48 hours, to avoid log expiry and forgotten details; for long-running agents, a late postmortem often also means the same kind of failure has already run several more rounds.
+
+---
+
+## 9. Acceptance and Boundaries
+
+Chapter 8 dealt with post-launch troubleshooting and postmortems, but before write permissions are opened for the first time, the system's ability to stop losses, recover, and trace must be confirmed item by item. The acceptance criteria for long-running agents differ from those for coding agents: coding agents are judged by whether a single task completes, while long-running agents are judged by whether they remain controllable when unattended. This chapter gives a launch checklist, four categories of inapplicable scenarios, two recomputable cost and storage examples, and a staged evolution path.
+
+### 9.1 Launch Checklist
+
+Pre-launch checks can be written as ten verifiable conditions:
+
+- Each run has a wall-clock cap and a token cap, and can stop and save progress when exceeded.
+- The same resource has a single-flight lock, and the lock record names the holder and carries an expiry time.
+- Write operations first write an intent record carrying a business idempotency key, which can be reconciled on recovery.
+- Tools have an allowlist and versions, deny by default outside the allowlist, and are validated at startup.
+- Credentials are distributed per tool, short-lived, and individually revocable.
+- Write operations have approval points; approvals show the impact scope and default to reject on timeout.
+- Scheduling has missed-run detection, and alerts when the last success time is overdue.
+- The audit can replay by run ID, including intent, parameters, results, and approver.
+- There is a master switch and a safe mode, so runs can be stopped without a release.
+- There is an owner and a decommission checklist, so credentials and external resources can be reclaimed after shutdown.
+
+Each item in the checklist corresponds to a class of failure path in Section 8.1; missing one leaves a gap where losses cannot be stopped. Re-check the checklist after permission changes: adding a write tool adds a side-effect path, and checking only once at launch means subsequent changes bypass acceptance.
+
+### 9.2 Inapplicable Scenarios
+
+Long-running agents are not suitable for low-frequency tasks. Work that runs once a month can be handled with a script plus manual checks; spreading the fixed maintenance cost of scheduling, state, monitoring, and approvals over a single run is not worthwhile. Whether to adopt the long-running form can be decided using the method in Section 9.3 to compare automation maintenance cost with manual handling cost. It is also unsuitable for high-consequence, irreversible actions, such as automatically merging code, deleting resources, or making external commitments; even with approval, direct execution by the agent raises rollback cost, and a better approach is for the agent to generate suggestions and drafts for a human to execute.
+
+Tasks lacking a decidable success signal are equally unsuitable. If the agent runs daily but nobody can say whether a run counts as success or failure, it cannot judge whether to retry or escalate, nor provide valid evidence in a postmortem. Write the success criteria as checkable conditions first, then consider automation. There is also the class of agents with no owner: permissions, approvals, exception handling, and decommissioning all need a person responsible, and when nobody is willing to take them on, the higher the degree of automation, the more risk concentrates in one place.
+
+### 9.3 Two Cost Examples
+
+The first example compares model invocation cost between high-frequency polling and a hybrid of scheduled and event triggers. Assume a single run consumes 20,000 input tokens and 2,000 output tokens, with input priced at 2 CNY per million tokens and output at 8 CNY per million tokens; these two prices are artificially set parameters and do not represent any vendor's current quote, and the formula still holds if the prices are replaced. The per-run cost is `(20,000 ÷ 1,000,000) × 2 + (2,000 ÷ 1,000,000) × 8 = 0.04 + 0.016 = 0.056` CNY.
+
+Polling every 5 minutes gives `24 × 60 ÷ 5 = 288` runs per day, a daily cost of `0.056 × 288 = 16.128` CNY, and over 30 days `16.128 × 30 = 483.84` CNY/month. Switching to one scheduled run per workday plus event triggers, averaging 3 runs per day, gives a daily cost of `0.056 × 3 = 0.168` CNY and `0.168 × 30 = 5.04` CNY/month over 30 days; the ratio of run counts is `288 ÷ 3 = 96`, and the monthly cost ratio is likewise 96. The hybrid saves about `16.128 − 0.168 = 15.96` CNY per day in model invocations, at the cost of maintaining the event channel and fallback tasks; the substitution is only worthwhile when that maintenance cost is below the savings and a discovery delay of a few minutes is acceptable. If the tokens consumed per run become 4 times the assumed value, both cost figures become 4 times as large and the ratio is unchanged.
+
+The "3 runs per day" here is a simplified daily average that ignores the difference between workdays and weekends. If 30 days include 22 workdays and 8 weekend days, with 3 event-triggered runs per workday and 2 per weekend day, then over 30 days there are `22 × 3 + 8 × 2 = 82` runs, the 30-day model cost is `0.056 × 82 = 4.592` CNY, and 90 days correspond to about `82 × 3 = 246` runs and `246 × 12 kB = 2.952 MB` of state writes; if there are no events on weekends, there are `22 × 3 = 66` runs over 30 days, the 30-day model cost is `0.056 × 66 = 3.696` CNY, and 90 days correspond to `66 × 3 = 198` runs and `198 × 12 kB = 2.376 MB` of state writes. Both cost figures remain far below the 483.84 CNY/month of 5-minute polling, roughly `1/105` and `1/131` of the polling cost respectively; the exact values depend on the real distribution of events on weekends, and the second example below continues to use the simplified 3 runs/day parameter for an apples-to-apples comparison with the polling scheme.
+
+The second example estimates state growth. Assume each run writes 40 event records of 300 bytes each, so a single run writes `40 × 300 = 12,000` bytes, or 12 kB (counting 1 kB = 1,000 bytes). At 288 runs per day with 90 days of retention, total occupancy is `288 × 12,000 × 90 = 311,040,000` bytes, about 311.04 MB; at 3 runs per day, total occupancy is `3 × 12,000 × 90 = 3,240,000` bytes, or 3.24 MB. The general form is `S = N × r × b × D`, where N is runs per day, r is records written per run, b is bytes per record, and D is retention days; it does not include the extra overhead of indexes, transaction logs, and backups, so actual size is usually higher than the computed value. If the record size increases from 300 bytes to 1,000 bytes, occupancy grows by `1,000 ÷ 300 ≈ 3.33` times.
+
+Together the two examples show that scheduling frequency acts on both model cost and storage cost, but the two constraints may pull in different directions: when the budget is loose but storage grows too fast, prioritize adding a retention policy and externalizing details; when storage is cheap but model invocations are expensive, prioritize lowering frequency or switching to event triggers. All parameters carry explicit assumptions; replace them with observed values and recompute in practice, and do not quote the conclusion numbers from the examples directly.
+
+### 9.4 Evolution Path
+
+Launch does not have to start from full autonomy. Stage one is read-only inspection, where the agent produces summaries and suggestions and a human judges and executes; stage two introduces approvals, where the agent prepares drafts and action plans and a human confirms before execution; stage three opens notification mode for low-risk actions, executing and then informing while keeping a rollback path; only stage four considers autonomous operation within clearly bounded scope. Each stage is recommended to run for at least two weeks to accumulate failure samples, with the duration adjusted by run frequency; stage upgrades have entry conditions, such as zero duplicate actions, a stable approval rate, no unexplained failures, and no unclosed postmortem actions.
+
+| Stage | What the Agent Can Do                                  | Human Role                       | Condition to Enter the Next Stage                                        |
+| ----- | ------------------------------------------------------ | -------------------------------- | ------------------------------------------------------------------------ |
+| One   | Read-only inspection, output summaries and suggestions | Judge and execute                | Shadow-period summary misses and false positives within acceptable range |
+| Two   | Prepare drafts, execute after requesting approval      | Approve and reject               | Draft adoption rate stable, approval wait acceptable                     |
+| Three | Execute low-risk actions and notify afterward          | Post-hoc review and rollback     | No duplicate actions, rollback path drill passed                         |
+| Four  | Autonomous operation within bounded scope              | Spot-check and handle exceptions | No incidents for two consecutive review cycles                           |
+
+The table can also be used in reverse: if the agent frequently triggers rollbacks or produces duplicate actions in stage three, its capability has not yet met the entry conditions for stage three, and stepping back to stage two is safer than continuing to add permissions. Evolution also includes contraction: if certain actions have a persistently high false-positive rate during the approval stage, they should be reverted to read-only or narrowed in scope; the agent's capability boundaries need periodic review against operational data.
+
+---
+
+## 10. Conclusion
+
+Coding agents and long-running agents share the same class of models; the engineering differences concentrate in the runtime shell: where state is stored, what triggers a run, and who handles and stops losses when something goes wrong. Model capability determines the ceiling for a single task, while these three questions determine whether the agent can be entrusted with unattended periods. The example in Chapter 7 puts the state tables, single-flight lock, intent log, approvals, and exit conditions into one task, and readers can replace its constraints and fields with their own business parameters.
+
+A reliable long-running agent must be able to be stopped safely, and must also be able to explain why the last run did not happen. The former relies on the master switch, safe mode, and decommission checklist; the latter relies on the audit, the last-success-time metric, and missed-run detection. The implementation path starts with read-only inspection: get state, locks, deduplication, and auditing right first, then open write permissions tier by tier; each tier opened brings its supporting monitoring, approvals, and rollback path online at the same time.
+
+Further reading related to this article's themes includes [Agent Memory and Planning: Memory Types, Writing, and Retrieval](/posts/agent-memory-and-planning) and [Backgrounding Agent Tasks: Event Streams, Reconnection, and State Recovery](/posts/agent-task-background-event-stream). The former expands on the classification and retrieval of long-term memory, and the latter discusses connection and recovery issues after tasks are backgrounded; they can be read alongside Chapters 2 and 5 of this article.
+
+---
+
+## References
+
+1. Anthropic. Building effective AI agents. 2024-12-19. [Anthropic Engineering Blog](https://www.anthropic.com/research/building-effective-agents)
+2. Anthropic. Effective context engineering for AI agents. 2025-09-29. [Anthropic Engineering Blog](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents)
+3. Google SRE. Monitoring Distributed Systems. Site Reliability Engineering, Chapter 6. [Google SRE Book Chapter 6](https://sre.google/sre-book/monitoring-distributed-systems/)
+4. Google SRE. Postmortem Culture: Learning from Failure. Site Reliability Engineering, Chapter 15. [Google SRE Book Chapter 15](https://sre.google/sre-book/postmortem-culture/)
+5. NIST. Artificial Intelligence Risk Management Framework: Generative Artificial Intelligence Profile (NIST AI 600-1). 2024-07-26. [NIST publication page](https://www.nist.gov/publications/artificial-intelligence-risk-management-framework-generative-artificial-intelligence)
+6. LangChain. Persistence. LangGraph Documentation. [LangGraph persistence documentation](https://docs.langchain.com/oss/python/langgraph/persistence)
+7. LangChain. Interrupts. LangGraph Documentation. [LangGraph interrupts documentation](https://docs.langchain.com/oss/python/langgraph/interrupts)
+8. Temporal. Understanding Temporal: Durable Execution. [Temporal official documentation](https://docs.temporal.io/evaluate/understanding-temporal)
+9. Brooker, M. Exponential Backoff and Jitter. AWS Architecture Blog, 2015-03-04. [AWS Architecture Blog](https://aws.amazon.com/cn/blogs/architecture/exponential-backoff-and-jitter/)
+
+---
+
+## Appendix: Core Glossary
+
+| Term                | Explanation                                                                                | Role in long-running agents                                                         |
+| ------------------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| Long-running agent  | An agent that maintains state across multiple runs and works continuously along a timeline | Different from the runtime shell of a single session                                |
+| Durable execution   | Execution semantics that drive code to completion even after process or machine failures   | The implementation target that constrains recovery mechanisms                       |
+| Run cursor          | An identifier recording the last processed position                                        | Determines where the next run continues from                                        |
+| Failure fingerprint | A business key composed of repository, stage, and error type                               | The basis for deduplication, clustering, and postmortem correlation                 |
+| Single-flight lock  | A lock that allows only one run to hold a given resource at a time                         | Prevents read/write conflicts between concurrent runs                               |
+| Intent log          | The intent and idempotency key recorded before executing an external action                | Used during crash recovery to determine whether an action may already have executed |
+| Idempotency key     | A business identifier that makes repeated calls take effect only once                      | The prerequisite for safe retries and duplicate delivery                            |
+| Checkpoint          | Structured progress saved after an action with side effects                                | Recovery continues from the last confirmed point                                    |
+| Delegation level    | Four tiers of authorization: suggest, approve, notify, autonomous                          | Determines which actions a human can intervene in                                   |
+| Circuit breaking    | Stopping calls and degrading after consecutive failures                                    | Prevents local failures from spreading to more runs                                 |
+| Shadow mode         | Running normally and producing artifacts without executing external actions                | Validates quality against human judgment before launch                              |
+| Safe mode           | A degraded state that disables write tools and retains reads and reporting                 | The default landing point for incident containment                                  |

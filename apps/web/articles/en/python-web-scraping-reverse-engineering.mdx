@@ -1,0 +1,815 @@
+---
+title: 'Python Crawler Engineering: JS Reverse Engineering, Scheduling, and Distributed Systems'
+summary: 'Treat collection tasks as long-running data pipelines: starting from lifecycle, field contracts, robots and personal information compliance boundaries, and frequency and cost budgets, discuss request and protocol analysis, judgment and risk boundaries of JS reverse engineering, deduplication keys and scheduling state machines, failure classification and resumable runs, distributed leases and storage tiering, and provide a recomputable example from list page to detail page, a failure mode table, and an acceptance checklist.'
+category: 'Backend'
+tags: ['Python', 'Web Crawling', 'JS Reverse Engineering', 'Scheduling', 'Distributed Systems', 'Compliance']
+author: 'Max Zhang'
+date: '2021-09-25'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+The phase in which a collection task truly consumes time often begins only after the first version of the script runs successfully. Site redesigns break selectors, API upgrades change parameter contracts, rate limiting and access denials expose problems in the retry strategy, and process crashes wipe out progress that was never persisted. Viewed together, the object of collection is no longer just a piece of code that "sends requests and parses pages," but a data pipeline that must run continuously, be pausable, resumable, and auditable.
+
+This pipeline involves three distinct kinds of engineering problems. Entry problems determine where the data comes from: whether a page is server-rendered or assembled by scripts, whether requests carry a session, signature, or pagination cursor, which endpoints serve public data, and which sit behind authorization or access control. Runtime problems determine whether the task can keep running: deduplication keys, queue state, rate limiting, leases, checkpoints, and idempotent writes together determine behavior during restarts and scaling. Boundary problems determine whether the task should exist at all: robots conventions, terms of service, authorization scope, personal information protection, and the target site's capacity all draw stop lines beyond what is technically feasible.
+
+The scope of this article is limited to collection engineering for public data or authorized data. It does not provide operational steps for bypassing access control, CAPTCHAs, or risk-control mechanisms; when Chapter 3 discusses JS reverse engineering, the focus is on the order of judgment, the boundaries of the underlying principles, authorization and compliance risks, and maintenance cost, explaining which situations should shift to official APIs, authorized data sources, or browser automation, and which requirements should be dropped outright. Judgments involving law and platform terms are an engineering-perspective survey and do not constitute legal advice; specific projects need review by legal or compliance staff.
+
+The article proceeds in the following order: Chapter 1 breaks down the lifecycle of a collection task and establishes field contracts, compliance boundaries, and frequency budgets; Chapter 2 analyzes browser requests, sessions, request characteristics, and page topology; Chapter 3 discusses the applicable boundaries and maintenance cost of JS reverse engineering; Chapters 4 and 5 cover scheduling, deduplication, failure recovery, and idempotent writes; Chapter 6 gives the conditions for scaling from a single machine to distributed, along with proxy egress, storage, and leases; Chapter 7 strings together a complete example with a task running from list pages to detail pages; Chapters 8 and 9 provide failure troubleshooting, monitoring metrics, an acceptance checklist, and scope and boundaries; Chapter 10 concludes.
+
+---
+
+## 1. Lifecycle of a Collection Task
+
+Before discussing specific libraries or request techniques, we need to establish which stages a collection task consists of, what each stage delivers, and what consequences a failure leaves behind. This chapter splits the task into four stages, then explains how field contracts, compliance boundaries, and frequency budgets constrain those stages; the request analysis, scheduling, and recovery in later chapters all build on this lifecycle.
+
+### 1.1 The Four Stages of a Collection Task
+
+A collection task typically passes through four stages: discovery, fetching, parsing, and storage. The discovery stage produces the addresses or business identifiers to be visited along with the necessary context, such as list pages, sort positions, category paths, and parent relationships; the fetching stage issues requests according to rate-limiting and session policies and obtains status codes, response headers, and raw responses; the parsing stage converts HTML or JSON into field objects while recording parse warnings; the storage stage performs validation, deduplication, persistence, and reconciliation. The four stages need explicit handoff artifacts between them; otherwise, when a step fails, there is no way to tell where to rerun from.
+
+<Flow
+  label="The four stages of a collection task and their handoff artifacts"
+  caption="If the discovery stage misses an entry, it cannot be recovered downstream; the fetching stage determines retries and rate limiting; drift in the parsing stage produces silent nulls; missing idempotency in the storage stage causes duplicates or loss. Monitoring and checkpoints should be attached to the handoff artifacts of the four stages respectively."
+>
+  <FlowStep title="Discovery" note="URLs, cursors, parent-child relationships, and deduplication keys" />
+  <FlowStep title="Fetching" note="Rate limiting, sessions, status codes, and raw responses" tone="mint" />
+  <FlowStep title="Parsing" note="Field contracts, validation, and parse warnings" />
+  <FlowStep title="Storage" note="Unique-key upsert, checkpoints, and reconciliation" tone="amber" />
+</Flow>
+
+The handoff artifacts in the diagram are also checkpoints for troubleshooting. When the discovery stage misses pages, later retries cannot recover the missing list pagination, so the discovery stage's cursors and pagination completion state need to be persisted. If the fetching stage records only the number of successes, rate limiting and cache hits get mixed together; retaining the status code distribution, per-response latency, and retry count is what lets you distinguish the target site's rate limiting from local network problems. The parsing stage needs to save both the parsed fields and a "parse failed" flag; otherwise, an empty field cannot be distinguished between the page genuinely lacking that information and the selector having stopped working. The storage stage should leave behind the write count and the unique-key count, using the difference between them to check for duplicates.
+
+The task also needs a verifiable completion condition. The completion condition can be defined as all list pages processed, or as all detail pages stored with the field validation pass rate reaching an agreed value; the two correspond to different checkpoints, retries, and acceptance methods. Writing the completion condition as a checkable assertion, such as "all 20 list pages have generated checkpoints, all 1,000 unique business keys have been upserted, and the quarantine parse failure count is 0," makes silent data loss easier to detect than "the script exited normally." These four stages of a collection task form the backbone of all subsequent design; the next section first pins down the field contract that runs through parsing and storage.
+
+### 1.2 Field Contracts and Data Models
+
+A field contract specifies each field's name, type, whether it is required, its source, its validation rules, and whether it is a derived field. Without a contract, parsing code adds and removes fields arbitrarily as pages are redesigned, and downstream has a hard time telling whether a drop in data on a given day is due to missed collection, the page lacking that information, or the parser having stopped working. The contract also lets results from different data sources be merged: only when multiple sources share field names and units do unique keys and validation rules have a consistent meaning.
+
+Fields given directly by the page need to be separated from derived fields. Title, price, and publish time are direct fields; discount rate, region normalization, and category mapping are derived fields. The parsing logic for direct fields follows changes in page structure, while the logic for derived fields follows changes in business rules; placing the two separately and versioning them independently lets you pinpoint which layer changed during a redesign. Fields such as price and date need fixed units and time zones in the contract—for example, storing price as a non-negative integer in the smallest currency unit to avoid floating-point error, and standardizing dates to a time-zone-aware format while validating that they are not later than the collection date.
+
+| Field        | Type   | Required | Source                        | Constraints and purpose                                                                        |
+| ------------ | ------ | -------- | ----------------------------- | ---------------------------------------------------------------------------------------------- |
+| source_id    | string | Yes      | Normalized URL or business ID | Prefixed with the data source; used as the unique key and basis for idempotent writes          |
+| title        | string | Yes      | Page title                    | Non-empty after trimming whitespace; maximum length enforced                                   |
+| price        | int    | Yes      | Price text                    | Converted to the smallest currency unit, non-negative                                          |
+| published    | date   | No       | Publish time                  | Parseable and not later than the collection date; missing recorded as not provided by the page |
+| category     | string | No       | Breadcrumb or category field  | Matches an enum; unknown values go into a mapping table rather than being silently stored      |
+| raw_hash     | string | Yes      | Raw or normalized response    | Determines whether content changed; supports backtracking and deduplicated parsing             |
+| parse_status | string | Yes      | Parser                        | Values are ok, missing, or parse_error, distinguishing missing fields from parse failures      |
+
+The table's source_id and parse_status are often omitted, yet they directly determine troubleshooting efficiency. source_id gives repeated runs a stable business key, and parse_status gives the missing-rate metric a trustworthy definition: when the page lacks an optional field, record missing and skip alerting for that field; when a selector fails to match the expected node, record parse_error and route it into manual review and regression samples. raw_hash is computed from the raw response; when page content is unchanged, repeated parsing can be skipped, and when page structure changes, hash comparison quickly locates the first collection batch where the anomaly appeared. If raw responses are retained, note that they may contain personal information or session information; before storage they should be redacted per the minimization principle in Section 1.3 and given a retention period.
+
+The contract itself also needs a version number. When the parser is upgraded, field units are adjusted, or derivation rules change, write schema_version and the parser version into records and logs, so that when accepting stored results and doing regression comparisons you can tell whether a difference comes from a data change or a rule change. Once the field contract and parser are settled, what comes next is the first external boundary of the collection task: whether the target site permits access, which content counts as personal information, and whether the frequency will affect the other party's service.
+
+### 1.3 Compliance Boundaries and robots
+
+robots.txt is a technical convention by which a site expresses access preferences to automated clients. The IETF's RFC 9309 standardizes it as the Robots Exclusion Protocol, with status Proposed Standard within Standards Track, using rules such as User-Agent, Allow, and Disallow to describe crawl scope, and adding notes on error handling and caching[1]. The Python standard library provides `urllib.robotparser`, whose `RobotFileParser` can parse robots.txt and use `can_fetch` to determine whether a given client identifier may access a specified address[4]. In engineering terms, robots.txt can serve as the first automated check: filter disallowed paths during discovery, cache the parsed result, and pause the task when rules change or the target site denies access.
+
+robots rules need to be viewed separately from three other kinds of boundaries. robots is a protocol-level convention; complying with it does not automatically satisfy legal, contractual, or terms-of-service requirements; conversely, robots not disallowing a path does not mean the site authorizes collection at any frequency or for any purpose. Terms of service may prohibit automated access or commercial reuse; the scope of API authorization determines which data may be read; access controls, login walls, and CAPTCHAs on pages constitute explicit technical boundaries that should not be crossed by forging identity or bypassing verification. The site's capacity is also a boundary: even if a page is publicly accessible, an excessively high request rate may affect the other party's service.
+
+In China, personal information protection law applies to collecting public pages as well. The Personal Information Protection Law of the People's Republic of China took effect on November 1, 2021[9]; Article 6 requires that processing personal information have a clear and reasonable purpose, be directly related to that purpose, adopt a method with the least impact on individual rights and interests, and that collection be limited to the minimum scope necessary to achieve the processing purpose; Article 13 lists the legal bases for processing personal information, including obtaining the individual's consent and processing, within a reasonable scope, personal information that the individual has made public on their own or that has otherwise been lawfully made public[9]. Names, contact details, avatars, locations, and occupation information appearing on public pages may constitute personal information as long as they relate to an identified or identifiable natural person; before collection you need to confirm the legal basis, collect only the fields the business genuinely needs, set retention periods and deletion mechanisms, and restrict access permissions. The above is an engineering summary of the key points of the statute and does not constitute legal advice; where specific regions, industries, or sensitive personal information are involved, legal or compliance staff should review.
+
+These boundaries must be written into the task configuration and validated at startup, not left in documentation. Executable configuration should include at least: allowed domains and path ranges, robots rules and client identifier, per-domain request rate and concurrency limits, a field whitelist and sensitive-field flags, raw response retention days, redaction and deletion policies, contact information, and an emergency stop switch. At task startup, check configuration completeness; tasks missing compliance configuration or exceeding the authorized scope should be refused. During execution, record the domain, status code, and configuration version of each access for auditing and postmortems. Once the boundaries are defined, "accessible" still needs to be converted into an executable request budget, so that a compliant rate is not mistaken for a throughput target that can be accelerated at will.
+
+### 1.4 Frequency and Cost Budgets
+
+Collection frequency is jointly determined by the target site's capacity, terms of service or authorization agreements, and the task's time window. The budget starts from total request volume and available time: first estimate the total number of detail pages or API calls to visit, N, multiply by a retry factor to get the total request count, and divide by available time to get the average QPS requirement; if a QPS ceiling is set first, estimate the theoretical ceiling from concurrency C and average per-request latency T as `QPS ≈ C / T`. This model assumes no queuing between requests, per-domain rate limiting as the only bottleneck, and identically distributed latency across requests; actual throughput is also affected by target-site rate limiting, network jitter, and parsing and storage time, so it serves early budgeting and risk assessment and cannot replace measurement.
+
+A reproducible parameter example illustrates the relationships among the variables. Suppose the target is 500,000 detail pages, average per-request latency is 400 milliseconds, concurrency is 8, and the retry rate is 10%. The theoretical request rate is `8 / 0.4 = 20` requests per second; the total request count including retries is `500,000 × 1.1 = 550,000`; at the theoretical rate that takes `550,000 / 20 = 27,500` seconds, or about 7.64 hours. If the available time window is only 4 hours (14,400 seconds), the average requirement becomes `550,000 / 14,400 ≈ 38.19` requests per second, and at 400 milliseconds latency that needs at least `38.19 × 0.4 ≈ 15.28`, rounded up to 16 concurrent workers. If, following a common scheduling habit, 30% of the window is reserved as margin for anomalies and review, available time becomes `14,400 × 0.7 = 10,080` seconds, the required rate rises to about 54.56 requests per second, and at 400 milliseconds latency that needs about 22 concurrent workers. The 30% figure is a planning assumption, not a hard standard; in practice, raising concurrency from 8 to 22 often does not yield linear speedup, and the target site may return 429 or deny access before that rate is reached. The site's published rate limits and robots/terms constraints should take precedence over theoretical capacity.
+
+A cost budget should cover at least three parts: request traffic, storage, and labor. Request traffic is estimated as "request count × average response body size," and retries directly amplify traffic; assuming an average response of 60 KiB, the raw responses for 500,000 successful requests come to about `500,000 × 60 KiB = 28.61 GiB`, and with a 10% retry rate, downstream traffic also includes the extra retry responses. Storage is estimated separately for raw responses and parsed results: the raw responses above are about 28.61 GiB; assuming a compressed size ratio of 0.30 (this ratio needs to be measured against real pages), that is about 8.58 GiB after compression; assuming 2 KiB per parsed record, that computes to about 0.95 GiB, for a combined total of about 9.54 GiB, not yet counting indexes, replicas, and backups. The longer the raw response retention period and the more frequent the page snapshots, the more storage grows with the number of snapshots; if only parsed results are kept, raw content cannot be traced back after a page redesign, so retention period and compression strategy need to be decided together with compliance requirements. Labor cost includes parser maintenance, anomaly troubleshooting, and compliance review; Sections 3.4 and 9.3 give a method for estimating maintenance person-days from update frequency. The budget table should write these parameters as adjustable inputs and, after a run, backfill them with actual traffic, average response size, retry rate, and per-record time, forming the basis for the next schedule.
+
+---
+
+## 2. Request and Protocol Analysis
+
+Chapter 1 established the field contracts, compliance boundaries, and request budgets. The next question is which request actually brings the data into the system. The same page may be rendered directly by the server, or assembled from multiple XHR, Fetch, or WebSocket requests; if you pick the wrong request entry point, the parsers and schedulers downstream will all operate on the wrong signal. This chapter starts from the browser panel and protocol events, analyzes sessions, request characteristics, and page topology, and prepares inputs for the reverse engineering judgment in Chapter 3 and the scheduling design in Chapter 4.
+
+### 2.1 Requests in the Browser Panel
+
+Request analysis usually starts with the Network panel in browser developer tools. After refreshing the page, first look at the type, status code, response headers, and response body of the document request and the Fetch/XHR requests: endpoints that return JSON are often more stable than HTML and have more complete fields, but they may also carry authentication, signatures, or timestamps, so you cannot assume that "it returns JSON" means it can be replayed freely without authorization. To determine the data source, you can reload the page with JavaScript disabled and observe whether the target content still appears; if the content disappears or only a skeleton screen remains, the main data depends on frontend requests. Note that server-side rendering and client-side rendering can coexist, and hydration, streaming responses, WebSocket pushes, or API aggregation can complicate the picture, so the conclusion from a single JavaScript toggle should be confirmed against the response content and the request timeline.
+
+The browser debugging protocol provides a programmatic interface for these observations. The Network domain of the Chrome DevTools Protocol provides request and response lifecycle events such as `Network.requestWillBeSent` and `Network.responseReceived`; the parameters of the former include an `initiator` field describing who initiated the request, and the protocol also provides methods such as `Network.getCookies` and `Network.getResponseBody` for reading request context and response bodies[7]. With authorization, these capabilities can be used for automated testing, performance analysis, and failure reproduction, and they also explain where the call chains and request details seen in developer tools come from. They do not change access authorization: being able to observe a request does not mean you are entitled to replay it in bulk or bypass its permission checks.
+
+Once you have found a candidate request, you can, within the authorized scope, copy it as cURL or equivalent client code, replay it locally, and check the differences item by item. A successful replay shows that the request parameters, headers, and session are sufficient to reproduce the response; when you get a 401, 403, empty data, or a CAPTCHA page, check in order whether the session is missing, whether you have exceeded the authorized scope, whether the API contract requires specific headers or signatures, and whether the target site has already refused access. Pagination parameters need separate confirmation: page numbers, offsets, and cursors replay differently, and a cursor is usually hidden in the previous page's response, so the scheduler must save and advance the cursor rather than constructing page numbers that do not exist. Record the minimal response structure, pagination fields, sort order, and update time as inputs to the parsing contract and the scheduling contract.
+
+| Data source form            | Typical evidence in the panel                                                                      | Impact on collection design                                                                            |
+| --------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Server-rendered HTML        | The document request directly contains the target fields; content remains with JavaScript disabled | The parser faces complete HTML and must handle structural changes and encoding                         |
+| XHR or Fetch returning JSON | After filtering, a data endpoint is visible with complete response fields                          | Must confirm authentication, pagination, and session; the field contract can be independent of the DOM |
+| GraphQL query               | A query document and variables appear within a single endpoint                                     | Query statements and variables need versioning; the server may limit complexity                        |
+| WebSocket or event stream   | Messages are received continuously after a long-lived connection is established                    | Must handle connection lifecycle and reconnection replay; not suited to a simple polling model         |
+
+The differences among the four source types in the table determine what to parse next, how to replay, and how to persist state. Server-rendered pages suit an HTML parser that keeps the raw response; JSON endpoints suit storing the response body in object storage and validating it against a schema definition; GraphQL requires saving the query text and variables and watching server-side complexity limits; WebSocket or event streams turn the "request-response" model into a persistent connection model, where resuming after a disconnect requires protocol support or a server-side cursor. Regardless of the source type, as soon as account identity is involved, the next step is session management.
+
+### 2.2 Sessions, Cookies, and Login State
+
+For pages that require login, first distinguish three cases: the data itself is public and login is only for personalization; the data is visible only after login, but the current account has explicit authorization; the data sits in a post-login admin backend and involves other people's information or operation permissions. The first case can be accessed anonymously at lower cost; the second and third require confirming the authorized scope, reading only the data the task needs, and avoiding other people's accounts, shared account pools, or write operations beyond authorization. Treat login state as a sensitive credential, protected on par with passwords and API keys.
+
+Browser automation frameworks provide reusable ways to manage session state. Playwright's `browser_context.storage_state()` can save cookies, localStorage, IndexedDB, and virtual WebAuthn credentials (passkeys) from an authenticated context, and load that state when creating a new context[6], avoiding repeated logins on every run. This mechanism suits authorized end-to-end testing or collection session recovery, but the exported state file itself contains login credentials, so it must be stored in a restricted directory or a secrets management system, with access permissions and an expiration time set, and must never be committed to a code repository or written to logs. Python clients such as `httpx` can also maintain sessions through a cookie jar or explicit headers, depending on whether the target site uses cookies, bearer tokens, or another mechanism.
+
+Sessions expire, and they may be bound to the egress address, device identifier, user agent, or time. Tasks with hardcoded cookies tend to break after a machine change or session refresh; the right approach is to record the session's creation time, expiration time, binding conditions, and last successful request time, and trigger re-authentication or alerting on expiry rather than retrying indefinitely. Running multiple accounts in parallel requires that each account has explicit authorization and that the terms of service allow it, and each account must keep its own session, rate, and audit records; sharing cookies across accounts, taking turns to bypass quotas, or simulating different devices to evade limits turns an engineering problem into a compliance problem. When you encounter CAPTCHAs, two-factor verification, or risk-control prompts, go through the official authorization flow or human assistance, and do not implement automatic cracking or bypassing in code.
+
+### 2.3 Request Headers and Browser Fingerprints
+
+The server does not receive only a URL and a cookie. HTTP semantics define User-Agent, Referer, and similar fields as describing request context, and define Retry-After as a retry hint field in responses[2]; different client libraries also differ in default headers, connection reuse, and TLS/HTTP2 behavior, so the server can combine these characteristics into a client profile for statistics, compatibility checks, or anti-abuse policies. Understanding these dimensions helps you troubleshoot why "the same URL returns different results with a different client," and helps you assess the impact of a collection architecture on the target site, but they should not be used to impersonate identities or evade access restrictions.
+
+| Dimension                      | Signals visible to the server                                                                                                                  | Meaning for engineering design                                                                                                                                          |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Header fields and defaults     | User-Agent, Accept, Accept-Language, Referer, Content-Type, and field order                                                                    | Missing required fields can cause negotiation failures; declare the client honestly and provide contact information                                                     |
+| TLS handshake characteristics  | ClientHello fields such as protocol version, cipher suites, and extension order; public methods like JA3 can summarize them into an identifier | Client libraries and browsers differ; these characteristics are used for identification and risk control, and forging them is outside the scope of compliant collection |
+| HTTP/2 and connection behavior | Number of concurrent streams, connection reuse, window and priority behavior                                                                   | Set connection pools and timeouts sensibly; avoid bypassing rate limits through abnormal concurrency or connection patterns                                             |
+| Cookies, sessions, and egress  | Binding between cookies and account, egress address, device, and time                                                                          | Changing egress does not necessarily fix session problems; manage sessions and egress within the authorized scope                                                       |
+| Request rhythm and behavior    | Request interval distribution, retry density, error rate, path traversal order                                                                 | Rate limiting, backoff, and stop conditions are stability and compliance requirements; do not use randomization to mask over-limit access                               |
+
+HTTP status codes give these signals clear semantics. 403 Forbidden means the server understood the request but refuses to fulfill it[2]; it may come from an expired session, insufficient permissions, a signature error, or the site explicitly refusing access, so it must not be treated uniformly as "IP banned"; 429 Too Many Requests means the request exceeded the rate limit, and the response may carry Retry-After to indicate the wait time[3], with the semantics of the Retry-After field also defined in the HTTP semantics specification[2]. On a 429, slow down or wait as the response indicates; on an explicit access refusal, verify authorization and access boundaries and stop the corresponding path, rather than probing by raising concurrency, frequently changing egress, or modifying request characteristics. Request headers should stay protocol-correct and identity-honest: use a User-Agent that identifies the client and contact information, keep the Accept, Accept-Encoding, and Content-Type that the library negotiates automatically, and do not fabricate contradictory browser headers. Once these constraints are written into the client configuration, you still need to reduce unnecessary requests at the page topology level.
+
+### 2.4 Topology of List Pages and Detail Pages
+
+Collection topology determines scheduling complexity. A common two-layer structure is a list page pointing to detail pages: the list page provides links, sorting, and a few summaries, while the detail page provides the full fields. Between the two layers you need to store the parent-child relationship and discovery context, so that when a detail page fails to parse you know which page it came from, whether it can be retried via the list, and whether it belongs to a category or filter. If the same detail page can be reached through multiple paths such as category pages, search pages, and tag pages, the system is actually handling a directed graph, not always a tree; the discovery phase must limit traversal depth and path count, and merge duplicate entries with the deduplication key from Section 4.1 at enqueue time, otherwise all the duplicate pressure piles up at the most downstream stage.
+
+Not every site needs two requests, "list plus detail." Some endpoints already return full fields in the list response, and the detail page is only a presentation layer; some sites' lists return only an ID and a title, so details must be requested one by one. The way to decide is to compare the field sets and update frequencies of the list and detail responses: if the list already contains all required fields, parsing the list directly significantly reduces request volume and failure surface; if the list is only a summary, organize parsing and storage around the detail page. Update frequency also affects topology design: list pages usually change daily, while price or status on detail pages may change frequently even though the body text rarely does, so the scheduler can periodically rescan the list and refetch details only for keys that are new or whose content changed, avoiding the traffic of a full refetch.
+
+| Topology                                                | Discovery edges                       | Focus of deduplication and scheduling                                  | Applicable conditions and cost                                                       |
+| ------------------------------------------------------- | ------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Single-layer list to detail                             | List page to detail links             | Normalize detail keys; store list page context                         | Clear structure, easy pagination; request count is list pages plus detail pages      |
+| Multi-layer category to list to detail                  | Category and filter pages to sublists | Control depth and path count; merge the same business key across paths | Complete coverage but complex discovery phase, many duplicate entries                |
+| List endpoint directly containing full fields           | List pagination to records            | Advance by list cursor; incremental updates by business key            | Low request volume; must confirm list and detail fields match                        |
+| Cursor-based or scroll lists without fixed page numbers | Previous page cursor to next page     | Persist cursor and stop conditions; handle data drift                  | Cannot construct traversal from page numbers; must prevent missed or duplicate pages |
+
+This table maps topology choices to scheduling contracts: the first two types focus on parent-child relationships and cross-path deduplication, while the last two focus on cursors and field completeness. Once topology and field contracts are settled, you may still encounter cases where request parameters are generated by frontend scripts, endpoints carry signatures, or rendering depends on the browser; Chapter 3 discusses how to judge whether deeper investigation is worthwhile and where the boundaries of reverse engineering and compliance lie.
+
+---
+
+## 3. Boundaries of JS Reverse Engineering
+
+Chapter 2 showed how to confirm the data source from the browser network panel and protocol events. When request parameters are generated by frontend scripts, the API requires a signature, or page content only appears after script rendering, the engineering question becomes "should we do JS reverse engineering?" It is often treated as the core of collection capability, but in practice it is also one of the options with the highest authorization risk, maintenance cost, and uncertainty. This chapter explains, in the order of judgment, when to go deeper and when to stop, and puts the risks and maintenance costs of environment patching and local execution back into the engineering budget.
+
+### 3.1 Judging When Reverse Engineering Is Needed
+
+The judgment should start with authorization and alternative data sources, not with obfuscated code. First confirm whether the target data already has an official API, an authorized data export, a partner interface, or a public data file; as long as the official channel covers the required fields, frequency, and scope of use, connecting to the official channel is superior to analyzing frontend scripts in stability, compliance, and maintenance cost. If the data must be obtained through a web page or API, then confirm whether the API directly returns complete data, whether the request parameters are generated by page scripts, and whether parameter generation depends on the browser environment or device information. The answers to these three questions determine the processing path, and also determine whether there is justification for continuing to try.
+
+<Tree
+  root="Does this data source need reverse engineering?"
+  label="Judge the processing path by authorization, availability, and implementation dependency"
+  caption="Judgment starts with authorization and official channels; when the API can be replayed directly, stay at the protocol layer; when parameters are generated by scripts and belong to an authorized API, evaluate reproduction cost and test contracts; when it depends on login, CAPTCHA, or risk control, stop automated attempts and turn to official authorization, manual processes, or abandoning the source."
+>
+  <TreeNode title="Official API or authorized data source available" tone="mint">
+    <TreeNode title="Integrate per documentation" note="Authentication, quotas, and field contracts are clear" />
+  </TreeNode>
+  <TreeNode title="API can be replayed directly">
+    <TreeNode
+      title="Parameters fixed or only pagination and timestamps"
+      note="Complete protocol analysis and monitoring"
+      tone="mint"
+    />
+    <TreeNode
+      title="Response missing fields or depends on rendering"
+      note="Evaluate other authorized sources"
+      tone="amber"
+    />
+  </TreeNode>
+  <TreeNode title="Parameters generated by frontend scripts" tone="amber">
+    <TreeNode title="Authorized and logic is self-contained" note="Implement per contract and add fixed vector tests" />
+    <TreeNode
+      title="Depends on device information or obfuscation"
+      note="High maintenance cost; evaluate alternatives"
+      tone="danger"
+    />
+  </TreeNode>
+  <TreeNode title="Depends on login, CAPTCHA, or risk control" tone="danger">
+    <TreeNode title="Stop automated attempts" note="Use official authorization or manual processes" />
+  </TreeNode>
+</Tree>
+
+The branch order in the diagram reflects increasing cost: at the top is an official API with clear authorization, in the middle are directly replayable APIs and signature logic after authorization, and at the bottom are login, CAPTCHA, or risk control. When direct replay is enough to obtain the data, there is no need to touch frontend scripts; an authorized API with signed parameters requires reimplementing request construction according to the contract provided by the service provider; when it depends on browser rendering or device information, browser automation or alternative data sources should be candidates; when it depends on login, CAPTCHA, or risk control, or requires breaking through paywalls and access controls, automated attempts should stop. Stopping here is not a retreat due to insufficient technical capability, but because such operations may violate terms of service, access authorization, or the law, and the maintenance cost is uncontrollable.
+
+Signed requests also need to distinguish between "public contract" and "access control." The HMAC, timestamp, random string, and key rotation rules given by the service provider in integration documentation belong to a public contract; implementing them per the documentation and saving fixed test vectors is normal API integration work. Without authorization, recovering a signature from an obfuscated script only to access restricted data may constitute bypassing access control or anti-abuse mechanisms; even if it can be reproduced technically, it should not be pursued as an engineering optimization. When facing scenarios that require breaking through CAPTCHA, login walls, device binding, or rate limits, the reasonable next step is to contact the data provider for an authorized API, adjust business requirements, or abandon the data source; escalating cracking methods is not among the options.
+
+### 3.2 Locating the Entry Point of Signature Parameters
+
+In authorized API integration scenarios, locating the entry point of parameter construction is mainly used to verify the contract, troubleshoot inconsistencies between client and server parameters, or confirm whether the public documentation matches the actual API version. The Network domain in the browser debugging protocol records the request lifecycle; the parameters of `Network.requestWillBeSent` include an `initiator` field that indicates which script or flow initiated the request[7]; developer tools can show the request's initiator chain, headers, payload, and response, and signature errors returned by the server can also be located by comparing the parameters constructed by both sides. The locating process should be carried out alongside written API documentation, the scope of authorization, and a test environment; the output is a conclusion on "whether parameter meanings, time windows, and encoding rules match the documentation," and it should not be treated as a tool for evading access control.
+
+Frontend scripts may be minified, split into bundles, or obfuscated, and may also place logic in WebAssembly, Canvas features, or device information calculations. These implementations significantly raise the cost of understanding and also make the API contract opaque. When facing an API that requires reverse engineering to integrate, first answer three questions: does the service provider allow this integration method; even if reproduction succeeds, who maintains it after an API upgrade, and will it violate the terms of service; is there an official API or commercial data source with a similar field scope. If the answers to these three questions do not hold up, the time invested is unlikely to produce deliverable engineering capability.
+
+For integration work that is genuinely authorized and requires understanding the parameters, the testing strategy matters more than "reproducing a result once." Divide parameters into fixed business parameters, time-related parameters, and random strings, and verify boundary values, signature encoding, and time windows separately; use the test account and test key provided by the service provider to construct fixed samples and check whether local results match the server; record the API version and contract changes. Signature errors usually come from field ordering, null handling, encoding methods, or key rotation, and have nothing to do with the lack of some "cracking trick." These verifications should be completed in a test environment, without probing production traffic, and production keys should not be written into code repositories or logs.
+
+### 3.3 Environment Patching and Local Execution
+
+"Environment patching" refers to simulating the global objects and APIs provided by the browser in another runtime so that scripts originally dependent on the browser environment can execute. This approach has its technical background in test migration, legacy script analysis, or controlled experimental environments, but in collection scenarios it is often used to make risk-control scripts or device identification logic run in a non-browser environment. The browser environment includes the DOM, event loop, Canvas, WebGL, fonts, time precision, user agent, and a large number of native functions; a simulation layer is hard to make fully consistent with a real browser, and scripts may throw errors because some object is missing, or return wrong results when they detect an inconsistent environment.
+
+The risk of environment patching is not only technical fragility. It usually means bypassing a site's identification of automated access or its access controls, which may conflict with terms of service, authorization agreements, and anti-circumvention clauses; executing page scripts of unknown origin in a local runtime also brings supply chain and sandbox escape risks, as scripts may read runtime environment variables, make network requests, or write files. If a business process genuinely depends on browser rendering and has been authorized, using a browser automation tool such as Playwright to run in a real browser context is more controllable than simulating browser objects in Node, and is easier to combine with session management mechanisms such as `storage_state`[6]. Even so, the target site's robots, terms, and rate limits must still be respected, risk-control signals must not be disabled or forged, and only authorized flows should be executed in the browser.
+
+Whichever approach is used, it needs to run in an isolated environment with restricted permissions: use a separate working directory and account, minimize accessible network and file access, avoid putting production keys in scopes readable by the page, and record runtime logs and failure samples. The maintenance cost of environment patching is usually higher than implementing an algorithm per a public contract, because site upgrades, browser version changes, and detection adjustments all cause the simulation layer to fail, and failures often manifest as vague script errors or silent empty data. If this maintenance cost cannot be covered by fixed-vector regression, prefer APIs with public contracts, official channels, or exiting the data source.
+
+### 3.4 Maintenance Cost of Reverse Engineering
+
+Code that depends on reverse engineering or browser scripts should be managed like production code: pin versions, save input/output test vectors, record failure alerts, and keep a rollback plan. After API signatures, page structure, or script loading order change, the existing implementation may fail immediately; even if it still runs for the time being, continuous regression testing is needed to confirm the results are still correct. Maintenance cost can be estimated with a parameterized model: let f be the number of changes requiring follow-up per year, t_fix the person-days needed for analysis, modification, and release each time, and t_test the person-days needed for regression verification; then the annual maintenance person-days are approximately `f × (t_fix + t_test)`. Assuming f = 12 times/year, t_fix = 0.5 person-days, and t_test = 0.25 person-days, the annual maintenance is `12 × 0.75 = 9` person-days; if the update frequency doubles to 24 times/year, the annual maintenance becomes 18 person-days, not yet counting incident handling, compliance review, and opportunity cost. These numbers are assumed parameters for comparing options and do not represent the actual frequency of any specific site.
+
+A more complete comparison should put one-time development, ongoing maintenance, and risk in the same table. Official APIs may have license fees and quota limits, but their contracts are stable and upgrades come with notice; maintenance for public pages or unsigned APIs centers on HTML parsing and page redesigns; documented signed APIs require key management and clock synchronization, but their test vectors are explicit; browser automation has high resource usage and is slow, and suits flows that must execute page interactions and are authorized; unauthorized reverse-engineered signatures, environment patching, or CAPTCHA bypassing face the risk of breach of contract, infringement, and sudden interruption even if data can be scraped in the short term.
+
+| Path                                                                         | Initial investment                                        | Ongoing cost                                        | Compliance and risk                                       | Applicable conditions                                   |
+| ---------------------------------------------------------------------------- | --------------------------------------------------------- | --------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------- |
+| Official API or authorized data source                                       | Integration, authentication, and field mapping            | License or quota fees, version upgrades             | Relatively low, provided use stays within authorization   | Fields, frequency, and purpose cover the need           |
+| Public static pages or unsigned APIs                                         | Protocol analysis and HTML parsing                        | Selector, page structure, and field maintenance     | Medium; must respect robots, terms, and rate limits       | Public data and the site allows automated access        |
+| Documented signed APIs                                                       | Implement signatures and key management per documentation | Key rotation, time windows, and contract regression | Relatively low, provided authorization is explicit        | The service provider offers a formal integration method |
+| Browser automation                                                           | Context, session, and wait logic                          | High resource usage, sensitive to page changes      | Medium; requires authorization and no risk-control bypass | Page flows must be executed and permission is granted   |
+| Unauthorized reverse engineering, environment patching, or CAPTCHA bypassing | High and uncertain                                        | Extremely high; breaks as soon as the site changes  | High; may breach contract or infringe                     | Should not be adopted                                   |
+
+This table is not a general rejection of any one technology, but a way of putting the choice back into total cost: when the license fee of an official API is lower than the expected annual maintenance person-days and incident losses, using the official channel is more reasonable; when page redesigns are frequent while the resource cost of browser automation is controllable and authorization is explicit, automation is an acceptable engineering option; when data can only be obtained by breaking access controls, technical feasibility is not a reason to adopt it. Encapsulating the adaptation layer as an independent module, using fixed input/output samples for regression, and setting up monitoring for keys and clock synchronization can reduce maintenance cost within the scope of authorization, but cannot eliminate the legal and compliance risks of unauthorized approaches. Having understood the boundaries on the request side and the reverse engineering side, the next chapter turns to scheduling: whether data can be obtained repeatedly, continuously, and stably also depends on deduplication, queues, rate limiting, and state machines.
+
+---
+
+## 4. Scheduling and Deduplication
+
+Once a collection task moves from a one-off script to continuous operation, the bottleneck shifts from "can we send the request" to "is the same resource being processed repeatedly, does task order satisfy the constraints, and how do failed tasks re-enter the queue." The core problem the scheduler must solve is getting each business key processed by the right consumer at the right time, while keeping the request pace within the compliance budget. This chapter discusses deduplication keys, queue structure, rate limiting and concurrency, and the state machine in turn; these states are also the foundation for failure recovery in Chapter 5.
+
+### 4.1 Designing Deduplication Keys
+
+A deduplication key is the unique identifier of a collection task, and it must satisfy three conditions at once: stable, reproducible, and consistent with business meaning. Using the raw URL directly is the simplest option, but URLs may carry tracking parameters, sorting parameters, session identifiers, or different domain entry points, so the same resource generates multiple keys; differences in query parameter order, case, trailing slashes, and percent-encoding within a URL also cause duplicates. A common approach is to normalize first and then hash: unify the case of the scheme and hostname, remove default ports and fragment identifiers, strip tracking parameters such as `utm_*` and `spm`, keep business-relevant query parameters sorted by field name, normalize the path and trailing slash, and finally hash the normalized result with a data source prefix added. Normalization rules should be written as testable functions, to avoid overly broad rules mistakenly merging different resources.
+
+Business IDs are usually more stable than URLs, such as product IDs, article IDs, or order numbers; when a page does not expose a business ID, a normalized URL combined with a title hash can form the key, but the title alone cannot be used, or entries with the same name but different items would be merged. Content hashes are suitable for detecting whether a page has changed, but not for use alone as a "have we scraped this" key, because every content update to the same item produces a new key. When multiple data sources are merged into one store, keys should carry a data source prefix, such as `source:key`, to prevent identical IDs from different sites from overwriting each other and to make it easy to clean data by source.
+
+| Key scheme     | Construction method                           | Advantages                                 | Risks and applicable scenarios                                                                                |
+| -------------- | --------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| Raw URL        | Use the page address directly                 | Simple, readable                           | Tracking and sorting parameters cause duplicates; only suitable for one-off small tasks                       |
+| Normalized URL | Remove irrelevant parameters, sort, then hash | Good entry-point convergence, reproducible | Overly broad normalization rules may merge wrongly; suitable for list pages and detail pages                  |
+| Business ID    | Use the primary key returned by page or API   | Stable, consistent across entry points     | Unavailable when the page does not expose an ID; suitable for detail and entity data                          |
+| Content hash   | Hash the normalized response content          | Detects content changes                    | High computation cost, cannot predict the same entity; suitable for incremental detection and change auditing |
+
+Business keys and normalized keys are what the database unique index operates on, while content hashes are used to decide whether re-parsing is needed or a downstream update should be triggered. At larger scale, in-memory deduplication can use a Bloom filter as the first layer of filtering. A Bloom filter uses a bit array and multiple hash functions to determine whether an element "may exist" or "definitely does not exist"; it never misses an inserted element, but has a certain false positive rate. Given n elements and an acceptable false positive rate p, the optimal bit array size is approximately `m = -n × ln(p) / (ln 2)^2`, and the number of hash functions is approximately `k = (m / n) × ln 2`.
+
+Take n = 5,000,000 and p = 0.01 as a worked example: each element needs about `-ln(0.01) / (ln 2)^2 ≈ 9.585` bits, so the total number of bits is about `5,000,000 × 9.585 ≈ 47,925,000` bits, or about 5,990,625 bytes, roughly 5.71 MiB; the number of hash functions is about `9.585 × ln 2 ≈ 6.64`, rounded to 7, at which point the actual false positive rate is about 1.00%. For comparison, suppose a Redis set stores the same keys: estimating 16 bytes per key plus 50 bytes of overhead, total memory is about `5,000,000 × 66 = 330,000,000` bytes, or about 314.71 MiB, roughly 55 times that of the Bloom filter; the 50-byte overhead is an assumed value and in practice depends on Redis encoding and key content, so it needs to be confirmed by load testing. A Bloom filter false positive causes a small number of new pages to be temporarily skipped, so it is suitable as a first-layer filter at the entry point, while the database unique index must still serve as the final fallback; it does not support direct deletion, so after a data reset or long-running operation it needs to be rebuilt or switched to a counting variant.
+
+### 4.2 Queues and Priorities
+
+A queue stores the complete state of "tasks to be processed," not a simple list of URLs. Each record must contain at least: the business key, the parameters needed for the request or a payload reference, priority, current state, retry count and limit, next runnable time, lease holder, lease token and lease expiry time, creation time, most recent error, and parent context. If any one of these is missing, then after a consumer crashes there is no way to tell who holds the task, when it can be retried, or whether a duplicate enqueue should overwrite or be ignored.
+
+| Field                                  | Meaning                                        | Consequence if missing                                                                          |
+| -------------------------------------- | ---------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| task_key                               | Business key with data source prefix           | Cannot detect duplicates; duplicate enqueues or duplicate writes                                |
+| payload_ref                            | Where the URL or request parameters are stored | Queue couples with business data; changing parameters requires schema changes                   |
+| priority                               | Finite priority tiers with an aging flag       | Every task marked high priority, which is the same as no priority                               |
+| state / attempts / max_attempts        | Current state, retry count, and limit          | Cannot distinguish waiting for retry from terminal failure                                      |
+| next_run_at                            | Earliest runnable time                         | Failed tasks return to the head of the queue immediately, causing busy-waiting and retry storms |
+| owner / lease_token / lease_expires_at | Lease holder, token, and expiry time           | Tasks stuck in processing forever after a process crash; stale holders fail validation          |
+| created_at / last_error                | Enqueue time and most recent error summary     | Cannot monitor task age or locate failure causes                                                |
+
+Priority should use finite tiers combined with an aging mechanism. Newly listed items, items about to expire, or manually specified tasks can be placed in high priority, while historical backfill and low-frequency updates go in lower tiers; if all tasks are marked highest priority, the distinction loses meaning, and low-priority tasks may starve for a long time. Delayed retries are implemented through `next_run_at`: consumers only pick tasks that are already due, and after a failure the next execution time is set to the current time plus a backoff interval, avoiding immediate retries that form busy-waiting. Database time indexes, Redis sorted sets, or message queue delay and dead-letter mechanisms can all express this kind of state; when choosing, focus on persistence, atomic claiming, expiry reclamation, and observability, since throughput numbers alone are not sufficient grounds. Queue monitoring should look at depth, oldest task age, retry rate, and number of expired leases at the same time: sustained backlog usually indicates insufficient consumption or an excessively high failure rate, while a queue that stays empty for a long time may mean the discovery stage has stopped, and the two situations are handled differently.
+
+### 4.3 Rate Limiting and Concurrency
+
+Rate limiting needs at least two layers: a global rate to protect the local egress, proxy resources, and downstream storage, and a per-domain rate to protect the target site. Both layers need to be configured: if only a global cap is set, one high-traffic site may consume the entire quota and other sites can only wait; if only a per-domain cap is set, total egress bandwidth or storage writes may be overwhelmed first. Common rate limiting algorithms are the token bucket and the leaky bucket: the token bucket refills tokens at a fixed rate and allows short bursts within the bucket capacity; the leaky bucket shapes requests into a more uniform output. Collection tasks are usually better served by a token bucket with a small burst capacity, which can use idle bandwidth without firing an oversized cluster of requests in an instant. For a token bucket that refills at rate r tokens per second with capacity b tokens, the long-term average rate does not exceed r and the instantaneous burst does not exceed b; the target site's rate limits, robots conventions, and the Retry-After in responses should determine the upper bound on r.
+
+Concurrency and QPS are not equivalent. If the average latency of a single request is T and concurrency is C, the theoretical upper bound is `C / T`, and the actual rate is also limited by the token bucket's r. In the earlier example, concurrency 8 with 400 ms latency corresponds to a theoretical upper bound of 20 requests per second; if the target site only allows 5 requests per second, then at 400 ms latency concurrency needs to drop to about `5 × 0.4 = 2`, or a token bucket can cap the rate at 5 requests per second while ensuring concurrency is at least 2, since single concurrency at 400 ms latency can only reach 2.5 requests per second. The higher the latency, the higher the concurrency needed to reach the same QPS; when the target returns 429 with Retry-After, wait as instructed by the response and temporarily lower the rate for that domain, then raise it gradually on recovery, to avoid a fixed configuration continuing to apply pressure during risk-control periods[2][3].
+
+Retry backoff should use exponential backoff with jitter: the exponential backoff term for the a-th retry (a starting from 1) is `min(cap, base × 2^(a-1))`. With full jitter, the actual wait is drawn randomly from `[0, exponential backoff term]`; with equal jitter it can be taken from `[exponential backoff term / 2, exponential backoff term]`. For example, with base of 1 second and cap of 300 seconds (example parameters), the first few exponential backoff terms are 1, 2, 4, 8, and 16 seconds in order, and under full jitter the actual wait does not exceed the corresponding exponential backoff term. Random jitter prevents a large number of tasks from retrying at the same moment and forming a new request peak; a wait time given by Retry-After takes precedence over the local backoff calculation. The rate limiter must also be linked with the queue: when the 429 ratio for a domain rises or latency deteriorates significantly, lower the consumption rate, pause new tasks for that domain, and keep other domains running; the recovery pace should be determined by the measured success rate. Maintaining over-limit throughput by adding egress addresses, switching accounts, or bypassing rate limits crosses the boundary in Section 1.3 and is not capacity optimization.
+
+### 4.4 Scheduling State Machine
+
+Task states should stay concise and mutually exclusive, for example pending, processing, succeeded, retryable_failed, and terminal_failed. Transitions between states are driven by explicit rules, avoiding casual modification of state fields in business code. When a consumer claims a task, it changes the state from pending to processing and writes `owner`, `lease_token`, and `lease_expires_at`; after processing completes it writes the success state and clears the lease; a retryable failure records the error and count, sets `next_run_at`, and returns to pending; when `max_attempts` is reached or a non-retryable error occurs, the task enters terminal_failed, retaining the original response and error information, waiting for manual handling or replay after the site recovers.
+
+| State            | Entry condition                                     | Allowed transitions                                           | Key constraints                                                    |
+| ---------------- | --------------------------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------ |
+| pending          | New task enqueued or retry becomes due              | pending → processing                                          | Avoid duplicate enqueue for the same task_key                      |
+| processing       | Consumer successfully claims and writes the lease   | processing → succeeded or retryable_failed or terminal_failed | Lease renewal and token validation, to prevent writes after expiry |
+| succeeded        | Data processed and validation passed                | Keep the record for incremental and deduplication queries     | Keep key and update time; body can be archived per policy          |
+| retryable_failed | Transient error or rate limiting, limit not reached | retryable_failed → pending                                    | Set next_run_at, record reason and count                           |
+| terminal_failed  | Non-retryable error or retries exhausted            | Replay as pending after manual confirmation                   | Keep error and original response, count toward alerting            |
+
+Leases handle zombie tasks after a process crash. When a consumer claims a task it writes `owner`, `lease_token`, and `lease_expires_at`, and renews before the lease expires if processing takes a long time; after a process crash the lease expires naturally, and other consumers can use compare-and-swap to put the task back into a claimable state. The lease duration should exceed the tail value of normal processing time with room for the renewal interval, and the token must be validated on both renewal and release, to prevent a stale holder from continuing to submit results after the lease expires. The succeeded state needs to be retained for a period and cannot be deleted immediately, or there is no way to answer "has this key been scraped" or to do incremental comparison; the terminal_failed state must likewise be retained, since it represents tasks that need human judgment and should not be silently discarded. The state machine makes failures classifiable and recoverable; the next chapter expands on handling strategies for each kind of failure and the consistency requirements for resumable runs.
+
+---
+
+## 5. Failure Recovery
+
+As long as a task runs long enough, timeouts, rate limiting, page redesigns, access denials, and process termination will all occur. Recovery capability determines whether a task can complete unattended, and also determines whether retries will amplify a small problem into a wider range of access denials. The state machine in Chapter 4 provides the skeleton for task transitions; this chapter fills in the specific rules for failure classification, resumable runs, idempotent writes, and bans and degradation. The principle running through all of it is: retry retryable failures with backoff, save evidence and stop on non-retryable failures, hand failures involving access denial and compliance boundaries back to human judgment, and do not recover through circumvention.
+
+### 5.1 Failure Classification
+
+Failures are classified by recoverability, and the handling depends on the cause of the failure; whether the error looks the same on the surface is not sufficient grounds for classification. Transient network errors include connection timeouts, connection resets, and server 5xx responses that are usually recoverable. These failures are suited to retry with exponential backoff plus jitter, while also watching whether the domain-level error rate is rising. Rate limiting usually manifests as 429 Too Many Requests, and the response may carry Retry-After to indicate the wait time[3][2]; the handling is to wait as instructed and reduce the rate for that domain, rather than immediately switching egress and continuing to request. Access denial or risk-control signals include 401, 403, CAPTCHA pages, script challenge pages, or redirects requiring login. The semantics of 403 Forbidden is that the server understands the request but refuses to fulfill it[2]; it may come from an expired session, insufficient permissions, or an explicit refusal by the site. Faced with the latter, pause that domain, verify the authorization and compliance boundaries, and contact the data provider if necessary, without attempting to solve CAPTCHAs or bypass access controls.
+
+Parse failures and data errors are easily misclassified as network problems. An empty selector, a field type mismatch, or a change in page structure is a parse failure; retrying a hundred times will still produce the same error. The correct handling is to save the raw response, trigger a parse alert, add regression samples, fix the parser, and then replay from the checkpoint. Data errors include negative prices, out-of-range dates, empty titles, or business key conflicts. Such records should not enter the main table with errors; they should go into a quarantine area or review queue, where validation rules and sampling confirmation decide whether to correct or discard them.
+
+| Type                          | Typical signal                                           | Retry?                                 | Handling and boundaries                                                         |
+| ----------------------------- | -------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------- |
+| Transient network             | Timeout, connection reset, 502/503/504                   | Yes, exponential backoff plus jitter   | Switch connection, reduce concurrency, watch domain error rate                  |
+| Rate limiting                 | 429, Retry-After                                         | Yes, wait as indicated by the response | Reduce the rate for that domain, ramp up gradually on recovery[2][3]            |
+| Access denial or risk control | 401/403, CAPTCHA page, challenge page, empty block page  | No blind retries                       | Verify session and authorization; if it is an access denial, pause and escalate |
+| Parse failure                 | Empty selector, missing field, type anomaly              | No, fix the parser first               | Save raw response, add regression samples, replay after fixing                  |
+| Data error                    | Abnormal price, out-of-range date, business key conflict | No, move to quarantine                 | Intercept with validation rules, human review, record the resolution            |
+
+The key distinction in the classification table is "whether retrying can change the outcome." Transient network errors and rate limiting may succeed after waiting or slowing down; parse failures, data errors, and explicit refusals usually do not improve after repeated requests, and instead consume quota and amplify access anomalies. A 403 does not necessarily mean a permanent ban; a missing session, a wrong signature, or an inconsistent API version can also return 403. When troubleshooting, first confirm whether the request is complete and still within the authorized scope, then judge whether it is an access denial. If it is confirmed to be a site refusal or a notice to stop accessing, comply with the notice and pause the task, and treat whether to apply for authorization or switch to official channels as a separate decision; do not add retries or proxy rotation in code.
+
+### 5.2 Resumable Runs
+
+Resumable runs need to save "how far we got" and "which keys are already complete"; recording only the number of processed items cannot support recovery. Checkpoints can be saved per page or per batch, and must include at least the last completed pagination cursor or page number, the set of confirmed completed keys or the aggregate watermark, the save time, and a checksum; a production implementation should also record the configuration and schema version and the parser version, so that an incompatible resume can be rejected at startup. With single-machine sequential processing, the completed page number plus the data write is enough to locate progress; with concurrent fetching, completion order and cursor order do not match, so a completion set, shard watermarks, or per-shard checkpoints are needed to avoid missed pages and duplicates.
+
+The order of checkpoint and data writes determines behavior on failure. If data is written first and the checkpoint updated afterward, a process crash between the two replays a small segment of already-processed tasks but does not lose data; if the checkpoint is written first and data afterward, data within the crash window is permanently missing. Using the order "write data first, then atomically write the checkpoint," together with a unique index on the business key and idempotent writes, gives the system at-least-once processing semantics: duplicate requests can be absorbed by deduplication and the unique key, whereas lost data is very hard to make up. The checkpoint itself must be persisted atomically: write a temporary file in the same directory, flush the buffer, then rename over the old file, so that a process killed mid-write does not leave half a JSON file; on read, verify the version and checksum, and if the version does not match, the checksum is inconsistent, or the file is corrupt, stop and alert, to avoid silently rerunning from the first page.
+
+Save granularity determines recovery cost and write amplification. Writing a checkpoint after every item gives the most precise recovery but high write amplification and lock contention; writing once per batch means at most one batch is replayed on a crash. Taking 50 items per page with a checkpoint written at the end of each page as an example, the worst case replays 50 detail requests; if crash times are uniformly distributed within a page, the average replay volume is about half the page size, roughly 25 items. Larger batches reduce the number of checkpoint writes, but the replay window and duplicate request volume grow accordingly; batch size should be chosen based on per-request cost, site rate limits, and tolerable replay volume. Before restarting, also validate configuration: whether the target page still exists, whether authorization and the session are valid, whether rate-limit settings have changed, and whether the schema version is compatible; if any check fails, stop before issuing requests, to avoid producing bad data or out-of-bounds access with stale configuration.
+
+### 5.3 Idempotent Writes
+
+Idempotent writes ensure that repeated execution of the same business key does not produce multiple records or duplicate side effects. A common relational database approach is to build a unique index on the business key and use insert-or-update (upsert): insert new keys, update specified fields for existing keys; an auto-increment primary key generates a new value on every insert and cannot serve as the deduplication mechanism. The business key should include a data source prefix; on conflict, update only fields allowed to change, and retain the first-seen time and last-updated time. When the page returns complete fields each time, business fields can be overwritten; when an incremental API returns only some fields, they must be merged, and missing fields must not wipe out historical data.
+
+| Storage or side effect             | Idempotency mechanism                                                                                                     | Points to watch                                                                             |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| Relational database records        | Unique index on business key plus upsert                                                                                  | Unique index and validation in the same transaction; distinguish overwrite from merge       |
+| Raw response archive               | Deterministic path built from business key and collection batch, verify hash then atomic replace                          | Compression and retention policy; redact sensitive fields                                   |
+| Search index or read model         | Overwrite write with business key as document ID, and record version                                                      | Index rebuild can replay from the main table; deletion needs tombstones or explicit cleanup |
+| Notifications and downstream tasks | Transactional outbox plus idempotency key, delivered by an independent consumer                                           | Avoid sending directly after a successful DB write, which causes duplicate notifications    |
+| JSONL or file export               | Generate by querying the main table by business key, or write a temp file then atomically rename with a manifest checksum | Do not append directly to the final file on resume, to avoid duplicate rows                 |
+
+The search index or read model row in the table emphasizes overwriting with the business key as the document ID and recording a version, so that an index rebuild can replay from the main table; the JSONL or file export row emphasizes generating from the main table, or writing a temp file then atomically replacing it with a manifest checksum, avoiding direct appends to the final file on resume that cause duplicate rows.
+
+Idempotency must also cover side effects. Beyond DB writes, sending notifications, updating statistics, triggering downstream tasks, and writing to object storage can all be duplicated by retries; these actions should either carry a business idempotency key for downstream deduplication, be delivered asynchronously through a transactional outbox, or be corrected by an independent reconciliation task based on the main table. Quarantine records for parse failures must also be idempotent: retries of a failure for the same business key keep only the latest raw response and error summary, to avoid unbounded growth of the quarantine table. After completing a batch, do a count reconciliation: the differences among request count, successful response count, validation-passed count, write count, and unique key count should be explainable by retries, quarantine, and deduplication; an unexplained discrepancy indicates unrecorded loss or duplication.
+
+### 5.4 Bans and Degradation
+
+A "ban" in engineering terms is a set of phenomena: concentrated 403 or 401 responses, CAPTCHA or script challenge pages, normal pages suddenly empty, abnormal response times, or a notice from the site to stop accessing. The handling order should be to first verify the request itself and the authorization boundaries: whether the session has expired, whether request headers and signatures follow the contract, whether an API permission or quota limit has been triggered, and whether the activity stays within what robots and the terms allow. If the request and authorization are both fine, reduce the rate for that domain and pause the queue, retain raw response samples and a timeline, and then judge whether it is temporary rate limiting, site maintenance, or an explicit refusal of access. It must be emphasized that using a proxy pool to rotate egress, switching accounts, or forging device fingerprints to bypass a ban constitutes circumventing access controls and amplifies compliance risk; even if the proxy service itself is legitimate, it must not be used to override a site's refusal decision.
+
+The goal of a degradation strategy is to preserve recoverable data within the allowed scope, not to continue scraping by circumventing limits. For example, when list pages are still accessible but detail pages are refused, you can pause detail fetching, keep the list page summaries and links, leave detail tasks in a pending state with the reason for waiting annotated, and backfill once the authorization issue is resolved or the site recovers; if the site explicitly asks you to stop or has issued a legal/terms notice, stop that data source immediately and notify the owner, without probing retries. Proxy or egress failures are a different category: when legitimate egress networks are unavailable or a regional network outage occurs, you may switch among egresses permitted by the contract and authorization, but the precondition is that the site has not refused access, and the switch must still obey the same rate and frequency limits.
+
+Recovery requires conditions. After a task is paused, record the pause time, failure type, last successful request time, and the corresponding configuration version; only after confirming that access permissions, the session, and the request contract are all normal, and after confirmation by the owner or compliance, do a small number of probes at a lower rate, and ramp the rate up gradually once the success rate and response content return to normal. During recovery, keep watching 403, 429, CAPTCHA, and parse success rate; as soon as a refusal signal reappears, return immediately to the paused state. After pausing, hand the access status to the owner for a decision, record the pause reason and recovery conditions, and avoid continuing to expand the impact when the boundaries are unclear.
+
+---
+
+## 6. Distributed Systems and Storage
+
+The previous chapters assumed that tasks run on a single machine or in a single process. A single-machine approach is usually sufficient for collection tasks constrained by the target site's rate limits; introducing distribution only pays off when there is a clear bottleneck in egress, compute, or availability. This chapter first gives the criteria for moving from single machine to distributed, then discusses compliant management of proxy egress, storage tiers and partitioning, and leases and deduplication in a distributed environment. The premise running through the whole chapter is that distribution adds coordination and failure combinations, and cannot replace compliant authorization and rate control.
+
+### 6.1 Conditions for Moving from Single Machine to Distributed
+
+Most bottlenecks in single-machine collection are network waits; CPU is often not the primary limit. Python's `asyncio` provides a library for writing concurrent code with async/await syntax, allowing coroutines to run concurrently in one event loop and perform network I/O; the official documentation also notes that it is suitable for I/O-bound network code[5]. With a connection pool, a single process can keep a large number of requests waiting for responses at the same time. Parsing HTML or JSON is CPU work, and a single process becomes a bottleneck when parsing volume is high; this can be offloaded to multiple processes or a separate parsing worker. If the bottleneck is the target site's rate ceiling, adding machines, processes, or egress will not raise the allowed rate, and will instead increase the complexity of scheduling, deduplication, and access auditing.
+
+| Condition                                                 | Single-machine assessment                                      | Distributed signal                                                         | Basis for judgment                                                                       |
+| --------------------------------------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Target QPS below single-machine capacity                  | An async client plus a connection pool is usually enough       | Should not be expanded to distributed                                      | A single machine can reach the allowed rate with headroom                                |
+| Parsing or data processing CPU saturated                  | Multiple processes or a separate parsing worker can relieve it | Parsing queue backlog and CPU continuously saturated                       | Measured per-item parsing time and throughput                                            |
+| Egress bandwidth, connection count, or region constrained | Limited by single egress and contracted bandwidth              | Multiple egresses or regions needed                                        | Contracts, bandwidth, and connection count measurements; must not be used to bypass bans |
+| High availability requirements                            | Relies on checkpoint restart and manual recovery               | Multiple consumers, leases, and failover                                   | Allowed interruption duration and recovery target                                        |
+| Queue wait time keeps rising                              | First check rate limiting and failure rate                     | Add consumers only after confirming the bottleneck is consumption capacity | Age of oldest task, consumption latency, and resource curves                             |
+
+The "high availability requirements" row in the table corresponds to failover and recovery targets: multiple consumers, leases, and automatic takeover are needed only when the allowed interruption time is shorter than what manual restart and checkpoint recovery require. The "queue wait time keeps rising" row requires first distinguishing false backlog caused by rate limiting or failure rate from genuinely insufficient consumption capacity, and adding consumers only after confirming the latter and when the resource curves support it. Egress bandwidth or region constraints should be expanded only within the egress scope permitted by contracts and authorization, and must not be used to bypass access controls.
+
+Distribution brings new problems: task assignment, lease renewal and expiry reclamation, clock skew, duplicate consumption, log aggregation, and configuration consistency. Each additional node adds another set of failure combinations; without unified metrics and request tracing, troubleshooting becomes noticeably harder. A more prudent evolution path is to separate the interfaces between queue, storage, rate limiter, and parser already at the single-machine stage, so that task state does not depend on process memory, and to connect distributed consumers only once measurements show that a single machine cannot complete the work within the allowed rate and time window. In this way, what changes during scaling is the operating scale, while the business semantics stay the same.
+
+### 6.2 Proxy Pools and Egress Management
+
+The role of proxies in compliant collection is egress network infrastructure: providing authorized collection tasks with a stable network path, fault isolation, or a contractually agreed regional egress. They must not be used to bypass a site's bans, rate limits, or access controls; before use, confirm the legality of the proxy provider, its terms of service, its data handling practices, and whether the target site permits access through that egress. Proxies may see plaintext traffic, so requests involving session cookies, keys, or personal information should go only through trusted proxies with end-to-end encryption; a proxy must not be treated as an anonymization tool for transmitting sensitive data.
+
+Proxy pool management covers three things: availability, grouping, and quota. Availability checks must not merely ping the proxy itself; they should use a low-frequency, compliant small request to confirm the path to the target domain, the status code, and the response characteristics. Check traffic also counts toward the rate budget. Egresses are grouped by purpose and domain: using a relatively stable egress group for the same domain makes observation and statistics easier, and isolating different domains prevents a failure at one site from affecting another. Each egress records quota, cooldown time, success rate, and most recent error. Egresses that fail repeatedly should be removed from the pool and put on cooldown, then probed at low frequency after recovery. When a 403 or an explicit stop-access notice is received, retrying through a different egress to evade it is not permitted.
+
+| Field                     | Purpose                                               | Management rule                                                                     |
+| ------------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| exit_id / region          | Identifies egress and region                          | Linked to contracts, logs, and rate statistics                                      |
+| provider / contract       | Records proxy provider and license scope              | Use only legal egresses permitted by the terms                                      |
+| allowed_domains           | Domains permitted to be accessed through this egress  | Reject out-of-scope requests to avoid misuse                                        |
+| quota / rate_limit        | Egress quota and rate ceiling                         | Counted toward global and per-domain rate limits; reserve traffic for health checks |
+| credential_ref            | Secret reference for proxy authentication credentials | Stored in a secret system, never written to logs or code                            |
+| health / cooldown         | Health status and cooldown deadline                   | Remove on repeated failure; probe at low frequency after cooldown                   |
+| last_error / success_rate | Most recent error and success rate                    | Tracked per domain; alert and manually review on anomalies                          |
+
+The point of this table is that an egress must not only be "usable" but also be provably "permitted for this domain." Distorted health checks make the pool look healthy when in fact everything is unusable; treating a 403 as an egress failure and rotating through the pool escalates an ordinary permission problem into evasion of access controls. Proxy egress is only one link in the network layer; data archiving and task state need an independent storage design.
+
+### 6.3 Storage Models and Partitioning
+
+Storage is divided into at least three layers: raw responses, parsed results, and task state. Raw responses are used for backtracking, replay, and diff comparison; they are large and essentially immutable after writing, so they suit compressed storage in object storage or date-partitioned directories, with access permissions and retention periods configured. Parsed results serve business queries, are unique by business key, and store the field contract and schema version with each record. Task state serves scheduling and recovery and needs to support queries by status, by status plus due time, by lease expiry time, and so on. The three layers differ in lifecycle and access pattern; mixing them in one table makes backup, cleanup, and querying constrain one another.
+
+| Layer                 | Content and format                                                                  | Main query pattern                                              | Lifecycle and governance                                                          |
+| --------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Raw responses         | Compressed HTML, JSON, or key response headers, partitioned by date and data source | Backtracking by business key or crawl batch; replaying parsing  | Retention shorter than parsed results; sensitive fields masked; deleted on expiry |
+| Parsed results        | Structured records, unique index on business key, schema and parser version         | Point lookup by business key; statistics by time range          | Long-term retention; field changes go through migration and version compatibility |
+| Task state and queue  | Status, lease, retry count, next_run_at, and error summary                          | Claiming due tasks, reclaiming expired leases, counting backlog | Keep key and update time after success; store history logs separately             |
+| Checkpoints and audit | Page number or cursor, batch, config hash, run logs                                 | Restart recovery, reconciliation, compliance audit              | Retained by run batch, including version and checksum                             |
+
+Partition keys must match the main queries. Time-range backtracking and retention cleanup suit date partitioning; point lookups by business key suit hash partitioning by business key. When both query types are frequent, you can keep a time-partitioned raw archive and a business-key-organized parsed result set, or choose a storage engine that supports secondary indexes. Hot/cold separation controls cost: recent data goes in hot storage to support random queries, while older data moves to object storage and is read in bulk by time prefix. Both raw responses and parsed results may contain personal information, so retention periods, deletion, and backup cleanup must comply with the compliance requirements in Section 1.3[9]. A deletion request must be able to locate the raw response, the parsed record, and exported files; deleting a single row in the main table is not enough. Once storage tiers are settled, task ownership in multi-consumer scenarios still needs distributed leases and deduplication to coordinate.
+
+### 6.4 Distributed Leases and Deduplication
+
+In a distributed environment, the "in progress" state cannot depend on process memory. A consumer claims a task through an atomic operation, writing `owner`, `lease_token`, `lease_expires_at`, `attempts`, and `max_attempts` at the same time. While processing, it renews the lease before expiry; on completion, it releases or completes the task carrying the token. After the lease expires, another consumer can take over, generating a new token on takeover. Even if the old holder recovers later, it must be unable to commit results because the token does not match. This fencing-token mechanism prevents two consumers from both believing they own the task and writing conflicting results. The lease duration must exceed the tail value of task processing time. As a rule of thumb, the renewal interval should be about one third of the lease duration (for example, renew about every 30 seconds with a 90-second lease); this ratio is an empirical recommendation, and you need to ensure that renewal request latency plus retry headroom is less than the interval, adjusting for network latency.
+
+| Field or mechanism      | Purpose                                           | Failure case and protection                                                                                                                                                                           |
+| ----------------------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| owner / lease_token     | Identifies the current holder and fencing token   | Validate the token on renewal and completion; reject writes from expired holders                                                                                                                      |
+| lease_expires_at        | Lease expiry time                                 | Generated and compared by a single authoritative time source (such as database server time or queue server TTL); node-local monotonic clocks are used only to compute local wait or renewal intervals |
+| attempts / max_attempts | Attempt count and ceiling                         | Prevents infinite retries; reaching the ceiling moves to terminal failure                                                                                                                             |
+| Atomic claim            | Compare-and-swap on status and lease              | Prevents two consumers from claiming the same task at once                                                                                                                                            |
+| Deduplicated enqueue    | Unique constraint or dedup window on the task key | When concurrent enqueue fails, the database unique constraint serves as the fallback                                                                                                                  |
+| Idempotent processing   | Unique index on business key plus upsert          | Duplicate consumption after lease expiry does not produce duplicate data                                                                                                                              |
+
+Deduplication needs two layers: deduplicate by task key before enqueueing, so the same key is not concurrently enqueued twice; and write idempotently by business key during processing, so lease takeover, retries, or manual replay do not produce duplicate data. Enqueue deduplication can fail due to concurrent races or cleanup windows, so processing-layer idempotency is the last line of defense. Side effects are likewise handled through a transactional outbox and downstream idempotency keys, so that a successful database write does not lead to duplicate notifications or downstream tasks. Clock skew affects lease decisions: wall-clock time on different machines may differ by several seconds, and the origins of each node's monotonic clock differ as well. Therefore `lease_expires_at` compared across nodes should be generated and judged by a single authoritative time source (such as database server time or queue server TTL); local monotonic clocks are used only to compute local renewal or wait intervals, and lease version and token should be recorded in logs. Distributed leases extend the single-machine state machine to multiple consumers; the next chapter ties these principles together with a complete example.
+
+---
+
+## 7. Complete Example
+
+The first six chapters discussed contracts, request analysis, reverse engineering boundaries, scheduling state, failure recovery, and distributed storage separately. This chapter strings these parts together with a list-to-detail task of manageable scale: 20 list pages of 50 items each, for a total of 1,000 details; the API uses an authorized, documented HMAC signing scheme, and requires rate limiting, resumable runs, and idempotent writes. The domain names, signing rules, and parameters in the example are hypothetical contracts for demonstration and do not represent any real site; before running anything for real, confirm that the target site or service provider permits this access method, and follow robots, terms of service, and the scope of authorization.
+
+### 7.1 Scenario and Constraints
+
+The inputs include the list API address, the list pagination range, a secret reference for the signing key, and a local checkpoint file. Assume the service provider offers two authorized endpoints: the list endpoint returns the ID and summary of 50 records per page, and the detail endpoint returns the full fields by ID; both endpoints require the request parameters to carry a `sign` computed per the documented rules, a timestamp `ts`, and a random string `nonce`. The outputs include a database table, a JSONL file exported from the database, and raw responses retained when parsing fails; the database has a unique index on the business key `source_id`, and the JSONL is exported sorted by `source_id` to avoid appending duplicate rows on resume.
+
+The completion condition is written as checkable assertions: all 20 list pages have produced checkpoints, all 1,000 detail IDs have been processed, the number of unique `source_id` values in the database plus the number of parse failures in quarantine equals 1,000, and the reconciliation difference is 0. The constraints include: a single-domain rate of no more than 5 requests per second; at most 2 retries per list page or detail request, with retries used only for timeouts, connection errors, 5xx, and 429, while 403, parse errors, and validation errors are not retried automatically, and every retry also passes through the rate limiter; one checkpoint written after each page finishes; repeated runs produce no duplicate records; raw responses that fail to parse go to quarantine rather than being discarded; the signing key is read from environment variables or a secret management system and is never written into code or logs.
+
+| Parameter                       | Value                 | Description                                                                                                 |
+| ------------------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------- |
+| List pages                      | 20                    | Page numbers from 1 to 20; progress must be persisted                                                       |
+| Items per page                  | 50                    | 1,000 detail tasks in total                                                                                 |
+| Single-domain rate cap          | 5 requests per second | Enforced jointly by token bucket rate and concurrency                                                       |
+| Per-request retry cap           | 2                     | At most 2 additional attempts after the initial request; only for timeouts, connection errors, 5xx, and 429 |
+| Checkpoint granularity          | Once per page         | At most one page's 50 details are replayed on a crash                                                       |
+| Average request latency         | 200 ms                | Budget assumption; replace with measured values                                                             |
+| Parse, validate, and write time | 20 ms per item        | Budget assumption; replace with measured values                                                             |
+| Retry rate                      | 10%                   | Budget assumption; replace with measured values                                                             |
+
+Use the parameters in the table to estimate the completion time. The initial requests include 20 list requests and 1,000 detail requests, 1,020 in total; assuming 10% of initial requests trigger one retry, that adds about 102 retries, for roughly 1,122 requests in total. With a single-machine sequential client, network time is about `1,122 × 0.2 = 224.4` seconds, and local parsing and writing is about `1,000 × 0.02 = 20` seconds, for a total of about 244.4 seconds, or about 4.1 minutes; this estimate counts request round trips and local processing, excludes sleep waits from exponential backoff and Retry-After, so actual elapsed time may be higher. At 5 requests per second, the lower bound on request time alone is `1,122 / 5 = 224.4` seconds, and the two are close under these parameters. This estimate shows that a small task of 1,000 details can be completed on a single machine without a distributed queue. In actual execution, if average latency exceeds 200 ms, the sequential client's throughput will fall below 5 requests per second; in that case, you can use an async client or a small amount of concurrency while keeping authorization and rate limiting unchanged, and continue to cap the total rate with a token bucket. The 4.1 minutes shown in the table is the result of the parameter model; after running, backfill the real latency, retry rate, and local time to verify it.
+
+### 7.2 Client and Signature Code
+
+The example's signing contract is assumed to be: sort all business parameters of the current request (for the list endpoint, `page`, `size`, `ts`, `nonce`; for the detail endpoint, `id`, `ts`, `nonce`) in ascending order by field name, join them into a string of the form `k=v&k=v`, compute the digest with HMAC-SHA256 and convert it to a hex string, and attach it to the request as the `sign` parameter; the server requires `ts` to be within 300 seconds of server time and `nonce` not to repeat within the window. Real APIs may have different rules for null values, arrays, URL encoding, or case; before implementing, follow the provider's documentation, and write a set of fixed input/output pairs as unit tests. `fetch_page` and `fetch_detail` only build the signed parameters and return the raw `httpx.Response`; they do not check status codes or retry internally. Status classification, backoff, and retry are centralized in `request_json` in Section 7.3, and 403 and parse errors do not enter automatic retry.
+
+```python
+import hashlib
+import hmac
+import os
+import secrets
+import time
+from typing import Any
+
+import httpx
+
+API_BASE = os.environ["CRAWLER_API_BASE"]
+
+def load_secret() -> str:
+    secret = os.environ.get("CRAWLER_HMAC_SECRET")
+    if not secret:
+        raise RuntimeError("CRAWLER_HMAC_SECRET is not set")
+    return secret
+
+def sign_params(params: dict[str, Any], secret: str) -> str:
+    canonical = "&".join(f"{key}={params[key]}" for key in sorted(params))
+    mac = hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256)
+    return mac.hexdigest()
+
+def build_params(page: int, secret: str) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "page": page,
+        "size": 50,
+        "ts": int(time.time()),
+        "nonce": secrets.token_hex(8),
+    }
+    params["sign"] = sign_params(params, secret)
+    return params
+
+def make_client() -> httpx.Client:
+    headers = {
+        "User-Agent": "ExampleCrawler/1.0 (contact: crawler@example.com)",
+        "Accept": "application/json",
+    }
+    return httpx.Client(
+        base_url=API_BASE,
+        headers=headers,
+        timeout=httpx.Timeout(10.0, connect=5.0),
+        limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
+    )
+
+def fetch_page(client: httpx.Client, page: int, secret: str) -> httpx.Response:
+    return client.get("/v1/list", params=build_params(page, secret))
+
+def build_detail_params(item_id: str, secret: str) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "id": item_id,
+        "ts": int(time.time()),
+        "nonce": secrets.token_hex(8),
+    }
+    params["sign"] = sign_params(params, secret)
+    return params
+
+def fetch_detail(client: httpx.Client, item_id: str, secret: str) -> httpx.Response:
+    return client.get("/v1/detail", params=build_detail_params(item_id, secret))
+```
+
+This code concentrates protocol details in a few functions. `API_BASE` and the secret are read from environment variables separately, and the example does not hardcode the full address or credentials; `load_secret` avoids writing the secret into source code; `sign_params` encapsulates the sorting and joining rules as a pure function, making it easy to test with fixed vectors; `build_params` and `build_detail_params` generate a fresh timestamp and random string each time; `make_client` uses `httpx.Client` to maintain connection reuse and a connection pool, and sets connect and read timeouts uniformly. The HTTPX documentation lists client capabilities such as connection pooling, strict timeouts, and HTTP/2 support [8]. `fetch_page` and `fetch_detail` return the response object as-is after sending the request; `request_json` in Section 7.3 routes response statuses uniformly: timeouts, connection errors, and 5xx are retried with backoff, 429 waits according to Retry-After first, 403 and other non-retryable statuses are raised directly and stop the task, and parse and validation errors are handled by the quarantine logic.
+
+There are several error-prone boundaries in signing and the client. The sorting rule must match the server exactly, string encoding must be uniformly UTF-8, and the serialization of numbers and booleans must match the documentation; the timestamp window depends on local clock synchronization, and clock skew will cause signatures to be judged expired; `nonce` is generated with a cryptographic random number, so the collision probability under multi-process or multi-machine concurrency is extremely low, but the server should still pair it with a time window for replay protection. `User-Agent` uses a string that identifies the task and includes contact information, without impersonating a browser; request headers such as `Accept` are negotiated normally by the client library, without fabricating contradictory headers. If the API documentation provides a test key and test environment, first verify signing, error codes, and rate-limiting behavior in the test environment before switching to the production key.
+
+### 7.3 Resumable Runs and Output
+
+The outer loop handles pagination progress, rate limiting, retry, checkpoints, and exception routing. The code below omits the implementations of helper functions already present in the module: `parse_detail` and `validate_record` raise `ParseError` or `ValidationError` when a page is missing or parsing fails, `quarantine` saves the business ID, response payload, and error summary, and `upsert_record` performs an insert or update in a transaction against the unique index on `source_id`. The example uses a synchronous client and a sequential loop to show the structure, maintaining a token bucket of 5 requests per second; if you switch to an async client, pagination can still use the same checkpoint protocol, but you need to handle the correspondence between concurrent completion order and checkpoints.
+
+```python
+import hashlib
+import json
+import os
+import random
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+
+CHECKPOINT = Path("checkpoint.json")
+MAX_RETRIES = 2
+BACKOFF_CAP_SECONDS = 300.0
+
+
+@dataclass
+class RunStats:
+    requests: int = 0
+    retries: int = 0
+    rate_limited: int = 0
+    pages: int = 0
+    details: int = 0
+    written: int = 0
+    quarantined: int = 0
+
+
+def checkpoint_checksum(payload: dict[str, Any]) -> str:
+    body = {key: value for key, value in payload.items() if key != "checksum"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def load_checkpoint() -> int:
+    if not CHECKPOINT.exists():
+        return 0
+    payload = json.loads(CHECKPOINT.read_text(encoding="utf-8"))
+    if payload.get("version") != 1:
+        raise ValueError("unsupported checkpoint version")
+    if payload.get("checksum") != checkpoint_checksum(payload):
+        raise ValueError("checkpoint checksum mismatch")
+    return int(payload["last_page"])
+
+
+def save_checkpoint(page: int) -> None:
+    tmp = CHECKPOINT.with_suffix(".tmp")
+    payload: dict[str, Any] = {
+        "version": 1,
+        "last_page": page,
+        "saved_at": int(time.time()),
+    }
+    payload["checksum"] = checkpoint_checksum(payload)
+    with tmp.open("w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, CHECKPOINT)
+
+
+class RateLimiter:
+    def __init__(self, qps: float) -> None:
+        self.interval = 1.0 / qps
+        self.next_at = 0.0
+
+    def wait(self) -> None:
+        now = time.monotonic()
+        delay = self.next_at - now
+        if delay > 0:
+            time.sleep(delay)
+            now = self.next_at
+        self.next_at = now + self.interval
+
+
+def backoff_seconds(attempt: int) -> float:
+    ceiling = min(BACKOFF_CAP_SECONDS, 2.0 ** attempt)
+    return random.uniform(0.0, ceiling)
+
+
+def retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+
+
+def request_json(
+    limiter: RateLimiter,
+    stats: RunStats,
+    send: Callable[[], httpx.Response],
+) -> dict[str, Any]:
+    for attempt in range(MAX_RETRIES + 1):
+        limiter.wait()
+        stats.requests += 1
+        try:
+            response = send()
+        except (httpx.TimeoutException, httpx.TransportError):
+            if attempt == MAX_RETRIES:
+                raise
+            stats.retries += 1
+            time.sleep(backoff_seconds(attempt))
+            continue
+        if response.status_code == 429:
+            stats.rate_limited += 1
+            if attempt == MAX_RETRIES:
+                response.raise_for_status()
+            stats.retries += 1
+            wait = retry_after_seconds(response.headers.get("Retry-After"))
+            time.sleep(wait if wait is not None else backoff_seconds(attempt))
+            continue
+        if 500 <= response.status_code < 600:
+            if attempt == MAX_RETRIES:
+                response.raise_for_status()
+            stats.retries += 1
+            time.sleep(backoff_seconds(attempt))
+            continue
+        if response.status_code == 403:
+            raise PermissionError("403 Forbidden: verify authorization before retrying")
+        response.raise_for_status()
+        return response.json()
+    raise RuntimeError("retry loop exhausted")
+
+
+def run(secret: str, max_pages: int = 20) -> None:
+    limiter = RateLimiter(qps=5.0)
+    stats = RunStats()
+    started = time.monotonic()
+    start = load_checkpoint()
+    with make_client() as client:
+        for page in range(start + 1, max_pages + 1):
+            list_payload = request_json(
+                limiter,
+                stats,
+                lambda page=page: fetch_page(client, page, secret),
+            )
+            for item in list_payload["items"]:
+                detail = request_json(
+                    limiter,
+                    stats,
+                    lambda item=item: fetch_detail(client, item["id"], secret),
+                )
+                stats.details += 1
+                try:
+                    record = validate_record(parse_detail(detail))
+                except (ParseError, ValidationError) as exc:
+                    stats.quarantined += 1
+                    quarantine(item["id"], detail, exc)
+                    continue
+                upsert_record(record)
+                stats.written += 1
+            save_checkpoint(page)
+            stats.pages += 1
+    elapsed = time.monotonic() - started
+    log_record = {
+        "last_page": start + stats.pages,
+        "pages": stats.pages,
+        "details": stats.details,
+        "requests": stats.requests,
+        "retries": stats.retries,
+        "rate_limited": stats.rate_limited,
+        "written": stats.written,
+        "quarantined": stats.quarantined,
+        "elapsed_seconds": round(elapsed, 3),
+    }
+    print(json.dumps(log_record, ensure_ascii=False))
+```
+
+The order of the loop reflects the consistency rules from earlier chapters: the outer `run` calls `request_json` for every list page and detail request, and every attempt passes through `RateLimiter` first; timeouts or transport errors and 5xx responses use full jitter exponential backoff via `backoff_seconds`, 429 responses wait according to `Retry-After` first (supporting both seconds and HTTP-date), and retries are capped at `MAX_RETRIES = 2`. 403 raises `PermissionError` directly and stops the task, and other non-retryable 4xx statuses are raised by `response.raise_for_status()`; `ParseError` and `ValidationError` raised by `parse_detail` and `validate_record` are caught in `run` and sent to quarantine without triggering HTTP retries. `RunStats` accumulates request count, retry count, 429 count, list page count, detail count, write count, and quarantine count, and at the end of the run outputs one JSON log line covering the monitoring fields required earlier.
+
+Detail data is validated and upserted first, parse failures go to quarantine first, and `save_checkpoint` is called only after the whole page is processed. If the process crashes mid-page, restarting begins at the next position after `last_page`, replaying at worst the current page's 50 details, and idempotent writes ensure repeated requests produce no duplicate records; if it crashes while writing the checkpoint, the temporary file has not yet replaced the official file, the old checkpoint remains valid, and restarting likewise replays from the top of the page. `save_checkpoint` writes JSON to a temporary file, calls `fsync`, and then atomically replaces the file with `os.replace`; `checkpoint_checksum` serializes the fields other than `checksum` with sorted keys and computes SHA-256, and `load_checkpoint` verifies the version and checksum on read, raising an exception and stopping the resume on mismatch, with the caller logging an alert. The example above keeps only `version`, `last_page`, `saved_at`, and `checksum`; a production implementation should also add fields such as a config hash and `schema_version`, compare them against the current configuration at startup, and refuse automatic resume when the configuration or parser version changes, falling back to manual confirmation. If the list endpoint uses a cursor rather than page numbers, the field saved in the checkpoint should change from `last_page` to the cursor string and the completion set for the page it belongs to.
+
+After the run finishes, reconcile the output. The number of unique `source_id` values in the database plus the number of parse failures in quarantine should equal 1,000; if the list contains duplicate entries, the difference can be explained by the deduplication ledger. The JSONL file is exported from the database sorted by `source_id`, one JSON object per line, with fields matching the field contract in Section 1.2; raw responses that failed to parse remain in quarantine and can be replayed by business ID after fixing the parser, without re-fetching the whole page. The request count, retry count, 429 count, quarantine count, write count, and elapsed time in the run log can be used to check the parameter model in Section 7.1; if the actual elapsed time significantly exceeds 4.1 minutes, first check average latency, retry rate, and Retry-After wait time, then decide whether to adjust rate limiting or concurrency. This parameter model estimate shows that under this set of assumptions, a small task of 1,000 details can be completed on a single machine, but the troubleshooting and acceptance methods in Chapters 8 and 9 are still needed to ensure long-term operation.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+The fact that the happy path in Chapter 7 runs successfully does not mean the task will remain reliable after running for several weeks. Anomalies often appear as confounded symptoms: 403s, empty data, backlogs, and spiking CPU can all be loosely described as "can't scrape." Troubleshooting efficiency depends on whether you can map symptoms to a lifecycle stage, the request layer, the state layer, or the resource layer, and first rule out access denial and compliance stop signals. This chapter provides a failure mode table covering common symptoms, a troubleshooting order that works from the outside in, and the monitoring metrics that need continuous observation.
+
+### 8.1 Failure Mode Table
+
+| Symptom                       | Possible Cause                                                                     | How to Check                                                                           | How to Handle                                                                             |
+| ----------------------------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Large numbers of 403s         | Session expired, insufficient permissions, signature error, or site denying access | Compare browser and local requests, inspect response body and authorization boundaries | Fix authentication and contract; if access is denied, pause and contact the data provider |
+| Persistent failures after 429 | Not honoring Retry-After or exceeding domain quota                                 | Check response headers, request timeline, and rate limit configuration                 | Wait per Retry-After, lower domain rate, and enable backoff                               |
+| 200 but empty fields          | Page redesign, selector drift, or data behind a login wall                         | Save raw responses and compare structure against the most recent successful sample     | Fix the parser, add regression samples; confirm authorization scope                       |
+| Duplicate data                | Deduplication key not normalized or missing unique index                           | Count duplicate source_id values and the distribution of entry URLs                    | Unify normalization rules, use a unique index on the business key with upsert             |
+| Duplicate scraping on resume  | Checkpoint and write order inconsistent or batch too large                         | Compare checkpoint timestamps, write batches, and restart logs                         | Write data first, then atomically write the checkpoint; keep writes idempotent            |
+| Persistent queue backlog      | Insufficient consumption capacity, retry storm, or unreleased leases               | Check queue depth, age of oldest task, retry rate, and expired lease count             | Control retries, investigate locks and lease renewal, scale the bottleneck                |
+| All egress unavailable        | Health checks distorted, network failure, or egress rejected by the site           | Probe per domain, check success rate and error type distribution                       | Switch to a compliant backup egress; if the site rejects access, stop and review          |
+| Parsing saturates CPU         | Regex backtracking, oversized documents, or single-process parsing                 | Sample per-record parse time, check CPU and document size distribution                 | Limit document size, switch parsers, split parsing workers                                |
+| Disk growing too fast         | Raw responses uncompressed, retention too long, or duplicate archiving             | Check partition sizes, compression ratio, and retention policy execution records       | Compress archives, clean up per retention period, separate hot and cold storage           |
+| Signed requests fail          | Key rotation, clock skew, or API contract upgrade                                  | Validate signatures with fixed vectors, check server time and documentation version    | Sync clocks, rotate keys, update the authorized adapter                                   |
+
+The symptoms in the table can be grouped by stage. The first three rows center on the request layer: 403s, 429s, and empty responses all look like "didn't get the data," but the root causes may respectively be permissions or contract, request pacing, and an outdated parser. When handling them, look at status codes, response headers, and raw responses first before deciding whether to change code; do not immediately switch proxies or raise concurrency. Duplicate data and resume issues center on the state layer: checking business key normalization, unique indexes, checkpoint order, and batch size usually locates the problem faster than investigating the network. Queue, egress, CPU, and disk issues belong to the resource and scheduling layer: quantify per-record cost and resource curves first, then decide whether to rate limit, scale out, or clean up storage. Signature failures belong to the contract layer; go back to the provider's documentation and fixed test vectors, and avoid repeatedly probing the production API.
+
+Rows related to access denial need a special handling order. A 403 may be a simple session expiration, or it may mean the data provider explicitly does not allow continued access; after checking the response body, site notices, and authorization records, if it is the latter, the correct action is to pause that domain, notify the owner, and evaluate official channels—not to rotate egress in the proxy pool or add accounts. A 429 is a rate limiting signal, and with Retry-After it can usually be recovered by slowing down, but if it persists and the target site has an explicit quota, reschedule according to the quota. Conflating these two cases leads either to mistakenly stopping a healthy task or to continuing to apply pressure after an explicit denial.
+
+### 8.2 Troubleshooting Order
+
+Troubleshooting starts with boundaries and scope: confirm scope before changing code. First confirm the task is still within its authorized scope, that robots and site terms have not changed, and whether a stop-access or maintenance notice has been received; then delineate the impact scope by domain, task, and last success time, and compare request counts, status code distribution, parse results, and write counts across adjacent batches. If multiple tasks fail at the same time, check shared egress, storage, queue, or configuration changes first; if only one data source is abnormal, focus on that site's responses and page structure.
+
+Next, check layer by layer through the request layer, parsing layer, and storage layer. At the request layer, look at status code distribution and response headers first: 401/403 point to authentication, permission, or access policy issues; 429 and Retry-After point to rate limiting; 5xx and timeouts point to transient failures or server-side anomalies [2][3]. Replay a minimal request in the test environment, check session, headers, parameters, and signature item by item, and find the difference from a normal request, avoiding trial and error in production. At the parsing layer, save the raw response of failed pages, rerun the selectors locally, and compare against the most recent successful sample; if empty values concentrate in one field, it is usually a page structure change or the field was always allowed to be missing, and you need `parse_status` to distinguish them. At the storage layer, check counts and unique keys, and compute within the same time window, same data source, and same task scope: `parse success rate = records passing validation / successful responses` (successful responses means only 2xx responses to detail requests; record N/A when the denominator is 0), `write coverage = unique writes / records passing validation` (unique writes are counted by business key deduplicated within this window; record N/A when the denominator is 0), `duplicate rate = (write attempts - unique key count) / write attempts` (record N/A when write attempts is 0; unique key count is deduplicated within the same window and data source). Any of the three metrics deviating from baseline points to a specific layer; when a difference is negative, it usually means the statistical window or retry counting convention is inconsistent, and the convention needs to be unified first.
+
+The scheduling and resource layer is checked after the request and data layers: confirm the age of the oldest task in the queue, expired lease count, current rate limiter rate, token bucket wait time, proxy or egress success rate, and CPU and memory of parsing processes. Change only one variable per troubleshooting pass and record metrics before and after, keeping failed requests and raw response samples as regression material for later; after fixing a parser or adjusting rate limits, validate in an isolated area or a small batch before returning to the normal queue. Troubleshooting records should include the time window, task identifier, request identifier, configuration version, location of failure samples, and validation results, so the next occurrence of a similar symptom can reuse them directly.
+
+### 8.3 Monitoring Metrics
+
+Monitoring metrics should cover the collection pipeline, data quality, scheduling state, and economics, and be grouped by domain, task, parser version, and data source, so that global averages do not mask persistent failures at a particular site. Observing only "how many records were scraped today" cannot distinguish discovery stopping, fetch failures, empty parse values, and duplicate writes, nor can it signal before costs spiral out of control.
+
+| Metric                                | Definition                                                                 | What an Anomaly Points To                                                | Action                                                                    |
+| ------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------- |
+| Request success rate                  | 2xx requests / total attempts, per domain                                  | A decline may come from rate limiting, sessions, or page migration       | Check status codes and response headers; pause the domain if necessary    |
+| 429 ratio and wait time               | Share of 429 requests, time spent waiting per Retry-After                  | Rate exceeds site quota or backoff is ineffective                        | Lower the rate, check the token bucket and retry storms                   |
+| Parse success rate                    | Records passing validation / successful responses                          | A drop usually means page redesign or parser defects                     | Compare raw responses, update selectors and regression samples            |
+| Field missing rate                    | Share of missing values per field                                          | A sudden spike in one field may be a redesign or a data semantics change | Check the page and contract, distinguish missing from parse failure       |
+| Duplicate rate and unique key count   | Write count, unique key count, duplicate rate                              | Deduplication key or idempotent writes failing                           | Check normalization rules, unique indexes, and retry paths                |
+| Queue backlog and task age            | Queue depth, wait time of oldest task                                      | Insufficient consumption, failure pileup, or lease anomalies             | Investigate retries and leases, adjust capacity at the bottleneck         |
+| Lease and retry metrics               | Expired lease count, retry rate, terminal failure count                    | Process crash, processing timeout, or non-retryable errors               | Fix lease renewal, slow down, or hand off to manual handling              |
+| Per-record cost                       | Proxy, storage, and request cost in the period / unique successful records | Retries, larger pages, or overly long retention                          | Analyze cost composition, optimize retries, compression, and retention    |
+| Data freshness and compliance signals | Last success time, 403/robots block hit count                              | Task stalled or access boundary touched                                  | Stop out-of-bounds tasks, manually review authorization and configuration |
+
+The trigger values for the metrics in the table need to be set in combination with site quotas, historical baselines, and task duration; fixed numbers cannot be copied wholesale. Alerting should distinguish signals that need manual handling from signals that can recover automatically: signature failures, concentrated 403s, a sharp drop in parse success rate, and compliance configuration blocks need to notify the owner; occasional timeouts or a small number of 429s can be handled automatically by backoff and the rate limiter, but trend metrics should still be kept for postmortems. Log fields should include at least the request identifier, task key, business key, status code, retry count, elapsed time, and parser and schema versions, and avoid recording keys, cookies, or raw personal information; metrics, logs, and raw response samples are correlated through the request identifier, so an alert can quickly lead back to a specific failure sample. Monitoring and troubleshooting provide operational evidence, but before launch there still needs to be an explicit acceptance gate and scope boundary.
+
+---
+
+## 9. Acceptance and Boundaries
+
+The launch standard for a collection task can be summarized as: it can stop, it can resume, and it can be explained—and on that basis, prove that access behavior always stays within authorized and compliant bounds. Chapter 8's monitoring and troubleshooting cover the operational phase; this chapter turns those requirements into an acceptance checklist, inapplicable scenarios, and maintenance and retirement rules. The purpose of the checklist is to give the team a set of verifiable evidence before expanding scope or handing off the task, so that all judgment is not left to a final demo.
+
+### 9.1 Acceptance Checklist
+
+| Acceptance Item               | Pass Criteria                                                                                                                       | Verification Method                                                             |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| Field contract and version    | Field types, required fields, validation, and missing-value classification complete; schema and parser versions recorded            | Contract testing, assertions on anomalous samples, and field missing statistics |
+| Authorization and compliance  | robots, terms, authorization scope, and legal assessment recorded; field minimization, retention, and deletion mechanisms in effect | Compliance review, configuration validation, and deletion drills [4][9]         |
+| Requests and sessions         | Requests reproducible, keys stored securely, User-Agent contactable, timeout and retry policies explicit                            | Test environment replay, secret scanning, and error code tests                  |
+| Deduplication and idempotency | Normalized key plus database unique index; repeated runs produce no duplicate records                                               | Inject duplicate requests, rerun reconciliation, and unique key checks          |
+| Scheduling and leases         | State machine transitions observable; leases reclaimable after a crash and the old holder unable to write                           | Kill the process mid-processing, check recovery and fencing tokens              |
+| Rate limiting and backoff     | Two-level rate limiting (global and per-domain) in effect; 429 waits per Retry-After and slows down                                 | Inject 429s, observe rate curves and retry intervals [2][3]                     |
+| Resumable runs                | Checkpoints written atomically; after restart at most one batch is replayed with no data loss                                       | Mid-page interruption, recovery drills, and count reconciliation                |
+| Observability and alerting    | Metrics grouped by domain, task, and version; alerts have owners, thresholds, and response actions                                  | Alert drills, log spot checks, and sample location                              |
+| Maintenance and retirement    | Runbook complete; can stop, drain the queue, revoke credentials, and delete data per retention period                               | Retirement drills, credential revocation, and deletion verification             |
+
+After the checklist passes item by item, run a failure drill: terminate the process mid-page-processing and confirm that after restart it continues from the previous checkpoint and duplicate records are blocked by the unique index; inject 429s with Retry-After in the test environment and confirm the rate limiter slows down first rather than retrying immediately; inject a parse failure and confirm the raw response goes to the quarantine area, metrics alert, and there is no infinite retry; inject an explicit 403 or stop-access response and confirm the task pauses without rotating egress to keep requesting; disconnect or disable a compliant egress and confirm the health check removes the egress and alerts. Drills should record actual recovery time, maximum replay volume, and data discrepancy; if results do not match the checklist claims, fix and re-accept, so the checklist does not become a paper sign-off.
+
+### 9.2 Inapplicable Scenarios
+
+Not every data need is suitable for solving with a crawler. When the target site provides an official API, data export, subscription feed, or partner interface, integrating the official channel first is usually more stable and better aligned with authorization boundaries; price, inventory, and message data with high real-time requirements are not suitable for polling-based collection and should first look for push interfaces, webhooks, or official real-time streams; one-off, small-scale data cleanup can be done with a script plus timeout retries and CSV output, and introducing queues, leases, and proxy pools adds unnecessary maintenance cost.
+
+Cases that are explicitly prohibited or lack a legal basis should be excluded outright. When the target site's robots, terms of service, or authorization agreement prohibit automated access, do not bypass it by changing the User-Agent, proxy egress, or accounts; when data sits behind a login wall, paywall, or access control without corresponding authorization, stop the task and seek authorization or an alternative data source; when personal information is involved without a legal basis, beyond the minimum necessary scope, or unable to meet retention and deletion requirements, do a compliance assessment first and have legal confirm if necessary [9]; when collection behavior may affect the target site's normal service or violate fair use agreements, lower the frequency, reschedule, or abandon it. Being technically able to access an address only means it is reachable at the protocol layer, not that the access is authorized or permitted—this distinction is the shared bottom line of Section 1.3 and Chapter 3.
+
+### 9.3 Maintenance and Retirement
+
+Collection tasks need a maintenance plan. Daily checks focus on request success rate, 429 ratio, parse success rate, queue backlog, and latest data time; weekly spot checks of field missing rates and quarantine samples confirm there are no new silent failures; monthly or after page structure changes, update selectors and regression samples and review whether rate limits, quotas, and authorization scope still match; key rotation, dependency upgrades, and parser or schema changes should all have test vectors and release records. The maintenance person-day model in Section 3.4 can be used for scheduling: assuming 12 upstream changes per year at 0.75 person-days each gives about 9 person-days, and actual counts and durations need to be backfilled from monitoring and ticket records; if maintenance cost stays higher than the cost of an official API or partner data source, re-evaluate the approach.
+
+Retirement also needs design. When a data source goes offline, the business no longer needs it, authorization expires, or compliance requires deletion, the task should stop in order: first stop the discovery stage to avoid creating new tasks; then drain or freeze the queue and stop consumers to prevent continued scraping during retirement; then export or archive necessary data per business and compliance requirements, delete personal information and sensitive fields from raw responses and parse results, revoke sessions, keys, proxy credentials, and scheduling configuration, and notify downstream systems to update dependencies; finally confirm that object storage lifecycle, database backups, and export files have all been handled per retention periods, keeping minimal audit records. Configuration files should externalize and version parsing rules, field mappings, rate limits, retention periods, and alert parameters, with code responsible only for flow and consistency, so that page redesigns or compliance changes can be adjusted quickly through configuration and tests. The maintenance runbook should clearly describe how to start, how to pause, how to replay the quarantine area, how to rotate keys, how to adjust domain rates, when to contact the data provider, and the stop procedure on access denial, and should be included in handoff acceptance and periodic drills so that the person taking over can execute it without guidance.
+
+---
+
+## 10. Conclusion
+
+The core of collection engineering splits into two lines: one solves entry—where the data comes from, how requests are constructed, how sessions and field contracts are maintained; the other solves survival—whether the task can continue, recover, and exit under rate limiting, redesigns, crashes, and compliance constraints. Request signing and frontend analysis are only a small part of the entry side; what truly determines long-term maintenance cost is deduplication keys, the queue state machine, rate limiting and backoff, atomic checkpoints, idempotent writes, and clear stop boundaries. Making these mechanisms observable, drillable default capabilities is what allows a task to remain explainable while unattended.
+
+The capacity, Bloom filter, maintenance person-day, and example completion time figures in this article are all parameter models with assumptions. They help compare approaches, plan budgets, and validate intuition; the parameters need to be replaced with actual sites, real latency, retry rates, and contractual quotas, and when the assumptions no longer hold, the model's conclusions should be revised accordingly. Compliance judgments likewise need to be reviewed as business scope, data content, and applicable rules change; the legal summary in this article provides only an engineering perspective and does not replace professional legal advice.
+
+If the target you need can only be obtained by bypassing access controls, CAPTCHAs, or risk controls, the reasonable engineering decision is to stop, request authorization, or switch to an official channel; if the target is authorized but requires browser rendering and session reproduction, you can continue reading [Browser Agents: CDP, Element Index, and Action Replay](/posts/browser-agent-cdp-element-index) to learn more about browser context, protocol events, and action verification.
+
+---
+
+## References
+
+1. IETF. RFC 9309: Robots Exclusion Protocol (Proposed Standard). [RFC 9309](https://www.rfc-editor.org/rfc/rfc9309.html) · [RFC Editor info page](https://www.rfc-editor.org/info/rfc9309/)
+2. IETF. RFC 9110: HTTP Semantics. [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html)
+3. IETF. RFC 6585: Additional HTTP Status Codes. [RFC 6585](https://www.rfc-editor.org/rfc/rfc6585.html)
+4. Python Software Foundation. urllib.robotparser — Parser for robots.txt. Python 3 Documentation. [Python docs: urllib.robotparser](https://docs.python.org/3/library/urllib.robotparser.html)
+5. Python Software Foundation. asyncio — Asynchronous I/O. Python 3 Documentation. [Python docs: asyncio](https://docs.python.org/3/library/asyncio.html)
+6. Playwright. Authentication — Playwright Python. [Playwright Python: Authentication](https://playwright.dev/python/docs/auth)
+7. Chrome DevTools Protocol. Network Domain. [Chrome DevTools Protocol: Network](https://chromedevtools.github.io/devtools-protocol/tot/Network/)
+8. Encode. HTTPX Documentation. [HTTPX](https://www.python-httpx.org/)
+9. Standing Committee of the National People's Congress. Personal Information Protection Law of the People's Republic of China. 2021. [Full text (CAC website)](https://www.cac.gov.cn/2021-08/20/c_1631050028355286.htm)
+
+---
+
+## Appendix: Core Glossary
+
+The table below summarizes terms used repeatedly above: the second column gives a concise definition, and the third explains the term's role in a collection task. For precise definitions, refer to the corresponding section of the main text.
+
+| Term                 | One-line explanation                                                                                | Role in a collection task                                                                 |
+| -------------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Field contract       | Agreement on field names, types, required fields, and validation rules                              | Determines parsing, validation, and downstream usability                                  |
+| Parse status         | A marker distinguishing normal, missing page, and parse failure                                     | Prevents selector failures from being mistaken for pages with no data                     |
+| Deduplication key    | The unique business key identifying a collection record                                             | Avoids duplicate fetching and duplicate writes                                            |
+| Bloom filter         | A probabilistic structure using a bit array to test whether an element may exist                    | In-memory pre-filtering for large-scale entry deduplication                               |
+| Token bucket         | A rate-limiting algorithm that refills tokens at a fixed rate and allows limited bursts             | Controls request pacing and enforces quotas and backoff                                   |
+| Idempotent write     | Repeating the same business key produces no duplicate data                                          | The final safeguard for resumable runs and retries                                        |
+| Checkpoint           | A persisted marker recording completed progress                                                     | Determines the recovery position and replay volume after a restart                        |
+| Lease                | Task ownership with an expiry time and a token                                                      | Lets tasks be taken over after a crash while preventing duplicate writes                  |
+| State machine        | A control structure constraining task states and transition rules                                   | Distinguishes retry, termination, and manual-handling paths                               |
+| Environment patching | Simulating browser global objects in another runtime                                                | Runs scripts that depend on the browser environment; high maintenance and compliance risk |
+| TLS fingerprint      | Client characteristics derived from the TLS handshake's version, cipher suites, and extension order | Explains client differences and why a client is identified, not used for masquerading     |
+| Hot/cold separation  | Tiered storage of recent and historical data by access frequency                                    | Controls query latency, storage cost, and retention period                                |

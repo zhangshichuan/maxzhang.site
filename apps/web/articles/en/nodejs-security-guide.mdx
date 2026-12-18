@@ -1,0 +1,703 @@
+---
+title: 'Node.js Application Security: Input, Dependencies, and Runtime Protection'
+summary: 'Node.js security practices ordered by attack surface: from request boundaries, input validation, and output encoding to authentication and authorization, dependency supply chain, runtime permissions, secret management, and pre-release verification. Combining OWASP Top 10:2025 and the official Node.js documentation, it provides reproducible calculations for login capacity and request body memory, and explains the applicable conditions and boundaries of each hardening measure.'
+category: 'Backend'
+tags: ['Node.js', 'Security', 'Input Validation', 'Dependency Governance', 'Runtime']
+author: 'Max Zhang'
+date: '2024-04-06'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+Once a Node.js service is exposed to the public internet, the first points to come under pressure are usually the few interfaces where requests enter the system: whether parameters are parsed as the expected types, whether queries splice user input into statements, whether some transitive package in the dependency tree has smuggled a script into a new version. These points sit close to the public network and close to the data. Once one of them falls, the logs, alerting, container hardening, and key rotation that follow can only limit the damage; they can hardly reverse an exploit that has already happened at the entry point.
+
+In engineering terms, the set of entry points through which the outside world can influence the system is called the **attack surface**. An attack surface inventory covers not only HTTP routes but also file uploads, outbound requests, scheduled jobs, message queue consumers, install scripts of third-party dependencies, runtime process privileges, and the flow paths of configuration and secrets. Security controls are organized around these entry points: input validation and output encoding handle data boundaries, authentication and authorization decide who can do what, dependency governance and runtime hardening limit the blast radius of external code and of a compromised process, and secret management shortens the window in which credentials remain usable after a leak.
+
+The scope of this discussion is limited to engineering practice for Node.js backend applications. It does not provide a penetration testing tutorial, nor does it make judgments on compliance certification clauses such as the Multi-Level Protection Scheme, ISO 27001, or SOC 2; where compliance, privacy, or legal obligations are involved, the relevant professional roles need to review them against the applicable standards. Every parameter calculation in this article states its assumptions; when hardware, traffic, or the threat model changes, substitute your own data and recalculate.
+
+Looking at the OWASP Top 10:2025 categories, broken access control (A01) ranks first, software supply chain failures (A03) third, and injection (A05) fifth[1]; the A01 category also covers issues such as CWE-918 server-side request forgery (SSRF)[2]. These categories direct attention to permission boundaries and external code, and they also show that runtime hardening is part of defense in depth rather than a substitute for entry-point controls. The following chapters proceed along the request lifecycle: Chapter 1 builds the attack surface inventory and a prioritization method; Chapters 2 and 3 handle input/output and identity/permission boundaries inside and outside the application; Chapters 4 through 6 discuss the dependency supply chain, runtime privileges, and secret configuration; Chapter 7 combines the preceding controls into a refund endpoint example; Chapters 8 and 9 give failure troubleshooting, an acceptance checklist, and scope boundaries; Chapter 10 closes the article.
+
+## 1. Attack Surface Inventory
+
+Security investment needs prioritization because engineering time is limited, while entry points differ greatly in exposure, loss after compromise, and remediation cost. Continuing from the risk categories in the introduction, this chapter first breaks apart the boundaries a request crosses, then lists common attack surfaces and their consequences, and finally gives an actionable set of prioritization rules; subsequent chapters expand specific controls along these categories.
+
+### 1.1 Boundaries a Request Crosses
+
+Breaking a request into a path is meant to mark trust levels and checkpoints on a diagram. The diagram below extends from the public entry point down to the process execution layer; the closer a resource is to the data and process side, the greater the impact is usually when it is penetrated. Checks still need to be placed back in the layer that best understands the business semantics.
+
+<Layers
+  label="The five boundary layers a request crosses"
+  caption="Each of the five layers carries different responsibilities: the gateway does coarse-grained limiting, the application layer does field and business validation, the data layer does parameterization and row-level filtering, and the process layer restricts system calls, file access, and outbound connections."
+>
+  <Layer title="Network" note="Public entry point, TLS termination, firewall" />
+  <Layer title="Gateway" note="Rate limiting, initial authentication screening, request size and timeout" tone="mint" />
+  <Layer title="Application" note="Routing, field validation, business rules, output encoding" />
+  <Layer title="Data" note="Parameterized queries, object-level filtering, serialization" tone="amber" />
+  <Layer title="Process" note="System calls, file reads and writes, child processes, outbound network" />
+</Layers>
+
+The five layers in the diagram do not replace one another. A gateway can apply rate limiting, timeouts, and size limits based on connections and request headers, but it cannot judge "whether the current user can refund this order"; that kind of judgment depends on business semantics and needs to live in the application layer and the data access layer. The data layer, through parameterized queries and ownership filters in the conditions, can block a request a second time when the application layer misses something; the process layer determines which files the application can still read, which addresses it can connect to, and which child processes it can start after it is compromised. The clearer the division of responsibility between layers, the less likely it is that a gap appears where everyone "assumes the previous layer already validated it."
+
+Trust levels do not rise automatically just because the source is on the internal network. Public input is entirely untrusted, and input from internal services and message queues should by default also be treated as untrusted unless both sides have explicit mutual authentication and protocol constraints; historical data in databases or caches can likewise contain user-controllable content and must be re-encoded or re-validated when rendered again or spliced into queries. The deployment topology also changes the number of boundaries: introducing a CDN, an API gateway, or a sidecar proxy creates new entry points when header trust is misconfigured along the proxy chain, for example by wrongly trusting a client-forgeable `X-Forwarded-For`. Later discussions of `trust proxy`, rate-limit keys, and container networking will return to this class of problem.
+
+### 1.2 Common Attack Surfaces and Consequences
+
+Table 1-1 groups common entry points by input location and system layer and gives a rough mapping to OWASP Top 10:2025. The classification is used to set priorities and communicate risk; a single entry point often involves several categories at once, and the mappings in the table are not meant to assign responsibility.
+
+| Attack Surface              | Typical Problem                                                        | Possible Consequence                                  | Related OWASP Top 10:2025 |
+| --------------------------- | ---------------------------------------------------------------------- | ----------------------------------------------------- | ------------------------- |
+| Request parameters          | Injection, mass assignment, unauthorized parameters, type confusion    | Data leakage, tampering, unauthorized operations      | A01, A05                  |
+| File upload                 | Path traversal, type spoofing, parser vulnerabilities                  | Arbitrary file read/write, hosting of malicious files | A01, A02, A05             |
+| Outbound requests           | SSRF, open redirect, metadata access                                   | Internal network probing, cloud credential leakage    | A01 (including CWE-918)   |
+| Authentication entry points | Weak passwords, token forgery, session fixation                        | Account takeover, privilege escalation                | A07                       |
+| Dependency packages         | Poisoning, typosquatting, known vulnerabilities, build chain tampering | Supply chain intrusion, replaced build artifacts      | A03, A08                  |
+| Runtime environment         | High-privilege users, container escape, misconfiguration               | Compromise of the host or lateral resources           | A02                       |
+| Errors and logs             | Stack trace leakage, credentials in logs, missing alerts               | Information gathering, delayed attack detection       | A09, A10                  |
+
+The numbers in the table come from the ten-item list of OWASP Top 10:2025[1]; SSRF, corresponding to outbound requests, is grouped under the A01 broken access control category, with the mapped CWE being CWE-918[2]. OWASP Top 10 is a risk awareness document aimed at developers and web application security, expressing the community's consensus on key risks[1]; it provides a prioritization reference and does not constitute a measured risk score or compliance conclusion for any particular system.
+
+A single entry point often involves several lines of control. File upload is both an input parsing and content identification problem and is frequently accompanied by missing access control or misconfigured directories; a gap in error handling can both expose stack traces to attackers and keep anomalous requests out of alerting; dependency package issues fall under both supply chain failures and software or data integrity failures. When reviewing an endpoint, asking questions row by row by attack surface makes combined risks easier to find than mechanically ticking boxes by OWASP category.
+
+### 1.3 Prioritizing Security Investment
+
+Once the attack surface inventory is listed, the next step is to decide what to fix first. Figure 1-1 compresses the judgment process into a decision tree: first confirm the exposure, then look at the loss after compromise and the cost of exploitation; each branch corresponds to a set of controls that can be verified before release or during iteration.
+
+<Tree
+  root="Which class of problem to fix first"
+  label="A remediation decision tree ordered by exposure, loss, and exploitation cost"
+  caption="Problems that are publicly reachable and directly touch data come first; when introducing third-party code, first make dependencies reproducible, then add install script and outbound restrictions; check privileges and secrets under the assumption of already being compromised."
+>
+  <TreeNode title="Publicly reachable" tone="mint">
+    <TreeNode
+      title="Input unvalidated or types out of control"
+      note="First add schemas, size limits, and unified error responses"
+    />
+    <TreeNode
+      title="Login only, no object-level authorization"
+      note="Add ownership filters and resource policies to query conditions"
+    />
+    <TreeNode
+      title="Outbound destinations uncontrolled"
+      note="First apply protocol and host allowlists, then check redirects hop by hop"
+    />
+  </TreeNode>
+  <TreeNode title="Introducing third-party code" tone="amber">
+    <TreeNode title="Lockfile missing or installs drift" note="First pin the dependency tree and switch to npm ci" />
+    <TreeNode
+      title="Install scripts executable by default"
+      note="Disable scripts for production installs; route compiled dependencies through an allowlist"
+    />
+    <TreeNode
+      title="Dependency updates without review or deadlines"
+      note="Fix by reachability tier and keep lockfile diffs"
+    />
+  </TreeNode>
+  <TreeNode title="Assume already compromised">
+    <TreeNode
+      title="Process runs with high privileges or root filesystem is writable"
+      note="Switch to non-root, a read-only root filesystem, and trimmed capabilities"
+    />
+    <TreeNode
+      title="Secrets enter images, repositories, or logs"
+      note="Migrate to secret management or short-lived credentials and establish a revocation process"
+    />
+  </TreeNode>
+</Tree>
+
+The top of the decision tree looks at exposure first. Publicly reachable unvalidated input and missing object-level authorization take priority over container hardening for an internal admin console, because the former can be attempted without first entering the internal network. Next comes the loss after compromise: vulnerabilities that can directly read user data, initiate financial operations, or replace build artifacts should rank ahead of issues with limited impact on availability. Then comes exploitation cost: default passwords, directory listings, exposed debug ports, and outdated dependency vulnerabilities can often be found quickly by automated scanning and are good candidates for zeroing out before launch; issues that require combining several conditions to exploit can come later, but they still need to be logged and given a deadline, because fixing other vulnerabilities changes the reachability of the attack chain.
+
+The last major branch of the tree arranges runtime hardening under the premise of "already compromised." The permission model, read-only filesystem, capability trimming, and outbound allowlists are not responsible for preventing entry points from being breached; they answer what an attacker can read, where they can connect, and how long they can persist after a breach. Placing this set of controls after input validation and dependency governance matches the order of return on investment; once entry-point controls reach a basic level, proceed gradually according to data sensitivity and compliance requirements.
+
+The attack surface changes with new endpoints, new dependencies, new network segments, and new deployment topologies. Tying inventory updates to architecture reviews and dependency introduction processes is closer to reality than a concentrated annual review; each time a new public entry point is added, a third-party SDK is integrated, or the reverse proxy topology is adjusted, walking through the judgment above again can promptly surface boundaries brought in by default configuration.
+
+## 2. Input and Output Boundaries
+
+Chapter 1 listed public internet input and object-level authorization as high priorities; the next question is which layer these controls belong in. External data passes through parsing and validation when it enters the application, and when it leaves the application for the browser, a database, or a downstream service it must be encoded for the target context; missing either side leaves gaps for injection and cross-site scripting. This chapter first locates input validation, then organizes common rules and failure responses, and afterward discusses output encoding, injection issues, and prototype pollution.
+
+### 2.1 Where Input Validation Happens
+
+Input validation should be placed before the route handler enters business logic, checking field types, formats, ranges, and semantics together[4]. Gateways and CDNs can apply coarse-grained limits such as request body size, header length, content type, and rate, but they lack business context: they cannot tell whether a refund amount exceeds the order's remaining refundable amount, nor whether a field is allowed to be set by an ordinary user. Database constraints are suitable as a final integrity line of defense, but not as a replacement for application validation: error messages, default values, and type conversion behavior differ across databases, and a constraint failure can expose internal structure in the response.
+
+Validation rules use an allowlist to describe acceptable values rather than matching against a denylist of known malicious strings[4]. The set of field names, types, value ranges, string lengths, array lengths, and nesting depth all need explicit upper bounds, and undeclared fields are rejected or dropped outright. Mass assignment often comes from the practice of "the framework spreads the request body directly into the model": an attacker submits extra `isAdmin` or `role` fields, and if the subsequent update logic has no explicit field mapping, those fields get written into the record. A strict object schema plus explicit field mapping can keep this risk out of business logic.
+
+Parsing itself also needs boundaries. The OWASP Node.js security guide notes that buffering and parsing an unrestricted request body consumes memory and CPU; parser middleware executes in registration order, so a globally registered parser can invalidate the smaller route-level limits registered after it[3]. Request body limits should therefore be set per endpoint, with an overall size cap also set at the reverse proxy or entry layer; unsupported content types are rejected outright, and you must not assume the parser has already limited the size. Streaming uploads need separate limits on file size, file count, and field count; streaming reads do not automatically prevent disk exhaustion[3].
+
+On validation failure, return a uniform structure: a fixed error code, the necessary allowlisted field names, and a message that does not leak internal implementation. Raw input values, exception stacks, SQL errors, and file paths must also be redacted before entering server logs. Authentication and authorization failures use consistent status codes and response bodies, avoiding enumeration of resources through differences between "user does not exist," "wrong password," and "no permission"; the specific reason goes into server logs for troubleshooting.
+
+### 2.2 Validation Rules and Failure Handling
+
+Different input types fail in different ways. Table 2-1 summarizes common checks, common omissions, and failure responses so they can be checked item by item during API review; the status codes in the table are recommended conventions, and their exact semantics should stay consistent with the project's API specification.
+
+| Input Type  | What to Check                                                                       | Common Omissions                                                                | Failure Handling                                      |
+| ----------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| String      | Character and byte length, character set, format, whether empty strings are allowed | Limiting only character count, ignoring the byte length of multibyte characters | 400, fixed error code, may include allowlisted fields |
+| Number      | Type, range, integrality, precision                                                 | Relying on implicit conversion; representing money as floating point            | 400, do not echo the original value                   |
+| Enum        | Allowed value set, case and normalization rules                                     | Using the user value directly for table lookup or query concatenation           | 400, return fixed allowed values if necessary         |
+| Array       | Element count, element types, nesting depth                                         | Limiting only the first-level length, with no cap on nested arrays              | 400 or 413                                            |
+| File        | Size, type, content signature, decode result                                        | Checking only the extension or Content-Type; keeping the original filename      | 413 or 415                                            |
+| JSON object | Total size, depth, duplicate keys, unknown fields                                   | Limiting only single-field size, ignoring parsing cost                          | 400 or 413                                            |
+
+String length must distinguish character count from UTF-8 byte count. A string made of multibyte characters may be short by character count but exceed a database column or token length limit by byte count; conversely, ASCII content also consumes the byte quota. Set upper bounds on both metrics and take the stricter one, and state whether empty strings, control characters, and leading or trailing whitespace are allowed. Numeric fields are prone to implicit conversion in JavaScript: `Number('1e309')` yields `Infinity`, `parseInt('12abc')` yields `12`, and adding a boolean to a number also triggers type conversion; validation libraries should check the type first and then the range. Storing and transmitting money as integer cents avoids floating-point error and makes upper bounds and comparison logic easier to audit.
+
+Enum values are matched against the allowed set, avoiding using a user-supplied string directly as a lookup key or sort field; arrays limit element count and nesting level so the validator itself is not slowed down by deeply nested structures; JSON parsing limits total size, depth, and duplicate-key handling policy. File validation reads the content signature and decodes once to confirm the actual format matches the declaration; filenames are regenerated, the storage directory is not placed on an executable path or in a public static directory, and access reads files according to authorization rules.
+
+Status codes carry protocol semantics: 400 means the request format or a field is invalid, 401 means unauthenticated, 403 means authenticated but not authorized, 404 can be used to hide whether a resource exists, 413 means the request body is too large, 415 means the media type is unsupported, and 429 means rate limiting was triggered. Mixing status codes increases client handling branches and may leak resource existence; pick a policy consistent with the API specification and pin the behavior with test cases.
+
+### 2.3 Output Encoding and XSS
+
+Input validation reduces the chance of malicious payloads entering the system, but as long as data is written into pages, logs, or downstream systems, output encoding for the target context is still required. Cross-site scripting (XSS) has its root in the browser interpreting data as HTML, attributes, script, or URLs; the same piece of user content placed in HTML body text versus in an `onclick` attribute requires completely different encoding rules. The OWASP Node.js security guide warns that functions like `escape-html` are suitable for ordinary HTML text and ordinary quoted attribute values, but cannot safely cover JavaScript, CSS, or URL contexts[3]; choose the encoder for the output position rather than writing one generic escape function and applying it everywhere.
+
+Frameworks such as React escape text interpolation by default, but unsanitized `dangerouslySetInnerHTML`, other escape hatches that manipulate the DOM directly, and unvalidated `href` and `src` bypass the default protection; although React 19 blocks `javascript:` URLs in `src` and `href`, it still cannot replace the application's own URL protocol and host validation[15]. When user-provided rich text genuinely needs to be rendered, use a maintained HTML sanitization library (such as DOMPurify or sanitize-html) with tag and attribute allowlists, removing event handlers, `style` expressions, and dangerous protocols such as `javascript:`[3].
+
+Content Security Policy (CSP) serves as a second line of defense, restricting the resources a page can load and execute. Helmet sets a group of security response headers by default, including CSP and `Strict-Transport-Security`; the default CSP includes directives such as `default-src 'self'`, `object-src 'none'`, and `script-src 'self'`, and permits inline styles, so it needs to be adjusted to the site's actual resources[12]. The OWASP Node.js security guide also recommends reviewing and customizing the default CSP and HSTS directives before production deployment, so the default policy does not block business resources or retain overly broad permissions[3]. Using a per-response random nonce or a static hash for scripts, and restricting `connect-src`, `form-action`, and `frame-ancestors`, can shrink the impact when an encoding slip is exploited; the OWASP XSS prevention guide treats CSP as a defense-in-depth measure that cannot replace output encoding on its own, and recommends customizing the policy for a single application rather than deploying one generic rule set for all sites[15].
+
+Session cookie attributes are likewise part of the browser-side boundary: `HttpOnly` prevents scripts from reading the cookie, `Secure` requires the cookie to be sent over HTTPS, and `SameSite` restricts automatic cookie attachment on cross-site requests[14]. The trade-off between `SameSite=Lax` and `Strict` affects login state after following external links, so it needs to be tested against the business's navigation paths; for high-risk sessions, OWASP recommends setting `SameSite` explicitly rather than relying on defaults that may differ across browser versions[14]. The `__Host-` prefix requires the cookie to be set with `Secure`, `Path=/`, and no `Domain`, which reduces risk from subdomain writes and scope expansion[14]; if the business needs to share login state across subdomains, re-evaluate the threat model and narrow the sharing scope.
+
+### 2.4 Injection Issues
+
+Output encoding handles browser contexts; another class of injection occurs in server-side interpreters: SQL, operating system shells, file paths, and outbound HTTP clients. What they share is that the application concatenates untrusted data into a position that has syntax; the fix is to keep data as data, or to restrict the target to an enumerable allowed set.
+
+The fundamental fix for SQL injection is parameterized queries: the SQL structure is fixed by application code, dynamic values are bound through the database driver's parameter placeholders, and the database does not parse bound values as syntax[8]. Positions that cannot be parameterized, such as dynamic table names, column names, and sort direction, should be selected from fixed options maintained by the application, never concatenated from user input as-is[8]; the wildcards `%` and `_` in `LIKE` queries need escaping per business rules, otherwise users can widen the match range. ORMs and query builders also need checking for raw fragments concatenated into queries, and stored historical data must be treated as untrusted when queried again.
+
+Command injection often comes from handing user input to a shell. The OWASP Node.js security guide notes that `child_process.exec` hands the command to `/bin/sh` for interpretation, so injecting metacharacters executes additional commands; dynamic execution interfaces such as `eval` and `new Function` also lead directly to code execution when input is controllable[3]. When an external program must be invoked, prefer a calling style that passes the executable and arguments separately (such as the argument array form of `execFile` or `spawn`), confirm the `shell` option is not enabled, and restrict the executable and argument value ranges to the set the business needs; avoid using user input directly as an executable path or option argument.
+
+Path traversal protection relies on a directory boundary check after normalization: call `path.resolve(base, userPath)` with a fixed base directory, confirm the result equals the base directory or starts with `base + path.sep`, and only then read the file; merely checking whether the string contains `..` is insufficient to cover encoded dot segments, symbolic links, and platform differences. For symbolic links, you may need to resolve with `realpath` and then confirm the result is still inside the allowed directory; uploaded files use randomly generated filenames, avoiding reuse of user-supplied directory fragments.
+
+Server-side request forgery (SSRF) protection focuses on restricting outbound targets. The OWASP SSRF prevention guide recommends preferring domain and protocol allowlists; when a denylist is unavoidable, it must cover loopback, private network ranges, link-local including cloud metadata addresses (for example `169.254.169.254`), IPv6 local and unique local addresses, and IPv4-mapped IPv6 addresses[7]. Validating only the initial URL is not enough: DNS resolution results may change after the check (DNS pinning, DNS rebinding), and HTTP redirects may carry the request to an internal network; the guide recommends disabling redirects or checking them hop by hop, and validating the final resolved IP, while also paying attention to the `Host` header and protocol restrictions[7]. Cloud environments can combine metadata protections such as IMDSv2 with egress network policies to reduce the risk of credential theft after a successful SSRF[7].
+
+### 2.5 Deserialization and Prototype Pollution
+
+JavaScript's prototype chain makes object property lookup walk upward along `[[Prototype]]`, and prototype pollution exploits object merging, path assignment, or deserialization to write properties onto the prototype. When a request body contains `{"__proto__":{"isAdmin":true}}` or a nested `constructor.prototype` path, `JSON.parse` creates `__proto__` as an ordinary own data property of the object and does not invoke a setter; the danger arises in subsequent recursive merge, deep copy, or dot-path assignment code, which, if it does not filter special keys, may write properties onto `Object.prototype` so that objects created afterward all inherit the polluted values. The scope of impact depends on which code reads those properties and whether they participate in permission or configuration decisions.
+
+Protection can be layered. Use schema validation on external structured data, rejecting or dropping keys such as `__proto__`, `constructor`, and `prototype`, and avoid handing unvalidated objects directly to recursive merge functions; when a dynamic key-value table is needed, use `Map`, `Set`, or `Object.create(null)` to create prototype-less objects[6]; merge logic accepts only explicitly listed fields, avoiding generic path assignment that "creates nested objects when the target object lacks them."
+
+`Object.freeze(Object.prototype)` is often treated as a fallback, but OWASP points out that freezing is shallow: child objects referenced by a frozen object can still be modified, and it may cause compatibility problems with libraries that modify built-in prototypes; `Object.seal` also cannot prevent existing writable properties from being reassigned[6]. Node.js provides `--disable-proto=delete` to remove `__proto__`, but this measure still does not block pollution paths via `constructor.prototype`, so it is suitable as defense in depth rather than the only control[6]. Not executing untrusted deserialization formats, such as formats that embed function bodies or executable expressions in serialized data, also directly reduces this class of entry point.
+
+Input validation, output encoding, and injection protection keep controllable data within its expected semantics. The next class of risk comes from requests that have already passed authentication: the account is real, yet the operation may exceed its authority, or the credentials themselves may be forged and reused.
+
+## 3. Authentication and Authorization
+
+Input and output boundaries block malicious payloads; authentication and authorization deal with a different class of problem: the request comes from a real account, but the operation exceeds that account's permissions. Authentication answers "who are you," and authorization answers "what can you do to a given resource." After the login endpoint completes the former, if endpoints only check "is the user logged in" without checking resource ownership, an attacker with an ordinary account can read and write other people's data. OWASP Top 10:2025 ranks broken access control first[1], and the A01 description lists unauthorized access and information exposure as core consequences[2]. This chapter discusses sessions and tokens, password storage and login capacity, where authorization checks happen, and common authentication flaws in turn.
+
+### 3.1 Sessions and Tokens
+
+Session management has to solve two problems: after one authentication, how subsequent requests prove identity, and how identity is revoked when it changes or credentials leak. Table 3-1 compares four common approaches in terms of where state is stored, revocation capability, and applicable scenarios; when choosing an approach, first check whether the business can accept a server-side lookup, then consider cross-origin, mobile, and long-lived session requirements.
+
+| Approach            | State storage                                 | Revocation capability                     | Applicable scenarios                       | Main cost                                                                                      |
+| ------------------- | --------------------------------------------- | ----------------------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| Server-side session | Server-side storage (Redis, etc.)             | Delete the record to revoke immediately   | Monolith, same-origin web                  | Requires shared storage; session consistency must be handled when scaling                      |
+| JWT access token    | Held by the client, token is self-contained   | Hard to revoke individually before expiry | Short-lived calls across multiple services | Requires key management, algorithm and claim validation; revocation needs a separate mechanism |
+| Refresh token       | Recorded on the server and held by the client | Revocable and rotatable                   | Mobile, long-lived sessions                | More complex storage and rotation logic; leak risk is concentrated                             |
+| Signed cookie       | Client holds a signed payload                 | Depends on expiry and key rotation        | Simple scenarios, low risk                 | Payload is visible; revocation and updates are affected by the client lifecycle                |
+
+Server-side sessions keep state in Redis or a database, so revocation only requires deleting the record, at the cost of a storage lookup on every request; JWTs put identity and claims in a signed token, so the server can verify the signature without querying a session store, at the cost of being hard to withdraw before expiry. The two can be combined: short-lived JWTs handle service-to-service calls, while refresh tokens are stored on the server with a recorded session version, and logout or risk control revokes the refresh token and refuses to issue further ones. The payload of a signed cookie is visible to the client, so it suits state that contains no sensitive information and has low requirements on revocation timeliness.
+
+Token validation must bind the audience and issuer and check time claims. RFC 8725 requires libraries to let callers specify the set of supported algorithms, ensure the token header's `alg` matches the algorithm actually used for verification, and use each key for only one algorithm; applications need to validate issuer and audience and reject tokens when the audience does not match or is missing[13]. The JWT specification defines time claims such as `exp` and `nbf`[16]; ignoring them during validation lets expired or not-yet-valid tokens remain valid, and letting the token header decide the algorithm can trigger `alg: none` or confusion attacks that change RS256 to HS256[13].
+
+When cookies store sessions, cross-site request forgery (CSRF) also needs consideration: browsers attach cookies automatically, so a cross-site form or script may induce a user to send a state-changing request. OWASP recommends using framework-provided CSRF protection or validating an anti-CSRF token for state-changing endpoints that rely on automatic cookie authentication; the `SameSite` attribute provides defense in depth and cannot be treated as CSRF protection on its own[3][14]. Endpoints such as login, logout, and fund operations should use state-changing methods like POST, avoiding state changes via GET. Bearer tokens go in the `Authorization` request header and are not sent automatically with browser cookies, so CSRF risk is lower, but a token stolen via XSS can still be abused; storage location and page CSP need to be considered together.
+
+On successful login or a change in privilege level, the session ID or token binding should be replaced to prevent session fixation attacks: an attacker first gets the victim to use a known session ID before login, and if that ID is not updated after the victim logs in, the attacker can reuse the same session[14]. After sensitive operations such as password reset, email change, or role elevation, old sessions should also be invalidated or re-authentication required[14].
+
+### 3.2 Password Storage and Login Rate Limiting
+
+The goal of password storage is to make offline cracking expensive enough and reduce plaintext exposure risk when the database leaks. OWASP's password storage guidance recommends Argon2id, with a minimum configuration of 19 MiB memory, 2 iterations, and 1 degree of parallelism; when Argon2id is unavailable, scrypt (minimum CPU/memory cost 2^17, block size 8, parallelism 1) or PBKDF2 (HMAC-SHA-256 with a work factor of at least 600,000 in FIPS-140 compliance scenarios) can be used; for legacy systems using bcrypt, use a work factor of 10 or higher, and note that bcrypt has a 72-byte limit when processing passphrases[5]. MD5, SHA-1, and SHA-256 without a work factor compute too fast and are unsuitable for storing passwords alone; salting and adaptive work factors are handled by these dedicated algorithms, and the application layer needs to distinguish password hashing from reversible encryption.
+
+Login endpoint capacity must be estimated from hash time, not copied from ordinary API QPS estimates. Here is a recomputable model with stated assumptions: assume a single instance has 4 vCPUs, bcrypt hashing runs on 4 parallelizable worker threads, each hash takes 250 ms on the target hardware, the CPU budget allocated to password hashing is 70%, and peak requests entering the login endpoint are 30 per second. The single-instance hash throughput ceiling is C = T ÷ t × u, where T is the number of parallel worker threads, t is the time per hash in seconds, and u is the CPU budget ratio; substituting gives C = 4 ÷ 0.25 × 0.70 = 11.2 hashes/second. At a peak of 30 per second, the required instance count is N = ⌈30 ÷ 11.2⌉ = ⌈2.68⌉ = 3 instances; two instances provide only 22.4 per second, about 25.3% below peak, while three instances provide 33.6 per second, a margin of about 12%.
+
+This model estimates the single-instance throughput ceiling, so it gives a lower bound on the required instance count; order-of-magnitude planning does not replace load testing: native bcrypt implementations usually run in the libuv thread pool, while pure JavaScript implementations have different concurrency and timing characteristics, and thread pool size, CPU model, Node.js version, and business queries outside login all change the result; each increment of 1 in cost roughly doubles the work per hash, and actual timing must be re-measured on the target hardware. If the login flow also includes database queries, session writes, and audit logs, the CPU budget must leave room for that work; with Argon2id, memory usage also enters the capacity model. As the instance count grows, rate-limit counters must use shared storage or centralized counting at the gateway; otherwise each instance counting separately multiplies the actual allowed attempts by the number of instances.
+
+Login rate limiting must consider both account and IP dimensions: IP-based limits can be spread out by proxy pools, and account-based limits can be spread across many accounts by credential stuffing. Failure counts should use exponential backoff or progressively longer windows, resetting after a successful login; temporary account lockout must account for the risk of being maliciously used to lock others out, and can be combined with device fingerprints, risk scoring, or human verification, avoiding easily abused policies such as permanent bans. OWASP's Node.js security guidance recommends maintained rate-limiting middleware (for example express-rate-limit for Express) and correctly configuring reverse proxy trust so clients cannot forge `X-Forwarded-For` to bypass IP-based rate limiting[3].
+
+### 3.3 Where Authorization Checks Happen
+
+Authorization checks go before data access and must reach the object level. Route guards or role middleware can answer "can this role enter this endpoint," but not "can this user operate on this order"; the latter must happen in query conditions, policy functions, or a resource check before returning. OWASP's A01 page describes broken access control as allowing users to act beyond their intended permissions, with common consequences including unauthorized viewing, modification, or deletion of data, and execution of functions beyond business limits[2].
+
+Object-level authorization is well served by query conditions as a fallback. When querying an order, include both the order ID and `user_id` in the `WHERE` condition (plus `tenant_id` in multi-tenant systems), and return 404 if no record is found; fetching the record first and then checking in memory easily misses checks in exception branches and leaves response differences that enable resource enumeration. Returning 404 merges "does not exist" and "no access," reducing an attacker's ability to tell whether a resource exists, at the cost that troubleshooting logs must record the real reason for internal diagnosis.
+
+Deny by default makes new entry points and new fields safer: roles without explicit authorization cannot access new endpoints, and fields without explicit permission do not appear in responses. Maintain roles and permissions separately: a role is a set of permissions, and a permission corresponds to a specific operation (such as `refund:create`); checking "does this user have refund permission" is easier to audit and extend than scattering "is this user an admin" checks through business code. Responses should use DTOs or explicit field mapping to avoid serializing internal fields of database models along the way.
+
+Admin backends and internal endpoints must also go through authorization checks; coming from the internal network is not a reason to skip them. In multi-service architectures, the gateway can pass identity claims downstream after authentication, but downstream services still need to validate signatures, audience, and permissions according to their own trust boundaries; if the gateway injects a user ID header without signature protection, the server must not trust that header. Writing object-level authorization tests as cross-access cases between two accounts keeps these checks visible after refactoring.
+
+### 3.4 Common Authentication Flaws
+
+JWT `alg: none` and algorithm confusion are typical flaws. If a library accepts the algorithm in the token header, an attacker can change `alg` to `none` and remove the signature, or change RS256 to HS256 to trick the server into verifying with the RSA public key as an HMAC key[13]. Validation should fix the algorithm list, reject `none`, and reject cases where the token header algorithm does not match expectations. `jwt.decode` only performs Base64 decoding and does not verify signatures or claims, so its result must not be treated as an authenticated identity; verification failures should uniformly return 401 while internal logs record the failure reason, avoiding exposing "bad signature," "expired," or "audience mismatch" to callers.
+
+RFC 8725 further requires validating issuer and audience, and warns that header fields such as `kid` may affect key lookup or external URL loading; they must not be concatenated directly into queries or requested as trusted URLs, or they may introduce injection or SSRF[13]. The JWT specification defines claims such as `exp` (expiration time) and `nbf` (not-before time)[16]; checking these time claims during validation and limiting token lifetime is common practice and can be placed in a unified validation middleware together with `iss` and `aud` checks[13][16]. Put only the minimum necessary claims in a token, because the JWT payload is only encoded, not encrypted, and can be read by the holder.
+
+Password reset tokens should be designed as single-use, short-lived, and bound to the user, generated from sufficiently random values; putting reset tokens in URL query strings exposes them to browser history, proxy logs, and Referer, so submit via POST or use one-time links where possible, and invalidate old sessions after a successful reset[14]. Protection against session fixation was covered in 3.1: update the session ID after login, privilege elevation, and password change; custom session implementations also need to check session storage expiry, cleanup, and concurrent login policy.
+
+Authentication entry points must also defend against credential stuffing and account enumeration: keep login failure responses consistent in wording and status code, manage rate limits for registration, password recovery, and login endpoints uniformly, and monitor anomalous login sources and failure rates. OWASP's Node.js security guidance lists authentication failures, authorization failures, input validation failures, and administrative operations as security events that should be logged[3]; avoid writing plaintext passwords, full tokens, or session cookies to logs, and where necessary record truncated identifiers and request IDs to support correlated troubleshooting.
+
+## 4. Dependency Supply Chain
+
+Requests that pass authentication and authorization still run on a dependency tree made up of a large amount of third-party code. A Node.js project's dependency tree usually contains direct dependencies and multiple layers of transitive dependencies; no matter how carefully application code is reviewed, it cannot cover every release of an upstream package. An attacker does not need to break into business code; as long as a package that gets pulled in executes malicious logic at install time or runtime, most application-layer controls can be bypassed. This chapter discusses lockfiles and install commands, the boundaries of dependency auditing, common forms of supply chain attacks, and a governance process that can be put into practice.
+
+### 4.1 Lockfiles and Install Commands
+
+A lockfile pins the resolution result of the entire dependency tree, usually recording each package's version, download address, and integrity hash. `package-lock.json`, `pnpm-lock.yaml`, and `yarn.lock` should be committed to version control; without a lockfile, every install may resolve to newer versions, builds are not reproducible, and when troubleshooting a production incident you cannot say clearly which dependency tree was running at the time. Node.js official security best practices recommend pinning dependencies to immutable specific versions and using a lockfile to lock both direct and transitive dependencies; writing exact versions only for direct dependencies is not enough, because transitive dependencies can still update within their ranges[9].
+
+CI and production builds should use `npm ci` rather than `npm install`, which resolves and rewrites the dependency tree. Node.js security best practices point out that `npm ci` installs according to the lockfile and errors out directly when the lockfile and `package.json` disagree, instead of ignoring the lockfile and updating dependencies[9]; other package managers use their corresponding frozen-lockfile modes, with the same principle: fail when the manifest and lockfile disagree, and do not generate a new resolution result on the build machine.
+
+Changes to the lockfile need review. Upgrading one direct dependency may bring version changes, source address changes, maintainer changes, or new install scripts across dozens of transitive dependencies; during review, look at the version spans, integrity and resolved sources, and newly added install script fields in the lockfile diff, and confirm that CI results are normal. Lockfile conflicts should be resolved by regenerating and then checking the diff; manual merging easily leaves entries whose versions and hashes disagree.
+
+Version strategy and upgrade cadence need to match. Production projects can pin direct dependencies to exact versions, or use controlled ranges together with automated upgrade PRs; ranges that are too wide introduce unpredictable updates. Node.js security best practices also recommend setting a cooldown for newly published versions: npm v11.10.0+ provides the `--min-release-age` parameter, which can delay installing packages that were just published, reducing the probability that a short-lived malicious version is pulled into the build immediately[9]. A cooldown is a measure that raises the cost of attack; it cannot carry the full responsibility of lockfiles, code review, and script disabling.
+
+### 4.2 Limits of Dependency Auditing
+
+Dependency auditing tools can provide valuable alerts, but the questions they answer have boundaries. Table 4-1 compares the coverage of several common approaches; when using them, you need to put the output back into the context of "is this package reachable at runtime, does it handle untrusted input, did it execute install scripts" before judging.
+
+| Approach                   | Can detect                                                                  | Cannot detect                                                                | Usage recommendation                                                             |
+| -------------------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `npm audit`                | Known vulnerabilities matched in public advisory databases                  | Undisclosed malicious packages, 0days, changes in the package's own behavior | Run at install and in CI, combined with reachability and severity grading        |
+| Lockfile diff              | Changes in version, source, integrity, and install scripts                  | Malicious changes in the internal behavior of the same version               | Must-check on dependency upgrade PRs; block directly on anomalous sources        |
+| Disabling install scripts  | Execution of install-time lifecycle scripts                                 | Malicious code executed after the package is imported at runtime             | Off by default for production installs; allow compiled dependencies individually |
+| Source and signatures      | Whether the package comes from the expected registry and publisher identity | New versions published after a publisher account is compromised              | Combine with registry permissions, 2FA, and source verification                  |
+| SBOM and behavior analysis | Component inventory, suspicious network and file access behavior            | Whether a component is safe, behavior not covered by rules                   | Used for incident troubleshooting and review of high-risk dependencies           |
+
+`npm audit` submits the project's dependency tree to the default registry to request known vulnerability reports, and when vulnerabilities are found it calculates impact and remediation suggestions; by default the exit code is non-zero when vulnerabilities are found, and CI can use `--audit-level` to specify the minimum severity that triggers failure; this parameter does not filter the report content, it changes the failure threshold[11]. Running the audit by default also requires a lockfile to exist; bypassing the lockfile makes the result vary with the dependency tree of each rebuild[11]. Auditing covers public advisories already in the database: a newly appearing malicious package, an undisclosed 0day, or malicious logic added in a new version of a previously trusted package will not be ruled out just because `npm audit` passes.
+
+Audit results should be graded by runtime reachability. Packages used only in development or testing and not touching production data do not carry the same risk as production dependencies that directly handle requests and hold database credentials; stopping all changes the moment you see "high", or ignoring everything because it is "a dev dependency", both leave the team at the mercy of noise or blind spots. The OWASP Node.js security guide recommends using tools such as npm audit, OWASP Dependency-Check, and Retire.js to check for known vulnerabilities[3]; Node.js security best practices recommend putting auditing into CI and using static analysis tools such as Socket to check packages for suspicious network or filesystem access behavior[9]. For high-risk dependencies, combine this with manual review.
+
+Automated fixes also need boundaries. `npm audit fix` updates to versions without known advisories when the dependency range allows; when the fix requires changing the dependency range, `--force` is needed to apply it, and `--force` may introduce breaking changes, while some vulnerabilities cannot be fixed automatically and require manual intervention or review[11]. After fixing, regenerate the lockfile and review the diff; for vulnerabilities that cannot be fixed automatically, it is recommended to record the reason, compensating measures, and review date in the engineering process and track them to closure.
+
+### 4.3 Forms of Supply Chain Attacks
+
+Supply chain attacks exploit trust transitivity: the application trusts the registry, the build machine trusts the lockfile, the developer trusts the package name and maintainer, and the attacker only needs to tamper with one link in the chain. Table 4-2 summarizes common forms and the corresponding protection focus; these forms may appear in combination, for example first publishing a malicious version through a maintainer account and then using an install script to execute in the build environment.
+
+| Form                                                 | Common mechanism                                                                                                                        | Protection focus                                                                                   |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| Typosquatting and impersonation                      | Registering names similar to popular packages, inducing installation through typos or autocomplete                                      | Dependency allowlist, `package.json` name review, admission review for new packages                |
+| Dependency confusion                                 | Publishing a package with the same name as an internal private package to the public registry, inducing resolution to the public source | Private source priority, scoped package naming, fixed registry configuration                       |
+| Compromised maintainer account or publishing process | Taking over a maintainer account or stealing a publishing token to plant code in a new version of a trusted package                     | Version pinning, lockfiles, source verification, 2FA, and least publishing privilege               |
+| Deliberate sabotage by maintainers                   | A legitimate maintainer adding destructive or malicious code or deleting critical files in a later version                              | Version pinning, lockfile diff review, cooldown and delayed upgrades, behavior review              |
+| Malicious install scripts                            | Reading environment variables, writing files, or making network calls in lifecycle scripts such as `postinstall`                        | Use `--ignore-scripts` for production installs; put packages that need compilation on an allowlist |
+| Lockfile or resolution source contamination          | Tampering with `resolved` addresses, mirrors, or caches so installs pull unexpected content                                             | Review lockfile diffs, pin registries and mirrors, verify integrity hashes                         |
+| Build and release chain tampering                    | Replacing build artifacts outside the source or tampering with the release process                                                      | Reproducible builds, least CI privilege, artifact verification and provenance                      |
+
+Install scripts execute during the install phase with the privileges of the current build user and can read environment variables, write files, and make network requests, with `postinstall` being a common execution entry point; Node.js official security best practices recommend using `--ignore-scripts` to prevent npm from executing arbitrary scripts[9]. When native modules really need to be compiled or binaries downloaded, engineering practice usually maintains a list of packages allowed to run install scripts and runs those install steps in an isolated environment. Disabling scripts only on developer machines is not enough: CI build machines often hold registry tokens, cloud credentials, or deployment keys, so once an install script executes in CI the impact is larger than locally; build environments should use least-privilege credentials and be isolated from production secrets.
+
+Version numbers, download counts, and repository star counts cannot prove that a package is trustworthy. Maintainer accounts may be phished or taken over, and packages may be transferred; an attacker can maintain a package for a long time and wait until it is widely depended upon before adding malicious code in a new version[9]. Governance should focus on reproducible lockfiles, controlled install scripts, source and integrity verification, and behavior review of high-risk dependencies, rather than relying on intuition about package names.
+
+Runtime and install-time risks also differ: disabling install scripts blocks scripts that execute during installation, but it does not block logic that executes when the package is called by business code after `import` or `require`; static behavior analysis, least-privilege execution, and network egress restrictions can reduce the resources that malicious runtime code can reach[9].
+
+### 4.4 Dependency Governance Process
+
+Governance starts with an inventory. The inventory should at least record direct dependencies, version ranges, maintainers or publishing sources, most recent publish time, licenses, whether they carry install scripts, known advisories, and runtime reachability; update the inventory when a new dependency is introduced and review it quarterly, which is faster than rummaging through repositories one by one after a security incident occurs.
+
+Before introducing a new dependency, it must pass a gate: is this capability really needed, is there a smaller library or a built-in platform API available, is maintenance active, does it include install scripts, is the license compatible with the project, does it handle untrusted input. If a feature can be implemented in a few lines of code, pulling in a large package with few maintainers and install scripts brings in both attack surface and upgrade cost.
+
+Schedule upgrades by risk and reachability. You can first set a 7-day window for high-priority fixes and 30 days for medium priority, then adjust based on whether the dependency is reachable at runtime, whether it handles public input, and whether there are known exploitation conditions; write the deadlines as concrete policy and track them with CI or a dashboard, so that not every vulnerability gets the same indefinite deadline. Feature upgrades are handled in monthly batches, using automated PRs and lockfile diff review, with cooldown, script disabling, and tests running together.
+
+Incident response depends on records kept in normal times. When news arrives that a package has been poisoned or a version has been withdrawn, you need to answer quickly which services use it, which versions, whether install scripts executed at build time, and whether CI credentials may have been exposed. Lockfiles, SBOMs, and build logs are the basis for this investigation; making "determine the scope of impact and revoke related credentials within an agreed time limit" a drill objective is more effective than scrambling after the fact. Set the specific time limit for the drill objective according to team size; during an incident, contain the impact first and investigate details later.
+
+Dependency governance reduces the probability that external code enters the build and runtime environment; once malicious code or an application vulnerability is already inside the process, runtime permissions and resource isolation determine how far it can go. The next chapter shifts the perspective inside the process and to the container boundary.
+
+## 5. Runtime and Process
+
+The previous chapters focused on entry points and dependencies, and those controls reduce the probability of being breached; runtime protection addresses a different problem: when code execution has already been induced or a dependency has already been implanted with malicious logic, how to limit the files, network, system calls, and resources the process can access. Node.js runs inside operating system processes and containers, and the user the process runs as, which directories it can write to, which child processes it can spawn, and which addresses it can connect to together determine the blast radius of an intrusion. This chapter starts with the runtime user and filesystem, then discusses the Node.js permission model and dangerous APIs, resource limits, and container and host hardening.
+
+### 5.1 Non-root and Least Privilege
+
+Which user a container or host process runs as is the first dividing line for runtime permissions. If the base image and Dockerfile do not explicitly switch users, the process may inherit a high-privilege default user; explicitly switching to a non-root user after dependency installation, or creating a dedicated user with a fixed UID/GID, can reduce the scope of filesystem and process-signal control the application process has after being exploited. Fix the UID in the image and deployment manifests to avoid unpredictable mount volume permissions and audit logs that cannot be mapped to an operating subject due to random assignment at runtime; in Kubernetes, the `securityContext` fields `runAsNonRoot`, `runAsUser`, and `runAsGroup` can declare these constraints.
+
+Mount the filesystem with least privilege. Applications usually need to read code and configuration and write to a temporary or log directory; setting the root filesystem to read-only (Docker's `--read-only` or `readOnlyRootFilesystem` in the security context) and mounting writable volumes or `tmpfs` only for paths that genuinely need writes can block a large class of write-based attacks and persistence. When using an in-memory filesystem for the temporary directory, pay attention to the capacity limit; send logs to standard output or a controlled log volume, and avoid giving the application process permission to overwrite its own code or configuration.
+
+Linux capabilities and privilege-escalation options also need to be trimmed. Container runtimes may attach a set of Linux capabilities by default, and the application often uses none of them; use `--cap-drop=ALL` to remove them all and add back only what is needed, together with `--security-opt=no-new-privileges` to prevent privilege escalation via setuid and similar mechanisms, with the Kubernetes equivalents being `securityContext.capabilities.drop` and `allowPrivilegeEscalation: false`. These settings cannot prevent application-layer vulnerabilities from being exploited, but they can make exploitation stop at a restricted process rather than directly gaining additional capabilities on the host.
+
+### 5.2 Permission Model and Dangerous APIs
+
+Node.js introduced the Permission Model in v20.0.0 to restrict capabilities such as the filesystem, network, child processes, `worker_threads`, native addons, WASI, FFI, and the inspector at runtime; according to the official documentation, as of v22.13.0 and v23.5.0 the feature is no longer marked experimental and has reached stable status[10]. Enable it by entering enforcement mode with the `--permission` startup flag, where unauthorized operations throw `ERR_ACCESS_DENIED`; you can also use `--permission-audit` to enter audit mode, which records violating access without rejecting requests, for inventorying the permissions the application actually needs before enabling enforcement[10]. Common grant flags include `--allow-fs-read`, `--allow-fs-write`, `--allow-child-process`, `--allow-worker`, `--allow-net`, and `--allow-addons`; the exact available flags and behavior change across versions, so check the documentation for the corresponding version when upgrading Node.js[10].
+
+The permission model is well suited to reducing the impact of misuse and supply chain code, and the official documentation also lists several boundaries: symlinks may be followed outside authorized paths, using an existing file descriptor can bypass some file checks, and `process._debugProcess()` can still notify other Node.js processes under the same operating system user to open the inspector; the official documentation also notes that developers relying on `--permission` to isolate untrusted code need to be aware of these limitations, and that high-isolation scenarios should be combined with isolation mechanisms outside Node.js such as separate operating system users, seccomp, and AppArmor[10]. During deployment, observing file and network access in audit mode first and then narrowing the allowed paths to the directories the runtime genuinely needs is easier to maintain than copying a broad allowlist wholesale.
+
+Centralizing dangerous APIs reduces audit cost. The OWASP Node.js Security Guide lists `eval`, `child_process.exec`, `fs`, and `node:vm` among the dangerous interfaces that require careful use, and recommends using a security linter to assist with checks[3]. Dynamic execution interfaces such as `new Function` are likewise unsuitable for handling untrusted input. In engineering terms, these capabilities can be wrapped into a small number of reviewed utility functions: `child_process` calls restrict the executable and arguments, `fs` paths are boundary-checked first, and the outbound HTTP client is constrained by an SSRF allowlist, so review only needs to inspect these entry points rather than tracking scattered calls in every business file.
+
+The startup environment is also part of the execution boundary. `NODE_OPTIONS` can inject startup flags such as `--require`, and if external input can influence the process startup environment, subsequent code and permission settings may be rewritten; deployment platforms should fix startup flags and environment variables and avoid concatenating request data or tenant configuration directly into process arguments. Node.js security best practices also list the debugging inspector enabled with `--inspect` as a target for DNS rebinding-style attacks, so the debug port should be closed at deployment or restricted to localhost and controlled network access[9].
+
+Error handling is another information exposure surface. In production, return a uniform error structure and request ID to clients, and write stack traces, upstream responses, and database errors only to server-side logs; when error middleware records context, redact by field allowlist to avoid writing passwords, tokens, cookies, or full request bodies to logs[3]. Confirm that framework development modes, debug switches, and detailed error pages are disabled in the production configuration, and verify with a 500 response test rather than relying on framework default behavior.
+
+### 5.3 Resource Limits and Denial of Service
+
+Denial of service does not always require a vulnerability; an unbounded request body size or concurrency level is enough to exhaust memory, connection counts, or event loop time. Request body limits, parser ordering, and streaming upload constraints were discussed in 2.1[3]; here we add memory usage estimation, connection and timeout limits, and regular expression backtracking as three easily overlooked resource entry points.
+
+Request body memory can be estimated with a simple model. Let the number of requests parsed concurrently be N, the size of a single request body be S (MB), and the memory coefficient for parsing and retaining data be k; then total memory usage is M = N × S × k. The following uses decimal units, 1 MB = 10^6 bytes: assuming N = 500, S = 1 MB, and k = 2 (meaning the raw buffer and the parsed strings and objects each occupy one copy, a modeling assumption that does not account for object overhead, garbage collection headroom, or proxy-layer buffering), then M = 500 × 1 × 2 = 1000 MB, about 1 GB; if the per-request limit is lowered to 0.1 MB with other conditions unchanged, then M = 500 × 0.1 × 2 = 100 MB. In real environments, JSON object field structure, multibyte characters, parser implementation, and reverse proxy buffering all cause usage to deviate from this estimate, so observe RSS and off-heap memory under load testing and set a cap on parsing concurrency.
+
+Beyond request bodies, the connection and time dimensions can also be consumed by slow attacks. Node.js security best practices recommend using a reverse proxy to receive and buffer requests, setting timeouts such as `headersTimeout`, `requestTimeout`, `timeout`, and `keepAliveTimeout`, dropping idle or overly slow connections, and limiting per-host and total connection counts[9]. For HTTP header size limits on Node.js and the proxy layer, first confirm that the constraints on both sides are consistent and document the reason for any adjustment before deciding whether to relax them. Within the application, limit the number of expensive operations processed concurrently and move heavy tasks such as uploads, exports, and reports to a separate queue or worker thread to avoid blocking the event loop.
+
+Regular expression denial of service (ReDoS) comes from regex patterns that backtrack exponentially. When nested quantifiers, multiple optional branches, and backreferences combine, a short input can consume a large amount of CPU; for user-controllable regexes, also limit pattern length, input length, and execution time, or switch to a linear-time engine. The OWASP Node.js Security Guide recommends using static analysis tools (such as `vuln-regex-detector`) to review high-risk regexes[3]; a more robust design is not to accept user-submitted regular expressions at all, and instead have the application offer a limited set of selectable rules.
+
+### 5.4 Container and Host Hardening
+
+Containers isolate the application from the host, but the strength of that isolation depends on the image, runtime configuration, and host patches. Choosing a base image with fewer packages, or a distroless or scratch-style image, can shrink the attack surface; pinning images by digest at deployment rather than a drifting tag, installing dependencies from the lockfile during the build, and disabling unneeded install scripts reduce uncertainty in image contents; when using base images with large musl versus glibc differences, also verify native module compatibility. Put image scanning into CI, decide according to the team's risk policy whether to block releases on critical vulnerabilities or require remediation within a deadline, and bind scan results to the image digest.
+
+Design container networking to deny by default. Applications usually need to reach databases, caches, and a small number of external APIs; outbound traffic should be restricted to explicit destinations through security groups, network policies, or a proxy, which limits reachability during SSRF or malicious dependency callbacks; inbound should open only necessary ports, and debug ports and management interfaces should not be exposed to the public internet. Check Kubernetes NetworkPolicy and cloud security groups together to avoid restricting only one side.
+
+Host-level isolation and patching are equally critical. Run services of different trust levels on separate hosts or node pools where possible, do not mount the Docker socket into containers, do not use `--privileged`, and give log and monitoring agents separate permissions and credentials; after container images are updated, the host kernel, container runtime, and orchestration components must also be patched continuously, because kernel and runtime escape vulnerabilities do not depend on whether the application was updated. Integrity controls for images and the build chain (reproducible builds, artifact verification, minimal CI permissions) connect with the dependency governance in Chapter 4 to form a complete chain from source to runtime.
+
+Runtime controls reduce what a compromised process can do. Chapter 6 discusses another class of high-value targets: making sure that even if an attacker gains partial process access, they come into contact with as few long-lived secrets and unnecessarily exposed configuration items as possible.
+
+## 6. Secrets and Configuration
+
+Runtime restrictions reduce the files and network scope a compromised process can read and write, but the application still needs database passwords, third-party API keys, and signing private keys to function. Secret leaks mostly come from "putting them in the wrong place": code repositories, image layers, build logs, error reports, CI output, and `.env` files that were meant to be used only locally but get packaged along with everything else. Compared with rotating after a leak, reducing the leakable surface and shortening the validity period after a leak yields higher returns; this chapter first looks at how secrets are stored, then discusses startup configuration validation and the order of handling after a leak.
+
+### 6.1 Where Secrets Are Stored
+
+Different storage methods differ greatly in visibility scope, revocation capability, and operational cost. Table 6-1 lists common methods by relative risk, applicable scenarios, and main boundaries; the specific choice should be combined with the deployment environment and compliance requirements. The levels in the table are engineering judgments used to compare exposure surfaces, not certification conclusions about any particular product or solution.
+
+| Method                                        | Relative Risk | Applicable Scenarios                 | Main Risks and Boundaries                                                                                      |
+| --------------------------------------------- | ------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| Code constants or files inside the image      | Highest       | Should not be used                   | Hard to remove completely once in Git history or image layers; rotation requires a rebuild                     |
+| `.env` file                                   | High          | Local development                    | Easy to commit by mistake or pull into the image; prone to leaks on developer machines and shared environments |
+| Environment variables                         | Medium        | Some container deployments           | Readable by the process and child processes; may leak through crash dumps, debug interfaces, and logs          |
+| Secret management service                     | Low           | Production environments              | Requires correct access policy and audit configuration; application startup depends on its availability        |
+| Short-lived credentials and workload identity | Low           | Cloud workloads, cross-service calls | Depends on the identity provider and clock synchronization; revocation and renewal logic must be designed      |
+
+Local development can use `.env`, while adding the file to `.gitignore` and providing a `.env.example` without real values to document the fields; in production, avoid baking `.env` into the image and use the deployment platform's secret injection or a secret management service. The visibility of environment variables is broader than commonly assumed: child processes spawned by the same process inherit the environment, and crash dumps, debug interfaces, certain logs, and error reporting may also record variable values; for highly sensitive secrets, a secret management service or controlled file mounts combined with least-privilege policies are more controllable.
+
+Cloud workloads should prefer short-lived credentials. The application obtains a token with a limited validity period through an instance role, service account, or workload identity, renews it automatically on expiry, and invalidates it on the identity provider or secret management service side when revoked, avoiding writing long-lived static keys into configuration or images. Short-lived credentials compress the leak window to the lease duration while requiring the application to handle renewal and clock synchronization; setting the lease very long weakens the benefit, while setting it too short increases the risk of renewal failures, so it needs to be set in combination with the call chain's timeout and retry policies.
+
+Secrets should be managed by category. Database passwords, third-party API keys, JWT signing private keys, and encryption keys differ in permissions and rotation methods, and their storage locations, access subjects, and audit granularity should also be separated; putting all secrets into one shared file or one set of environment variables means any single compromise of read permission escalates into compromise of all credentials. The application loads only the secrets this service needs, the CI build stage does not use production secrets, and test environments use independent credentials to avoid test data or logs contaminating production credentials.
+
+### 6.2 Configuration Validation
+
+Configuration errors often surface as "the application starts but some features misbehave" or "behavior degrades to development mode." Validating configuration with a schema at startup—checking required fields, types, value ranges, URL formats, and mutually exclusive conditions—and exiting immediately with a locatable error (redacted when printed) if invalid exposes problems earlier than waiting for the first request to discover the database address is empty. Validation libraries such as zod and envalid can be used; defaults are for explicitly non-sensitive options, and critical switches and missing secrets in production should use a fail-closed policy.
+
+Runtime mode and reverse proxy configuration are common pitfalls. Many frameworks switch error details, caching, and debug behavior based on environment variables, so explicitly fix production mode at deployment and confirm through response tests that a 500 does not return a stack trace. When deployed behind a reverse proxy, `trust proxy` must be set according to the actual proxy topology as a hop count or a list of trusted proxy addresses, and must not be set to `true`, because that trusts the client-forgeable `X-Forwarded-For` and lets IP-based rate limiting be bypassed[3]; when misconfigured, the client address the application sees may just be the proxy address, distorting both rate limiting and auditing. The proxy layer should overwrite or strip forwarding headers supplied by the client, and the application side should then parse them according to the agreed convention.
+
+Configuration should also be versioned and reviewed like code. The same code uses different configuration in different environments, and change records, rollback plans, and permission scopes need to be traceable; write configuration item names, types, and defaults into documentation or a schema to avoid typos silently disabling switches. Before launch, a startup self-check can confirm that key security switches are in effect, such as production mode, the `trust proxy` value, the CORS allowlist, the log redaction switch, and the secret source, with the results written to the deployment log.
+
+### 6.3 Handling After a Leak
+
+When a secret leak is discovered, the order of handling affects the attacker's usable window. Revoke or disable the old credential first, then investigate the leak path and impact scope: if the old key is kept while investigating, the attacker can continue using it during the investigation. Revocation actions include disabling the credential at the secret management service or identity provider, rotating database passwords, invalidating related sessions and refresh tokens, and checking whether tokens issued with that key are still in use.
+
+After revocation, perform rotation and updates. All services using the key must be updated in a way that allows canary rollout; the old and new keys can briefly coexist within a controlled window, but an expiry must be set and who completed the switch and when must be recorded; restarting the process alone does not invalidate credentials, especially short-lived credentials with leases, which need to be revoked at the issuing side or go through the corresponding management process. After rotation, check back whether the old key still sees call attempts and use that as a detection signal.
+
+Impact assessment must cover both data and calls: check which data the key's permissions can access, whether there have been anomalous reads or modifications recently, and whether cloud provider access logs, database audit logs, and third-party platform call records show anomalous sources. Where logs are missing, the absence of impact cannot be proven, so assess under a worst-case assumption and fill in the logging gaps; if personal information, customer data, or regulated data is involved, whether to notify users or regulators must be judged by professional roles according to applicable law and compliance processes, and the technical advice in this article does not constitute legal opinion.
+
+Finally, fix the link that produced the leak. The cause may lie in code commits, image packaging, log printing, CI output, or overly permissive shared directories; the fix must land on verifiable gates, such as secret scanning, image layer scanning, log redaction rules, CI variable masking, least-privilege build credentials, and commit history cleanup. Writing only "raise security awareness" creates no constraint; adding checks to CI and the release process is what blocks the same class of problem on the next change.
+
+The previous chapters addressed boundaries, dependencies, runtime, and secrets separately. Chapter 7 puts these controls into a concrete refund endpoint to see how they connect in code and how they map to observable responses during verification.
+
+## 7. Complete Example
+
+Chapters 2 through 6 each gave rules for input validation, authorization, rate limiting, security headers, runtime, and secret control. Only by putting these rules into a single endpoint can we see the ordering dependencies among them: authentication middleware must run before the rate-limit key is computed, the request body size limit must take effect before business validation, and database queries must carry both parameterization and object-level authorization. This chapter builds a refund endpoint with Express and zod. The APIs used in the example follow the referenced documentation and the project's locked versions; before production rollout, verify dependency versions and add the project's own audit logs and tests.
+
+### 7.1 Scenario and Constraints
+
+The example scenario is a refund endpoint in an order service: `POST /api/orders/:id/refund`. A logged-in user can request a refund for their own order. The request body contains the refund amount (in cents) and a reason, and the response returns the refund ID and status. The constraints are: only the current user's own orders may be operated on; the refund amount must be a positive integer and must not exceed the order's remaining refundable amount, and the total must not exceed it even when concurrent requests arrive at the same time; the request body must not exceed 16 KB; the same user may initiate at most 5 refund requests within a 60-second window; and resubmitting the same idempotency key must not produce a second refund.
+
+Write the threat model down first: the endpoint assumes the user is already authenticated, the attacker may hold an ordinary user account, and the goals are to read or modify other users' orders, over-refund, or flood requests in bulk. A compromised payment gateway or leaked database admin credentials are outside this endpoint's protection scope and belong to the other layer of controls discussed in Chapters 5 and 6. Writing these assumptions down lets reviewers judge which checks belong to this endpoint and which must be provided by the platform. The example uses an `Authorization: Bearer` token for authentication and does not rely on the browser automatically sending cookies, so it does not introduce CSRF form issues; if the project switches to cookie sessions, enable an anti-CSRF token as described in 3.1.
+
+The input and output contract also determines the validation rules: `id` is a UUID, `amount` is an integer in cents, `reason` is a string of 1 to 200 characters, and the `idempotency-key` header is 8 to 64 characters of letters, digits, underscores, or hyphens. The client generates the idempotency key for each refund intent, and the server stores it under a `(user_id, idempotency_key)` unique constraint; a duplicate request returns the existing refund record without calling the payment gateway again.
+
+### 7.2 Routes and Validation
+
+The handler and transaction logic below put zod schema validation, parameterized queries, object-level authorization, and the amount cap check inside the same transaction boundary. `db.tx` means executing the callback within a single database transaction and rolling back on exception; the example uses PostgreSQL-style `FOR UPDATE` and `$1` placeholders, and other databases require adjusting the row-lock syntax and placeholders accordingly. In the code, `req.user` is injected by the authentication middleware, `db` is a database access object supporting parameterized queries, and `refundService` is responsible for submitting the refund to the payment gateway; these dependencies should have explicit lifecycles and tests in a real project.
+
+```js
+const express = require('express')
+const { z } = require('zod')
+
+const router = express.Router()
+
+const refundSchema = z
+  .object({
+    amount: z.number().int().positive().max(100_000_000),
+    reason: z.string().trim().min(1).max(200),
+  })
+  .strict()
+
+const idSchema = z.string().uuid()
+const idempotencyKeySchema = z
+  .string()
+  .min(8)
+  .max(64)
+  .regex(/^[A-Za-z0-9_-]+$/)
+
+function httpError(code) {
+  const err = new Error(code)
+  err.code = code
+  return err
+}
+
+async function refundHandler(req, res, next) {
+  let idempotencyKey
+  try {
+    const id = idSchema.safeParse(req.params.id)
+    const body = refundSchema.safeParse(req.body)
+    const key = idempotencyKeySchema.safeParse(req.get('idempotency-key'))
+    if (!id.success || !body.success || !key.success) {
+      return res.status(400).json({ error: 'invalid_request' })
+    }
+    idempotencyKey = key.data
+
+    const result = await db.tx(async (tx) => {
+      const order = await tx.oneOrNone(
+        'select id, amount_cents, refunded_cents, status from orders where id = $1 and user_id = $2 for update',
+        [id.data, req.user.id],
+      )
+
+      // After acquiring the order row lock, re-check the idempotency key first; a later concurrent request with the same key should return the existing record and must not go through the amount check again
+      const existing = await tx.oneOrNone(
+        'select id, status from refunds where user_id = $1 and idempotency_key = $2',
+        [req.user.id, idempotencyKey],
+      )
+      if (existing) return { refund: existing, created: false }
+
+      if (!order || order.status !== 'paid') throw httpError('NOT_FOUND')
+
+      const refundableCents = order.amount_cents - order.refunded_cents
+      if (refundableCents <= 0 || body.data.amount > refundableCents) {
+        throw httpError('AMOUNT_EXCEEDED')
+      }
+
+      await tx.none(
+        'update orders set refunded_cents = refunded_cents + $2 where id = $1 and user_id = $3 and status = $4',
+        [order.id, body.data.amount, req.user.id, 'paid'],
+      )
+      const created = await tx.one(
+        'insert into refunds (order_id, user_id, amount_cents, reason, idempotency_key, status) values ($1, $2, $3, $4, $5, $6) returning id, status',
+        [order.id, req.user.id, body.data.amount, body.data.reason, idempotencyKey, 'pending'],
+      )
+      return { refund: created, created: true }
+    })
+
+    if (result.created) {
+      await refundService.submitToGateway({
+        refundId: result.refund.id,
+        idempotencyKey,
+      })
+    }
+    return res.status(result.created ? 201 : 200).json({
+      id: result.refund.id,
+      status: result.refund.status,
+    })
+  } catch (err) {
+    if (err.code === 'NOT_FOUND') return res.status(404).json({ error: 'not_found' })
+    if (err.code === 'AMOUNT_EXCEEDED') return res.status(400).json({ error: 'amount_exceeded' })
+    if (err.code === '23505') {
+      const existing = await db.oneOrNone(
+        'select id, status from refunds where user_id = $1 and idempotency_key = $2',
+        [req.user.id, idempotencyKey],
+      )
+      if (existing) return res.status(200).json({ id: existing.id, status: existing.status })
+    }
+    return next(err)
+  }
+}
+```
+
+In this code, `.strict()` makes the schema reject undeclared fields, blocking mass assignment of things like `isAdmin` and `role`; `express.json({ limit: '16kb' })` sits before the routes in the middleware order of 7.3, so oversized requests are rejected by the parser and mapped to 413 by the unified error handler. The order query runs inside the `db.tx` transaction and locks the order row with `FOR UPDATE`, while `user_id` remains a query condition; when the order does not exist, does not belong to the current user, or is not in the paid state, it throws `NOT_FOUND`, mapped to 404. After locking, `amount_cents - refunded_cents` is recomputed within the same transaction, and when the amount exceeds the remaining refundable amount it throws `AMOUNT_EXCEEDED`, mapped to 400. Two concurrent refund requests using different idempotency keys are serialized on the same order row: the later one waits for the row lock to be released and then reads the updated `refunded_cents`, so it cannot over-refund through the window between check and write. You can also use an atomic `UPDATE` with the condition `refunded_cents + $2 <= amount_cents` and check the affected row count; the core point is to keep the check and the deduction within the same transaction boundary.
+
+Idempotency relies on both the idempotency key re-check after the order row lock and the `(user_id, idempotency_key)` unique constraint: concurrent requests with the same key queue on the same order row, and the later one re-checks `refunds` after acquiring the row lock; if a record already exists it returns `{ refund: existing, created: false }` directly without running the remaining-amount check, so a later request whose amount exceeds the remaining refundable amount still returns the existing refund record rather than 400. Only when same-key requests land on different orders or different code paths, and both fail to find an existing record and insert concurrently, does the unique constraint get hit (the example handles PostgreSQL's `23505`); in that case the transaction rolls back this order's deduction, and the conflict handler then reads and returns the existing refund record. Requests with different idempotency keys are serialized for amount check and deduction by the order row lock. The external payment gateway call is placed after the database transaction commits and submitted with the same idempotency key, with the gateway also deduplicating on that key; if the gateway call fails, the refund record stays pending and a retry task or compensation flow continues the submission, avoiding external I/O inside the transaction that would cause long locks and inconsistency.
+
+Error branches return only fixed error codes in the response, never zod field details, exception messages, stack traces, or database errors; information needed for troubleshooting goes through `next(err)` into the server-side error middleware and into the logs. If field-level hints are needed for the frontend, you can map whitelisted field names and fixed reason codes from zod's `issues`, still without echoing raw values.
+
+### 7.3 Security Headers and Rate Limiting
+
+Beyond the route handler, application-level middleware handles non-business security controls: limiting the request body, generating the CSP nonce, setting security response headers, configuring proxy trust, and rate limiting. Helmet's configuration structure allows functions in directive arrays, generating a nonce per response and writing it into the CSP header, while template rendering reads the same `res.locals.cspNonce` when rendering scripts; by default Helmet merges the passed directives with its default policy, and the example overrides script, style, and several source-related directives[12].
+
+```js
+const crypto = require('node:crypto')
+const express = require('express')
+const helmet = require('helmet')
+const rateLimit = require('express-rate-limit')
+
+const app = express()
+
+app.set('trust proxy', 1) // Only one reverse proxy in front; adjust to the actual topology
+app.disable('x-powered-by')
+
+app.use((req, res, next) => {
+  res.locals.cspNonce = crypto.randomBytes(32).toString('hex')
+  next()
+})
+
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'", (req, res) => `'nonce-${res.locals.cspNonce}'`],
+        styleSrc: ["'self'"],
+        objectSrc: ["'none'"],
+        frameAncestors: ["'none'"],
+        formAction: ["'self'"],
+        connectSrc: ["'self'"],
+      },
+    },
+    strictTransportSecurity: { maxAge: 31536000, includeSubDomains: true },
+  }),
+)
+
+app.use(express.json({ limit: '16kb' }))
+
+const refundLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.user.id,
+  message: { error: 'rate_limited' },
+})
+
+router.post('/orders/:id/refund', refundLimiter, refundHandler)
+app.use('/api', requireAuth, router)
+```
+
+The order in the code determines behavior: `requireAuth` runs before the `/api` routes and sets `req.user`, so `refundLimiter` inside the route can count by user ID; rate limiting sits after authentication, avoiding unauthenticated requests consuming user-dimension quota and avoiding key extraction failing when `req.user` does not exist. `trust proxy` is set to 1, meaning only the immediately adjacent proxy is trusted; it must not be set to `true`, or clients could forge `X-Forwarded-For` and affect IP-related logic[3]. In multi-instance deployments, express-rate-limit's default in-memory store counts only within a single instance; if you deploy 3 instances per the capacity model in 3.2, you need to switch the rate-limit store to a shared store (such as Redis) or move counting to the gateway, otherwise each instance allows 5 requests on its own and a user could send up to 15 requests in a minute.
+
+For security headers, the CSP uses a nonce randomly generated per response; script tags must carry the same `nonce` attribute, and HTML containing that nonce should not be cached across users by a CDN or proxy—logged-in pages usually pair with `Cache-Control: no-store`. The example narrows `styleSrc` to `'self'`; if the page relies on inline styles, use a style nonce or hash instead of restoring `'unsafe-inline'`. HSTS `maxAge` is 31536000 seconds (365 days) with subdomains included, matching Helmet's default `max-age=31536000; includeSubDomains`[12]; before enabling it, confirm the whole site and its subdomains are reachable over HTTPS, or you may lock not-yet-migrated subdomains into an unusable state. CSP and HSTS are defense in depth and cannot replace the input validation and output encoding of Chapter 2.
+
+The rate-limit response returns 429 and uses the standard RateLimit response headers to indicate the window and remaining quota; if the client needs `Retry-After`, enable it per the middleware documentation or customize error handling. With `req.user.id` as the rate-limit key, requests from the same user across multiple IPs still share quota; if you also need to prevent a single IP from credential-stuffing across multiple accounts, add a separate IP-based rate limit and handle IPv6 address grouping correctly.
+
+### 7.4 Verification Results
+
+Verification has two layers: negative test cases confirm each control returns the expected status code, and dependency and deployment checks confirm the build and runtime environment meet the constraints. Table 7-1 gives the key cases and expectations for the example endpoint; these are test designs, not statistics from some production system, and after rollout they should be written as automated integration tests and run in CI.
+
+| Case                                                 | Construction                                                                                                           | Expected Result                                                                                                                                        |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Request body over limit                              | Send 20 KB JSON                                                                                                        | 413, mapped by the unified error handler, never reaching business logic                                                                                |
+| Undeclared field                                     | Add `isAdmin: true` to the request body                                                                                | 400, rejected by the schema's strict mode                                                                                                              |
+| Invalid amount                                       | `amount` is a string, negative, fractional, or exceeds the remaining refundable amount                                 | 400, order amount and status unchanged                                                                                                                 |
+| Another user's order or nonexistent order            | Access the order with another user's session, or swap in a nonexistent UUID                                            | 404, both paths respond identically                                                                                                                    |
+| Unauthenticated or forged token                      | No token, altered signature, or expired token                                                                          | 401, without returning the specific verification failure reason                                                                                        |
+| Duplicate idempotency key (sequential retry)         | Resubmit with the same `idempotency-key`                                                                               | Returns the same refund record (200), only one database record, no duplicate gateway charge                                                            |
+| Same idempotency key concurrent and over limit       | Two concurrent requests with the same `idempotency-key`, the later amount exceeding the remaining refundable amount    | Both return the same refund record (200/201 with the same ID), not 400 for insufficient remaining amount; only one record, no duplicate gateway charge |
+| Different idempotency keys concurrent and over limit | Two concurrent requests with different idempotency keys whose amounts sum to more than the remaining refundable amount | Only one succeeds, the other returns 400 `amount_exceeded`; final refunded amount does not exceed the order amount                                     |
+| Exceeding rate limit                                 | The same user's 6th request within 60 seconds                                                                          | 429; in multi-instance deployments confirm global counting works with a shared store                                                                   |
+| Forged forwarding header                             | Request with an extra `X-Forwarded-For`                                                                                | Client address is not forged, user-based rate limiting is unaffected                                                                                   |
+
+Oversized requests, validation failures, and authentication failures should all return before reaching the database; besides asserting status codes, tests should assert that order and refund records are unchanged. For unauthorized access, cross-test with two ordinary accounts, covering both the "exists but belongs to someone else" and "does not exist at all" paths, and confirm the two respond identically. Idempotency and amount concurrency tests should cover first success, sequential retry with the same idempotency key, concurrency with the same key (including the later request's amount exceeding the remaining refundable amount while still returning the existing record), two different idempotency keys requesting simultaneously with amounts summing to more than the remaining refundable amount, the same idempotency key across orders triggering the unique-constraint fallback, and retry after a gateway timeout; assert that with different idempotency keys only the valid-amount request succeeds, that the order's `refunded_cents` matches the refund record, and that the same idempotency key returns the same refund ID with no duplicate gateway charge—rather than only testing the happy path or relying on a check-then-write in the business layer.
+
+The release gate can also include several command checks: use `npm audit --omit=dev` to review known advisories for production dependencies and handle them by severity[11], use `npm ci --ignore-scripts` for a clean install to confirm the build does not depend on install scripts[9], start the app in a non-root container to confirm it cannot write to the root filesystem, and use a lockfile diff to confirm no unreviewed dependency sources were added. These checks cannot prove the system has not been compromised, but they can keep common configuration regressions out of releases; record the results in the build log for later postmortems.
+
+A few more easily overlooked verifications: 500 error responses contain no stack traces; test passwords, tokens, and full cookies cannot be found in the logs; the nonce in the CSP response header matches the page's script tags and changes on every request; and HSTS is enabled only after confirming the whole site is HTTPS. Write these assertions into integration or end-to-end tests so that a refactor changing middleware order fails immediately, rather than being discovered by users after launch.
+
+The example shows how the controls work together; real-world problems rarely appear in chapter order. Chapter 8 starts from symptoms and organizes failure modes, troubleshooting order, and postmortem regression.
+
+## 8. Failure Modes and Troubleshooting
+
+The example in Chapter 7 chains the controls together in order, but failures in real systems rarely show up directly as "being attacked." Instead, they manifest as functional anomalies, rising latency, abnormal logs, or subtle changes in build results. This chapter puts common symptoms and possible causes into a single table, then lays out a troubleshooting order that moves from blast radius to entry point, impact assessment, and fix verification, and finally explains how postmortems and regression feed into the next release.
+
+### 8.1 Failure Mode Table
+
+Table 8-1 works backward from observable symptoms to control gaps. The same symptom may have multiple causes; the table's purpose is to indicate which locations to check first. During troubleshooting, you still need to combine request logs, change records, and service topology to make a judgment.
+
+| Symptom                                                                   | Possible Cause                                                                                        | How to Check                                                                                                | Direction of Fix                                                                                    |
+| ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Users can see other users' data                                           | Query lacks user or tenant conditions; response model includes internal fields                        | Cross-access with two ordinary accounts; inspect query conditions and response fields                       | Put object-level authorization into the query; return a DTO allowlist                               |
+| Token immediately invalid after login or rejected across services         | Time claim validation failure, clock skew, inconsistent algorithm or audience configuration           | Check token header and claims, each service's clock and signature verification config, internal error codes | Synchronize clocks, pin algorithm and audience, unify the token verification library                |
+| Abnormal child processes or outbound connections after dependency install | Install scripts execute; lockfile or resolution source tampered with                                  | Check install logs, lockfile diff, build environment credential access records                              | Disable install scripts, pin dependencies, isolate CI permissions and revoke suspicious credentials |
+| Rising API latency, growing memory                                        | Request body and concurrency unbounded, synchronous parsing of large JSON, slow connections, or ReDoS | Observe CPU, RSS, concurrency, request body distribution, event loop delay, and regex invocations           | Set size and concurrency limits, timeouts, streaming uploads; isolate expensive tasks               |
+| Error page returns stack traces or database information                   | Production mode not pinned, error middleware not covering all paths, debug switches enabled           | Trigger a 500 and inspect response body and headers; review error-handling middleware                       | Unified error response with request ID, pin production config, log internally                       |
+| Passwords, tokens, or cookies appear in logs                              | Whole request and exception context serialized; redaction rules missing                               | Search logs for keywords; sample error logs and access logs                                                 | Field allowlists, redact rules; clean existing logs and tighten access permissions                  |
+| Container can write to system directories or runs with high privileges    | User not switched, securityContext not set, read-only root not enabled                                | Check user inside container, attempt to write to system directories, inspect capabilities and mounts        | Non-root, read-only root filesystem, capability trimming, disallow privilege escalation             |
+| Application can reach internal network or cloud metadata addresses        | SSRF allowlist missing, redirects unchecked, container egress unrestricted                            | Test against controlled internal addresses and redirect targets; check DNS resolution and egress policy     | Protocol and host allowlists, per-hop validation, IP checks, network egress policy                  |
+| Supply chain incident after audit passes                                  | Malicious package not yet disclosed, package behavior changed, install scripts not disabled           | Verify lockfile and registry source, install logs, static behavior analysis                                 | Lockfile and cooldown period, script restrictions, least-privilege CI, incident response rules      |
+
+The first two categories in the table are application logic and token configuration issues; troubleshooting should start from request logs and response differences. Install script and dependency incidents require checking both the build machine and the runtime, because the build machine holds credentials, and malicious scripts executed at install time may complete their theft before the application even starts. Resource problems are often mistaken for "traffic suddenly increased," when the actual cause may be missing rate limiting, an overly permissive request body limit, synchronous parsing of large objects, or regex backtracking; observing event loop delay and memory curves makes it easier to pinpoint than looking at QPS alone. Log and error page issues usually do not affect functionality, yet they directly determine what you can see during an investigation; once found, fix the response body leak first, then tighten log access permissions and clean up historical content.
+
+### 8.2 Troubleshooting Order
+
+Troubleshooting can proceed through four stages: blast radius, entry point, impact assessment, and fix verification. Stages may run in parallel, especially when credential leak risk is high, where revocation and isolation take priority over full forensics. First confirm the blast radius: which endpoints, which users, and from what time the anomaly began; check access logs for abnormal status codes, source IPs, request sizes, response times, and parameter distributions. When the impact level is uncertain, initiate the response at the more severe level.
+
+Next confirm the entry point type: authentication bypass, object-level authorization bypass, injection, dependency install scripts, or configuration error. Temporary controls differ by entry point: for authentication issues, invalidate the relevant sessions and tokens first; for authorization bypass, block abnormal access at the query or gateway layer and fix the ownership conditions; for injection, isolate the parameter entry point and error responses first; for supply chain issues, pin versions, stop executing install scripts, and check build credential usage. The goal of temporary controls is to limit further loss; they cannot replace root cause fixes.
+
+Then assess impact: whether any data was read, modified, exported, or deleted; whether any credentials were used; whether call records show abnormal sources. Check database audit logs, cloud provider access logs, third-party API call records, CI build logs, and container runtime records. Where there are no logs, you cannot prove there was no impact; treat it as the worst case and fill in observability. Preserve relevant logs and image digests so they are not rotated away before troubleshooting completes.
+
+Finally, fix and verify: the fix must cover the same class of entry points, not just the one endpoint that was reported; verify by reproducing once from the attacker's perspective to confirm the fix works, then regression-test normal business flows. After the fix is merged, update the failure mode table, test cases, and monitoring rules so the next occurrence is detected earlier.
+
+### 8.3 Postmortem and Regression
+
+A postmortem needs to answer four questions: when was the vulnerability or configuration defect introduced, why did review or automated checks not catch it, why did monitoring not alert or why was the alert not handled in time, and did the fix cover the same class of problems. Among these, "why was it not caught earlier" usually exposes process gaps best: which test, which dependency check, which alert threshold was missing, or which change bypassed the gate. The postmortem records facts, a timeline, and follow-up actions; actions must be specific down to owner, deadline, and acceptance evidence, avoiding unverifiable statements like "strengthen security awareness."
+
+Regression tests add cases by attack surface: cross-access with two accounts for authorization bypass, parameters with special characters and boundary lengths for injection, controlled internal addresses and redirect targets for SSRF, `__proto__` and `constructor.prototype` payloads for prototype pollution, multi-instance shared counting for rate limiting, and no stack trace leakage for error pages. Tests go in integration or end-to-end suites and run on every release; passing normal-flow tests alone cannot prove that security controls are still effective.
+
+Dependency incidents also require a postmortem down to version and introduction path: which package, which version, when it entered the lockfile, who reviewed the change, whether install scripts executed at build time, and which credentials were exposed in CI and production. Add the relevant packages to a watch list and prioritize inspecting diffs and behavior analysis results on the next upgrade; if the incident exposed insufficient build isolation, add least privilege, network egress restrictions, and credential separation to the remediation items.
+
+## 9. Acceptance and Boundaries
+
+Security has no one-time finish line. The goal of acceptance is to confirm that the key controls for the current release exist and are verifiable, and that the team knows which residual risks it is accepting. Chapter 8 built troubleshooting and regression into the process; this chapter provides a checklist that can be confirmed item by item during a release or audit, and explains the scope and boundaries of this practice and its maintenance responsibilities.
+
+### 9.1 Acceptance Checklist
+
+Table 9-1 is organized by control point and verifiable evidence, and applies to Node.js services that face the public internet, process user data, or hold payment capabilities. How to trim it for projects of different sizes is discussed in 9.2; the evidence in the table should be findable in the repository, CI logs, configuration, or test results.
+
+| Control Point                | Verifiable Evidence                                                                                                                                  | Common Gaps                                                                                    |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Input boundary               | Public endpoints have schema validation, size and depth limits, unified error responses; tests exist for oversized and invalid input                 | Validation only on the frontend; global parser order causes route-level limits to fail         |
+| Object-level authorization   | Query conditions include user or tenant identifiers; response fields use DTOs; two-account cross-access tests pass                                   | Route layer only checks login or role; response model leaks internal fields                    |
+| Authentication and passwords | Adaptive hashing such as Argon2id or bcrypt; login rate limiting and backoff; tokens pin algorithm and validate audience                             | Passwords stored with fast hashes; only signature verified, not expiration or audience         |
+| Dependencies and build       | Lockfile committed; CI uses `npm ci` or frozen install; production install disables scripts; upgrades have a review deadline                         | Lockfile not committed, `npm install` used, automatic forced fixes across major versions       |
+| Runtime permissions          | Container non-root, read-only root filesystem, capability trimming, no privilege escalation; permission model enabled as needed with limits assessed | Image runs with default high privileges; permission model treated as an untrusted-code sandbox |
+| Secrets and configuration    | Secrets not in code or images; production uses secret management or short-lived credentials; startup validates config and production mode            | `.env` packaged into the image; environment variables and logs leak secrets                    |
+| Logs and alerting            | Authentication, authorization, admin operations, and abnormal events recorded; logs redacted; alerts have clear handling paths                       | Whole-object request logging puts credentials in logs; missing alerts for key events           |
+| Egress and network           | Application and container egress restricted to explicit destinations; SSRF allowlist and redirect policy tested                                      | All egress allowed by default; metadata addresses reachable                                    |
+
+The way to use the checklist is sampled verification, not just reading documents: pick a public write endpoint and confirm schema, size limits, and error body; pick a resource query and confirm ownership filtering in query conditions and returned fields; pick a dependency upgrade PR and inspect the lockfile diff, audit results, and install script changes; start the service in a staging or test container and confirm the running user, read-only root filesystem, capabilities, and egress policy. Every gap should have an owner, a fix deadline, and a verification method; when it cannot be fixed immediately, record compensating controls and residual risk rather than changing the item to "confirmed."
+
+### 9.2 Boundary Notes
+
+This practice has scope and boundaries. Internal tools, one-off scripts, and local prototypes do not need full container hardening, permission models, and secret management services, but input validation, dependency lockfiles, and keeping secrets out of the repository still apply; they are independent of system scale and are low-cost baseline controls. Services that face the public internet, process personal data, or connect to payment and cloud resources need object-level authorization, rate limiting, log redaction, runtime isolation, and credential management in the launch gate.
+
+Compliance certification is a separate matter. This article discusses application-layer technical control points and does not constitute an opinion on classified protection, ISO 27001, SOC 2, or other compliance audits; those standards also cover processes, documentation, personnel, physical environment, and continuous improvement mechanisms, and require separate preparation per the corresponding standard and review by qualified roles. Legal liability, privacy notices, and cross-border data requirements are likewise beyond the scope of a technical article; when an incident occurs, handle it according to the applicable rules.
+
+Security investment has diminishing returns. Putting the entire budget into runtime isolation may still leave unvalidated public input and outdated dependencies; putting all effort into checking off the checklist may also miss the actual attack path. Ranking by attack surface, loss on compromise, and exploitation cost, and binding controls to specific entry points and release processes, gets closer to the risk itself than a once-a-year concentrated check. The Node.js permission model, CSP, WAF, and image scanning are each one layer of defense in depth, each with known limitations; they cannot substitute for one another, and no single set of configurations covers every deployment environment[10][12].
+
+### 9.3 Maintenance Responsibilities
+
+The business or service team owns input validation, authorization logic, business rate limiting, and how secrets are used; they understand the data flows and permission semantics best. The platform team owns base images, image scanning, dependency proxies, the runtime platform's security context, and network policies. The security team owns audits, incident response rules, threat intelligence, and cross-team support. All three need clear points of contact and escalation paths, to avoid pushing all of security onto one team and to avoid gaps where "the platform assumed the business did it, and the business assumed the gateway would block it."
+
+Do a quarterly review of dependencies and permissions: which packages are no longer maintained, which dependencies need upgrading or replacing, which install scripts must be kept, which container permissions and egress rules are unused, which secrets need rotation, and which log fields need additional redaction. Review results go into specific PRs, owners, and deadlines, with verification evidence attached, rather than staying in a report.
+
+Automate the launch gate as much as possible. Dependency auditing, lockfile verification, secret scanning, image scanning, unit testing, and integration testing go in CI, and failure blocks merging; human review judges risks and exceptions, while automation guarantees the baseline. Security policy changes should also be versioned; after patches and policy updates, re-run the checks to ensure that bypasses against older versions do not come back to life in the new environment.
+
+## 10. Conclusion
+
+Returning to the main thread of the article: the order of security work matters more than any single tool. Public input validation and object-level authorization determine whether external requests can cross the boundary; dependency lockfiles, install script control, and auditing determine whether supply chain risk can be discovered earlier. Once these entry-point controls are in place, runtime privilege dropping, read-only filesystems, permission models, container isolation, and secret management yield greater marginal returns[1][9][10]. When the order is reversed, a system may have a beautiful container configuration yet stand wide open at the endpoint closest to the user.
+
+To judge whether a Node.js service is currently trustworthy, you can check three questions: is user input validated against an allowlist at the server boundary with size limits; does every sensitive operation check object ownership at the query or policy layer; can the dependencies running in production be reproduced from the lockfile, build logs, and install policy. If any one question cannot be answered, all other hardening counts only as compensation; if all three can be backed by evidence, then continue the discussion of permission models, egress restrictions, and secret rotation.
+
+These controls need to be embedded in the judgment for every new endpoint, new dependency, new permission, and configuration change; a one-time launch check cannot sustain them over the long term. Only by leaving failure modes, test cases, the acceptance checklist, and the regression process as executable assets can a team maintain the same security baseline through personnel changes and architectural evolution.
+
+## References
+
+1. OWASP. OWASP Top 10:2025. [OWASP Top 10:2025](https://owasp.org/Top10/)
+2. OWASP. A01:2025 – Broken Access Control. [A01 Broken Access Control](https://owasp.org/Top10/2025/A01_2025-Broken_Access_Control/)
+3. OWASP Cheat Sheet Series. Node.js Security Cheat Sheet. [Node.js Security Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Nodejs_Security_Cheat_Sheet.html)
+4. OWASP Cheat Sheet Series. Input Validation Cheat Sheet. [Input Validation Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html)
+5. OWASP Cheat Sheet Series. Password Storage Cheat Sheet. [Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)
+6. OWASP Cheat Sheet Series. Prototype Pollution Prevention Cheat Sheet. [Prototype Pollution Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Prototype_Pollution_Prevention_Cheat_Sheet.html)
+7. OWASP Cheat Sheet Series. Server Side Request Forgery Prevention Cheat Sheet. [Server Side Request Forgery Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
+8. OWASP Cheat Sheet Series. SQL Injection Prevention Cheat Sheet. [SQL Injection Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html)
+9. Node.js. Security Best Practices. [Node.js Security Best Practices](https://nodejs.org/en/learn/getting-started/security-best-practices)
+10. Node.js. Permissions. [Node.js Permission Model](https://nodejs.org/api/permissions.html)
+11. npm. npm-audit. [npm-audit CLI documentation](https://docs.npmjs.com/cli/v11/commands/npm-audit)
+12. Helmet. Helmet.js. [Helmet.js documentation](https://helmet.js.org/)
+13. IETF. RFC 8725: JSON Web Token Best Current Practices. [RFC 8725](https://www.rfc-editor.org/rfc/rfc8725.html)
+14. OWASP Cheat Sheet Series. Session Management Cheat Sheet. [Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)
+15. OWASP Cheat Sheet Series. Cross Site Scripting Prevention Cheat Sheet. [Cross Site Scripting Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html)
+16. IETF. RFC 7519: JSON Web Token (JWT). [RFC 7519](https://www.rfc-editor.org/rfc/rfc7519.html)
+
+## Appendix: Core Glossary
+
+| Term                       | Explanation                                                                                                       | Focus in This Article                                                                      |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Attack surface             | The set of entry points, resources, and trust boundaries through which the outside world can influence the system | Used to list risks and rank them by exposure and loss                                      |
+| Input validation           | Checking the type, format, range, and semantics of data at the server boundary                                    | Blocks injection, type confusion, and mass assignment                                      |
+| Output encoding            | Converting data into a safe representation for the target context                                                 | Reduces XSS and downstream interpreter injection                                           |
+| Object-level authorization | Checking whether the current user can act on a specific resource                                                  | Prevents the most common cross-user privilege escalation                                   |
+| Mass assignment            | Undeclared fields in a request body being written directly into the data model                                    | Blocked through strict schemas and field mapping                                           |
+| Prototype pollution        | Tampering with an object's prototype chain through merging or path assignment                                     | Filter special keys, use prototype-less objects, and constrain merge logic                 |
+| SSRF                       | Inducing the server to access internal network, loopback, or cloud metadata addresses                             | Allowlists, DNS resolution checks, and redirect control                                    |
+| Supply chain attack        | Planting malicious code through dependency packages, install scripts, or the build and release chain              | Lockfiles, script restrictions, auditing, and provenance verification                      |
+| Lockfile                   | Pins the dependency tree's versions, sources, and integrity hashes                                                | Ensures reproducible installs and supports diff review                                     |
+| postinstall                | A package lifecycle script that runs automatically when a dependency is installed                                 | A common entry point for malicious code execution; build environments need isolation       |
+| Least privilege            | Granting only the user, file, network, and process permissions needed to do the work                              | Narrows the impact if a process is compromised                                             |
+| Permission model           | The Node.js runtime mechanism that restricts capabilities such as file, network, and child process access         | Defense in depth; must be combined with OS isolation and its limitations understood        |
+| CSP                        | A browser policy that restricts which resources a page can load and what content it can execute                   | Cannot replace output encoding; must be paired with nonce/hash and source restrictions     |
+| Session fixation           | A session reuse attack caused by not rotating the session identifier before and after login                       | Update the session ID after login and after permission changes                             |
+| Idempotency key            | A unique identifier generated by the client for a single business intent                                          | Combined with a server-side unique constraint to avoid duplicate refunds                   |
+| Secret rotation            | Replacing credentials periodically or after a leak and revoking the old ones                                      | Shortens the usable window after a leak; requires revocation, canary rollout, and rollback |

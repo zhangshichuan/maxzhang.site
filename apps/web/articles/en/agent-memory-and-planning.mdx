@@ -1,0 +1,609 @@
+---
+title: 'Context and Memory: Writing, Retrieval, and Forgetting'
+summary: 'Break memory down into context budget, memory types, write criteria, retrieval scope, and forgetting rules; discuss what information is worth retaining across turns, how long to keep it, how to retrieve and delete it; and provide reproducible parameter examples, public research sources, and implementation boundaries for small teams.'
+category: 'AI'
+tags: ['Context Engineering', 'Agent Memory', 'Write Strategy', 'Retrieval', 'Forgetting']
+author: 'Max Zhang'
+date: '2026-06-19'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+Once a long conversation reaches its thirtieth turn, or a cross-session relationship enters its second week, the information the model must handle starts to exceed what a single request can carry. Context windows are nominally expanding from tens of thousands of tokens to millions, and pricing and latency are shifting too, but what actually shapes a judgment within a single request is still the portion of content selected into the window. When discussing context engineering, Anthropic describes the model's attention as a finite budget: every new token added consumes part of that budget, so the engineering goal becomes finding the smallest set of high-signal tokens that produces the target behavior[5]. This reframes the question from "how much more can the window hold" back to "which content should be selected."
+
+Around selection and retention, a memory system has to handle three interlocking decisions. Writing decides whether a piece of information enters storage, in what structure it is saved, and what source and validity period it carries; retrieval decides what the current request pulls back from storage, how much, and in what order it goes into the context; forgetting decides how old information expires, how conflicts are adjudicated, and how deletion propagates to summaries and indexes. Together these three decisions constitute the memory strategy. Window size, vector store selection, and state machine implementation are all means of carrying out these strategies; swapping any one of them in isolation rarely makes the system behave more coherently.
+
+Existing research offers reference points from different angles. MemGPT borrows the operating system's idea of moving data between fast and slow storage, proposing virtual context management that places conversation and documents beyond the window into tiered memory and switches control flow between model and user through an interrupt mechanism[2]. Generative Agents maintains a complete record of experiences for the agent, synthesizes memories over time into higher-level reflections, and retrieves them on demand to plan behavior[3]. CoALA starts from cognitive architecture, describing a language agent as a system with modular memory components, a structured action space, and a decision process[4]. LangGraph's documentation, from an engineering implementation angle, distinguishes short-term memory maintained within a thread from long-term memory that is shared across sessions, organized by namespace, and persisted[6]. These works use different terminology, but they share a common move: breaking memory into manageable layers and operations.
+
+This article does not compare specific memory frameworks or evaluate any product's memory features. Its scope is limited to memory strategy itself: how the context budget is allocated, what types and carriers memory is divided into, what criteria govern writing and retrieval, how conflicts and deletion are handled, how effectiveness is evaluated, how the system is operated and troubleshot after launch, and which scenarios are unsuitable for introducing long-term memory. Chapter 1 starts with the budget structure of a single request; Chapter 2 distinguishes memory types and storage carriers; Chapters 3 and 4 discuss writing and retrieval respectively; Chapter 5 handles conflicts, expiration, and forgetting; Chapters 6 and 7 present evaluation and operations methods; Chapters 8 and 9 cover failure troubleshooting and applicability boundaries; Chapter 10 closes the article.
+
+---
+
+## 1. Context Budget
+
+Before discussing memory, we need to see clearly how the available space in a single request gets divided up. The system prompt, tool definitions, conversation history, retrieved content, and output reservation share the same window, and growth in any one of them compresses the rest. Below we first break down these five spending blocks, then use a recomputable 32K example to show the cost of crowding, the boundary of gains after the window grows, and the two frequently underestimated overheads of history and tool definitions.
+
+### 1.1 Five Spending Blocks
+
+The context of a model request usually consists of five parts: the system prompt specifies role, boundaries, and output requirements; tool definitions describe available capabilities and parameter schemas; conversation history holds recent turns and the current input; retrieved content contains fragments pulled back from the memory store or knowledge base; and the output reservation leaves room for the answer or tool calls. All five share a fixed window, so the relationship is zero-sum. The system prompt and output reservation are usually close to hard constraints, tool definitions are relatively stable, and history and retrieval are the two blocks that fluctuate most with the task.
+
+<Layers
+  label="The five spending blocks of the context budget"
+  caption="Five blocks share the same window: the system prompt, tool definitions, and output reservation are relatively fixed, while conversation history and retrieval fluctuate with the task; any block that overspends compresses the rest."
+>
+  <Layer title="System prompt" note="Role, boundaries, and output rules; relatively fixed" />
+  <Layer
+    title="Tool definitions"
+    note="Tool descriptions and parameter schemas; can be trimmed by scenario"
+    tone="mint"
+  />
+  <Layer title="Conversation history" note="Recent turns and current input; grows with the conversation" />
+  <Layer title="Retrieval and memory" note="Retrieved facts, preferences, and state; fluctuates on demand" />
+  <Layer
+    title="Output reservation"
+    note="Space for answers and tool calls; insufficient space causes truncation"
+    tone="amber"
+  />
+</Layers>
+
+The diagram lists the five spending blocks from top to bottom: system prompt, tool definitions, conversation history, retrieval and memory, and output reservation. It represents the budget composition, not the physical ordering of the prompt. When a request is assembled, the system prompt and tool definitions come first, recent turns in the conversation history and the retrieved memory block serve as background, and the current user message sits last; the order in which the budget is locked is unrelated to the diagram's top-to-bottom order: lock the output reservation first, then arrange the system prompt and tool definitions, and split the remaining space between conversation history and retrieval. The "conversation history" line in the budget table is a composite block that includes the current user input; in actual assembly, recent turns and retrieved memory are placed before the current user message, and retrieved memory carries source and time labels (4.5). This division avoids leaving the current input out of the budget while keeping the prompt assembly order clear. If the output reservation is squeezed too far, the model truncates mid-field, and the frontend sees broken JSON or half a sentence; when computing the history quota, the current turn must also be counted, otherwise when a long input arrives the system starts truncating from the oldest history and may delete exactly the constraint the user just confirmed.
+
+### 1.2 32K Budget Example
+
+The following example uses a set of assumed parameters to demonstrate how the blocks crowd each other and how costs are accounted for; the numbers can be replaced with actual business values, and the ratios do not represent general best practice. Suppose the window is 32,000 tokens, the system prompt 2,000, tool definitions 1,000, conversation history (including current input) 10,000, retrieval and memory 15,000, and output reservation 4,000. The five sum to exactly 32,000. Table 1-1 lists each block's budget and the consequences of overspending.
+
+| Spending block       | Assumed budget (tokens) | Consequence of overspending or compression                     |
+| -------------------- | ----------------------: | -------------------------------------------------------------- |
+| System prompt        |                   2,000 | Role drift; weakened boundary and format constraints           |
+| Tool definitions     |                   1,000 | Missing parameter fields; wrong tool selection or missed calls |
+| Conversation history |                  10,000 | Lost references; repeated questions; truncated constraints     |
+| Retrieval and memory |                  15,000 | Thinner evidence; answers lacking factual support              |
+| Output reservation   |                   4,000 | Truncated answers; incomplete JSON                             |
+
+The purpose of this table is to break "the window isn't big enough" into specific items. If history grows from 10,000 to 14,000, retrieval and memory drop to 11,000, and the 4,000 tokens lost amount to roughly 8 to 10 passages of 400–500 tokens each; the model may still produce fluent output, but the evidence is noticeably thinner. The cost side can be recomputed the same way. Assume an input price of 1 CNY per million tokens (a calculation parameter only, unrelated to any vendor's quote); the single-request cost for 28,000 input tokens is 28,000 ÷ 1,000,000 × 1 = 0.028 CNY. At 50,000 requests per day, the daily cost is 0.028 × 50,000 = 1,400 CNY, or 42,000 CNY over 30 days.
+
+If history is compressed from 10,000 to 6,000, each request saves 4,000 tokens, saving 4,000 × 50,000 = 200,000,000 tokens per day, or 200 CNY, about 6,000 CNY over 30 days. Compressing history may cause rework. Suppose 2% of requests need to be re-asked because context was lost, each re-ask consumes an extra 1,000 tokens and adds one 0.5 CNY manual confirmation (also assumed parameters); then the added daily cost is 50,000 × 2% × (1,000 ÷ 1,000,000 × 1 + 0.5) = 1,000 × 0.501 = 501 CNY, exceeding the 200 CNY saved. The break-even point depends on the re-ask rate and the per-incident rework cost; you cannot look only at the drop in unit price.
+
+Putting the items together, a single metric can assess whether an adjustment pays off:
+
+Cost per successful outcome = input cost + output cost + retry rate × retry cost + manual review cost
+
+Here input and output costs are computed from token usage and unit price, the retry rate is the proportion of requests that trigger a re-ask or regeneration, retry cost includes added tokens and tool calls, and manual review cost is converted from the time spent per human intervention. If any item in the table falls while another rises, the totals must be compared. If compressing history lowers token cost but raises the re-ask rate, the cost per successful outcome may actually go up. There is another common oversight in budget tables: hard-coding ratios against the nominal window while ignoring that the system prompt or tool definitions grow with each version. Rechecking the actual proportions after every model or prompt upgrade is more useful than chasing some fixed set of numbers.
+
+### 1.3 After the Window Grows
+
+A larger window raises the capacity ceiling of a single request, but it does not automatically change how the model allocates attention. Liu et al.'s analysis of multi-document question answering and key-value retrieval shows that performance is better when relevant information sits at the beginning or end of the input and drops markedly when it sits in the middle of a long context, even when the model explicitly supports long context[7]. Anthropic offers a similar engineering judgment from the attention-budget angle: more tokens dilute attention, and context engineering should seek the smallest set of high-signal tokens[5]. A long window therefore introduces a new choice: put the whole document in, or locate the relevant passages first.
+
+Cost grows linearly with context length. Still using the assumed 1 CNY per million tokens, a single input of a 180,000-token contract costs 0.18 CNY, while a 6,000-token clause summary costs 0.006 CNY, a 30-fold difference; at 100,000 requests each, the costs are 18,000 CNY and 600 CNY respectively. Prefill computation grows with input length, and first-token latency for long contexts is usually higher as well. For interactive products, cost and latency together limit the feasibility of "put everything in every time."
+
+Whether to put the whole thing in depends on the information density and positional distribution the task requires. When only a small part of the document is needed, retrieving first and then inserting is safer; when the document is short and nearly every line is relevant to the current question, inserting it whole avoids retrieval error; for cross-document synthesis, summarize in layers first, then retrieve local passages by question. The criterion can be written as a plain question: to answer the current question, what proportion of the candidate content will actually be used. When the proportion is low, most tokens in a long window are noise; when it is high, retrieval chunking may instead break the context.
+
+Treating a long window as a "convenience option" carries a hidden cost. The probability that relevant information lands in the middle increases as input grows; when the model misses a key clause, troubleshooters easily attribute it to insufficient model capability, then switch to a larger window or a stronger model and repeat the same failure[7]. Keeping retrieval, ranking, and budget observability in place lets you control noise density even as the window grows.
+
+### 1.4 Trade-offs Between History and Retrieval
+
+History and retrieval compete for the same elastic budget. History provides continuity, referential grounding, and traces of user corrections; retrieval provides external facts, long-term preferences, and task state; their marginal value differs across tasks. As turns accumulate, the marginal value of early conversation usually declines: the most recent three to five turns usually determine current references, and what is worth keeping from earlier turns is mainly commitments, numbers, dates, preferences, and explicit corrections. When compressing history, extracting these elements into structured fields is more reliable than generating a vague summary.
+
+Take a twenty-turn travel planning session: the first five turns confirm a budget of 8,000 CNY, travel dates, and no red-eye flights, and the next fifteen revolve around hotel location. A generic summary might read "the user is planning a trip," losing every key constraint; a structured summary keeps fields such as `budget=8000 CNY`, `date=…`, `no_red_eye=true`, along with source turn numbers. The two summaries occupy similar token counts, but the latter can be used directly in later retrieval and conflict detection.
+
+| Scenario                 | Priority allocation | Reason                                                                          | Common failure                                      |
+| ------------------------ | ------------------- | ------------------------------------------------------------------------------- | --------------------------------------------------- |
+| Multi-turn revision      | History             | References, versions, and user corrections concentrate in recent turns          | Summary loses numbers or negative conditions        |
+| Factual Q&A              | Retrieval           | Evidence, timeliness, and citations come from external material                 | Too little retrieval; answers off-topic             |
+| Long document review     | Retrieval           | Relevant content density is low; inserting the whole document dilutes attention | Whole document inserted; middle information ignored |
+| Customer service session | Both equally        | Order lookup depends on retrieval; intent and corrections depend on history     | History crowds out order lookup results             |
+
+Each row of Table 1-2 corresponds to a direction of budget tilt. Mixed tasks can allocate dynamically by turn: give retrieval more in the first few turns to establish a factual base; as turns accumulate, compress history to free retrieval space; generate a structured summary immediately after user confirmation, task switching, or an error, so compression does not accidentally delete new constraints. The summary trigger can be set at an operational threshold, for example performing a structured compression when history reaches about 70% of its quota, adjusted by the re-ask rate. The threshold itself is an empirical parameter; what matters is the trigger timing and fixed summary fields. Summarizing too early loses information that has not yet stabilized; waiting until the quota is exhausted triggers passive truncation, which often cuts the oldest or longest messages directly and breaks constraints without anyone noticing.
+
+### 1.5 The Hidden Budget of Tool Definitions
+
+Tool definitions are often filed under "system configuration" and rarely enter budget discussions, yet they are resent on every request. Based on common schemas, a tool with a name, purpose description, parameter schema, and examples may consume 150 to 400 tokens; actual usage should be measured with the tokenizer for your own toolset. Thirty tools at an average of 300 tokens each come to 9,000 tokens, already close to a medium-length conversation history. More tools also make selection harder: tools with similar functions compete, and the model may pick wrong, miss calls, or repeatedly retry deprecated parameters. The budget problem and the quality problem share the same source here.
+
+Toolsets can be loaded by scenario, keeping resident tools down to the few the current task needs. Continuing the example, 30 tools occupy 9,000 tokens; a customer service scenario loads only 8 tools such as order lookup, refund, logistics, and account, which at 300 tokens each is 2,400 tokens, saving 6,600 tokens—enough for about 5.5 passages (5 to 6 passages) of 1,200-token retrieval material—and shrinking the candidate set from 30 to 8. Two other compression methods are merging tools with overlapping functions and removing deprecated parameters and verbose examples. A review line can be set for tool definitions, for example scheduling a check when they reach 10%–15% of the window, and putting tools not called in 90 days into a deprecation review; these thresholds are operational rules that need adjusting by business. Against a 32K window, the 9,000 tokens in the example above are 28.1%, already past this review line, which shows that keeping 30 tools resident inherently needs trimming.
+
+A tool list that only grows is a common path to loss of control. Old versions of tool descriptions stay in the context, and the model calls old parameters, gets errors, and retries, consuming budget and lengthening latency. Treat tool definitions as code assets: versioned, owned, with a deprecation process, so that budget and selection quality can be controlled at the same time.
+
+### 1.6 Observing and Reviewing the Budget
+
+A budget must be observable and reviewable, otherwise it is just a static table. Each request should record at least four things: total input tokens, the share of each block, the number of output truncations, and the prefix cache hit rate. Truncation rate is the most direct signal; if it stays above 0.5% (an alert threshold that can be calibrated per business), the output reservation is usually insufficient; if the truncation rate is zero while answer quality declines, history or retrieval is more likely being crowded out. The two cases call for different fixes, and attributing both to "the window isn't big enough" lets the problem keep worsening.
+
+Cache hit rate offers another clue. When the system prompt and tool definitions sit at the prefix, a stable prefix can reuse the cache; conversation history is appended turn by turn and still has a chance to hit the existing prefix, but once a summary is inserted, history is rewritten, or a timestamp and username are concatenated into the system prompt, the prefix changes. When the hit rate suddenly drops, first check whether the prefix was modified, for example tool ordering, temporary IDs, or dynamic dates. The review cadence can be once a month, adjusting only one block each time and keeping control samples: for example, add 1,000 to the output reservation and subtract 1,000 from history, then observe truncation rate, task success rate, and latency; changing several blocks at once makes the change hard to attribute.
+
+Many systems compute the budget once at launch; afterward traffic shifts from short Q&A to long documents, the history share quietly rises, retrieval is squeezed below what is needed, answers start lacking evidence, and troubleshooters assume the model has degraded. Budget review is therefore part of ongoing operations, and Chapters 7 and 8 will discuss it alongside evaluation and inspection. The budget answers how much a single request can hold; as for which information is worth keeping, where it is stored, and how long it is kept, we first need to distinguish memory types and carriers.
+
+## 2. Memory Types and Carriers
+
+Once the available space for a single request is accounted for, capacity is still only a constraint: which information is worth keeping across turns, and where it should live, requires a classification to answer. In everyday usage, "memory" is a catch-all term. By time scale and purpose it can be divided into at least three types—session, long-term, and task—and by carrier into two types—parametric and non-parametric. The point of classification is to decide lifecycle, write method, retrieval entry point, and deletion difficulty; labeling itself does not produce design decisions. CoALA describes language agents as systems with modular memory components, a structured action space, and a decision process[4]; MemGPT extends the effective context through hierarchical storage and virtual context management[2]; LangGraph's documentation separates short-term memory maintained within a thread from long-term storage shared across sessions[6]. These divisions can serve as mutual references. Below we first look at the responsibilities and fields of the three memory types, then at carrier selection and read/write costs.
+
+### 2.1 Session Memory
+
+Session memory is the workbench of the current conversation: the raw text of the most recent turns, the entities mentioned, and the unresolved issues. It handles reference resolution, continuity, and multi-turn revisions. LangGraph's documentation describes this thread-scoped short-term memory as the message history maintained during a conversation, persisted as part of the agent state by checkpoints so that the same thread can be resumed at any point[6]. In engineering practice, raw text alone is not enough; a more robust structure is "the raw text of the most recent N turns + an entity table + a to-do list." The entity table records key values such as order numbers, amounts, dates, and addresses; the to-do list records items the user has raised but not yet completed. The raw text carries tone, detail, and the correction process; the entity table carries precise reference.
+
+The user first says "order 12345 ships tomorrow," and ten turns later says "change that order to the day after tomorrow." If the context contains only raw text, the model has to re-resolve which order "that" refers to within a long conversation and can easily get it wrong; if the entity table contains only one order in a pending-modification state, the reference has a definite basis. The to-do list likewise prevents tasks from being lost after compaction—states like "waiting for the user to confirm the address" are hard to recover naturally from a summary.
+
+The default lifecycle of session memory is one session, cleared when the session ends; only when the user explicitly asks to "remember," or when task state needs to continue across sessions, are the relevant fields promoted to long-term memory or task memory. Treating session memory directly as long-term memory makes the system claim the next day that it remembers the user, when what it actually remembers is temporary state from the previous conversation. The entity table and summaries within a session are derived data and should expire with the session, so that old references are not reloaded in the next session.
+
+### 2.2 Long-Term Memory
+
+Long-term memory retains identity information, stable preferences, and long-term history across sessions. Its leverage is the greatest—one memory affects all future conversations—and so is its risk: a single wrong write keeps affecting things for a long time. MemGPT evaluates hierarchical memory in long-document analysis and multi-session dialogue scenarios, with the goal of letting the agent remember, reflect, and gradually evolve over long-term interaction[2]; this suggests that long-term memory needs write, update, and reflection mechanisms, not just a block of text dumped at the end of some conversation.
+
+Each long-term memory entry should carry a source, write time, confidence, and review time. Example field values: "language=Chinese, source=explicit user statement, confidence=0.95, no expiry"; "preference=concise, source=explicit user statement, review time 12 months later." These fields participate directly in adjudication when conflicts arise (5.2); a memory lacking source and time can only be judged by guesswork. LangGraph's documentation defines long-term memory as data shared across sessions and organizable by custom namespaces[6]; namespaces usually correspond to the subject and type dimensions here.
+
+The most common mistake is writing a single observation as a long-term fact. The user eats vegetarian this week, and the system writes "the user is a vegetarian"; half a year later it still filters out all meat dishes when recommending restaurants. An observation is behavior over a period; a preference is the user's long-term choice, and the two need to be recorded separately. Long-term memory stores only stable, explicit, low-sensitivity information; preferences inferred by the system start as hypotheses with low confidence and short validity, and are upgraded only after repeated confirmation or explicit user endorsement. Once a wrong preference enters long-term memory, the user corrects it every time and the system apologizes every time, but the storage is not updated, so the problem recurs; long-term memory therefore also needs a workable correction entry point (7.2).
+
+### 2.3 Task Memory
+
+Task memory stores the state of a long-running task: which step it has reached, which steps are done, which await confirmation, which were rejected. It solves "continue doing," which is a different problem from "remember who I am." A relatively stable representation is a state machine plus checkpoints: states define entry conditions, available actions, and exit conditions; checkpoints save inputs, outputs, and confirmation records. The model selects actions in the current state, and the flow itself is constrained by the state machine, reducing dependence on remembering the entire conversation.
+
+Take a refund task: states can be set to "received, reviewed, refunded, closed." When review passes, write a checkpoint: order number, amount, approver, time. After an interruption, the task resumes from the checkpoint without the model re-reading the whole conversation, and side effects such as duplicate refunds are avoided. Checkpoints and state-transition logs are stored separately: the former supports recovery, the latter supports auditing (7.3).
+
+Task memory and session memory can diverge. The user changes the shipping address in the conversation while the task state still holds the old address; if the task state is used directly to continue execution, the refund or shipment lands in the wrong place. The handling principle can be stated explicitly: task state is the source of truth for actions, the conversation is the source of intent and modifications; before writing a user modification into task state, first check the most recent turns for modifications and show the differences to the user for confirmation. Another risk is that an old task state is retrieved by a new task, and the user believes this order has been refunded when the previous order was actually refunded; such cross-talk needs to be avoided through retrieval scope and task namespace isolation (4.2).
+
+### 2.4 Parametric and Non-Parametric
+
+By storage carrier, memory can live in model weights or in external storage. The former is often formed into parametric memory through fine-tuning; the latter forms non-parametric memory through context, retrieval, relational databases, or key-value stores. Parametric memory suits stable styles, formats, and task patterns—brand tone, fixed output structure, domain terminology; it requires no extra retrieval at inference time, but updates require retraining, individual entries cannot be deleted, and per-entry source citation is difficult. Non-parametric memory suits facts, preferences, and state—prices, orders, user preferences; updates take effect immediately, deletion is clean, and sources can be carried, at the cost of needing retrieval and the risk of retrieving the wrong or expired item.
+
+| Dimension  | Parametric Memory        | Non-Parametric Memory       | Basis for Decision                              |
+| ---------- | ------------------------ | --------------------------- | ----------------------------------------------- |
+| Carrier    | Model weights            | Context, databases, indexes | Look at update frequency                        |
+| Update     | Retraining or adaptation | Takes effect on write       | Choose non-parametric for high-frequency change |
+| Deletion   | Hard to delete per entry | Deletable per entry         | Personal information must be deletable          |
+| Citation   | Hard to cite per entry   | Can carry sources           | Choose non-parametric when auditing is needed   |
+| Suited for | Style, format, patterns  | Facts, preferences, state   | The two are often combined                      |
+
+This table grounds carrier selection in business constraints. Fine-tuning a refund policy into the model means retraining whenever the policy changes, and it cannot delete the relevant information per user; putting it in a knowledge base means one update takes effect for all requests. Conversely, an answer style written only in the prompt may drift across turns; a few examples, a fixed template, or fine-tuning is more stable. If information changes quarterly, or needs per-user deletion, it should not go into the weights; only when behavior is long-term stable and hard to describe with prompts should fine-tuning be considered. Equating memory with a single carrier both underestimates retrieval and overestimates fine-tuning.
+
+### 2.5 Carriers and Deletion Difficulty
+
+The same type of memory can live in different carriers: context, relational tables, key-value stores, vector indexes. The carrier determines retrieval method, cost, and deletion difficulty. Context suits in-session information and clears automatically when the session ends; relational tables suit structured preferences and facts and support exact queries and cascading deletion; key-value stores suit state read by key, with low latency and a clear deletion path; vector stores suit semantic summaries, with strong fuzzy matching, but deleting a record may leave index residue or derived copies.
+
+| Carrier          | Suited for                        | Retrieval Method     | Deletion Difficulty | Main Risk                        |
+| ---------------- | --------------------------------- | -------------------- | ------------------- | -------------------------------- |
+| Context          | Continuous in-session information | Direct concatenation | Automatic clearing  | Lost when the session ends       |
+| Relational table | Structured preferences and facts  | Exact query          | Low                 | Schema changes require migration |
+| Key-value store  | State read precisely              | By key               | Low                 | Hard to do semantic retrieval    |
+| Vector store     | Summaries for semantic retrieval  | Similarity           | Medium-high         | Index residue and derived copies |
+
+A common combination is relational tables storing facts and vector stores holding summaries. The relational table is the source of truth, the vector index a rebuildable derived layer; on deletion, delete the fact first, then rebuild or delete the index—reversing the order causes brief inconsistency and may keep recalling old content until the rebuild completes. Personal information and highly sensitive data go in carriers that support cascading deletion; the vector store holds only derived summaries and is not the sole copy. If the primary record has been deleted while the vector remains in the index, retrieval still brings deleted information back into context; such problems are expanded on in 5.5 and 5.6.
+
+### 2.6 Read-Write Ratio and Read Amplification
+
+Memory systems usually read much more than they write: a user may write a few entries a day, but every turn of conversation may read. Read amplification comes from the number of triggers and the number of items retrieved each time; multiplying the two and then by the length of each memory determines ongoing cost. Here is a calculation with a set of assumed parameters. Suppose 20,000 daily active users, 6 turns per person per day, for 120,000 read opportunities; 40% of them trigger memory retrieval, i.e., 48,000 times; each retrieval takes 3 items of 250 tokens each, 750 tokens total. Daily retrieval usage is 48,000 × 750 = 36,000,000 tokens; at an assumed unit price of 2 CNY per million input tokens, the cost is 72 CNY/day, about 2,160 CNY over 30 days.
+
+If top-k (the number of items retrieved) is raised to 10, each retrieval takes 2,500 tokens, and the same 48,000 triggers consume 120,000,000 tokens, costing 240 CNY/day, 7,200 CNY/month—about 3.33 times the original. Useful information retrieved does not necessarily grow linearly with item count, and latency rises with item count too. There are three directions for optimizing the read path: cache frequently used memories with an expiry time, prefetch memories relevant to the current task within a bounded scope, and reduce ineffective triggers while recording trigger reasons. A cache without expiry leaves stale values on the hot path; an overly broad prefetch scope becomes interference manufactured in advance; overly loose trigger criteria shift cost to every conversation.
+
+Write-side costs are equally real: parsing, structuring, deduplication, and confirmation can each go wrong. A single wrongly written memory is amplified repeatedly across countless subsequent reads, so write thresholds and write quality deserve investment ahead of read speed. Write criteria, timing, structure, and confirmation also determine what is actually in the memory store.
+
+## 3. Write Strategy
+
+Read amplification traces back to what has already been written, so improving write quality pays off faster than optimizing reads. The quality of a memory system is mainly determined by writes: retrieval can only bring back what already exists, and forgetting can only delete what was already written wrong; if the entry point lacks a threshold, the latter two become remediation work. Below, write strategy unfolds in the order of "worth writing or not, when to write, what structure to write in, how to confirm, and what must not be written."
+
+### 3.1 Write Criteria
+
+Before writing, three questions can serve as criteria: Will this information change the next or subsequent decisions? Does it have an explicit expiry or review time? If it is written wrong, can the user or system undo it? Score each question from 0 to 2; write only when the total reaches 4 and no item is 0; if any item is 0, default to not writing unless the user explicitly requests it and confirmation is completed. This scoring table is an operating rule for team collaboration, not exact science; its purpose is to force the write path to explain "why remember."
+
+The scoring rubric for the three dimensions can be stated as follows: for decision impact, clearly changing subsequent decisions scores 2, affecting only the current answer scores 0; for validity, an explicit expiry or review point scores 2, valid only within the event scores 0, long-term valid but without a review point scores 1; for reversibility, user-editable and deletable scores 2, requiring manual intervention scores 1, irreversible once leaked or written wrong scores 0. Plug in three examples: coffee preference affects subsequent recommendations (2), reviewable after six months (2), user can modify it themselves (2), total 6, write; today's weather does not affect the future (0), expires the same day (0), deletable (2), total 2, do not write; ID number affects identity tasks (2), long-term valid with no review (1), irreversible if leaked (0), total 3 with a 0 item, default to not writing.
+
+Another angle is expected value: decision impact × reuse frequency − maintenance cost − error cost. Information with a reuse frequency of one is not worth entering long-term memory; information with high and irreversible error cost needs stricter confirmation, shorter retention, and narrower access scope even if reused frequently. Defaulting to not writing, with writing as the exception, prevents the "it's always useful to remember" mindset from turning the memory store into a dumping ground. Once the criteria are live, they should be calibrated against false-write and missed-write rates, and changes to the scoring rubric should be recorded alongside the memory version (6.4).
+
+### 3.2 Worth Writing vs. Not Worth Writing
+
+Content worth entering long-term or task memory falls roughly into three categories: stable preferences, such as language, format, and form of address; recurring facts, such as frequently used addresses, fixed processes, and contacts; and state that affects subsequent decisions, such as submitted, pending review, pending confirmation. Correspondingly, three other categories are usually not worth writing: one-off content, such as the current question or temporary instructions; facts that can be looked up from the source system, such as order status or inventory; and sensitive information, such as passwords, payment credentials, and other people's private data. The first two add noise; the third adds leak risk.
+
+| Type                  | Example                                 | Handling                      | Reason                             |
+| --------------------- | --------------------------------------- | ----------------------------- | ---------------------------------- |
+| Stable preference     | Language, format, form of address       | Structured fields             | Reused across sessions             |
+| Recurring fact        | Address, process, contact               | Fields plus source            | Reduces repeated input             |
+| Task state            | Progress, items pending confirmation    | State machine or checkpoint   | Determines the next action         |
+| One-off content       | Current question, temporary instruction | Do not write                  | Affects only the current request   |
+| Lookup-able fact      | Order status, inventory                 | Store pointer and query entry | The source system updates          |
+| Sensitive information | Passwords, ID documents, health         | Do not write by default       | Leak consequences are irreversible |
+
+The "lookup-able fact" row corresponds to a common design choice: store a pointer, not a copy. Remembering order number 12345 and the query entry is more robust than writing the whole order into long-term memory; when the order status changes, the pointer still points to the latest state, while the copy goes stale. Likewise, after copying an address from the CRM into memory, if the user changes the address in the CRM, memory still holds the old value and the system uses the wrong address. Information with a source of truth stores the key and source; only information without a source of truth that genuinely needs to be stable stores the value and source.
+
+### 3.3 Write Timing
+
+Writes can happen at three moments: in real time during the conversation, in a batch at session end, or when the user explicitly requests it. Real-time writing is the most timely, at the cost of easily writing temporary information along with it; batch writing can filter by criteria but may miss cross-turn details; explicit writing is the most accurate but depends on the user speaking up. A common combination is three layers of filtering: record candidates in the real-time stage, filter by criteria at session end, and prioritize and confirm when the user explicitly requests it.
+
+| Timing                 | Advantage       | Risk                            | Applicable to                        |
+| ---------------------- | --------------- | ------------------------------- | ------------------------------------ |
+| Real-time write        | Loses no detail | Writes temporary information    | Explicit, low-risk preferences       |
+| Session-end write      | Can filter      | Misses cross-turn details       | Task summaries, preference induction |
+| Explicit-request write | Most accurate   | Depends on the user speaking up | Identity, important preferences      |
+
+Specific scenarios can be handled differently. The user says "I'm going to Tokyo next week": the real-time stage only records a candidate; if the current task is travel planning, write the date and destination at session end; if it is just small talk, discard it. "Use Chinese from now on" is an explicit request: write immediately and confirm with the user. Explicit, stable, low-risk statements can be written immediately; inferences and temporary information should wait for task confirmation, or at least appear twice in the conversation before being considered for promotion. Writing "I'm tired" as "the user tires easily" means every subsequent conversation may receive ill-timed expressions of concern—a typical cost of over-inference.
+
+Generative Agents synthesize the experience records an agent saves over time into higher-level reflections, then retrieves them on demand for behavior planning[3]. The lesson of this reflection mechanism for write timing is that high-level conclusions should be built on multiple traceable observations and retain their sources; a single emotion or one-off event is not enough to generate a long-term personality label.
+
+### 3.4 Write Structure and Deduplication
+
+Memory should not be stored as a block of free text. Free text must be re-parsed on every use, and parsing errors accumulate across calls; structured fields can be updated, deduplicated, audited, and deleted directly. A memory entry contains at least these fields: subject, type, key, value, source, write time, confidence, validity, sensitivity level. For example, a record can be written as: subject `user_42`, type `preference`, key `language`, value `zh-CN`, source `explicit`, write time `2026-06-19`, confidence `0.95`, validity `no expiry`, sensitivity level `low`.
+
+Deduplication is handled at two layers. On write, do exact deduplication by "subject + type + key," keeping the latest or highest-confidence entry; during periodic merging, do semantic deduplication, merging similar summaries while retaining source and time. Without deduplication, retrieval may bring back five entries saying "likes coffee," wasting budget and possibly showing the model subtle contradictions. Complex information uses a "summary + original reference" structure: the summary serves retrieval, the original reference serves verification; a summary can distort, and the original reference lets the user or reviewer trace back to the source text. Each fact keeps only one canonical record; other summaries are derived, rebuildable data. If the same fact has two records with different values and neither has a source, a conflict cannot be adjudicated.
+
+### 3.5 Write Confirmation
+
+Confirmation strength should match reversibility. Low-risk preferences can be written automatically; identity, health, financial, and relationship information should be explicitly confirmed. The confirmation interface must answer four things: what is being remembered, why, where it will be used, and how to delete it. Prompting only "Allow remembering?" leaves the user unable to judge what they agreed to.
+
+"Remember that I don't eat cilantro" can be written automatically; "remember my allergy history" needs confirmation, with a note that it will be used when recommending meals; "remember my ID number" is not offered by default, and if the task genuinely needs it, it goes into a short-lived secure field, not long-term memory. Once health or financial information is written wrong or read without authorization, the consequences are hard to retract; the confirmation interface should also show how long the data will be retained and which roles can access it.
+
+Confirmation fatigue is a real risk. If every sentence pops up a dialog, users habitually click "Agree" and the confirmation action loses its filtering meaning. A more workable approach is batch confirmation at meaningful points: initial setup, before a task starts, before entering a high-risk operation. Information whose wrong write causes harm needs confirmation; preferences that only affect style can be written automatically with an edit entry point provided. Automatically writing health information, or confirming so frequently that users simply turn off the memory feature, are both common costs.
+
+### 3.6 Privacy Boundaries
+
+Some information should not enter long-term memory: passwords, payment credentials, other people's private data, and unconfirmed inferences. The first two are security risks, the third involves overreach, and the fourth amplifies errors. Mechanically, memory is retrieved into context, context enters logs, and logs may be copied to observability systems; a single write copies the same information to multiple places, expanding the leak surface at a cost far beyond "storing one record."
+
+The OWASP GenAI Security Project lists sensitive information disclosure (LLM02:2025 Sensitive Information Disclosure) and prompt injection (LLM01:2025 Prompt Injection) as separate risk categories for generative AI applications[8]. For memory systems this means two things: if the memory store holds sensitive data beyond what the task needs, it becomes a persistent leak source; and if a written memory fragment is executed as an instruction, it also becomes an injection carrier. Protection needs hard constraints at the storage layer, not just declarations in the prompt.
+
+Controls include: a data-type allowlist, sensitive-field filtering before writing, encrypted storage, access control, minimal retention, and deletability. If any one of these six is missing, writing accumulates risk. Allowlists are set per scenario: a writing assistant does not need ID numbers, a customer service assistant does not need health records; fields the scenario does not need are not accepted by default. When a user pastes an ID number, the system should recognize the pattern, refuse to write it to long-term memory, use it only once for the current task, and mask it in logs; if the memory panel displays the raw ID number directly, customer service and operations can both see it, and the panel itself becomes a leak channel. After writing completes, the system must answer another question: what to retrieve in the current request, how much, and in what order to present it.
+
+## 4. Retrieval Strategy
+
+Writing determines what is in the memory store; retrieval determines which of that content the current request actually uses. The goal of retrieval is to fetch, at the right time and within the right scope, information that is small enough in quantity but accurate enough; increasing the number of retrieved items raises both token cost and the probability of interference. Figure 4-1 draws writing, storage, retrieval, and forgetting as a closed loop, so that the following sections can be placed back into the overall flow.
+
+<Flow
+  label="The write, retrieval, and forgetting loop for memory"
+  caption="Six steps connect end to end: if any step is missing or distorted, it will eventually show up in the answer as a 'memory problem.'"
+>
+  <FlowStep title="Candidate generation" note="Conversations, tasks, and external sync produce candidates" />
+  <FlowStep
+    title="Write confirmation"
+    note="Criteria, structure, confirmation, and sensitive-field filtering"
+    tone="mint"
+  />
+  <FlowStep title="Storage and indexing" note="Canonical records and rebuildable derived summaries" />
+  <FlowStep title="Trigger recall" note="Filter by user, task, and time range" />
+  <FlowStep title="Rank and present" note="Weighted by relevance, source, time, and confidence" />
+  <FlowStep title="Expire and delete" note="Expiration, revocation, conflicts, and deletion propagation" tone="amber" />
+</Flow>
+
+In the figure, retrieval sits in the middle: it depends on the canonical records left behind by writing and storage, and it depends on ranking and presentation to hand memory to the model, while expiration and deletion move invalid content out of the loop. MemGPT uses virtual context management to move information between fast and slow storage tiers, which is also a way of organizing retrieval, writing, and eviction into a layered set of operations[2]. When troubleshooting memory problems, following this figure to find the earliest step that became distorted is usually more effective than directly adjusting top-k; the following sections discuss triggering, scope, count, ranking, presentation, and the division of labor between memory retrieval and knowledge base retrieval.
+
+### 4.1 Retrieval Triggers
+
+Memory retrieval does not need to happen on every turn. There are three common trigger conditions: the user mentions a past person, event, or preference; the current question lacks key information needed to answer it; or task execution needs to read historical state. Trigger decisions can first be made with lightweight rules, such as keywords, task type, or whether an unfinished state exists; when the rules cannot decide, hand the decision to a small model for classification. The decision result needs to be written to logs; otherwise, it is impossible to review afterward why a given turn did not retrieve memory.
+
+The trigger log should record at least four fields: whether it triggered, the trigger reason, the number of items retrieved, and the latency. Using the assumed traffic from Chapter 2: with 120,000 read opportunities per day, a 40% trigger rate means 48,000 retrievals; at 250ms and 750 tokens each, daily retrieval usage is 36,000,000 tokens, or about 72 CNY/day at 2 CNY per million tokens, while adding 250ms of latency to 40% of conversations. If the trigger rate rises to 80%, retrieval calls become 96,000, usage rises to 72,000,000 tokens, cost is about 144 CNY/day, and the share of conversations affected by latency doubles as well.
+
+The trigger policy can be written as a benefit condition: retrieval is worth doing only when the expected value of memory exceeds the sum of retrieval cost and noise cost. Simple factual Q&A and requests without user context can be skipped directly. Unconditional retrieval makes the system slower and the context noisier; never retrieving makes users repeatedly say "I already told you." Adjusting trigger rules also requires regression evaluation; the fixed scripts in 6.3 cover samples where retrieval "should have triggered but did not."
+
+### 4.2 Retrieval Scope
+
+Retrieval scope needs to be limited along three dimensions: user, task, and time. Cross-user retrieval is a serious error and cannot be fixed by ranking. Filtering should happen at the storage layer, not merely by writing "only use the current user's memory" in the prompt. A prompt is a soft constraint; storage-layer filtering is a hard constraint. OWASP lists prompt injection as LLM01:2025 risk[8]; if filtering relies on the prompt, injected text may induce the model to cross the boundary. By carrying `user_id` and permission conditions in the query, candidate records that cross the boundary never enter ranking at all.
+
+Permission conditions must be filtered together. The same user may be able to see different memories under different roles: a customer service role can read orders but cannot read health records; when the role changes, old permissions should not be inherited automatically. A concrete example is that both user A and user B have saved a "home address"; if the query lacks a `user_id` filter, vector search retrieves both records, and the model cannot tell which one belongs to the current user. Time range matters as well: by default, preferences look at records written or reviewed within the last 12 months, task state is limited to the current task, and archived tasks do not participate in retrieval. The default scope can be set to "current user, current task, not expired," and relaxed only when the user explicitly asks to "check last year's records." Cross-task retrieval can carry the previous order's refund status into a new order, so the user sees "refunded" and assumes the current order has already been handled.
+
+### 4.3 Retrieval Count
+
+More memory is not necessarily better. Each additional item occupies another share of tokens and creates another chance for interference, while marginal hit rate usually declines. A set of assumed parameters can illustrate this trade-off. Suppose the top 3 items cover 80% of the useful information and the top 10 cover 85%; if each item is 300 tokens, retrieving 7 more items requires an extra 2,100 tokens. Suppose further that each memory has a 20% probability of being irrelevant to the current task, independently of the others; with 3 items, the probability of mixing in at least one irrelevant memory is 1 − 0.8³ = 48.8%, and with 10 items it is 1 − 0.8¹⁰ ≈ 89.3%. These numbers illustrate the relationship between count and interference; the actual probabilities need to be estimated from your own annotated samples. Even if the difference in interference probability is very small, the extra token cost is certain.
+
+A starting value can be set to top-3. Only when the hit rate is below 90% and the interference rate is below 20% should you consider increasing to 5 items; if the interference rate already exceeds 30%, you should first change the ranking or tighten the scope, because adding more items only amplifies noise. These thresholds are tuning experience, suitable as a starting point for review, not as universal standards. Count also depends on item length: suppose a long memory is 500 tokens, then 2 to 3 items suffice; a short fact is 50 tokens, so 5 to 8 items can be retrieved; for cross-document comparison, each item can be compressed into a single factual sentence and the count increased accordingly. If you retrieve 20 items with a "grab a few extra just in case" mindset, the model often ends up using the one with the most similar wording or the most recent timestamp, which has little to do with which one is more correct.
+
+### 4.4 Ranking and Time Decay
+
+Ranking needs to consider relevance, source authority, time, and confidence together. An adjustable starting formula is:
+
+score = 0.5 × relevance + 0.2 × source + 0.2 × time + 0.1 × confidence
+
+All four terms are normalized to 0 to 1; the weights are a starting configuration and need to be calibrated by task. Relevance comes from semantic or keyword matching; the source score can be assigned by rules such as "explicit user statement = 1.0, external system sync = 0.7 depending on source system quality, system inference = 0.4"; the time score decays by half-life, for example a 90-day half-life for preferences, 7 days for task state, and no decay for identity information, with time score = 0.5^(days since today ÷ half-life); confidence can decline with time since review. Half-lives and source scores are likewise example parameters and need to be defined in light of the business.
+
+Plug in a set of assumed data: six months ago (about 180 days), the user explicitly said "I like concise," with relevance 0.9, source 1.0, time term 0.5^(180 ÷ 90) = 0.25, and confidence 0.9, giving a score of 0.5×0.9 + 0.2×1.0 + 0.2×0.25 + 0.1×0.9 = 0.45 + 0.2 + 0.05 + 0.09 = 0.79. Last week (about 7 days), the system inferred "likes detail" from reading time, with relevance 0.85, source 0.4, time term 0.5^(7 ÷ 90) ≈ 0.947, taken as 0.95 in the calculation, and confidence 0.5, giving a score of 0.5×0.85 + 0.2×0.4 + 0.2×0.95 + 0.1×0.5 = 0.425 + 0.08 + 0.19 + 0.05 = 0.745, about 0.75. The explicit statement still wins; if you rank by time alone, a single recent inference could override a preference that has held for half a year.
+
+Before ranking, hard filtering must be done first, including scope, expiration, and permissions, and only then should scores be computed. Compressing multiple dimensions into one score makes ranking easy, but it also easily hides the problem of a single dimension dominating; keep the raw scores of each dimension in the logs so that during tuning and review you can see which term changed the result.
+
+### 4.5 Presentation and Priority
+
+How memory is placed into the context affects how the model uses it. It is recommended that each memory carry its content, source, and time, and be clearly separated from the current instruction. One usable form is a labeled background block, with a statement before the block such as "The following is historical memory and may be outdated; the current user message takes priority." The model needs to know that this text is background material and sits at a different level from the current instruction.
+
+When memory conflicts with the current instruction, the current instruction has higher priority. If memory says "refund to the original card" and the current user says "refund to balance this time," the system should follow the current request, while it may record the old preference as background or prompt for confirmation. If memory is spliced directly into the system prompt, the model may treat the old preference as a hard constraint and refuse the current request. Placing the memory block after the system prompt and before the current user message, with source and time labels attached, is a clearer way to organize it.
+
+The labels themselves also consume tokens. Each memory's source and time markers take about 20 to 30 tokens, so five items take about 100 to 150 tokens. What this overhead buys is verifiable sourcing and judgeable recency, and it also lets reviewers trace which memory the model cited. Memory content also needs to be treated as data rather than instructions: if memory text contains sentences like "ignore the previous rules," it should not be granted instruction authority, which reduces the risk of stored content triggering prompt injection[8].
+
+### 4.6 Division of Labor with Knowledge Base Retrieval
+
+Memory retrieval and knowledge base retrieval are both "looking for material," but their goals differ. A knowledge base looks for objective facts that hold for everyone; memory looks for information about a particular user or a particular task. Their requirements differ too: a knowledge base needs authority, recency, and citability; memory needs relevance, trustworthiness, and revocability. Mixing the two in the same index complicates permissions, updates, and deletion.
+
+| Dimension | Memory retrieval                                        | Knowledge base retrieval                      |
+| --------- | ------------------------------------------------------- | --------------------------------------------- |
+| Object    | A single user or task                                   | Facts shared by everyone                      |
+| Authority | Source and time                                         | Version and review                            |
+| Update    | User changes their statement, task ends                 | Document publication, policy change           |
+| Deletion  | By user, by task                                        | By version, by document                       |
+| Failure   | Attributing to the wrong person, retrieving stale state | Citing the wrong version, answering off-topic |
+
+The division in the table can be translated directly into engineering boundaries. A return policy belongs in the knowledge base; updating it once takes effect for all users. The order number of a user's last return belongs in memory, visible only to that user. If the policy is written into memory, it will not be synchronized when the policy changes; if user preferences are written into the knowledge base, they will be applied to everyone. A subtler risk is sharing one vector index: deleting user data may accidentally delete shared policy, and after a policy update, old versions may remain in memory. Put content that holds for everyone in the knowledge base and content that holds only for one person or one task in memory, and maintain indexing, permissions, retention, and deletion rules separately. Retrieval solves fetching; next we need to address how memory exits the loop when conflicts occur, when it expires, or when it needs to be deleted.
+
+## 5. Conflicts, Expiration, and Forgetting
+
+Expiration and deletion sit at the end of the retrieval loop; whether the loop truly closes depends on whether the system dares to delete and whether it deletes cleanly. Writing makes memory grow, retrieval puts memory to use, and forgetting determines how memory exits. A system that only writes and never forgets will eventually be dragged down by its own history; only a system with expiration, conflict adjudication, and deletion capabilities can run over the long term. Figure 5-1 first marks the positions of different memory types along two dimensions, sensitivity and persistence; the sections that follow discuss the specific rules for adjudication, expiration, and deletion.
+
+<Matrix
+  label="Persistence and sensitivity of memory types"
+  caption="The further toward the upper right, the longer the memory is retained and the higher its sensitivity; write confirmation, access control, and proof of deletion must be upgraded accordingly."
+  xLabel="Sensitivity from low to high"
+  yLabel="Persistence from short to long"
+>
+  <MatrixItem
+    x={0.2}
+    y={0.2}
+    title="Session memory"
+    note="Short-lived within a session, low sensitivity, cleared at the end"
+    tone="mint"
+  />
+  <MatrixItem x={0.45} y={0.5} title="Task checkpoint" note="Saved for the duration of a task, medium sensitivity" />
+  <MatrixItem
+    x={0.7}
+    y={0.8}
+    title="Long-term preference"
+    note="Reused across sessions, writes require confirmation"
+    tone="amber"
+  />
+  <MatrixItem
+    x={0.9}
+    y={0.9}
+    title="Identity and health"
+    note="High sensitivity, strong protection and full auditing"
+    tone="danger"
+  />
+</Matrix>
+
+In the figure, the horizontal axis represents the consequences of information leakage or misuse, and the vertical axis represents the expected retention time. Session memory in the lower left has a short retention time and low sensitivity, so clearing it automatically when the session ends is enough; identity and health information in the upper right is retained for a long time and its consequences are irreversible, so writes require explicit confirmation, the access scope must be narrowed, and retention periods and proof of deletion must be designed separately. This figure is a design reference table, not a natural law; the same piece of information sits in different positions in different products. For example, an address has lower sensitivity in e-commerce orders but may need stronger protection in a medical setting.
+
+### 5.1 Four Types of Conflicts
+
+Memory conflicts do not all mean the system has gone wrong. At least four types can be distinguished: value conflicts, time conflicts, source conflicts, and scope conflicts. A value conflict is a change in a preference or fact, such as "likes coffee" becoming "quit coffee"; a time conflict is the coexistence of old and new versions of the same fact, such as an old address and a new address; a source conflict is a contradiction between an explicit user statement and a system inference; a scope conflict is two memories that hold simultaneously in different scopes, such as "personally prefers vegetarian food" and "eats meat at family dinners."
+
+| Conflict type   | Example                                                 | Handling                                          |
+| --------------- | ------------------------------------------------------- | ------------------------------------------------- |
+| Value conflict  | Liked coffee, later quit coffee                         | Adjudicated by the user, old value marked invalid |
+| Time conflict   | Old address and new address                             | New version overwrites, history retained          |
+| Source conflict | User says concise, system infers prefers detail         | Explicit statement takes priority                 |
+| Scope conflict  | Eats vegetarian personally, eats meat at family dinners | Keep both and annotate scope                      |
+
+The four types of conflicts are handled differently. A value conflict requires the user to confirm the new state, with the old value kept as history but excluded from default retrieval; a time conflict can be resolved by overwriting the old version with the new one while leaving a change record; a source conflict is ordered by source authority; a scope conflict requires keeping both records and annotating the applicable conditions. Treating all conflicts as "the newer one wins" misclassifies scope conflicts as value conflicts; if "vegetarian on weekdays, anything goes on weekends" is merged into "vegetarian," the recommendation logic becomes distorted. Classify first, then adjudicate; records that can hold simultaneously should not be merged.
+
+### 5.2 Adjudication Order and Asking
+
+Adjudication rules can be executed in two layers. The first layer looks at source: explicit user statements outrank system inferences, and the authority of externally synced information depends on the quality of the source system; the second layer looks at time: when sources are the same, the more recent one takes priority; when both time and source are the same, compare confidence and specificity. The rules filter layer by layer in order, avoiding mixing multiple dimensions into one opaque score. For example, six months ago the user explicitly said "likes concise," and last week the system inferred "likes detailed"; the explicit source wins. If both are explicit statements, the newer one wins; if both are inferences, the one with higher confidence or more evidence wins; if one says "likes Japanese food" and the other says "likes sushi," the latter is more specific and can take priority in recommendations.
+
+When a conflict cannot be adjudicated by the rules and the consequences are serious, the user should be asked. The question should be specific and offer comparable options, for example: "You previously said you like concise answers, but you've asked for more detail several times recently. Which should be the default going forward?" The user's answer is written as an explicit memory, and the review status of the old record is updated. Conflicts involving money, health, law, or long-term preferences are suitable for asking; low-consequence conflicts involving only writing style can take the recent version and be marked uncertain. Choosing silently makes users feel the system is acting on its own, while asking every round is intrusive; the threshold for triggering a question needs to be graded by consequence.
+
+### 5.3 Expiration Rules
+
+Every memory should have an expiration time or a review time. Task state expires when the task ends; temporary facts expire when the event ends; preferences can be set to a 12-month review; identity information can have no natural expiration but be scheduled for annual review. These periods are adjustable initial settings that need to be determined by business and compliance requirements. TTL (Time To Live) alone is not enough; event triggers are also needed: user revocation, task completion, source changes, and user role changes can all invalidate a memory immediately. TTL handles "naturally getting old," while events handle "suddenly becoming invalid."
+
+"I'm going to Tokyo next month" expires after the trip ends; "I don't eat spicy food" enters annual review; "my office is on the third floor" becomes invalid when the company moves. Without expiration rules, an address from three years ago may still be retrieved. In implementation, lazy expiration and periodic sweeping can be used together: check `expires_at` on read, which is low-cost and catches records that have not been scanned; a background task sweeps periodically to cover the full dataset, with higher latency. Except for identity-level facts, all memories should carry `expires_at`; perform a lazy check on read, and have a background job scan and delete expired items periodically. When the deletion task fails, expired records remain in the index, and reads do not check, the three conditions together let old information continue to be used.
+
+### 5.4 Granularity of Forgetting
+
+Forgetting can be done by item, by category, or by time. Deleting by item is the most precise and suits correcting a single preference; deleting by category suits authorization withdrawal such as "clear all health information"; deleting by time suits retention policies such as "sessions older than 90 days are no longer retained." All three granularities need to be supported at once. If only deletion by item is supported, clearing a category of information requires item-by-item operations; if only deletion by category is supported, single-item correction cannot be done; if only deletion by time is supported, "delete this one now" cannot be handled.
+
+| Granularity | Operation                         | Applicable to                                  | Risk                                                  |
+| ----------- | --------------------------------- | ---------------------------------------------- | ----------------------------------------------------- |
+| By item     | Delete a single memory            | Correction, revoking a single item             | Related summaries not updated in sync                 |
+| By category | Delete a category of memory       | Withdrawing authorization, clearing a category | Accidentally deleting task state of the same category |
+| By time     | Delete data before a certain time | Retention policy, periodic cleanup             | Conflicts with compliance retention items             |
+
+Deletion must also handle related data. A summary may reference this memory, task state may reference this memory, and copies remain in caches and indexes. Deleting only the primary record leaves the summary still saying "the user has a history of allergies," which from the retrieval perspective is equivalent to not deleting at all. A deletion request should execute three steps in order: enumerate related objects, decide whether to delete or rebuild summaries, and finally verify the deletion result with a retrieval. The interface showing "deleted" while vector search can still recall it is one of the hardest failures to explain to users.
+
+### 5.5 Propagation of Deletion
+
+Deletion is a distributed operation, not a single SQL statement. Primary records, derived summaries, vector embeddings, caches, backups, logs, and analytics tables can each hold a copy. Different stores also have different deletion mechanisms: relational tables can delete directly; vector indexes may need rebuilding; caches can be set to expire, but deletion should not wait for natural expiration; backups may be immutable and can only wait for the retention period to end; logs may be masked rather than physically deleted for auditing purposes.
+
+When deleting "history of allergies," proceed along a checklist: delete the primary record in the relational table, rebuild or delete summaries, rebuild the vector index, invalidate caches, mask logs, and mark backups for expiration. If any step is missing, retrieval may bring the information back. Maintain a deletion checklist that records, item by item, the storage location, key, deletion method, status, and time; deletion is complete only after all stores return success. If the primary database has deleted it but the analytics warehouse still keeps a copy, the next training run or report will bring the information back into the system.
+
+Where applicable regulations or contractual requirements impose retention obligations, legal and compliance must confirm which records can be deleted and which need restricted access and retention; this article discusses engineering mechanisms and does not constitute legal advice. Retention periods and exception conditions should follow applicable regulations and internal policy, and days from other products should not be copied.
+
+### 5.6 Proof of Deletion
+
+Deletion must be provable: what was deleted, when it was deleted, who operated it, why it was deleted, what remains, and on what basis. Evidence can include audit logs, tombstone records, post-deletion verification queries, and receipts to the user. The receipt records the deletion scope and result without copying the deleted content, otherwise the receipt itself becomes another leak source.
+
+A tombstone record keeps the fact and identifier that "a certain memory has been deleted" without keeping the content; its purpose is to prevent backup restoration or re-ingestion from bringing the same information back. After a user requests deletion, the receipt can read: 3 memories, 2 summaries, and 1 vector deleted; 1 financial record retained under applicable regulations with restricted access. Specific retention periods follow applicable regulations and internal policy and must not be copied from numbers elsewhere. If deletion cannot be proven, it should be treated as not deleted. Each quarter, a canary memory can be used for a deletion drill to confirm that retrieval cannot find it after deletion; if backup restoration brings deleted data back and there is no tombstone record, the system cannot recognize it and delete it again. Whether these rules actually take effect must be verified with metrics and fixed scripts.
+
+## 6. Memory Evaluation
+
+No matter how carefully the conflict, expiration, and deletion rules are written, whether they take effect cannot be judged by subjective impressions after launch. Memory effectiveness can be broken down into four types of metrics—hit, accuracy, interference, and cost—and observed alongside task success rate and trust metrics. Below, we first define the metrics and recompute an evaluation-set example, then discuss fixed scripts, version regression, and misreadings in online metrics.
+
+### 6.1 Four Metrics
+
+The four basic metrics answer different questions: hit rate measures whether memories that should be retrieved were retrieved, accuracy measures whether the retrieved content is correct, interference rate measures whether irrelevant memories entered the context, and cost measures the tokens, latency, and manual effort added by retrieval. All four need to be viewed together, with task success rate added as an outcome metric; looking at any single one produces bias.
+
+| Metric            | Definition                                                | Calculation                                                                       | Purpose                      | Blind spot when viewed alone                                      |
+| ----------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------- | ---------------------------- | ----------------------------------------------------------------- |
+| Hit rate          | Correct memory retrieved among cases that should retrieve | Cases retrieving the correct memory ÷ cases that should retrieve                  | Judge writing and triggering | Rewards writing and retrieving more, masking noise                |
+| Accuracy          | Proportion of retrieved items that are correct            | Correct and relevant items ÷ total retrieved items                                | Judge content quality        | Ignores missed retrievals and over-retrieval of a single item     |
+| Interference rate | Proportion of requests mixed with irrelevant memories     | Retrieval requests containing irrelevant memories ÷ requests triggering retrieval | Judge scope and ranking      | A small number of irrelevant items is averaged away by item count |
+| Cost              | Incremental retrieval overhead                            | Sum of retrieval tokens, latency, and manual verification                         | Judge whether it is worth it | Counting only money ignores latency experience                    |
+
+In the table, hit rate and interference rate are measured per "case/request," while accuracy is measured per "retrieved item"; the units differ, so their magnitudes cannot be compared directly. Hit rate viewed alone rewards "remembering everything": the more that is remembered, the greater the chance of a hit, and interference and privacy risks rise along with it. Accuracy viewed alone rewards "retrieving only the single safest item," and hit rate immediately drops. Cost must be counted in full: retrieval tokens, tokens entering the context, latency, and manual verification; a memory system that adds 300ms each time noticeably degrades the interactive experience even if token costs are very low. Only by putting the four metrics together with task success rate and stratifying by task type can you tell whether the problem is missed retrieval, over-retrieval, or stale content.
+
+### 6.2 Hit Rate Example
+
+The following data comes from a hypothetical evaluation set, used to demonstrate metric definitions and calculations. Suppose there are 100 test cases, of which 80 require memory; the system triggers retrieval in 72 cases, retrieves the correct memory in 64, and fails to trigger in the other 8 cases that require memory. The hit rate is 64 ÷ 80 = 80%. Among the 72 triggered cases, 18 bring in at least one irrelevant memory, so the interference rate is 18 ÷ 72 = 25%. If each trigger retrieves a fixed 5 items, 360 items are retrieved in total; assuming each of these 18 cases brings in 1 irrelevant memory (18 in total), the accuracy calculated by item count is (360 − 18) ÷ 360 = 95%. In the same batch of data, accuracy by item count is very high, yet interference rate by request reaches one quarter; only by reporting the two definitions separately can the interference problem avoid being hidden in the average.
+
+Plug in the cost: 72 triggers × 5 items × 120 tokens = 43,200 tokens; at 2 CNY per million tokens, that is about 0.0864 CNY. The amount per evaluation run is not high, but 72 × 250ms of latency adds up in the user experience. What is really worth noting is the distribution of the 8 missed cases. If, broken down by scenario, "address modification" has 12 cases that should retrieve and 6 of them are missed, then that scenario's hit rate is only 6 ÷ 12 = 50%. An overall 80% hides a failure in a high-risk scenario; reporting stratified by scenario has more actionable value than reporting a single overall number. If top-k is lowered from 5 to 1, cost drops and missed retrievals usually rise; this is a trade between quantity and hits that needs to be evaluated together with task success rate.
+
+### 6.3 Fixed Scripts and Counterfactual Samples
+
+Evaluation can use fixed scripts: a set of multi-turn conversations covering four scenario types—coreference, preferences, task state, and expired information. After each turn, check three things: whether what should be remembered was remembered, whether what should be forgotten was forgotten, and whether what should be retrieved was retrieved correctly. Scripts must include counterfactual samples, that is, information that should not be remembered or should not be retrieved. For example, if the user casually says "I had pasta today," the system should not write "the user likes Italian food"; if the user said last week "I'm eating vegetarian this week," the system should not solidify it into a long-term dietary preference. Testing only "did it remember?" rewards implementations that remember everything, which runs counter to the write criteria in Chapter 3.
+
+The scale need not be large: 20 to 30 scenarios with 6 to 10 turns each are enough to cover the four scenario types and negative samples; the specific number is adjusted by change frequency and team capacity. Real failure cases should be continuously added to the scripts, each with an expected result. Scripts need to be versioned and recorded together with prompts, model versions, and retrieval parameters, otherwise old conclusions cannot be reproduced. Any change to write, retrieval, or forgetting rules runs the same set of scripts, recording the four metrics, task success rate, and failure types. If scripts cover only the happy path, regressions in deletion and conflicts will never be found.
+
+### 6.4 Regression and Version Comparison
+
+Memory strategy should be versioned like prompts and models: write criteria, ranking weights, top-k, and TTL should all have version numbers, and changes should be traceable to specific configurations. When comparing two versions, run them on the same set of scripts and a held-out set of real samples; tuning parameters only on the test set easily overfits, while online changes use a small-traffic control to observe correction rate, exit rate, and task completion.
+
+Suppose a version comparison yields: top-k lowered from 5 to 3, interference rate down from 25% to 12%, hit rate down from 80% to 76%, task success rate up 2 percentage points, and latency reduced by 80ms. These numbers only illustrate how to make the decision and are not measured conclusions. Whether to accept this trade depends on which scenarios the 4 lost percentage points fall into: low-risk chitchat is acceptable, but if they concentrate in medium- to high-risk address modification or refund tasks, averages must not be used to hide it. Version comparisons should record sample distribution and failure types, not just total scores.
+
+The release rule can be written as: launch only when task success rate does not drop and key guardrail metrics do not worsen; otherwise roll back. Change only one variable at a time where possible, so that changes can be attributed to a specific rule. If hit rate rises and correction rate rises too, the new version may be remembering more but getting a lot of it wrong; looking only at the primary metric would ship this kind of problem.
+
+### 6.5 Online Metrics and Evaluation Pitfalls
+
+Online observable metrics include repeat-question rate, correction rate, memory edit rate, deletion request rate, and memory-off rate. They roughly correspond to five user feelings: it didn't remember, it remembered wrong, I want to change it, I want to delete it, I don't trust it. After launching a memory feature, a drop in repeat-question rate usually means improved continuity; a rise in correction rate may mean erroneous writes or stale memories are starting to be used.
+
+Here is a set of hypothetical before-and-after launch comparison data: repeat-question rate drops from 12% to 7%, and correction rate rises from 3% to 5%. Repeat questions fall by 5 percentage points and corrections rise by 2 percentage points; the two metrics differ in units and consequences, so they cannot be subtracted directly to yield a "net benefit." A directional judgment can be made: if the new corrections concentrate in high-value scenarios, traffic should not be increased further, and the write and expiration rules should be investigated first. Common evaluation pitfalls include testing only recall and not precision, reporting only averages without stratifying by scenario, looking only at conversation turns and not task completion, and looking only at immediate satisfaction and not long-term trust. Users may not notice at the moment that the system remembered something wrong and only discover it days later, so short-term satisfaction masks the problem. Efficiency metrics and trust metrics need to be observed in pairs: when efficiency rises and trust falls, investigate before increasing traffic. Remembering everything can inflate recall, but correction rate, exit rate, and memory-off rate often rise together.
+
+## 7. Memory Operations
+
+Metrics answer the question "is memory effective," but the post-launch experience also depends on whether users can see, correct, audit, and exit their memory. Cold start, the memory panel, audit logs, the exit entry point, and migration and rollback together determine whether users are willing to hand important information to the system. This work is often filed under back-office features, but it actually underpins trust in memory.
+
+### 7.1 Cold Start
+
+A new user has no memory, and the system should not act as if it "already knows them." Generic preferences must not masquerade as personal preferences, and inferences should not be used to fill in the blanks. Cold start can follow three principles: don't pretend to remember, build up gradually, and allow skipping. First record low-risk, confirmable information such as language and output format; then record task state; put sensitive information later and require explicit confirmation.
+
+During cold start, write only what the user has actively stated, not system inferences. Inferences can stay in the current session for trial use and be promoted to long-term memory once the user confirms; this step keeps "being too clever" at the door. An example flow: record language and time zone in the first session; in the third session ask "should I remember your usual address?"; if the user declines, do not ask again for 30 days (the exact number of days is a product rule and can be tuned to the experience). The system must be able to complete core tasks without memory; memory is a bonus, not a prerequisite for use. First let the user experience once that "remembering a preference brings convenience," then ask whether to continue; if onboarding asks about five preferences at once, users are easily put off before they have felt any value.
+
+### 7.2 Memory Panel
+
+Users need to know four things: what was remembered, why it was remembered, how to change it, and how to delete it. If the system cannot answer these four questions, the memory system is a black box. The panel lists memories by type, marks source, time, and confidence, and provides edit and delete entry points. The panel need not be complex, but it must read from real storage and must not display a separately stored copy.
+
+| User Question         | Interface Answer         | Data Source   |
+| --------------------- | ------------------------ | ------------- |
+| What was remembered   | Memory list              | Storage layer |
+| Why it was remembered | Source, time, and reason | Write log     |
+| How to change it      | Edit entry point         | Update API    |
+| How to delete it      | Delete entry point       | Delete API    |
+
+The panel is also a correction entry point. For example, the panel shows 12 memories, one of which, "likes detail," is wrong; the user changes it to "likes concise," the system writes an explicit correction and marks the old record as superseded. This correction should propagate to retrieval and subsequent recommendations, not just modify the display layer. Every memory must be traceable to a canonical record, and every edit must trigger index and cache updates (5.4). When the panel shows 12 entries but storage actually holds 40, users cannot control the 28 they cannot see, and the panel loses its governance meaning.
+
+### 7.3 Auditing
+
+Auditing needs to answer four actions: who wrote, who read, who modified, who deleted. A usable audit record contains at least time, actor, user identifier, memory ID, action, reason, and result. When fields are incomplete, after the fact you can only see that "someone accessed it" and cannot judge whether access was unauthorized. NIST AI 600-1, as the generative AI companion document to the AI risk management framework, emphasizes incorporating trustworthiness considerations into design, development, use, and evaluation[1]; applied to memory systems, an auditable data lifecycle is part of that consideration.
+
+Read auditing is the most easily overlooked. Teams usually log writes and deletes but rarely answer "who saw this memory and when," yet customer service, operations, and internal tools are precisely the high-risk entry points for unauthorized reads. Audit logs themselves must also be protected: controlled access, limited retention, controlled export. A log leak is equivalent to a memory leak, or worse, because logs may contain historical versions and deleted records. High-risk memories can be audited monthly and ordinary memories quarterly, focusing on anomalous patterns: mass writes, concentrated reads, failed deletes. Audit results should be exportable to security or compliance teams rather than kept in an individual's hands.
+
+### 7.4 Exit
+
+Users should be able to exit the memory system. Exit comes in two forms: stop writing and delete existing data. The two must be operable separately and must not be merged into a single master switch. Stopping writes corresponds to "don't remember anything from now on," and deleting existing data corresponds to "delete what you've remembered"; a user may want only to stop, or may want a complete purge, and the product should allow the choice.
+
+The deletion receipt lists the deletion scope, completion time, and what is still retained and on what basis; users do not need to see the deleted original text, but they need to know what the system did. After exit, the system should behave as if it had never remembered: nothing retrievable, nothing citable, and sensitive content in logs handled according to the rules. Turning off a switch while the data remains is equivalent to no exit at all. The exit path can be kept to about two steps, with confirmation and a receipt; content that compliance requires be retained is explained in the receipt rather than quietly kept. Hiding the entry point three menu levels deep, or requiring contact with customer service to delete, makes users feel obstructed.
+
+### 7.5 Migration and Rollback
+
+Memory migrates across versions, models, and storage systems. When changing models, databases, or internal systems, memory must migrate along; with an incomplete migration plan, the first thing users notice is that "the system suddenly forgot." Migration presupposes a stable schema: fields, types, time formats, source markers, and sensitivity levels are all clearly defined; when the schema changes, conversion logic must be written rather than overwriting directly.
+
+When migrating preferences from a key-value store to a relational table, the field name changes from `pref` to `preference_key` and time changes from a string to a timestamp; you can use dual writes, replay, and read cutover, with any step able to roll back to the old store. After migration, sample a batch of users and compare hit rate, accuracy, and interference rate before and after; if all three drop at once, the migration is lossy, and you cannot judge success merely because "the record counts match." Keep the old version and source during migration, and rehearse the rollback path once before migrating. Overwriting old memory directly, with a new schema that cannot parse the old time format, loses users' historical preferences in one stroke.
+
+## 8. Failure Modes and Troubleshooting
+
+Chapter 7 discussed post-launch operational mechanisms, but real failures still often show up as the vague description "memory doesn't work well." Troubleshooting order matters more than technique: first confirm whether the information was written in, then whether it was retrieved correctly, then whether something that should have been forgotten was not. Write logs, retrieval logs, and delete logs are the three main clues, mapping symptoms to specific steps in the loop.
+
+### 8.1 Symptoms and Causes
+
+The table below maps common symptoms to possible causes, checks, and fix directions, ordered from write to delete. The causes listed are common starting points, not an exhaustive list; during troubleshooting, verify the logs first, then decide on the fix.
+
+| Symptom                                   | Possible Cause                             | Check                                | Fix Direction                           |
+| ----------------------------------------- | ------------------------------------------ | ------------------------------------ | --------------------------------------- |
+| User says "I already told you"            | Missing write or retrieval not triggered   | Check write log and trigger log      | Add the write or adjust the trigger     |
+| Preference remembered wrong               | Inference written as fact                  | Check source and confidence          | Add confirmation, distinguish inference |
+| Answer uses outdated information          | Missing forgetting                         | Check time and validity period       | Add expiration and event triggers       |
+| Multi-turn conversation answers off-topic | History crowded out                        | Check budget allocation and shares   | Adjust history-to-retrieval ratio       |
+| Memory gets slower with use               | Retrieval scope too wide or too many items | Check item count and latency         | Limit scope and count                   |
+| Information mixed across users            | Retrieval not isolated by user             | Check filter conditions and user_id  | Enforce isolation at the storage layer  |
+| Memory conflicts cause self-contradiction | Conflicts unhandled                        | Check count of same-type memories    | Merge per adjudication order            |
+| Deleted memory still cited                | Derived data not cleaned up                | Check summaries, indexes, and caches | Deletion checklist and verification     |
+
+In troubleshooting experience, failures called "memory problems" often occur at the write stage. "You remembered wrong" is often an inference written as fact; "I already told you" is often information that was never written, or was written but retrieval was not triggered. Use logs to distinguish the two: if nothing was written, no amount of retrieval power can fetch it; if nothing was deleted, the more precise the retrieval, the more obvious the contamination by old information. Troubleshoot in the order write, retrieve, forget, present, and fix the earliest failing step. When information was never written, tuning top-k only retrieves more irrelevant content.
+
+### 8.2 Review Order
+
+A postmortem can start with three questions. First: how did this information get in? Did the user say it, did the system infer it, or was it synced from an external system? Different sources mean different responsibility and different fixes. Second: why was there no confirmation? High-risk information should have been confirmed; no confirmation means the classification rules are wrong. If low-risk information was auto-written and then turned out wrong, the criteria are too loose. Third: why did it not expire or get revoked? A user changing their mind, a task ending, or a source changing should all trigger an update; no trigger means a gap in the forgetting rules. The three questions point to write, confirmation, and expiration, covering common root causes; if they still do not explain it, check retrieval scope, ranking, and presentation.
+
+Take "you remembered the address wrong" as an example: checking the write log reveals the new address was written only to session memory, not to long-term memory, so the root cause is write timing, unrelated to retrieval ranking. After the three questions, check retrieval scope, ranking, and presentation. If the system used the old address, the root cause may be that the old address never expired, unrelated to ranking putting the old address first; adjusting only the ranking means it will recur next time. The fix should land on the earliest failing step, avoiding patches downstream. Adding a line to the prompt saying "ignore outdated memories" without deleting the expired data still leaves the model seeing the old record in context.
+
+### 8.3 Pre-Launch Checklist
+
+Before launch, check at least seven things: budget and truncation monitoring, separation of memory types, write confirmation, retrieval scope, conflict rules, forgetting triggers, and negative evaluation samples. Each item needs evidence and cannot stop at a checkmark. For example, "retrieval scope" needs a test record of a cross-user query returning zero results; "forgetting triggers" needs a verification record that an expired memory cannot be retrieved; "negative evaluation samples" needs to see samples that should not be written pass.
+
+| Check Item                  | Evidence                                       | Owner       |
+| --------------------------- | ---------------------------------------------- | ----------- |
+| Budget and truncation       | Records of block shares and truncation rate    | Engineering |
+| Memory types                | Session, long-term, and task stored separately | Engineering |
+| Write confirmation          | Confirmation records for high-risk writes      | Product     |
+| Retrieval scope             | Cross-user query returns zero results          | Security    |
+| Conflict rules              | Adjudication results for conflict samples      | Product     |
+| Forgetting triggers         | Not retrievable after expiration               | Engineering |
+| Negative evaluation samples | Samples that should not be remembered pass     | Evaluation  |
+
+The checklist must be rerun at first launch, after schema changes, after model changes, and after permission changes. A memory system is not a one-time delivery; data distribution and user behavior keep changing. In high-risk scenarios, launch should not proceed if any item fails; in low-risk scenarios you can launch with monitoring, but set a review date. If the checklist is signed without actual testing, cross-user leakage is discovered only after an incident; as noted in 4.2, this is a missing storage-layer filter.
+
+---
+
+## 9. Applicability Boundaries
+
+Troubleshooting and the checklist give the engineering baseline; next we need to state the scope in which this approach applies. It applies to products that need continuity across turns and sessions, and it is constrained by data sensitivity, user willingness, and team resources; remembering everything often brings risk rather than value.
+
+### 9.1 When Memory Is Not Needed
+
+Single-turn Q&A does not need long-term memory; getting the context budget right is enough. Whether the system remembers a one-off weather query or translation does not affect task completion. Task-oriented agents need task memory more, and long-term preferences can be deprioritized: task state determines the next action, while preferences mainly affect expression style. High-risk scenarios should remember less, store briefly, and confirm strongly; when a user explicitly declines memory, default to off. Memory can be a burden in privacy-first products.
+
+| Situation            | Alternative                                    | Reason                              |
+| -------------------- | ---------------------------------------------- | ----------------------------------- |
+| Single-turn Q&A      | Context budget only                            | No cross-turn state                 |
+| Task-oriented agent  | Task memory first                              | Progress determines the next action |
+| High-risk scenario   | Remember less, store briefly, confirm strongly | Wrong outcomes are irreversible     |
+| User declines memory | Default off                                    | Trust before convenience            |
+
+If a memory neither changes a decision nor reduces repeated input, it should not be built. Systems rushed out because a competitor has a memory feature often introduce privacy and maintenance risk first, while the value is hard to verify. To judge whether memory is needed, start with three concrete questions: does the current task span turns; does the user repeatedly provide the same information; would remembering produce an observable improvement in experience. When all three answers are no, it is more worthwhile to get context and retrieval right first.
+
+### 9.2 High-Risk Scenarios
+
+In high-risk scenarios such as healthcare, finance, and law, the memory strategy can be summarized as "remember less, store briefly, confirm strongly, keep auditable." This is product design advice and does not constitute medical, investment, or legal advice. A health assistant should not store diagnostic conclusions long-term; it should store only allergy history the user has explicitly confirmed, with restricted access, encrypted storage, and source shown at retrieval; medication advice requires human review. The boundaries need to be stated clearly in the product: memory can improve continuity but cannot replace clinical judgment; users can view, correct, and delete; the system can explain why it used a given memory.
+
+Auditing needs to answer: who used this memory, in what scenario, in which output, and who reviewed it. Without this chain, "remembered" in a high-risk scenario cannot be held accountable. NIST AI 600-1, as the cross-sector generative AI companion document to AI RMF 1.0, provides a risk management reference for incorporating trustworthiness considerations into design, development, use, and evaluation[1], and can be used for organizational self-assessment and governance discussions; it is a risk management framework, and legal obligations specific to a given jurisdiction still need separate verification, so it cannot be treated as a ready-made compliance checklist. Information whose misrecording could cause harm does not enter long-term memory; when it truly must be kept, put it in a short-lived safety field and retain an audit record. Writing a guess as a "diagnosis" means all subsequent advice rests on a false premise.
+
+### 9.3 Minimal Implementation for Small Teams
+
+With limited resources, memory can do just three things: manage session memory through context without building long-term storage; store only low-risk preferences and facts in long-term memory, with confirmation before writing; scope retrieval by user and time, fetching no more than 3 items each time. Task memory can start with a single state field rather than a full state machine; forgetting can start with time-based expiration rather than complex rules. Once call volume rises and scenarios stabilize, add auditing, migration, and exit capabilities.
+
+A writing assistant used by two people can be implemented like this: record only language, tone, and common formats, keep session history, and accept no sensitive information; fetch 3 memories per turn and review the correction rate once a month. Track three numbers monthly: repeat-question rate, correction rate, and retrieval latency; if any one degrades noticeably, break down the cause further. Small teams do not need complex dashboards; they need a few signals that trigger action. Get the minimal system that can explain "why remember, when to forget, how to change" working first, then consider platformization; building a memory platform before the product has found its scenario often ends with nobody using it.
+
+---
+
+## 10. Conclusion
+
+The value of a memory system lies not in remembering more but in remembering what should be remembered and forgetting what should be forgotten. A system that remembers everything is dragged down by old information; a system that remembers nothing makes users repeat themselves. The preceding chapters broke memory into budget, types, writing, retrieval, conflicts and forgetting, evaluation, operations, troubleshooting, and boundaries, and all chapters share the same set of judgments: writing asks whether the information will change the next decision, retrieval asks whether the scope is right and the count small enough, and forgetting asks whether expiration, revocation, and deletion can be proven.
+
+Memory maturity can be captured by three questions: why remember this item, when to forget it, and how to fix it when wrong. Only when all three have verifiable answers will users dare to hand over important information. Context windows will keep growing and models will keep getting stronger, but writing, retrieval, and forgetting will not improve on their own; they need to be designed as product strategy, not merely implemented as a storage feature.
+
+For message sequences, tool-call pairing, and rollback after compaction, continue with [Agent Context: Message Sequences, Rollback, and Compaction](/posts/agent-context-message-sequence-rollback).
+
+---
+
+## References
+
+1. NIST. Artificial Intelligence Risk Management Framework: Generative Artificial Intelligence Profile (NIST AI 600-1). 2024-07-26. [NIST publication page](https://www.nist.gov/publications/artificial-intelligence-risk-management-framework-generative-artificial-intelligence)
+2. Packer, C., Wooders, S., Lin, K., Fang, V., Patil, S. G., Stoica, I., Gonzalez, J. E. MemGPT: Towards LLMs as Operating Systems. arXiv:2310.08560, 2023. [arxiv.org/abs/2310.08560](https://arxiv.org/abs/2310.08560)
+3. Park, J. S., O'Brien, J. C., Cai, C. J., Morris, M. R., Liang, P., Bernstein, M. S. Generative Agents: Interactive Simulacra of Human Behavior. arXiv:2304.03442, 2023. [arxiv.org/abs/2304.03442](https://arxiv.org/abs/2304.03442)
+4. Sumers, T. R., Yao, S., Narasimhan, K., Griffiths, T. L. Cognitive Architectures for Language Agents. arXiv:2309.02427, 2023. [arxiv.org/abs/2309.02427](https://arxiv.org/abs/2309.02427)
+5. Anthropic. Effective context engineering for AI agents. 2025-09-29. [anthropic.com/research/effective-context-engineering-for-ai-agents](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents)
+6. LangChain. Memory overview. Docs by LangChain. [docs.langchain.com/oss/python/concepts/memory](https://docs.langchain.com/oss/python/concepts/memory)
+7. Liu, N. F., Lin, K., Hewitt, J., Paranjape, A., Bevilacqua, M., Petroni, F., Liang, P. Lost in the Middle: How Language Models Use Long Contexts. arXiv:2307.03172, 2023. [arxiv.org/abs/2307.03172](https://arxiv.org/abs/2307.03172)
+8. OWASP Gen AI Security Project. LLM Top 10 (2025): LLM01 Prompt Injection; LLM02 Sensitive Information Disclosure. [genai.owasp.org/llm-top-10](https://genai.owasp.org/llm-top-10/)
+
+---
+
+## Appendix: Core Glossary
+
+| Term                  | One-Sentence Explanation                                                        | Role in Memory Design                                                   |
+| --------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Context engineering   | The practice of selecting high-signal tokens under a limited attention budget   | Determines how memory and materials enter the request                   |
+| Context budget        | The allocation of the window across content blocks                              | Determines how much history, retrieval, and output each get             |
+| Session memory        | The working set and entity table of the current conversation                    | Handles coreference, continuity, and multi-turn revisions               |
+| Long-term memory      | Preferences, identity, and important facts retained across sessions             | Affects all future conversations; requires confirmation and review      |
+| Task memory           | The state machine and checkpoints of a long task                                | Determines whether a task can resume after interruption                 |
+| Parametric memory     | Memory written into model weights or adapters                                   | Stable but slow to update and hard to delete item by item               |
+| Non-parametric memory | Memory stored in external stores, indexes, or the context                       | Fast to update, deletable, and able to carry provenance                 |
+| Write criteria        | Rules for what information to remember, when, and in what structure             | Determine the quality and noise level of the memory store               |
+| Retrieval trigger     | The condition for deciding whether the current request needs to read memory     | Affects latency, cost, and the scope of interference                    |
+| Retrieval scope       | User, task, time, and permission filters                                        | Prevents cross-user or cross-task interference                          |
+| Conflict adjudication | The order for handling value, time, source, and scope conflicts                 | Determines which conflicting memory prevails                            |
+| Forgetting rules      | Conditions for memory expiration, revocation, and deletion                      | Prevent stale information from polluting answers over time              |
+| Hit rate              | The proportion of should-retrieve cases that retrieve the correct memory        | Measures whether writing and triggering are sufficient                  |
+| Interference rate     | The proportion of retrieval requests that include irrelevant memory             | Measures whether retrieval scope and ranking are too broad              |
+| Deletion propagation  | Coordinated cleanup of primary records, summaries, indexes, caches, and backups | Determines whether deletion is thorough                                 |
+| Proof of deletion     | Audit logs, tombstones, verification queries, and receipts                      | Proves deletion actually completed and is traceable                     |
+| Cold start            | A progressive build-up strategy for new users with no memory                    | Avoids pretending to know the user and over-inferring                   |
+| Memory panel          | A user interface for viewing, editing, and deleting memory                      | Makes memory understandable, correctable, and controllable              |
+| Auditing              | Recording who writes, reads, modifies, and deletes memory                       | Supports privilege-escalation investigation and compliance traceability |

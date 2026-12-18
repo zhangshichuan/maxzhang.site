@@ -1,0 +1,672 @@
+---
+title: 'RAG Knowledge Base: Ingestion, Chunking, and Governance'
+summary: 'Move the reliability of RAG forward to the ingestion layer: break down the knowledge base pipeline along collection, parsing, chunking, metadata, permissions, and deletion propagation; provide annotated parameter examples for chunk granularity, overlap, ingestion cost, staleness risk, and full rebuilds; and explain why retrieval parameters cannot fix missing or distorted chunks.'
+category: 'AI'
+tags: ['RAG', 'Knowledge Base', 'Document Chunking', 'Data Governance', 'Retrieval']
+author: 'Max Zhang'
+date: '2026-05-25'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+Retrieval-Augmented Generation (RAG) first finds relevant fragments from an external corpus and places them in the model's context before generating an answer. The original work by Lewis et al. describes RAG as a combination of pretrained parametric memory and external non-parametric memory: the parametric memory is a sequence-to-sequence model, and the non-parametric memory is a dense vector index accessed through a neural retriever, with generation conditioned on the retrieved passages[1]. This approach was later widely adopted for enterprise knowledge bases, customer service Q&A, and internal document assistants, but a system's performance after launch often depends on a question that comes earlier than model selection: whether the fragments entering the index faithfully preserve the structure and semantics of the source text.
+
+When discussing RAG, attention often centers on vector databases, embedding models, Top-k, reranking, and prompts. These components do determine ranking and presentation, but they cannot create content that is not already in the index. Barnett et al.'s empirical report on RAG systems in three different domains lists seven categories of failure points and notes that RAG inherits the inherent limitations of information retrieval systems while also depending on large language models; their two conclusions are that system validation is only truly feasible in operation, and that robustness evolves over time and cannot be completed once at design time[4]. Ingestion is therefore not a one-time data import task but a governance process that requires continuous maintenance and acceptance.
+
+This article does not compare vector databases or evaluate embedding models. The central question is: which steps set the ceiling of a knowledge base before launch, and how can those ceilings be accepted with reviewable evidence. NIST's 2024 Generative AI Profile, NIST AI 600-1, is a cross-sector companion document to the AI Risk Management Framework AI RMF 1.0; AI RMF 1.0 is explicitly voluntary and aims to help organizations incorporate trustworthiness considerations into the full process of design, development, use, and evaluation, while this profile develops the risk management context for generative AI[10]. This provides a risk management backdrop for the metadata, permissions, and deletion governance discussed below, but it is not itself a compliance certification checklist; legal or regulatory requirements still need professional review.
+
+In this article, Token refers to the tokens output by a model's tokenizer, and different models may tokenize differently; chunk refers to the smallest retrieval unit written to the index after splitting; embedding is the dense vector obtained by mapping text through an embedding model; Top-k refers to the number of candidate fragments returned by a single retrieval; Access Control List (ACL) records a subject's access permissions to documents or fragments; Optical Character Recognition (OCR) is used to extract text from scanned images. These concepts are used consistently in the following chapters.
+
+The rest of the article proceeds along the ingestion pipeline and its governance requirements. Chapter 1 breaks out the five-stage ingestion pipeline, explains how the ceiling is formed, and uses a worked example with labeled parameters to compare the costs of embedding, manual acceptance, and retrieval injection; Chapters 2 and 3 address parsing and chunking respectively, the two steps most easily underestimated before content enters the index; Chapters 4 and 5 discuss metadata and permissions, explaining why governance fields must be written at ingestion and why permissions must be filtered before retrieval; Chapters 6 and 7 turn to updates, deletions, versions, and quality metrics; Chapters 8 and 9 give failure troubleshooting, applicability boundaries, and a getting-started plan for small teams; Chapter 10 closes the article.
+
+---
+
+## 1. Ingestion Pipeline and Its Limits
+
+From entering the system to becoming a retrievable fragment, a document goes through multiple transformations, and the loss at each transformation does not necessarily appear in task logs. Only by splitting these transformations in order into five stages—collection, parsing, chunking, enrichment, and indexing—can we see at which step the knowledge base's ceiling is set. Along this pipeline, the following sections discuss each stage's failure modes, why retrieval tuning cannot repair upstream loss, how scale and rebuild strategy should match, where costs fall, and what results count as ingestion acceptance.
+
+### 1.1 The Five-Stage Pipeline
+
+The standard process for building an external knowledge index is described in RAG literature and engineering documentation. The original RAG work uses a dense vector index as non-parametric memory[1]; Anthropic's Contextual Retrieval article summarizes typical preprocessing as three steps: splitting the corpus, encoding fragments with an embedding model, and storing them in a vector database[5]; enterprise environments also need to add collection and parsing before these three steps, and metadata, versions, and permissions in between. Combining these tasks, ingestion can be split into five stages: collection, parsing, chunking, enrichment, and indexing.
+
+<Flow
+  label="The five-stage knowledge base ingestion pipeline"
+  caption="The first four stages jointly determine what the model can see; the indexing stage determines retrieval efficiency, update speed, and whether deletions are complete."
+>
+  <FlowStep title="Collection" note="Sources, deduplication, and permission snapshots" />
+  <FlowStep title="Parsing" note="Text, headings, clauses, and table structure" tone="mint" />
+  <FlowStep title="Chunking" note="Semantic boundaries, granularity, and parent-child relations" />
+  <FlowStep title="Enrichment" note="Metadata, versions, and classification" />
+  <FlowStep title="Indexing" note="Vectors, inverted indexes, aliases, and deletion mappings" tone="amber" />
+</Flow>
+
+The most commonly overlooked problems at the collection end are duplication and authority. The same expense reimbursement policy may exist simultaneously in the finance directory, the administration directory, and an old wiki; once all three files enter the index, retrieval returns multiple similar fragments, and neither users nor the model can easily tell which one is valid. Different sources also mean versions, effective dates, and classifications may conflict with one another, so the collection stage needs to retain source identifiers, deduplication keys, and permission information from the source system; otherwise later enrichment has no usable facts.
+
+Parsing converts source files into structured text, and its failure modes are the most concealed: scanned documents have no text layer, headers and data of cross-page tables get separated, two-column layouts extracted by coordinates interleave the columns, and headers and footers repeat in every fragment. Parsing tasks usually still show success, with only page count, character count, and elapsed time in the logs; content-level errors surface only when a user asks a question. These failures do not appear in task status and can only be found during parsing acceptance by comparing against the source text.
+
+Chunking and enrichment determine whether a fragment can express meaning on its own. If a fragment lacks chapter attribution, the model does not know which stage a sentence applies to; if it lacks version and effective date, old and new clauses are cited together; if it lacks classification and owner, neither permission filtering nor expiration cleanup has a basis. The indexing stage is responsible for landing vectors, inverted indexes, update tasks, and deletion mappings; it affects retrieval speed, consistency, and operational cost, but it does not correct errors caused by earlier stages.
+
+| Stage      | Key output                          | Typical failure                             | First exposed at         | Evidence to retain                           |
+| ---------- | ----------------------------------- | ------------------------------------------- | ------------------------ | -------------------------------------------- |
+| Collection | Deduplicated source list            | Multiple copies of the same policy coexist  | Retrieval and generation | Source registry, deduplication records       |
+| Parsing    | Structured text with hierarchy      | Misplaced clauses, wrong numbers            | Generation               | Source-to-parsed comparison                  |
+| Chunking   | Fragments with clear boundaries     | Fragments missing premises, lost references | Retrieval and generation | Fragment sampling records                    |
+| Enrichment | Metadata and permission fields      | Missing version, classification, owner      | Retrieval and compliance | Field coverage report                        |
+| Indexing   | Vectors, aliases, deletion mappings | Unstable recall, stale fragments remaining  | Retrieval and operations | Rebuild records, deletion acceptance records |
+
+The table places each stage's output, failure, and evidence on the same row to show that the location where a symptom appears differs from the location where it is fixed: a wrong answer at the generation stage may come from parsing, and a missed recall at the retrieval stage may come from chunking or indexing. The table also implies that acceptance evidence must be retained at ingestion; if only the success status of indexing tasks is recorded, three months later it is impossible to tell which document types parsing covered at the time. A common resource imbalance is concentrating the budget on index selection and retrieval parameters while doing only a small amount of spot-checking on parsing and chunking, leaving the main risk until after launch.
+
+### 1.2 Why Tuning Retrieval Cannot Save Dirty Data
+
+An actionable diagnosis starts from wrong-answer samples. Take 20 questions with wrong answers or wrong citations, trace each back through the ingestion pipeline, and ask three questions in order: does the source text contain content that can answer the question; was the location of the answer completely chunked into some fragment; did that fragment enter the retrieval candidate set. These three questions assign the problem to three non-overlapping layers, avoiding guesswork between the model and retrieval at the start of troubleshooting.
+
+If the source text has no answer, it is a coverage gap; the action is to add documents, add data sources, or adjust the question scope, and retrieval parameters are not involved. If the source text has an answer but the fragment is missing a premise, a table header, or the second half of a sentence, it is a parsing or chunking failure; structure extraction and chunk boundaries need fixing, or the source file needs re-parsing. Only when the fragment itself contains the correct answer but did not enter the candidate set, or entered the candidate set but ranked low, will adjusting the embedding model, Top-k, reranking, or query rewriting have an effect.
+
+The mechanism can be seen from the definition of retrieval. The retriever computes similarity or term-matching scores over the set of fragments already written to the index; a ranking algorithm cannot recover a table header lost during parsing, nor restore a referent lost during chunking. Dense Passage Retrieval (DPR) uses dual encoders to learn dense representations of questions and passages; in its evaluation, Top-20 passage retrieval accuracy improved by an absolute 9% to 19% over a strong Lucene-BM25 baseline[2]. Such results show that a retriever's representation and training method significantly affect ranking, but the improvement still occurs within the candidate passage set: if the correct content does not exist in complete form in any fragment, a better representation can only rank among wrong or incomplete fragments. The empirical report also notes that RAG is affected by both the inherent limitations of information retrieval systems and its dependence on large language models, and that different failure points need to be located separately[4].
+
+The repair order should therefore be: first make fragments contain complete semantics with the necessary metadata, then adjust Top-k, reranking, and query rewriting. A clear criterion is: when the fragment containing the correct answer does not exist in the candidate set, tuning retrieval parameters is an ineffective action; when the correct fragment exists in the candidate set but ranks low, tuning has a comparison baseline. Barnett et al.'s empirical report emphasizes that validation continues in operation and robustness evolves gradually[4], which also means ingestion quality needs continued spot-checking after launch; "it worked at the time" cannot be treated as a long-term guarantee.
+
+### 1.3 Scale Determines Strategy
+
+Ingestion strategy needs to match document volume, update frequency, document length, and source system characteristics. With only a few hundred documents, full rebuild plus manual spot-checking is usually sufficient, and failures can be traced to specific files relatively quickly; at a few thousand documents, update frequency starts to affect index freshness, requiring incremental updates, sampling acceptance, and basic metadata maintenance; above one hundred thousand documents, rebuild windows, concurrent parsing, sharded indexes, automated regression, and explicit governance roles all become necessary. These orders of magnitude are empirical starting boundaries, not industry standards; actual boundaries are measured from rebuild time and change throughput.
+
+Update frequency is often more critical than document count. Ten thousand short documents updated once a month concentrate changes in a predictable maintenance window, and the index stays stable most of the time; one thousand long documents updated daily spread changes across the whole day, and a slight delay in the incremental pipeline leaves the index in a half-new, half-old state for long periods, so users see old and new content on the same topic at the same time. The collection source also determines the update method: network drives rely on manual uploads, wikis have version history, and ticketing systems continuously produce new content; these sources provide different change signals and permission information.
+
+Directly copying a large-scale solution will overwhelm a small team. Sharded indexes, dual writes, canary switching, and automated regression serve to distribute load and reduce risk at the scale of one hundred thousand documents, but at the scale of five hundred documents they add deployment and maintenance points. Conversely, a small team's manual process applied at large scale will blow up rebuild time and leave spot-check coverage insufficient. An actionable boundary is: if a full rebuild can be completed within one maintenance window, use full rebuild first; when measured rebuild time exceeds the window, or daily change volume makes incremental tasks unable to catch up within the window, introduce incremental indexing and versioned switching. This boundary can be calculated from measured rebuild time and incremental throughput, and reviewed at each maintenance window.
+
+### 1.4 The Economics of Ingestion
+
+Before discussing investment, different costs need to be placed in the same table. The following uses a set of explicitly labeled assumed parameters to estimate three accounts: embedding, manual acceptance, and retrieval injection. Unit prices and labor costs are assumed values for order-of-magnitude comparison and do not represent any vendor quote or regional salary level; replace them with actual unit prices to recompute.
+
+| Cost item                   | Assumed parameters                                                             | Calculation                              | Result               |
+| --------------------------- | ------------------------------------------------------------------------------ | ---------------------------------------- | -------------------- |
+| Full embedding              | 10,000 documents, 2,000 Token each, 0.5 CNY per million Token                  | 10,000 × 2,000 = 20,000,000 Token        | About 10 CNY per run |
+| Manual parsing acceptance   | 100 sampled, 20 minutes each, labor 60 CNY/hour                                | 100 × 20 = 2,000 minutes ≈ 33.3 hours    | About 2,000 CNY      |
+| Retrieval injection (600)   | 5,000 queries per day, Top-5 each, 600 Token per fragment, 1 CNY per million   | 5,000 × 5 × 600 = 15,000,000 Token/day   | About 15 CNY/day     |
+| Retrieval injection (1,200) | 5,000 queries per day, Top-5 each, 1,200 Token per fragment, 1 CNY per million | 5,000 × 5 × 1,200 = 30,000,000 Token/day | About 30 CNY/day     |
+
+The first two rows show that one full embedding run and one manual parsing acceptance differ by about 200 times (2,000 ÷ 10), because manual work is priced by the minute while embedding is priced by Token. The last two rows show that retrieval injection cost grows linearly with fragment length: as fragments increase from 600 Token to 1,200 Token, Top-5 injection volume rises from 15,000,000 Token/day to 30,000,000 Token/day, and daily cost doubles accordingly. Comparing the three leads to the judgment that at the ingestion stage, budget is best prioritized for parsing acceptance, metadata backfilling, and expiration cleanup; embedding cost is usually not a bottleneck at small scale, while retrieval cost is amplified jointly by chunk granularity and Top-k. This judgment has conditions: when the rework, customer service, or compliance cost of wrong answers can be estimated, those costs should be added to the comparison rather than stopping at unit prices.
+
+### 1.5 Five Conditions for Ingestion Acceptance
+
+"Ingestion complete" describes task status: a document counts as complete once it enters the index; "ingestion accepted" describes usability: fragments must be retrievable, understandable, governable, and backed by evidence. Several steps may lie between the two, so acceptance conditions need to be written as checkable items rather than judged by feel.
+
+The acceptance conditions can be grouped into five: parsing preserves structure such as headings, clause numbers, and table headers; each fragment can express complete meaning independently of the source text; each fragment carries source, version, effective date, classification, and owner; permission filtering occurs before retrieval; when a document is deleted or expires, the change propagates along parent-child relations to all related fragments. The table below maps each condition to its failure consequence and retainable evidence, for item-by-item checking during acceptance.
+
+| Condition                   | Failure consequence                                | Retainable evidence                                              |
+| --------------------------- | -------------------------------------------------- | ---------------------------------------------------------------- |
+| Parsing preserves structure | Misplaced clauses, table numbers lose column names | Source-to-parsed comparison, structure retention rate            |
+| Fragments complete          | Retrieval hits half a sentence or misses premises  | Fragment sampling records, fragment completeness rate            |
+| Metadata complete           | Old and new versions mixed, missing classification | Field coverage report, default value list                        |
+| Permissions enforced first  | Restricted content enters logs, caches, or context | Filtering implementation notes, unauthorized access test records |
+| Deletions propagate         | Retired documents still retrieved                  | Parent-child mapping table, deletion acceptance records          |
+
+These five cover three types of risk: content, governance, and lifecycle. Acceptance records need to state the sampling scope, pass criteria, failure list, acceptor, and date; records without a failure list often only show that someone looked once, and three months later it is impossible to tell which document types were covered or who bears the residual risk. Parsing sits at the starting point of this set of conditions; when parsing output is unacceptable, the subsequent chunking, retrieval, and permissions are all built on unreliable text.
+
+---
+
+## 2. Parsing: Reading Structure In
+
+The collected files still carry their original layout. Parsing sits after ingestion and before chunking, and it is responsible for converting the relationships among headings, clauses, tables, and body text into a structure that later stages can use. If a contract's payment clause survives only as a run of continuous text, the clause number and the applicable stage disappear along with it, and no matter how refined the chunking and retrieval are, they can only work on incomplete text. Parsing usually does not raise errors, yet it determines what every later stage can use. Below, we first look at why structure is more valuable than text, then examine four classes of silent failure; tables and scanned documents need separate acceptance methods, and the structure retention rate turns spot-check results into comparable numbers, after which we return to tool selection and throughput constraints.
+
+### 2.1 Structure Matters More Than Text
+
+A payment clause in a contract might read, "Party A shall pay 30% of the total contract price within thirty days after acceptance." If parsing keeps only this sentence, the clause number, the section it belongs to, and the applicable stage all disappear; after a retrieval hit, the model can repeat the sentence but cannot determine which clause it belongs to, whether it applies to the current acceptance milestone, or provide a verifiable clause location in its answer. Structure-aware parsing preserves heading hierarchy, clause numbers, paragraph relationships, and table cell positions, converting the document into hierarchical structured text or Markdown.
+
+This capability has already been productized. The Microsoft Learn documentation for the Document Layout skill states that the skill calls the Azure Document Intelligence layout model to analyze documents, detect structure and features, and generate a Markdown or text representation, while also supporting image position metadata [6]. The same documentation lists limits such as processing duration: when document processing takes more than five minutes, the skill may time out [6]. Structure parsing can therefore rely on off-the-shelf capabilities, but the output format still needs spot-checking on real documents; a successful skill invocation is not equivalent to complete structure.
+
+Structure retention directly determines whether chunk boundaries can coincide with semantic boundaries. If parsing outputs heading hierarchy and clause numbers, the chunker can split at "Article 3, Paragraph 2" and write the section path into each chunk; if parsing outputs only a run of continuous text, the chunker can only cut by length, and retrieval hits often produce ambiguous references or lost premises. The parsing stage should also retain block type, page number, and table row-column information for metadata extraction and citation positioning. The symptom seen downstream is often "the answer does not address the question," while the root cause is that parsing lost the structure needed to judge the scope of applicability.
+
+### 2.2 Four Common Failure Modes
+
+Parsing failures cluster around four document types: scanned documents, cross-page tables, two-column layouts, and documents with headers and footers. Their common feature is that the task does not raise errors: the parser returns non-empty text, the pipeline continues, and the error only surfaces at the retrieval or generation stage as wrong numbers, misplaced clauses, or answers missing their premises.
+
+| Document Type       | Parsing Difficulty                     | Typical Consequence                           | Fallback and Acceptance                             |
+| ------------------- | -------------------------------------- | --------------------------------------------- | --------------------------------------------------- |
+| Scanned documents   | No text layer, OCR recognition errors  | Wrong amounts, dates, proper nouns            | OCR plus manual spot-checks of key fields           |
+| Cross-page tables   | Header and data split across two pages | Lost column meaning, mismatched amounts       | Rebuild by table structure and retain headers       |
+| Two-column layouts  | Scrambled reading order                | Interleaved columns, broken semantics         | Layout model column splitting and order spot-checks |
+| Headers and footers | Repeated irrelevant text on every page | Chunks dominated by noise, diluted similarity | Layout filtering and duplicate text cleanup         |
+
+Errors in scanned documents are the hardest to predict: OCR may read 0 as O, 1 as l, or 5 as S, and areas covered by stamps may produce garbled output; once an error enters the index, it is cited repeatedly across many queries. The problem with cross-page tables is structural association: the header stays on the previous page, the numbers on the next page lose their column names, and after row-wise concatenation there is no way to know whether 199 is a monthly or annual fee. The problem with two-column layouts is reading order: extracting by coordinates from top to bottom reads the left and right columns interleaved as one passage. Headers and footers bring repeated irrelevant text into every chunk, consuming context and interfering with similarity computation.
+
+These four failure modes are dangerous because acceptance that only checks "is there output text" will miss all of them. Reasonable acceptance must check structure against the original: are headings still present, have clause numbers been lost, do table column names and data still pair up, have headers and footers been cleaned. The following subsections on tables and scanned documents expand on these two high-risk content types.
+
+### 2.3 Tables: Row-Column Relations Are Semantics
+
+Suppose a price table has four columns: region, edition, unit price, and effective date. After row-wise chunking, a row contains only "East China, Standard, 199, 2026-03-01"; the model does not know whether 199 is a monthly or annual fee, nor which product the row belongs to; if the header appears only at the start of the document, the row chunks lose their column names. The goal of table chunking is to make every row or group carry the column names and context needed for interpretation.
+
+| Table Size                                    | Handling Method                                                        | Advantages                               | Main Risks                                    |
+| --------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------- | --------------------------------------------- |
+| No more than 20 rows                          | Keep the whole table as one chunk                                      | Complete row-column relations            | Similarity diluted when there are many rows   |
+| More than 20 rows                             | Group by business dimension first, repeat headers within each group    | Retains column names and controls length | Choice of grouping dimension needs validation |
+| A single group exceeds 30 rows after grouping | Split by row within the group, each row carrying header and table name | Each row is independently interpretable  | Index bloat, repeated headers                 |
+
+Take a 200-row price table as an example, assuming it can be divided by region into 20 groups of 10 rows each: keeping the whole table yields an overly long chunk, row-wise chunking yields 200 chunks missing headers, and grouping by business dimension yields 20 chunks with headers, 10 rows each. The 20-row and 30-row thresholds in the table above are starting parameters that need to be adjusted based on actual measurements on documents; their purpose is to remind the chunker to prioritize retaining headers, table names, and row-column relations, and to avoid treating tables as ordinary paragraphs. If the source document cannot retain cell row-column information, later chunking can only guess at the text level, and such tables should be marked as parsing failures during acceptance.
+
+### 2.4 Acceptance of Scanned Documents and OCR
+
+Scanned documents have no text layer and require OCR first. Recognition quality is affected by scan resolution, fonts, stamps, table lines, and layout complexity; documents with low resolution, overlapping fonts, or key fields covered by stamps will have noticeably higher error rates. OCR output usually carries confidence scores, but high confidence does not guarantee correct key fields, especially when digits and letters look alike or long numbers wrap across lines.
+
+Acceptance should be organized around key fields rather than looking only at overall recognition rate. Contracts need checks on amounts, dates, signing parties, and clause numbers; invoices need checks on tax IDs, amounts, and invoice dates; policy documents need checks on clause numbers, effective dates, and scope of applicability. Spot-checks can be stratified by document type; as a starting example, sample 10 to 20 documents per type, adjusting the actual number based on total volume and risk, and compare each field against the original and the parsed result. When errors cluster in a particular document type, prioritize rescanning or requesting electronic versions from the source; documents that cannot be fixed for now should be marked "reference only" or given lower retrieval weight, so they do not compete at the same ranking level as high-quality official documents.
+
+If a scanned document repeatedly fails recognition, continuing to write low-quality OCR results into the index is equivalent to converting a one-time parsing cost into a long-term cost of wrong answers. Acceptance records should retain screenshots of the original and the parsed text for failed samples, noting whether the issue is image quality, layout, or OCR parameters, to facilitate later repair or replacement.
+
+### 2.5 Parsing Acceptance: Sampling and Structure Retention Rate
+
+Parsing acceptance needs a reproducible definition. Here we use the "structure retention rate": the proportion of sampled documents in which all three structure types—heading hierarchy, clause numbers, and table headers (when the document contains tables)—are correctly retained. It is calculated as: structure retention rate = passing documents ÷ sampled documents. This metric is not an industry standard but an operational definition that makes internal team review easy; when using it, the check items and judgment rules must be written clearly in the acceptance record.
+
+Sampling should be stratified by document type, so that random sampling is not diluted by the most numerous ordinary documents. Suppose there are five document types, 10 documents sampled from each, 50 in total; at 15 minutes per document, the total effort is 50 × 15 = 750 minutes, or 12.5 hours. If 42 of them retain all three structure types correctly, the structure retention rate is 42 ÷ 50 = 84%; this number only illustrates the calculation, and actual thresholds need to be set by document type and use case. Per-type statistics are more informative than a single total: an overall 84% may mask a complete failure in the scanned-document category.
+
+Acceptance records should include the sampling list, the structure retention status for each document type, original-versus-parsed comparisons for failed samples, the reviewer, and the date. Document types that fall below the threshold should have their parsing fixed first, or be downgraded to "reference only" sources and kept out of the production index; mixing low-quality and high-quality documents together leaves retrieval ranking unable to distinguish them, and users cannot judge whether citations are trustworthy. Only after acceptance passes is the next step to decide chunking granularity on top of reliable structure.
+
+### 2.6 How to Choose Parsing Tools
+
+When choosing a parsing tool, recognition accuracy is only one factor. Four capabilities need to be compared: structure retention (heading hierarchy, clause numbers, lists, and paragraphs), table handling (whether cells and headers are retained), OCR fallback (scanned documents, stamps, complex layouts), and throughput and cost. Structure retention is the easiest to overlook in demos, because many tools can convert a PDF into fluent text while flattening headings, body text, and tables into same-level paragraphs during conversion, leaving chunking to proceed by length alone.
+
+A low-cost validation method is to run one round on three real documents: a policy document with multi-level headings, a cross-page table, and a scanned document. Check whether the output contains heading hierarchy, clause numbers, table rows and columns with headers, and page boundaries; only after all four correspond should you move on to throughput and cost evaluation. "Correct recognition" in a demo environment does not mean the output supports structure-based chunking; during validation, inspect the intermediate parsed format directly.
+
+Throughput determines whether a full rebuild can finish within the maintenance window. At a parsing speed of 10 documents/minute, 10,000 documents take 10,000 ÷ 10 = 1,000 minutes, about 16.7 hours, equivalent to 2.1 eight-hour workdays; at 2 documents/minute, they take 5,000 minutes, about 83.3 hours, equivalent to 10.4 eight-hour workdays. When rebuild time exceeds the maintenance window, teams are forced to rely on incremental updates or to extend index staleness; the parsing layer also needs to cache structured output so that adjusting chunking or metadata does not require re-parsing source files every time. Once parsing and throughput are settled, chunking has a stable input.
+
+---
+
+## 3. Chunking: The Minimum Unit of Retrieval
+
+Once parsing has produced text with hierarchy, the next step is to split it into fragments that get written to the index. Short fragments give more concentrated vector representations and more precise matching, but they easily lose their premises; long fragments carry more complete context, but they dilute the similarity between the question and the fragment and amplify the cost of each injection. Chunking is therefore a design that trades off retrieval precision, context completeness, and cost, and it is also a product and governance decision. Below we first compare three strategies—fixed length, structure-based, and semantic—then use a worked example with explicitly labeled parameters to quantify granularity and overlap, and finally discuss differences across document types, parent-child chunking, and acceptance criteria.
+
+### 3.1 Three Strategies
+
+Common chunking strategies fall into three categories: fixed length, structure-based, and semantic. Fixed length splits by token count or character count; it is simple to implement and reproducible, at the cost of easily cutting through the middle of a sentence or an argument. Structure-based chunking uses headings, clauses, and paragraph boundaries, and suits policies, manuals, contracts, and FAQs. Semantic chunking uses a model to judge the relevance of adjacent sentences; it can handle long text that lacks obvious structure, but the number of calls grows with the number of sentences, two runs on the same document may produce different boundaries, and the index is hard to reproduce stably. The table below places the mechanisms and costs of the three strategies side by side, to make selection by document characteristics easier.
+
+| Strategy        | Mechanism                                                 | Advantages                                 | Main cost                           | Applicable scenarios                      |
+| --------------- | --------------------------------------------------------- | ------------------------------------------ | ----------------------------------- | ----------------------------------------- |
+| Fixed length    | Split by token or character count                         | Simple, reproducible                       | Easily cuts sentences and arguments | Continuous text with no obvious structure |
+| Structure-based | Split at boundaries such as headings, clauses, paragraphs | Boundaries align with semantics, traceable | Depends on parsing quality          | Policies, contracts, manuals, FAQs        |
+| Semantic        | Use a model to judge relevance of adjacent text           | Handles long text with weak structure      | High cost, unstable results         | Long text processed once                  |
+
+Real systems often combine several strategies: first split by headings and clauses into major sections, then subdivide within each section by length or sentence boundaries while preserving the heading path; when there are no headings but there are paragraphs, split by paragraph; only when both are missing fall back to fixed-length or semantic chunking. The boundary priority can be written as: clause or Q&A boundaries first, paragraphs second, sentences third, and length limits used for truncation only when unavoidable. Anthropic's article points out that fragments produced by traditional RAG chunking often lack necessary context, causing retrieval to miss relevant information; its Contextual Retrieval adds context to each fragment before encoding and uses two sub-techniques, contextual embeddings and contextual BM25, reporting in its own evaluation a 49% reduction in failed retrievals, and 67% when combined with reranking[5]. Results like these reflect the effect of context on fragment representation; the numbers come from the vendor's own evaluation and need to be re-tested when transferred to other corpora.
+
+Chunking tools themselves also expose boundary parameters. Microsoft Learn's Text Split skill supports splitting by sentence or by page; page mode allows setting maximum length and overlap length, and provides language codes to avoid cutting Chinese, Japanese, Korean, and other text in the middle of a word; the documentation also gives a general recommendation of 512-token page length for text embedding models[7]. These parameters provide the implementation basis for chunking, but the specific values still need to be validated against document structure and retrieval results.
+
+### 3.2 Granularity Example
+
+Below is a worked example with explicitly labeled parameters comparing the effect of granularity: a 6,000-token product manual, ignoring overlap, split at three granularities of 300, 600, and 1,200 tokens; assume all segments are equal in length and retrieval always takes the top 5 distinct fragments. The results are as follows.
+
+| Chunk granularity (tokens) | Fragments | Tokens injected for top 5 fragments | Share of source covered | Main risk                           |
+| -------------------------: | --------: | ----------------------------------: | ----------------------: | ----------------------------------- |
+|                        300 |        20 |                               1,500 |                     25% | Information lost across fragments   |
+|                        600 |        10 |                               3,000 |                     50% | Boundary quality determines results |
+|                      1,200 |         5 |                               6,000 |                    100% | Similarity dilution, rising cost    |
+
+The fragment count in the table comes from 6,000 ÷ granularity, injected tokens are 5 × granularity, and the share of source covered is injected tokens ÷ 6,000. Here "share of source covered" only describes the proportion of the full text's tokens accounted for by the top 5 fragments combined; it does not mean the answer necessarily falls within those fragments. At granularity 300, the top 5 fragments cover only a quarter of the full text, so the probability that the answer falls in an unretrieved fragment is higher; at granularity 1,200, the top 5 fragments cover the full text, a single request injects 6,000 tokens, and a single long fragment mixes topics, so the similarity between the question and the fragment is easily diluted by irrelevant paragraphs.
+
+Cost scales with granularity. Using the unit price assumption from Chapter 1 of 1 CNY per million tokens and 5,000 queries per day, the daily injection volume for the three granularities is 5,000 × 1,500 = 7.5×10⁶, 1.5×10⁷, and 3.0×10⁷ tokens, corresponding to roughly 7.5 CNY, 15 CNY, and 30 CNY; going from granularity 300 to 1,200 makes query cost four times higher. There is no single optimal granularity: asking about a specific clause calls for shorter fragments, asking about policy background calls for more complete context; the same knowledge base can preserve both granularities at once through parent-child chunking, without having to compromise on a single granularity.
+
+### 3.3 The Cost of Overlap
+
+Overlap is used to reduce the risk that key information falls exactly on a chunk boundary. Let the source length be L, the fragment length be S, and the overlap length be O; the stride is S − O, and the number of fragments needed to fully cover the source is n = ⌈(L − S) ÷ (S − O)⌉ + 1, with the final fragment truncated to the actual remaining length. Taking L = 6,000 tokens and S = 600 tokens as an example, we compute three overlap ratios of 0%, 10%, and 20%; the results are as follows.
+
+| Overlap ratio | Stride (tokens) | Fragments | Total stored tokens | Increase over no overlap |
+| ------------: | --------------: | --------: | ------------------: | -----------------------: |
+|            0% |             600 |        10 |               6,000 |                       0% |
+|           10% |             540 |        11 |               6,600 |                     +10% |
+|           20% |             480 |        13 |               7,440 |                     +24% |
+
+Taking 20% overlap as an example, the stride is 480, the fragment count is ⌈(6,000 − 600) ÷ 480⌉ + 1 = ⌈11.25⌉ + 1 = 13, the first 12 fragments are 600 tokens each, the final fragment is 6,000 − 12 × 480 = 240 tokens, and total storage is 12 × 600 + 240 = 7,440 tokens, 24% more than the source. Overlap reduces boundary truncation but increases index size and duplicate fragments; if the top 5 fragments hit multiple copies of the same content, the model actually sees less distinct information, and users will feel the answers are repetitive. With structure-based chunking, boundaries already fall on clauses or paragraphs, so overlap can usually be omitted; with fixed-length chunking, 10% to 15% overlap is a common starting value, and tools such as Text Split also provide an overlap length parameter[7]. The overlap ratio should be judged together with fragment completeness rate and duplication rate.
+
+### 3.4 Setting Granularity by Document Type
+
+Different documents have different minimum complete semantic units. Policies use clauses as the unit, contracts use clauses and attachments, product manuals use feature sections or operating steps, FAQs use one question and one answer, code uses functions or classes, and tables use rows or business groupings. The table below gives starting granularities and the structure that needs to be preserved for each document type; these ranges are starting points for tuning, not industry standards, and the final values should be adjusted based on retrieval samples and fragment completeness rate.
+
+| Document type  | Starting granularity (tokens) | Chunk boundaries          | Structure to preserve               |
+| -------------- | ----------------------------: | ------------------------- | ----------------------------------- |
+| Policy         |                       200–400 | Clauses, sub-clauses      | Clause numbers and chapter names    |
+| Contract       |                       300–600 | Clauses, attachments      | Clause numbers and applicable stage |
+| Product manual |                       500–800 | Feature sections, steps   | Feature names and preconditions     |
+| FAQ            |                       100–300 | One question, one answer  | Original question text              |
+| Code           |                       200–500 | Functions, classes        | File paths and dependencies         |
+| Table          |      By row or business group | Rows, business dimensions | Headers, table names, column names  |
+
+<Layers
+  label="Chunk granularity and context loss"
+  caption="The further down the hierarchy, the shorter the fragment and the finer the localization; the further up, the more complete the context, but the more easily a single fragment mixes topics."
+>
+  <Layer title="Document" note="Complete structure and version boundaries" />
+  <Layer title="Section" note="Heading path and scope of applicability" tone="mint" />
+  <Layer title="Clause or feature section" note="Recommended minimum complete semantic unit" />
+  <Layer title="Sentence" note="Finest localization; references and premises are most easily lost" tone="amber" />
+</Layers>
+
+The diagram above draws document, section, clause or feature section, and sentence as a hierarchy descending level by level, to express the two directions of granularity choice: cutting finer downward makes the vector representation more concentrated and localization more precise, but a fragment detached from its heading and preconditions may lose its interpretation; keeping more upward gives sufficient context, but too many topics may dilute the similarity between the question and the fragment. This hierarchy does not require every document to be cut into four levels; it suggests that chunk boundaries should fall on the "minimum complete semantic unit": clauses for policies, feature sections for manuals, one question and one answer for FAQs. When the minimum complete unit cannot be found, it usually means the document itself lacks heading or paragraph structure, and the document or parsing should be fixed first rather than continuing to fine-tune chunking parameters.
+
+Multilingual documents need token counts verified with the actual tokenizer. With mixed Chinese and English, splitting by character count may cut through words, while splitting by token is more stable; the language codes in Text Split can be used to avoid cutting continuously written languages such as Chinese, Japanese, and Korean in the middle of a word[7]. Code documents should be split by syntactic structure, with comments and implementation in the same fragment, and file paths and dependencies written into metadata, to avoid retrieving a comment without getting the implementation.
+
+### 3.5 Parent-Child Chunking and Small-Chunk Retrieval
+
+Retrieval and generation have opposite requirements for fragment length: retrieval wants short fragments because short fragments have concentrated topics and match more accurately; generation wants long fragments because long fragments have complete context and answers are less likely to lack premises. Parent-child chunking handles the two separately: use shorter child fragments to build the index and compute similarity, and after a hit return the parent fragment that the child belongs to to the model. For example, a 1,200-token section can be split into 4 child fragments of 300 tokens each, with each child recording the parent fragment identifier and its sequence number; when retrieval hits any child fragment, the complete section is handed to the model.
+
+| Item                | Ordinary chunking                     | Parent-child chunking                                      |
+| ------------------- | ------------------------------------- | ---------------------------------------------------------- |
+| Retrieval unit      | The fragment itself                   | Child fragment                                             |
+| Return unit         | The hit fragment                      | The parent fragment the child belongs to                   |
+| Storage and mapping | Single-layer records                  | Two sets of records and a mapping for child and parent     |
+| Main benefit        | Simple implementation                 | Precise localization while preserving complete context     |
+| Main cost           | Hard to balance precision and context | Higher storage, expansion latency, and deletion complexity |
+
+The table above lists the differences between the two approaches in retrieval unit, return unit, and operational cost. The cost of parent-child chunking concentrates in three places: the index must store two sets of content, raising storage; after a hit, parent expansion must be performed, adding latency; deletion and updates must handle both child and parent fragments, and the mapping must be complete. When multiple child fragments hit the same parent fragment, deduplicate before returning, to avoid the same content occupying multiple context positions. Parent fragments in parent-child chunking must also share permission and version fields with child fragments; there must not be a case where a child fragment is visible while its parent contains restricted content.
+
+Parent-child chunking suits questions whose answers span steps or need surrounding context—for example, "how do I enable this feature" often requires the complete operating procedure; when the question asks about a single rule, ordinary clause chunking is usually sufficient. Whether to adopt parent-child chunking depends on whether failure samples show "fragment hit but premise missing," rather than treating it as a default configuration.
+
+### 3.6 Chunking Acceptance
+
+Chunking quality can be judged by sampling: as a starting example value, randomly draw 20 fragments and check one by one whether each can express a complete meaning independently of the source text, with the criterion being "a reader can understand it without having the source text in hand." There are four common failures: a fragment ends with "as shown below," meaning it was cut in the middle of an argument; a fragment begins with "this clause" or "this feature," meaning it lost the referent from earlier text; a fragment contains three different topics, meaning it was cut too coarsely; a fragment contains only half a sentence, meaning it was cut in the middle of a sentence.
+
+Similar to parsing acceptance, we can define a "fragment completeness rate": the proportion of sampled fragments that can express a complete meaning independently, computed as passing fragments ÷ sampled fragments. This metric is likewise not an industry standard but an internally executable criterion. If 17 of 20 sampled fragments pass, the fragment completeness rate is 17 ÷ 20 = 85%; this number is used to demonstrate the calculation, and actual thresholds should be set separately by document type and question type. Sampling should cover different document types and granularities, and failed fragments and their source positions should be retained, to make it easier to adjust boundaries or add heading context.
+
+The acceptance order should be parsing first, then chunking. Chunking problems can be fixed by re-chunking and rebuilding the index, at controllable cost; structure lost during parsing is hard to recover from fragments, and re-parsing also depends on the source files still being available. After chunking passes, fragments still need governance fields such as source, version, effective date, classification level, and owner, so they can be correctly filtered, ranked, and cited at retrieval time.
+
+---
+
+## 4. Metadata: The Coordinates of Governance
+
+A chunk being fully readable does not mean it knows where it came from, when it took effect, or who is allowed to view it. The same policy may exist in multiple versions, and the same manual may serve both old and new models; when retrieval returns these chunks mixed together, the model lacks any basis for judging validity and access scope. The job of metadata is to label chunks with governance coordinates: source, version, effective date, classification, and owner support ranking, filtering, permissions, and maintenance respectively. The following sections cover field setup and consumers, write timing, collection methods, version ordering, and maintenance cost.
+
+### 4.1 Five Required Fields
+
+Basic metadata falls into five categories: source, version, effective date, classification, and owner. These five fields answer five governance questions: which source system and which file the content comes from; which version or version family it belongs to; when it takes effect; which subjects are allowed to access it; and who to contact when it needs updating or retirement. The table below puts fields, collection sources, and consumers together so you can judge whether a field is actually used.
+
+| Field          | Question Answered                                   | Consequence of Absence                               | Common Collection Source                          | Primary Consumer                          |
+| -------------- | --------------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------- | ----------------------------------------- |
+| Source         | Where it comes from and whether it is authoritative | Formal documents cannot be distinguished from drafts | Source system, ingestion registry                 | Ranking, citation display                 |
+| Version        | Which version it belongs to                         | Old and new versions are retrieved together          | Source system version number, document properties | Version filtering, rollback               |
+| Effective date | When it becomes valid                               | Citing clauses not yet effective or already expired  | Document properties, manual confirmation          | Retrieval filtering, staleness statistics |
+| Classification | Who is allowed to view it                           | Unauthorized content enters the context              | Source system permissions, manual labeling        | Permission filtering                      |
+| Owner          | Who to contact when it is stale or wrong            | Stale content goes unhandled                         | Assignment by directory                           | Update reminders, acceptance              |
+
+This set of fields borrows from the idea of data documentation. In Datasheets for Datasets, Gebru et al. propose recording motivation, composition, collection process, recommended uses, and other information for datasets, which can improve communication between creators and users and promote transparency and accountability [9]. Dataset datasheets and chunk metadata are not the same thing, but what they share is that they attach traceable background information to data objects; for knowledge base chunks, source, version, effective date, classification, and owner correspond exactly to the background that governance actions require. The number of fields should not expand without limit, since every additional field adds filling and maintenance cost; a field with no clear consumer should not be made required. Source and version serve ranking and filtering, effective date serves validity judgment, classification serves permission filtering, and owner serves the maintenance process.
+
+### 4.2 Metadata Is Written at Ingestion, Not at Retrieval
+
+Metadata should be written at ingestion by the source system or a manual process, rather than guessed from file names, paths, or content when a user queries. Filling in fields at retrieval time faces two problems: first, correctness—file names and directory structures provide only clues and cannot reliably determine version, effective date, and classification, so guessing brings errors into filtering and ranking; second, cost and latency—recomputing version and permissions on every query pushes governance logic onto the online path.
+
+Permission fields likewise need to be written as factual values at ingestion and used as retrieval filter conditions before similarity computation; why filter position affects exposure surface, along with permission granularity and testing methods, is covered in the permissions chapter. Microsoft Learn's document-level access control documentation also lists "enforcing document-level permissions at query time" and filter-based security trimming as official patterns [8], which can serve as an implementation reference.
+
+The metadata pipeline therefore needs to update alongside the content pipeline: write factual fields at ingestion, modify them in sync when the source system changes, and at retrieval only filter and rank by existing fields. Treating metadata as an ingestion artifact rather than a retrieval-time patch is what gives versioning, permissions, and deletion a stable basis.
+
+### 4.3 How to Collect Metadata
+
+Metadata has three sources: source systems, document properties, and manual entry. Fields provided by source systems are the most reliable, such as the update time in a ticketing system, the version number in a wiki, or directory permissions in a network drive; document properties come next, such as a PDF's creation time, author, and title; manual entry is the most flexible and also the most prone to omissions, inconsistent conventions, and long-term neglect. A collection strategy can be organized as "automate what can be automated, use visible defaults when missing, and let humans handle exceptions last."
+
+Defaults are a temporary means of keeping ingestion unblocked; they need to be clearly marked in the ingestion report and must not be treated as verified facts. When the effective date is missing, it can be recorded as "unconfirmed" and the document temporarily excluded from version ranking; when classification is missing, take a stricter default per organizational security policy or hold ingestion, and do not default to public; owners can be given defaults by directory ownership. A scalable approach is to assign owners by directory rather than by document: suppose there are 200 directories, 12 owners, and 2,000 documents; when an owner leaves, you only need to update 12 directory records instead of modifying 2,000 documents one by one.
+
+The ingestion report needs to list the number and proportion of documents using defaults, along with the missing-value distribution for each field. A high default ratio usually indicates insufficient source system integration or a manual process that was never established; only when the default ratio is low and field changes sync with the source system has metadata reached a maintainable state.
+
+### 4.4 Ordering by Version and Effective Date
+
+Multiple versions on the same topic are the norm: refund policies have v2 and v3, expense policies have a headquarters version and a branch version, and product manuals have old and new models. Retrieval will hit chunks from multiple versions at once, and the rules need to be enforced at the retrieval layer rather than relying on a prompt telling the model to "pay attention to versions." The table below gives a set of filtering and ranking rules that can be executed in order.
+
+| Order | Rule                          | Handling                                                                                   | Dependent Fields                      |
+| ----- | ----------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------- |
+| 1     | Effective window filtering    | Exclude chunks whose effective date is later than the query date or past their expiry date | Effective date, expiry date           |
+| 2     | Take newest in version family | Within the same version family, keep the highest currently valid version                   | Version family, supersession relation |
+| 3     | Source authority              | When equally valid, rank by tier such as formal source, branch source                      | Source tier                           |
+| 4     | Manual exception override     | Applies only to reviewed exceptions, with reason and expiry date recorded                  | Override record, reviewer             |
+
+Take the refund policy as an example: suppose v2 has an effective date of 2025-01-01 and an expiry date of 2026-03-01, and v3 has an effective date of 2026-03-01; for a query in 2026-05, effective window filtering excludes v2 and taking the newest in the version family keeps v3. Without version families and supersession relations, the system only knows the two chunks have different version numbers and cannot tell that v2 has been superseded by v3. If the model sees both v2 and v3, it lacks the context and stable rules to judge the currently valid version; even if it occasionally answers correctly, consistency cannot be guaranteed, so valid-version filtering must be completed before the prompt is assembled.
+
+Ranking rules also need to work with the index structure. Effective date, version family, classification, and owner should be written into the index as filterable fields and updated in sync when documents are updated; inferring versions from chunk text only at the display layer turns the online path back into unreliable inference.
+
+### 4.5 The Governance Cost of Metadata
+
+Filling in metadata the first time is only the starting point; long-term maintenance is the main cost. Documents are added, migrated, merged, and retired; policies are revised; owners change. Without a maintenance mechanism, fields gradually freeze at the day of ingestion: effective dates and versions stop updating, owners point to colleagues who have left, and classifications follow old conventions. Fields that look complete but contain distorted content cause more insidious errors than clearly missing ones, because retrieval and permission logic treat them as facts.
+
+The maintenance mechanism can stay lightweight: each quarter, sample a batch of chunks and verify their fields; when documents are migrated or merged, update owners and paths in sync; when policies are revised, update version and effective date in sync. Cost can be estimated under explicit assumptions: 2,000 documents, 100 sampled per quarter, 5 minutes to verify each, giving 100 × 5 = 500 minutes per quarter, about 8.3 hours; four quarters a year gives 33.3 hours, or about 4.2 working days at 8 hours a day. This estimate covers only sampling labor, not source system integration or field corrections; if sampling finds a high error rate, correction labor needs to be counted separately. The investment is usually low relative to the rework caused by version conflicts, unauthorized access, or stale answers, but the judgment should still rest on actual error cost.
+
+Maintenance rules can be stated explicitly: a field without an owner is not made required, and a field without a maintenance cycle does not enter retrieval ranking. These rules ultimately serve version ranking, permission filtering, and retirement cleanup at retrieval time; once a field is distorted, all three actions execute on false facts.
+
+---
+
+## 5. Permissions: Filtering Before Retrieval
+
+If the classification and owner in metadata stay on the field, they will not stop a single access. When a user issues a query, the system needs to first determine which documents this user can see, and then find the chunks relevant to the question within that set; the order of these two steps determines whether restricted content enters retrieval logs, caches, or the model context. The following sections start with filter position and then discuss permission granularity, source system inheritance, unauthorized access testing, and the limits of shared accounts and external collaboration.
+
+### 5.1 Why Filtering Must Precede Retrieval
+
+A retrieval request typically goes through identity resolution, candidate chunk recall, reranking, filtering, and prompt assembly. If permission filtering happens after recall, restricted chunks have already entered the retrieval service, reranking logs, and caches; if filtering happens after prompt assembly, the model has already read the restricted content. The later the filtering, the more copies restricted content leaves behind and the larger the cleanup scope. Simply deleting sensitive fields from the final answer cannot eliminate exposure in logs, caches, and the model context.
+
+Consider a constructed scenario: an employee asks "what are this year's salary adjustment rules," and retrieval ranks the compensation committee meeting minutes in the top 5. Post-filtering can remove the minutes from the final prompt, but the retrieval logs and reranking input already contain the adjustment percentages; if filtering happens after model generation, the model has already read this content. Treating permission conditions as a hard constraint on the retrieval request—first determining the accessible document set from user identity, then computing similarity within that set—means the chunks the model can see are within the authorized scope from the start.
+
+This pattern has corresponding implementations in retrieval products. Microsoft Learn's document-level access control documentation lists "enforcing document-level permissions at query time" and filter-based security trimming as patterns, and discusses permission ingestion and query-time enforcement [8]. NIST AI 600-1, as a cross-sector profile accompanying the voluntary AI RMF 1.0, points to trustworthiness considerations across design, development, use, and evaluation [10]; access control is part of this lifecycle risk management, beyond mere retrieval feature details. Implementation also needs to consider permission filtering together with cache and log isolation: isolate query caches by user or tenant, limit writing restricted chunk text to logs, and avoid having pre-filtering canceled out by a bypass cache.
+
+### 5.2 Three Permission Granularities
+
+Permissions can be enforced at three granularities: document, chunk, and field. Finer granularity allows more flexible authorization expression but also raises implementation and verification cost. The table below compares the applicable scenarios and main risks of the three granularities.
+
+| Granularity    | Implementation Complexity | Applicable Scenario                                                | Main Risk                                                | Implementation Point                                                  |
+| -------------- | ------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------- | --------------------------------------------------------------------- |
+| Document-level | Low                       | Document libraries where the whole file has uniform classification | Sensitive paragraphs within a document lack isolation    | Write ACL on the document record, filter before retrieval             |
+| Chunk-level    | Medium                    | Different classifications within the same document                 | Chunk boundaries do not align with permission boundaries | Align chunking with permission boundaries and record ACL              |
+| Field-level    | High                      | Strongly regulated domains such as payroll, healthcare, finance    | Complex implementation, performance degradation          | Store and retrieve sensitive fields separately, return masked results |
+
+Document-level permissions suit public manuals, internal policies, and whole confidential contracts: the ACL hangs on the document record and filtering happens before retrieval, so implementation is simple and the verification path is clear. Chunk-level permissions suit scenarios where a single document contains both a public summary and a confidential appendix, at the cost of requiring chunk boundaries to match permission boundaries; if a chunk mixes two classifications, chunk-level filtering either wrongly excludes public content or leaks confidential content. Field-level permissions suit strongly regulated scenarios and usually require splitting sensitive fields into separate storage or a separate index, with ordinary retrieval returning only masked results and credentials for accessing controlled fields. Without explicit regulatory requirements, start at document level and refine based on mixed-classification scenarios that actually arise; maintenance cost stays more controllable.
+
+### 5.3 Permission Inheritance and the Document Tree
+
+Enterprise document permissions usually inherit from source systems: directory permissions in a network drive, space permissions in a wiki, visibility scope of a ticket queue, member lists of a project space. The knowledge base should not reinvent a permission system; it should treat the source system as the source of truth for permissions and sync its ACL. Microsoft Learn's document-level access control documentation also includes "trusting the source of indexed permissions" as part of permission ingestion [8].
+
+Syncing needs to cover two points in time: save a permission snapshot at ingestion so the new index has a filtering basis, and perform incremental or event-driven sync when source system permissions change so revocation takes effect. With only an ingestion snapshot, revocations after an employee leaves or changes roles will not be reflected in the knowledge base; with only real-time queries to the source system, unstable interfaces or latency may slow retrieval. A common failure is revocation delay: an employee is removed from a project, the source system takes effect immediately, but the knowledge base ACL still points to the old member, and retrieval keeps returning project documents when the employee asks questions. Sync frequency needs to match the source system's revocation requirements: for example, an ordinary internal knowledge base might use daily sync as an example target, while highly sensitive documents might use event-driven, minute-level completion as an example target; these are starting example values, and the specific time limits should be set according to source system revocation requirements and written into acceptance criteria, with sync latency monitored, rather than left at "it will sync."
+
+### 5.4 Unauthorized Access Testing
+
+Whether permissions work needs independent testing. Prepare two accounts: one authorized to access a restricted document and one not, plus a set of questions whose answers exist only in the restricted document. The expected result is that the authorized account answers correctly and locates the restricted source, while the unauthorized account answers "not found" or refuses, and restricted content appears in neither candidate chunks, logs, nor caches. If the authorized account also cannot answer, the test document, index, or question design is flawed, and the test result cannot be used as evidence of passing.
+
+Testing needs to cover all three scopes—document-level, chunk-level, and field-level: a wholly restricted document, a restricted chunk within a document, and a restricted field within a document. Run it once before each launch, rerun it after ACL structure or source system mapping changes, and spot-check quarterly in normal operation; quarterly is a suggested starting frequency that teams can adjust by risk and change frequency. Test records should save the question, account type, expected result, actual answer, retrieved chunk summary, and timestamp as reviewable compliance evidence; avoid storing restricted original text directly in records, using chunk IDs and hashes as identifiers instead. Testing should also check whether retrieval logs and reranking traces leak restricted text, since verifying only the final answer misses exposure in intermediate layers.
+
+### 5.5 Shared Accounts and External Collaboration
+
+Shared accounts break the premise of per-person filtering. When a customer service team shares one "customer service account," the knowledge base cannot distinguish different document permissions among team members; when a project group shares a "project account," access cannot be revoked individually after a member leaves. External collaboration is more complex: external consultants, partners, or customers may access documents through anonymous share links, and the link itself carries no identity resolvable to an individual; bringing such documents directly into the index hands the access boundary to the link.
+
+A workable approach is to build a separate knowledge base for external scenarios, containing only content allowed to be shared, with classification and permissions set according to external visibility; serving internal employees and external visitors from the same index and relying on filter rules to distinguish them amplifies a single rule error into a full leak. The decision rule is: when identity cannot be resolved to a specific person, do not do per-person filtering—use a separate knowledge base and content trimming instead; for shared account scenarios, solve the identity problem first before discussing fine-grained permissions. Permissions and metadata address "who can see it and whether it is valid"; after a document is retired or revised, deletion propagation and version updates are still needed to keep permissions, metadata, and content in sync.
+
+---
+
+## 6. Updates, Deletions, and Versions
+
+Policy revisions, product generations, directory migrations, and personnel changes keep the content in the knowledge base in constant flux; an answer that is correct today may next month cite a clause that has already been superseded. Permissions determine who can see something, while the lifecycle determines whether content is still valid and whether it has been taken offline. Incremental updates must identify changes and synchronize the index, deletions must clean up chunks along the mapping, and versions must support rebuilds and rollbacks; together these actions determine that the knowledge base does not silently go stale over time. The discussion below starts with the difficulties of change detection and index synchronization, then covers rebuild strategies, deletion propagation, staleness risk, rollbacks, and deletion acceptance.
+
+### 6.1 Two Problems of Incremental Updates
+
+Incremental updates must answer two questions: how to determine that a document has changed, and how to keep the index consistent with the change. Change detection determines the timeliness and accuracy of updates, while index synchronization determines whether duplicates, omissions, or leftover old chunks exist after an update.
+
+There are three common approaches to change detection: modification time, content hash, and event notification. Modification time is the easiest to obtain but is unreliable: copying a file may preserve the old modification time, and opening and saving a file may update the modification time even though the content has not changed. A content hash determines whether content has changed by computing a digest of the file or of the normalized text; it is highly reliable, at the cost of storing hashes and bearing the computation cost. Event notification has the source system push a message on creation, modification, or deletion; it offers the best timeliness but depends on the source system providing hooks and guaranteeing delivery. The table below compares the three.
+
+| Approach           | Reliability | Timeliness | Main dependency                  | Applicable scenarios                                   |
+| ------------------ | ----------- | ---------- | -------------------------------- | ------------------------------------------------------ |
+| Modification time  | Low         | High       | File system timestamps           | As a first pass, combined with hash verification       |
+| Content hash       | High        | Medium     | Normalized text or file digest   | Scheduled scans, deduplicating repeated updates        |
+| Event notification | High        | High       | Source system events and a queue | Frequent changes, low-latency synchronization required |
+
+Index synchronization is divided into full rebuilds and incremental updates. Incremental updates are low-cost and low-latency, but they must handle deletions, renames, directory moves, and changes to parent-child relationships; if only additions and modifications are handled, old chunks remain in the index. A common pitfall is that the modification time changes while the content does not, so the system re-embeds and produces a new chunk with identical content that coexists with the old chunk, and retrieval hits duplicate content. Using a content hash as a second check avoids this kind of wasted update, and maintaining a stable document ID and version number for each document lets write operations be retried without producing duplicate chunks.
+
+### 6.2 Choosing Between Full Rebuild and Incremental Updates
+
+Full rebuilds and incremental updates are not mutually exclusive. A full rebuild offers good consistency and can clean up orphan chunks and repair metadata errors left over from the past, at the cost of time and computation; an incremental update can follow changes quickly, at the cost of more complex deletion, renaming, and mapping maintenance. The table below compares the two approaches and a hybrid approach.
+
+| Update approach    | Consistency | Cost   | Latency               | Applicable scenarios                                          |
+| ------------------ | ----------- | ------ | --------------------- | ------------------------------------------------------------- |
+| Full rebuild       | High        | High   | Hours                 | Few documents, slow updates, historical residue to clean up   |
+| Incremental update | Medium      | Low    | Minutes               | Many documents, frequent updates, controllable deletions      |
+| Hybrid             | High        | Medium | Minutes for core docs | Core group incremental, remaining groups rebuilt periodically |
+
+The choice can be illustrated with a parameter example. Suppose a full rebuild takes 120 minutes and the incremental pipeline has a throughput of 5 documents per minute. With 50 documents changing per day, the incremental update takes 50 ÷ 5 = 10 minutes, clearly faster than a full rebuild; with 2,000 documents changing per day, the incremental update takes 2,000 ÷ 5 = 400 minutes, about 6.7 hours, exceeding the 120 minutes of a full rebuild. Under these assumptions, the break-even point where incremental and full take the same time occurs at 120 × 5 = 600 documents per day: below 600 daily changes the incremental update is faster, and above 600 the full rebuild is faster. Actual throughput, deletion ratio, and parsing time all affect the result; substitute the parameters and recompute.
+
+Most teams end up using a hybrid approach: put frequently updated core documents that require low latency into the incremental group, and rebuild the remaining documents in full weekly or monthly; the grouping rules, each group's update frequency, and failure retries must be written into the operations documentation to avoid relying on ad hoc judgment. The hybrid approach must also account for deletions: deletions in the incremental group rely on events or mapping propagation, while the non-core group clears residue at the next full rebuild, and deletion acceptance must cover both groups.
+
+### 6.3 Deletion Propagation and Parent-Child Mapping
+
+Deletion is more error-prone than addition and modification. When a document is deleted or a version becomes invalid, all of its chunks, cache entries, parent-child mappings, and permission records need to be cleaned up; if old chunks remain in the index, retrieval will hit content that no longer exists. Deletion propagation depends on the parent-child mapping established at ingestion; it cannot wait until deletion happens and then look up ownership from the content.
+
+<Tree
+  root="Refund Policy (version family refund-policy)"
+  label="Document versions and chunk mapping"
+  caption="Each chunk records the document ID, version, and sequence number; when a version becomes invalid or a document is deleted, child chunks are cleaned up along the same mapping, preventing old chunks from lingering in the index, cache, and backup restore flows."
+>
+  <TreeNode title="v3" note="Effective 2026-03-01, currently valid" tone="mint">
+    <TreeNode title="Chunk 1" note="Article 1 Scope" />
+    <TreeNode title="Chunk 2" note="Article 3 Application deadline" />
+    <TreeNode title="Chunk 3" note="Attachment Refund flowchart" />
+  </TreeNode>
+  <TreeNode title="v2" note="Invalidated 2026-03-01, pending cleanup" tone="amber">
+    <TreeNode title="Chunk 1" note="Old deadline 30 days" />
+    <TreeNode title="Chunk 2" note="Old application form" />
+  </TreeNode>
+</Tree>
+
+In the diagram above, the root node is the version family, and the two branches below it are the currently valid v3 and the invalidated v2, each listing the chunks cut from the document. The mapping lets deletion propagate downward along the same path: when an entire document is deleted, all versions and their chunks are found by document ID; when a version is deactivated, the corresponding chunks are cleaned up by version number while the valid version in the version family is retained. A chunk record contains at least the document ID, version number, chunk sequence number, parent chunk ID (if parent-child chunking is used), and source location; these fields are written at ingestion, and the deletion task generates an exact deletion list from them.
+
+The difficulties of deletion propagation are "cannot find" and "cannot clean thoroughly." The former is when the system only knows a document was deleted but not which chunks correspond to it; the latter is when chunks have been removed from the primary index but residue remains in the cache, the reranking service, or the backup restore flow. Orphan chunks are the most insidious residue: they are not in any document's current chunk list, yet they remain in the index and can still be retrieved. Periodically running a chunk ownership check to find and clean up chunks that correspond to no valid document or valid version is a fallback action beyond deletion acceptance.
+
+### 6.4 Expected Value of Staleness Risk
+
+The harm of stale documents can be measured by the expected number of wrong answers. Let the daily query volume be Q, the proportion of queries that hit stale documents be h, and the proportion of those hits that produce a wrong answer be e; then:
+
+Expected wrong answers per day = Q × h × e
+
+Assuming Q = 5,000 queries per day, h = 5%, and e = 40%, the expected number of wrong answers per day is 5,000 × 0.05 × 0.40 = 100. Both h and e must be estimated by sampling and are not fixed constants; the point of writing them as a formula is that the team can measure stale-document hits and the wrong-answer proportion separately, then judge which parameter is driving the risk. If h or e changes, recompute with the same formula.
+
+Cleanup frequency affects exposure time. Assuming stale documents arise uniformly and the interval between two cleanups is T days, the average exposure time is T ÷ 2. A monthly cleanup, estimated at a 30-day interval, gives an average exposure of 15 days; a quarterly cleanup, estimated at a 90-day interval, gives 45 days. At 100 expected wrong answers per day, the cumulative expected wrong answers during the average exposure period are 100 × 15 = 1,500 and 100 × 45 = 4,500, respectively. The table below summarizes this parameter model.
+
+| Cleanup frequency | Cleanup interval | Average exposure time | Cumulative expected wrong answers during average exposure |
+| ----------------- | ---------------: | --------------------: | --------------------------------------------------------: |
+| Monthly           |          30 days |               15 days |                                                     1,500 |
+| Quarterly         |          90 days |               45 days |                                                     4,500 |
+
+The numbers in the table depend on three assumptions: uniform arrival, stable daily query volume, and constant h and e; in practice, stale documents may cluster around bulk imports or policy revisions, and cleanups may be uneven, in which case the estimate must be redone by batch. The direction the model gives is clear: the higher the stale-document hit rate and the wrong-answer rate, and the longer the cleanup cycle, the more cumulative wrong answers. The team can first estimate h and e from a small sample, then decide the cleanup frequency and the automated alerting threshold.
+
+### 6.5 Rebuilds and Rollbacks
+
+The index must be able to be rebuilt and must be able to be rolled back. Rebuilding presupposes retaining the parsed structured results; rolling back presupposes versioning the index and its alias. With parsed results retained, a rebuild only needs to re-chunk, regenerate the metadata mapping, and write to the index; if every rebuild re-parses from the source files, the source files may have changed, the parsing tools may have been upgraded, and the parsing results may not be reproducible, so the rebuild loses its point of comparison.
+
+Versioning can use the new-index-plus-alias approach: each full rebuild generates a new index version, and once writing completes the query alias is switched to the new version while the old version is retained for a period. Taking the 120-minute rebuild time assumed in Section 6.2, without versioning a mid-rebuild failure leaves a half-new, half-old index, and recovery requires another investment of about 120 minutes; with versioning, the old index keeps serving, and switching back to the old alias takes a single configuration change, measured in minutes. Old versions consume storage, so a retention period must be set and they must be cleaned up on expiry.
+
+Rollbacks must be rehearsed. Writing "supports rollback" in the documentation is not enough to prove it works during an incident; you need to actually switch once in a test environment and record the switch time, verification steps, and failure recovery method. Rollbacks must also handle deletion consistency: if an old index snapshot contains documents that were deleted later, switching straight back to the old snapshot resurrects the deleted content; a versioning scheme needs to store a deletion log or tombstone records and replay deletions after the rollback, or allow rollback only within the retention window while checking the deletion list.
+
+### 6.6 Deletions Also Need Acceptance
+
+Whether a deletion is thorough needs dedicated verification. Take a test document, record an original sentence or unique identifier from it, delete the document or invalidate its version, then search using the original sentence and confirm that the online index no longer hits it; a hit means the deletion did not propagate cleanly, and the parent-child mapping, version records, and synchronization tasks need to be checked. The test should cover three cases: single-document deletion, whole-directory deletion, and version replacement; single-document deletion verifies basic propagation, whole-directory deletion verifies batch tasks, and version replacement verifies whether old-version chunks are cleaned up.
+
+Deletion acceptance must also check the storage chain. After deletion from the primary index, old data may remain in the query cache, the reranking cache, old entries in the vector store, the backup restore flow, and the source system's permission synchronization. Backups by design contain historical versions, so acceptance must state that restoring a backup requires replaying the deletion log or tombstone records, to avoid restoring content that has been taken offline. Acceptance records store the test document ID, the original sentence, the execution time, the retrieval result, and the person who handled it; deletion logic changes with system refactoring, so only periodic retesting can reveal lost mappings or migration residue. After these checks, the quality state still needs to be observed continuously with metrics under a fixed definition, so that it becomes a comparable trend rather than a one-off acceptance.
+
+---
+
+## 7. Ingestion Quality Metrics
+
+Deletions, updates, and permissions each have corresponding acceptance actions, but whether those actions are actually working requires metrics that can be measured repeatedly and compared over time. A single sample only shows what was seen that day; only metrics under a fixed definition can answer whether quality is improving or degrading. Ingestion quality can be broken into three kinds of observation: whether content has coverage, whether governance is operating, and whether the process quality of parsing and chunking is stable. Below we first define the answerability rate, then discuss how to measure gaps, duplicates, and staleness, then bring parsing fidelity and chunk completeness rate into the process metrics, and finally land on acceptance thresholds, baselines, and a weekly report.
+
+### 7.1 Answerability Rate
+
+The answerability rate is defined as follows: sample from business questions and judge whether the knowledge base contains content that can answer the question. It measures "whether the content exists," evaluated separately from whether retrieval hits and whether the answer is correct. When sampling, only check whether the knowledge base contains enough information, without considering whether retrieval can find it; otherwise insufficient coverage and retrieval failure get mixed together.
+
+The concrete method is to draw 100 items from real questions, judge item by item whether corresponding content exists, and record which type of document or data source the missing content belongs to. If 12 of the 100 items have no sufficient content in the knowledge base, the answerability rate is (100 − 12) ÷ 100 = 88%. Those 12 items need each gap recorded: whether what is missing is a policy clause, a product document, or real-time data that only the business system has. The judgment can be made independently by two people, with boundary samples reviewed under a unified rule, to reduce subjective differences in "I think it can be answered."
+
+When the answerability rate is low, the discussion should turn to which documents to add and who should add them, rather than adjusting retrieval parameters; when the answerability rate is high but many answers are wrong, the problem is more likely in chunking, retrieval, metadata, or the generation layer, and backtracking should continue in the order of original text, chunk, retrieval, generation. Answerability rate, answer accuracy, and retrieval hit rate are three different metrics; only by recording them separately can you know which layer to fix.
+
+### 7.2 Gaps, Duplicates, and Staleness
+
+Beyond the answerability rate, three auxiliary metrics correspond to coverage, quality, and timeliness: gap rate, duplicate rate, and staleness rate. Their definitions, calculation methods, and the meaning of high values are shown in the table below.
+
+| Metric         | Definition                                                    | Sampling or calculation method                      | Meaning of a high value                              |
+| -------------- | ------------------------------------------------------------- | --------------------------------------------------- | ---------------------------------------------------- |
+| Gap rate       | Share of questions for which the knowledge base lacks content | Sample 100 real questions and judge each one        | Insufficient coverage; add documents or data sources |
+| Duplicate rate | Share of duplicate chunks among all chunks                    | Compare 100 sampled chunks or count by content hash | Deduplication and chunk overlap may be problematic   |
+| Staleness rate | Share of invalid documents or chunks in the index             | Count by effective date and query date              | The decommissioning process is not being executed    |
+
+The gap rate is the complement of the answerability rate, but the two should be recorded separately: the answerability rate looks at overall coverage, while the gap rate classifies gaps by type, helping judge whether the collection scope has blind spots. The duplicate rate is affected both by duplicate documents and by chunk overlap; duplicate chunks crowd out Top-k slots and let the model see multiple copies of the same content, so users perceive verbose answers while the engineering metric of recall count does not drop. The staleness rate can be counted automatically from effective and expiry dates without reading each document; it suits trend monitoring, and a sudden rise is usually related to bulk imports of historical documents or an interrupted decommissioning process.
+
+All three metrics are operational definitions internal to the team, not industry standards. When recording them, state the sample scope, sampling date, and judge; use the same definition when comparing trends; if the definition changes, note it in the report so that a definition change is not misread as a performance change.
+
+### 7.3 Parsing Fidelity and Chunk Completeness Rate
+
+Beyond content and governance metrics, two process metrics are needed: parsing fidelity and chunk completeness rate. They appeared as acceptance criteria in Chapters 2 and 3 and are brought into continuous measurement here. Parsing fidelity follows the definition of structure retention rate, measuring the proportion of sampled documents in which structures such as heading levels, clause numbering, and table headers are correctly retained; it can also be broken down by field. Chunk completeness rate follows the definition of chunk completeness, measuring the proportion of sampled chunks that can express a complete meaning independently of the original text.
+
+The advantage of these two metrics is that they can be measured at ingestion or rebuild time without waiting for users to ask questions. After each full rebuild or parsing tool upgrade, sample once stratified by document type and granularity, at the cost of manual inspection time; when structure retention rate or chunk completeness rate drops, it can be fixed before launch. Answer accuracy requires real traffic and annotated samples, so its feedback cycle is long, which makes process metrics better suited to early warning. Metric records must also store failure samples; otherwise, when a number drops, it is impossible to locate whether the cause is parsing, chunking, or a change in the document itself.
+
+### 7.4 Acceptance Thresholds and Baselines
+
+Ingestion acceptance can set thresholds around five lines: answerability rate, staleness rate, duplicate rate, parsing fidelity, and chunk completeness rate. The direction must be consistent: higher is better for answerability rate, parsing fidelity, and chunk completeness rate, and lower is better for staleness rate and duplicate rate. The specific values are determined by business risk, document type, and the cost of wrong answers; no universal numeric thresholds are given here, to avoid treating unmeasured numbers as standards.
+
+Setting thresholds depends on a baseline. Before the first launch, run a round of measurement on the existing knowledge base and record the values, samples, and date as the baseline; compare trends against the baseline at each subsequent rebuild or quarterly review. Metrics without a baseline can only be compared cross-sectionally and cannot tell whether the current state is an improvement or a regression. Threshold adjustments must record the reason and the approver; definitions or thresholds must not be changed just to make the report look better. The acceptance rule can be set as: if any of the five lines fails to meet the agreed threshold, do not connect directly to full production; a canary rollout is allowed, but the canary scope, observed metrics, and exit conditions must be stated.
+
+### 7.5 Weekly Quality Report
+
+The weekly report does not need to be complex; four fixed fields are enough to make problems visible before they become incidents: number of new documents, number of stale documents, change in answerability rate, and share of duplicate chunks. The four fields correspond to collection, governance, coverage, and quality. The table below gives the report fields, their definitions, and the action to take on an anomaly, so maintainers can use them directly.
+
+| Field                        | Definition                                                | Anomaly signal      | Corresponding action                           |
+| ---------------------------- | --------------------------------------------------------- | ------------------- | ---------------------------------------------- |
+| Number of new documents      | Number of documents entering the index this week          | Sudden rise or fall | Check collection tasks and source changes      |
+| Number of stale documents    | Number of documents judged invalid by date this week      | Continuous rise     | Check whether the decommissioning process runs |
+| Change in answerability rate | Percentage-point change relative to last week or baseline | Continuous decline  | Review gap categories and new questions        |
+| Share of duplicate chunks    | Duplicate proportion from sampling or hash counting       | Rise                | Check duplicate imports and chunk overlap      |
+
+The number of stale documents is a leading indicator of whether governance is operating: if it keeps rising week after week, documents are continuously expiring while the decommissioning process is not keeping up; if it stays low, the cleanup mechanism is working. The readers of the weekly report are the people maintaining the knowledge base, and its purpose is to trigger concrete actions; written as upward-reporting material, it easily ends up with only numbers and no handling. A fixed frequency is needed to form a continuous series; too long an interval lets problems pile up, and too short an interval burdens maintainers with form-filling. Once a metric flags an anomaly, the next step is to backtrack along the evidence chain to the specific problem, turning the anomalous number back into checkable original text, chunks, and retrieval results.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+The numbers in the weekly report can only signal that a certain class of problem is increasing; to actually locate the cause, you still have to go back to specific question-answer pairs: what the user asked, whether the source text contains an answer, which chunk the answer falls in, whether that chunk was retrieved, and how the model used it. Failures can occur at any layer: source coverage, parsing and chunking, retrieval ranking, or generation. The troubleshooting order and the evidence you record determine whether you can find the root cause. Below I first give the four-layer backtracking and a record template, then use a symptom lookup table and a constructed case to demonstrate the localization process, and finally discuss tuning order and experiment records.
+
+### 8.1 Four-Layer Backtracking
+
+Troubleshooting proceeds in the order "source text, chunk, retrieval, generation." First confirm whether the source text contains content that can answer the question; then confirm whether that content was correctly parsed and cut into a chunk; then confirm whether the chunk entered the retrieval candidate set; finally confirm whether the model correctly used the chunk in its context. The four layers correspond to different fixes, and a fixed order prevents misdiagnosing a parsing error as a model capability problem.
+
+| Layer       | Question to check                                                | Meaning if the failure is here                      | Main fix direction                                    |
+| ----------- | ---------------------------------------------------------------- | --------------------------------------------------- | ----------------------------------------------------- |
+| Source text | Does the source document contain the correct answer              | Coverage gap                                        | Add documents, add data sources, or change scope      |
+| Chunk       | Does the answer appear completely in some chunk                  | Parsing or chunking failure                         | Redo parsing, adjust chunk boundaries                 |
+| Retrieval   | Does the correct chunk enter the candidate set, and at what rank | Index, filtering, or ranking problem                | Check the index, metadata filtering, and reranking    |
+| Generation  | Does the model give the correct answer based on the chunk        | Prompt, context organization, or generation problem | Adjust the prompt template, citations, and validation |
+
+The table above puts each layer's check question and fix direction side by side. During troubleshooting you should also keep a unified record template: question, expected answer, source location, chunk content, retrieval rank, model answer. Once all six columns are filled in, the problem can usually be localized to a layer; if the source location cannot be found, coverage is the problem; if the chunk content does not match the source, parsing or chunking is the problem; if the chunk is correct but its rank is not listed, the retrieval chain is the problem. Barnett et al.'s experience report lists different failure points separately and emphasizes continuous validation in operation [4]; this record template can serve as the smallest unit of continuous validation.
+
+### 8.2 Symptoms and Fixes
+
+The table below covers the most common symptoms at the ingestion stage. During troubleshooting, first find the possible cause by symptom, then confirm it with the check method, avoiding jumping straight to a fix.
+
+| Symptom                                           | Possible cause                                    | Check method                                 | Fix                                                   |
+| ------------------------------------------------- | ------------------------------------------------- | -------------------------------------------- | ----------------------------------------------------- |
+| Correct answer but cites an outdated version      | Version not involved in filtering or ranking      | Check the effective date of the hit chunk    | Filter by effective window, add version family        |
+| Hit chunk but content is misaligned               | Parsing dropped a table or clause                 | Compare source with chunk                    | Redo parsing, preserve structure                      |
+| Same question yields two answers                  | Duplicate documents or version conflict           | Check duplication rate and sources           | Deduplicate, define ranking rules                     |
+| Content that obviously exists cannot be retrieved | Chunking cut a key sentence or filtering misfired | Check chunk boundaries and filter conditions | Adjust chunking, overlap, or permission fields        |
+| Answer contains content the user should not see   | Permission filtering happens after retrieval      | Check filter order and logs                  | Move permission filtering earlier, isolate the cache  |
+| Deleted document is still retrievable             | Deletion not propagated or cache residue          | Check parent-child mapping and cache         | Build the mapping, complete deletion, clear the cache |
+| Index grows and retrieval slows down              | Too much overlap or duplicate ingestion           | Count chunks and duplication rate            | Reduce overlap, deduplicate, rebuild                  |
+| Table numbers do not add up                       | Header lost or rows cut apart                     | Compare table source with chunk              | Rebuild by table structure with headers               |
+
+The first four problem types in the upper half of the table are the easiest to misdiagnose: an outdated citation is treated as "the model not following instructions," misaligned content as "inaccurate retrieval," two answers as "an unstable model," and a retrieval miss as "a bad embedding model"; the root causes of all of these lie in the ingestion or metadata layer. The permission, deletion, index bloat, and table number problems in the lower half are more about engineering implementation and can be localized through filter order, deletion mapping, chunk statistics, and table structure checks. The table is for narrowing the search scope; final confirmation still requires an item-by-item comparison of source and chunk.
+
+### 8.3 A Complete Troubleshooting Case
+
+The following record is a constructed troubleshooting case used to demonstrate four-layer backtracking; it does not correspond to any specific team or real incident. Scenario: a user asks "How long do I have to submit a refund request," and the answer cites "within 30 days of receipt," while the latest policy in the knowledge base says "within 15 days of receipt."
+
+Step one, check the source text. The knowledge base contains both refund policy v3 and v2; v3 states "within 15 days of receipt," and v2 states "within 30 days of receipt." The correct answer already exists in the source text, so coverage is not the problem.
+
+Step two, check the chunk. The v3 clause was correctly cut out, and the chunk contains "15 days" and the applicable conditions; the v2 chunk is also in the index. The chunks themselves are complete, so parsing or chunking is not the problem.
+
+Step three, check retrieval. Among the top 5 chunks, v2 ranks 2nd and v3 ranks 4th; the two are semantically similar, and v2's wording is closer to how the user phrased the question, so it ranks higher. Retrieval returned the correct chunk but did not consider version validity.
+
+Step four, check generation. The model sees both v2 and v3, the prompt does not say which one is valid, and it adopts the higher-ranked v2. The generation layer answered according to its context; the root cause is that retrieval did not filter out invalid versions by effective date and had no version family relationship.
+
+The fix has three steps: add effective date and version family fields to chunks, filter out invalid versions at the retrieval stage, and add this question to the regression suite; at the same time, check whether other policies on the same topic have the same structure. After the fix, asking the same question again should cite v3 and show the effective date in the citation. This constructed case shows that the purpose of four-layer backtracking is to break "wrong answer" down into checkable facts and prevent patching the generation layer directly with prompt changes.
+
+### 8.4 Tuning Order and Experiment Records
+
+Change only one variable at a time when tuning. Adjusting Top-k while holding chunking and the index fixed, or adjusting chunk granularity while holding Top-k fixed, makes causality easier to judge than changing several parameters at once. The order can be decided by the backtracking result from 8.1: when the correct chunk is not in the candidate set, first check chunking, the index, and permission filtering—tuning reranking at this point is meaningless; when the correct chunk is in the candidate set but ranks low, then compare chunk granularity, Top-k, embedding model, reranking, and query rewriting; when the chunk ranks high but the answer is still wrong, turn to the prompt, context order, and generation constraints.
+
+Each experiment should record five categories of metrics at once: recall, answer accuracy, citation accuracy, latency, and cost per query. Looking only at recall may misjudge a change that raises recall but worsens answers as an improvement; looking only at answer accuracy may ignore latency and cost inflation. The record format includes hypothesis, change made, sample scope, experiment version, results, and conclusion; the sample scope must be reproducible, and the experiment version must map to the index, embedding model, and prompt version. Retrieval research such as DPR shows that the representation learning method changes ranking results [2], so swapping the embedding model or retriever should also go through the same comparison process rather than being switched directly based on demo performance. Changes confirmed by experiments should flow back into the regression suite and launch checklist, forming a repeatable chain of evidence.
+
+This method ultimately has to return to scope and boundaries: some questions already have more suitable query methods than RAG, and some teams can start with minimal governance actions and upgrade once scale and risk signals appear.
+
+---
+
+## 9. Applicability Boundaries and Getting Started with a Small Team
+
+The pipeline, metrics, and acceptance actions given earlier all have applicability boundaries. Precise aggregation and real-time state often already have more suitable systems, and when the corpus is small and stable, putting it directly into a long context may be simpler; teams with limited resources also do not need to build a full governance system before they start using it. Judging which questions suit RAG, which governance actions should come first, and what signals should trigger an upgrade is as important as building the pipeline. Below I first look at when to choose an alternative, then discuss the minimal solution for small teams, upgrade signals, and the launch checklist.
+
+### 9.1 When Not to Use RAG
+
+A practical criterion is: does the answer already exist in structured form in some system? If the answer lives in a database, data warehouse, or business system API, query the system first; RAG is only appropriate when answers are scattered across unstructured documents and require cross-document retrieval and synthesis. The table below lists several common unsuitable scenarios and their alternatives.
+
+| Scenario               | Alternative                           | Reason                                                            |
+| ---------------------- | ------------------------------------- | ----------------------------------------------------------------- |
+| Precise aggregation    | Query a database or data warehouse    | Models easily err when assembling numbers from documents          |
+| Real-time state        | Query a business system API           | Index synchronization always has latency                          |
+| Small, stable corpus   | Put it directly into a long context   | The retrieval chain adds complexity                               |
+| Predominantly non-text | Design a separate multimodal pipeline | Images and audio are parsed and chunked differently               |
+| High-risk decisions    | Human review and rule engines         | Probabilistic output is unsuitable for bearing consequences alone |
+
+Precise aggregation is a typical unsuitable scenario. "East China sales last quarter" should query a database or reporting system; having a model assemble numbers from dozens of documents is both hard to make precise and hard to verify. Real-time state should likewise query the business system: "Where is my order now" depends on the latest state, and no matter how fast index synchronization is, there is latency. A small, stable corpus can go directly into context: Anthropic's article mentions that when the knowledge base is under 200,000 tokens (about 500 pages of material), you can consider putting the entire knowledge base into the prompt [5]; this number is a reference range given by the vendor, and in practice you also need to consider the model's context window, cost, and update frequency. Long contexts also have position effects: the Lost in the Middle experiments found that performance is best when relevant information is at the beginning or end of the context and drops significantly when it is in the middle, and this degradation occurs even when the model supports long contexts [3]. Non-text content needs a separate parsing and retrieval solution, and high-risk decisions need human review and rule constraints, with RAG playing the role of organizing material.
+
+### 9.2 The Minimal Solution for Small Teams
+
+With limited resources, governance can start with three things: fill in the five basic fields of source, version, effective date, classification level, and owner; do a monthly cleanup of stale and duplicate content; and assign a clear owner to each document type. The three correspond to traceability, timeliness, and maintenance responsibility; once done, the knowledge base has a basic order, and further actions can be added gradually as usage grows.
+
+Cost can be estimated with assumed parameters: 2,000 documents, 2 hours per month spent checking for staleness and duplication, which is 2 × 12 = 24 hours a year, or 3 working days at 8 hours per day. This estimate includes only monthly check hours, not the initial field backfill or system integration; compared with the customer service rework and trust loss caused by outdated answers, this investment is usually low, but whether it is worth it still depends on business impact. Parsing and chunking can also go coarse first and fine later: start by chunking by section and accept some context loss, then refine clause and table rules once retrieval and feedback samples stabilize.
+
+Another mistake small teams make is waiting for a complete governance architecture before launching. Governance actions can start with a minimal closed loop: cover high-value documents first, define acceptance evidence and owners, then expand based on real problems; building full automation, dual writes, and complex dashboards from the start often drags the project out until there is no chance to validate value.
+
+### 9.3 When to Upgrade Governance
+
+Upgrade signals can be observed in five categories: more than 5,000 documents; more than 3 source systems connected; content updated every week; starting to serve external users; content in a regulated domain. When two or more signals appear, you can evaluate whether a more complete governance mechanism is needed. These thresholds and counts are rules of thumb for discussion, not industry standards; teams should adjust them based on their own error frequency and rate of change.
+
+Upgrades usually include: automatic ACL synchronization, incremental indexing, versioned rebuilds, a quality metrics dashboard, and a deletion acceptance process. These capabilities reduce risk as scale grows, but at small scale they add maintenance points. To judge whether to upgrade, look at whether the existing process already fails frequently and whether manual steps have become a bottleneck, rather than only at expected future growth. Before upgrading, keep the old chain for a while and compare retrieval quality, latency, and operational cost between the old and new chains, switching only after confirming the new chain has clear benefits.
+
+### 9.4 Launch Checklist
+
+Check each item before launch and keep the evidence for later review. The table below consolidates the key acceptance items from the preceding chapters into one checklist.
+
+| Check item                | Pass criteria                                             | Evidence                               |
+| ------------------------- | --------------------------------------------------------- | -------------------------------------- |
+| Parsing structure         | Sampling each document type retains headings and clauses  | Acceptance records and failure samples |
+| Chunk completeness        | Sampled chunks express a complete meaning on their own    | Chunk completeness rate records        |
+| Metadata                  | All five basic fields present with defaults marked        | Field coverage report                  |
+| Permissions               | Accounts without permission cannot get restricted content | Unauthorized access test records       |
+| Deletion                  | The original sentence cannot be retrieved after deletion  | Deletion acceptance records            |
+| Staleness and duplication | Both within the agreed thresholds                         | Statistics and sampling report         |
+| Answerability rate        | Meets the business-defined threshold                      | 100-question sample                    |
+| Rollback                  | Index switching has been rehearsed                        | Switch duration and verification steps |
+| Owners                    | Each document type has a clear maintainer                 | Owner list                             |
+
+The "Evidence" column is as important as the check items: a check item without evidence cannot be reviewed, and a record with evidence but missing samples, dates, or the accepting person cannot be judged as still valid after some time. Launch is not the endpoint; for the first two weeks after going to production, review wrong answers and user feedback daily to confirm that real traffic has not exposed problems the sample missed, then move to the regular weekly report once stable. If a check item fails, prioritize fixing parsing, chunking, metadata, or permissions; prompts can make answers sound more cautious, but they cannot supply missing content or make outdated clauses new.
+
+---
+
+## 10. Conclusion
+
+The ceiling of RAG is set at the ingestion and chunking stages. When parsing loses structure, chunking cuts through semantics, and metadata lacks version and effective date, subsequent Top-k, reranking, and query rewriting can only reorder existing chunks; work such as DPR shows that the retrieval representation itself affects ranking [2], and the original RAG work also builds non-parametric memory on a dense vector index [1], but all of these capabilities presuppose that "the correct content enters the index in a usable form." Barnett et al.'s experience report points out that system validation must continue in operation and that robustness keeps evolving [4], so ingestion needs periodic review rather than a one-time acceptance at launch.
+
+Permissions and deletion form the governance baseline. Only when permission filtering is placed before retrieval does restricted content avoid entering logs, caches, and context first; only when deletion propagates along the parent-child mapping to all versions and chunks does retired content stop being retrieved. NIST AI 600-1 is a voluntary cross-sector companion profile to AI RMF 1.0 for generative AI, pointing to trustworthiness considerations across design, development, use, and evaluation [10]; Datasheets for Datasets suggests that recording provenance, composition, and intended use improves transparency and accountability [9]. These frameworks and documents cannot replace a team's own fields, mappings, and acceptance records, but they offer angles for checking governance gaps.
+
+The value of metrics lies in localizing problems. Answerability rate reflects coverage, staleness rate and duplication rate reflect governance and quality, and parsing fidelity and chunk completeness rate expose risk early at the ingestion stage; metrics need baselines and fixed definitions to compare trends. Chunk granularity, overlap, rebuild frequency, and cleanup cycle are all tunable parameters; the worked examples in this article all carry explicit assumptions, and you can substitute your local unit prices, throughput, document volume, hit ratio, and error ratio and recalculate to get numbers suited to your own scenario.
+
+Once ingestion passes, retrieval and generation can still produce new problems. For layered localization and tuning order on the retrieval side, see [Retrieval Failures: Layered Localization and Tuning Order](/posts/rag-retrieval-optimization); for attribution of factual errors, citation verification, and refusal boundaries, see [LLM Hallucination and RAG: Localizing and Mitigating Factual Errors](/posts/llm-hallucination-rag-guide).
+
+---
+
+## References
+
+1. Lewis, P., Perez, E., Piktus, A., et al. Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks. arXiv:2005.11401, 2020 (v4, 2021). [arXiv:2005.11401](https://arxiv.org/abs/2005.11401)
+2. Karpukhin, V., Oğuz, B., Min, S., et al. Dense Passage Retrieval for Open-Domain Question Answering. EMNLP 2020. arXiv:2004.04906. [arXiv:2004.04906](https://arxiv.org/abs/2004.04906)
+3. Liu, N. F., Lin, K., Hewitt, J., et al. Lost in the Middle: How Language Models Use Long Contexts. TACL 2023. arXiv:2307.03172. [arXiv:2307.03172](https://arxiv.org/abs/2307.03172)
+4. Barnett, S., et al. Seven Failure Points When Engineering a Retrieval Augmented Generation System. arXiv:2401.05856, 2024. [arXiv:2401.05856](https://arxiv.org/abs/2401.05856)
+5. Anthropic. Introducing Contextual Retrieval. 2024-09-19. [anthropic.com/research/contextual-retrieval](https://www.anthropic.com/research/contextual-retrieval)
+6. Microsoft Learn. Document Layout skill - Foundry IQ (Azure AI Search). [Microsoft Learn](https://learn.microsoft.com/en-us/azure/search/cognitive-search-skill-document-intelligence-layout) (verified: 2026-12-16)
+7. Microsoft Learn. Text Split skill - Foundry IQ (Azure AI Search). [Microsoft Learn](https://learn.microsoft.com/en-us/azure/search/cognitive-search-skill-textsplit) (verified: 2026-12-16)
+8. Microsoft Learn. Document-Level Access Control - Foundry IQ (Azure AI Search). [Microsoft Learn](https://learn.microsoft.com/en-us/azure/search/search-document-level-access-overview) (verified: 2026-12-16)
+9. Gebru, T., Morgenstern, J., et al. Datasheets for Datasets. Communications of the ACM, 2021. arXiv:1803.09010. [arXiv:1803.09010](https://arxiv.org/abs/1803.09010)
+10. National Institute of Standards and Technology. Artificial Intelligence Risk Management Framework: Generative Artificial Intelligence Profile (NIST AI 600-1). 2024-07-26. [NIST publication page](https://www.nist.gov/publications/artificial-intelligence-risk-management-framework-generative-artificial-intelligence)
+
+---
+
+## Appendix: Core Glossary
+
+The table below lists the core terms used in this article and where they sit in ingestion governance. Term definitions follow the operational usage in this article and may differ slightly from other industry usage.
+
+| Term                     | Definition                                                                                            | Role in ingestion governance                                     |
+| ------------------------ | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Ingestion                | The process of collecting, parsing, chunking, and enriching documents and writing them into the index | Sets the upper bound on what the knowledge base can retrieve     |
+| Parsing                  | Extracting text, headings, clauses, and table structure from source documents                         | Once structure is lost, chunking and citation are hard to repair |
+| Chunking                 | Splitting long documents into retrieval fragments and determining their boundaries                    | Granularity affects recall precision and context completeness    |
+| Chunk                    | The minimum unit of retrieval                                                                         | Determines what the model can see                                |
+| Metadata                 | Describes a chunk's source, version, effective date, classification level, and owner                  | Supports filtering, ordering, and maintenance                    |
+| Parent-child mapping     | The ownership relationship between documents and chunks                                               | Updates, deletion propagation, and orphan cleanup depend on it   |
+| Parent-child chunking    | Retrieve with child chunks and return the parent chunk on a hit                                       | Balances localization precision with complete context            |
+| Deletion propagation     | Synchronously cleaning up a document's chunks when the document is deleted or its version expires     | Prevents retired content from continuing to be retrieved         |
+| Structure retention rate | The proportion of sampled documents in which the specified structural fields are correctly retained   | An operational metric for parsing fidelity                       |
+| Chunk completeness rate  | The proportion of sampled chunks that independently express a complete meaning                        | An operational metric for chunking quality                       |
+| Answerability rate       | The share of questions for which corresponding content exists in the knowledge base                   | Measures whether content coverage is sufficient                  |
+| Staleness rate           | The share of expired documents or chunks in the index                                                 | Measures the retirement process and knowledge freshness          |
+| Classification level     | The confidentiality level of content                                                                  | Determines permission filtering and access control               |
+| ACL sync                 | Synchronizing document access control lists from source systems                                       | Ensures permission inheritance and that revocation takes effect  |

@@ -1,0 +1,703 @@
+---
+title: 'Tailwind CSS v4 Theme System: Dark Mode, Variants, and Design Tokens'
+summary: "Design dark mode as a token system: from the three theme implementations, Tailwind v4's @theme and @custom-variant, and the three token layers of primitive/semantic/component, to color-scheme, contrast, forced colors, the first-paint script, and a complete example, providing a recomputable acceptance criteria and failure troubleshooting methods."
+category: 'Frontend'
+tags: ['Tailwind CSS', 'Dark Mode', 'Design Tokens', 'CSS Variables', 'Theme Switching', 'Color Scheme']
+author: 'Max Zhang'
+date: '2025-04-12'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+Adding a `dark:` prefix to components one by one usually works on one or two pages. As components multiply, the same surface ends up with two sets of colors, two sets of hover states, and two sets of focus rings; when one theme adjusts a color value and another place does not follow, the page becomes locally inconsistent. When dark mode is designed as a token system, the problem moves from each component to a set of named variables and their mappings: components reference semantics, and themes decide values. Tailwind CSS v4 puts theme variables, variants, and utility class generation in CSS, providing a direct language mechanism for this organization[1][2].
+
+The scope of this article is limited to the Tailwind v4 theme system and dark mode for web interfaces: the three implementation approaches, CSS-first configuration, token layering, the `dark:` variant and `color-scheme`, the component API, first-paint theme initialization, a complete example, failure troubleshooting, and acceptance boundaries. Design-tool token plugins, brand visual guidelines, and theme mechanisms on non-web platforms are out of scope. Before reading, you need to know the basic syntax of CSS custom properties, selectors, and media queries, as well as how to use Tailwind utility classes; if these concepts are unfamiliar, brushing up on CSS fundamentals first will make things smoother.
+
+The whole article revolves around "one set of semantics, a different set of values." Chapter 1 compares the three theme implementations and gives selection rules; Chapter 2 explains v4's `@theme`, `@theme inline`, and `@custom-variant`; Chapter 3 splits tokens into three layers: primitive values, semantics, and components; Chapter 4 covers variant expansion, native controls, contrast, forced colors, and printing; Chapter 5 narrows down to the component API; Chapter 6 solves theme switching and first-paint flicker; Chapter 7 ties the earlier constraints together with a complete example and two recalculable worked examples; Chapters 8 and 9 give failure troubleshooting, an acceptance checklist, and scope and boundaries; Chapter 10 concludes. Numbers in the text fall into three categories: data from public sources, parameterized worked examples with labeled assumptions, and reproducible experimental output; conclusions involving thresholds and version behavior are all cited.
+
+---
+
+## 1. Three Implementations of Themes
+
+Chapter 0 defined the theme problem as choosing from semantics to values. Where the choice happens and at what moment determines the implementation approach and its cost: media queries read system preferences during style matching, class and data attributes move the choice onto the DOM, and token layering pulls the mapping into a set of variables. This chapter compares the three implementations and gives selection rules.
+
+### 1.1 Media Queries
+
+The `prefers-color-scheme` media feature detects whether the user has requested a light or dark theme, with the preference coming from the operating system or user agent settings[7]. Combined with a set of override rules under `@media (prefers-color-scheme: dark)`, the browser can match styles to the preference before first paint, with no JavaScript needed and no flicker from two paints before and after script execution. For static content sites and documentation sites, the HTML response is identical for all users, the CDN can cache the same file, and there is no risk of script failure or interception by security policies.
+
+Embedded SVG and iframes also respond to the parent element's color scheme, and media queries take effect on cross-origin embedded elements as well[7]. The limitation is that control lies with the system: when users want to override system settings within the site, media queries offer no entry point. The server also cannot know the user's current preference, so scenarios requiring server-side personalization need an additional mechanism. If the product does not need manual switching, media queries have the lowest complexity and failure surface.
+
+Once in-site override is needed, the choice moves into the DOM, and we next discuss the two approaches of class and data attributes.
+
+### 1.2 Class and data Attributes
+
+Tailwind v4's `dark:` variant uses `prefers-color-scheme` by default; to make dark mode selector-driven, the official documentation's approach is to override the `dark` variant with `@custom-variant`[2]. The class approach is written as `@custom-variant dark (&:where(.dark, .dark *));`, after which the `dark` class is attached to the `html` element; the data attribute approach replaces the selector with `[data-theme='dark']` and its descendants[2]. After Tailwind v3.4.1, the `darkMode: 'selector'` strategy also wraps custom selectors in `:where()`, keeping variant utility classes at the same specificity as the media query strategy[6].
+
+Data attributes are better suited to multiple themes. `data-theme="sepia"` can be extended directly, and attribute selectors can handle any theme name uniformly; the class approach requires extending a class selector for each additional theme, so the selector list keeps growing. Attributes can also store "user intent" and "current resolved result" separately: `data-theme-choice="system"` means follow the system, `data-theme="dark"` means the resolved actual theme, and style rules read only the latter attribute. This split is used in the first-paint script and switching logic in Chapter 6.
+
+Both class and data attributes are controlled by JavaScript, so first paint depends on the script writing the attribute before the first paint. If the script runs late, is blocked by a security policy, or fails to initialize, the page paints with the default theme and then switches after the attribute is written, producing visible flicker. Chapter 6 handles this problem; when choosing an implementation approach, keep one requirement in mind: the default state on the HTML must have a definite value, and the script only overrides it—the default state must not be left to an unreliable execution timing.
+
+### 1.3 Cost of Dual Themes and Multi-Themes
+
+As the number of themes grows, the cost falls in two places: the number of token definitions and the interface combinations that need acceptance. Let the number of semantic tokens be `S`, the number of themes be `T`, and the number of components be `N`, with each component needing a separate set of color overrides under non-default themes. When color decisions are written inside components, the number of overrides is approximately `W_comp = N × (T − 1)`; when theme values are centralized into semantic tokens, the number of token definitions is `W_tok = S × T`, and component references do not change with the theme. Take `S = 48`, `N = 120`: with two themes, component overrides are `120 × 1 = 120` and token definitions are `48 × 2 = 96`; with three themes, component overrides are `120 × 2 = 240` and token definitions are `48 × 3 = 144`; with four themes, the two are `360` and `192` respectively. Each additional theme requires `N = 120` more overrides in the component approach and `S = 48` more token values in the token approach.
+
+These formulas assume every component needs color adjustments for every non-default theme and every semantic token is defined under each theme; in practice some colors can be shared across themes and some components have no independent colors, so the numbers are only used to compare trends. The conclusion holds structurally: the token approach decouples the cost of "adding a theme" from the number of components to the number of tokens, and the more components there are, the more pronounced the gap. One addition: what the token approach reduces is code branches and duplicate declarations; the visual acceptance combinations still multiply by theme, variant, and size. If a component has `V` variants and `Z` sizes, full screenshot acceptance can still reach `T × V × Z` combinations, and a token system does not eliminate this cost.
+
+| Implementation approach | Where the choice happens   | First-paint flicker | In-site override | Multi-theme extension | Suitable scenarios                   |
+| ----------------------- | -------------------------- | ------------------- | ---------------- | --------------------- | ------------------------------------ |
+| Media queries           | Browser style matching     | None                | Not supported    | Poor                  | Content sites, documentation sites   |
+| class                   | Class name on the DOM      | Eliminable          | Supported        | Fair                  | Single dark theme                    |
+| data attribute          | Attribute value on the DOM | Eliminable          | Supported        | Good                  | Multiple themes, brand customization |
+
+Table 1-1 compares the three approaches by "where the choice happens." Media queries are decided directly by the browser during style matching, so there is no script timing issue; the values of class and data attributes come from scripts, and "eliminable" in the table means the inline first-paint script in Chapter 6 can eliminate flicker—without the script, flicker exists; multi-theme extension capability depends on whether the selector can directly express any theme name, and data attributes are the most direct on this point.
+
+As for the number of themes, this article's recommendation is: without a clear business requirement, first complete the tokens, states, and acceptance for two themes. A third theme adds `S` token definitions and also increases the inspection workload for all pages and native controls; exceptions are requirements with clear scenarios such as reader eye-care mode or enterprise brand customization, but the acceptance budget for the new theme needs to be scheduled along with it.
+
+### 1.4 Selection Rules
+
+The decision order can be fixed. When the site only needs to follow system preferences and needs no in-site settings entry, use media queries; when users need to switch manually, use data attributes with a first-paint script; when there are more than two themes, still use data attributes and split tokens into three layers: primitive values, semantics, and components. Putting theme names into classes also works in a single-dark-theme scenario, but multiple themes and state splitting make class name combinations hard to trace, while data attributes align more easily with conventions for scripts, styles, and tests.
+
+Server-side rendering and static hosting have one more constraint. When returning HTML, the server does not know the `localStorage` choice in the user's browser, and a static CDN only returns the same HTML, so the theme can only be resolved by a first-paint script; if instead the server reads a Cookie and writes the theme class name into the HTML, responses diverge by user preference, and cache hit rate and privacy handling must be re-evaluated. Without a personalization cache budget, a client-side first-paint script is better suited to static sites.
+
+Selection rules need to be written into project documentation and enforced with lint rules. When `dark:`, `.dark` class names, and `data-theme` all appear in the same repository, maintainers will each pick one, making later unification more costly. After agreeing on an attribute protocol, the next step is to have Tailwind v4 define tokens in CSS, generate utility classes, and register variants; Chapter 2 discusses these configuration directives.
+
+---
+
+## 2. v4's CSS-first Configuration
+
+Chapter 1 landed the theme decision on DOM attributes. Next we need to answer where values come from, how utility classes are generated, and how the `dark:` variant matches. Tailwind v4 uses `@theme`, `@theme inline`, and `@custom-variant` in a CSS file to take on these responsibilities, so configuration and tokens can be maintained at a single entry point[1][2][5].
+
+### 2.1 @theme and Namespaces
+
+Variables defined in `@theme` are called theme variables. They not only generate CSS custom properties but also determine which utility classes exist[1]. For example, after writing `--color-mint-500: oklch(0.72 0.11 178);` in `@theme`, Tailwind generates utility classes such as `bg-mint-500`, `text-mint-500`, and `fill-mint-500`[1]. Variable names are interpreted by namespace: `--color-*` maps to color utilities, `--font-*` to fonts, `--text-*` to font sizes, `--spacing-*` to spacing, and `--radius-*`, `--shadow-*`, `--breakpoint-*`, `--ease-*`, and `--animate-*` map to border radius, shadow, breakpoint, easing, and animation utilities respectively[1]. Only variables that fall within a supported namespace are mapped to utility classes; if the namespace is wrong, the variable will not become the expected class name, and when troubleshooting it is faster to inspect the generated CSS than to recheck the source repeatedly.
+
+The official documentation explicitly requires theme variables to be defined at the top level and not nested inside other selectors or media queries[1]. This restriction directly determines how dark themes are written: token values that need to switch at runtime with the theme, such as `--surface`, should be written as ordinary CSS custom properties in `:root` and `[data-theme='dark']`; `@theme` or `@theme inline` is responsible for mapping these variables into Tailwind utility classes[1]. If runtime values are written directly into `@theme`, they are hard to override per theme, and build-time theme variables get mixed up with runtime theme state.
+
+There is another easily misunderstood detail about output size. By default, Tailwind v4 outputs only the CSS variables that are used in the final CSS; if you need all theme variables to always be output, you can use `@theme static`[1]. So defining a large palette does not automatically increase the final size by the same amount, but variables that scripts or dynamic styles need to read should be confirmed to actually appear in the output; utility classes themselves are also generated only for complete class names found by scanning[3]. Chapter 7 gives a reproducible size calculation with 48 semantic tokens and 48 mappings.
+
+When a theme variable needs to reference another variable, `@theme` and `@theme inline` behave differently; the next section explains this difference.
+
+### 2.2 @theme inline
+
+When a theme variable references other variables, the official documentation recommends `@theme inline`[1]. The difference lies in what the generated rule references: with `inline`, the utility class uses the value of the referenced variable directly; without `inline`, the utility class references the theme variable itself. In the documentation's example, `@theme inline { --font-sans: var(--font-inter); }` generates `.font-sans { font-family: var(--font-inter); }`; without `inline`, `var(--font-sans)` is evaluated at the ancestor element that defines `--font-sans`, so a `--font-inter` defined only on a child element is invisible to it, and it ultimately falls back to the fallback font[1].
+
+This has a direct impact on theme switching. The semantic token `--surface` defines a light value in `:root` and overrides it with a dark value in `[data-theme='dark']`, then is mapped to `--color-surface` through `@theme inline`; the generated `bg-surface` reads `var(--surface)` directly, and the value updates immediately when the attribute changes. The example token file in Chapter 7 uses this structure.
+
+To confirm the actual output, I ran a minimal experiment with the Tailwind CSS 4.3.3 Node compilation interface in the repository: the candidate classes were `bg-surface` and `dark:bg-surface`, compiled separately with `@theme inline` and plain `@theme`. Plain `@theme` output `--color-surface: var(--surface);` and `.bg-surface { background-color: var(--color-surface); }`; `@theme inline` output `.bg-surface { background-color: var(--surface); }` and did not emit a separate declaration for the unused `--color-surface`. If a script needs to read the final color, reading the semantic variable `--surface` is more stable than relying on the bridge variable `--color-surface`. The experiment script and output summary are saved in the evidence file.
+
+`inline` is not a global switch. Theme variables that write color values directly do not need it; tokens that reference other custom properties use it to make the relationship between scope and runtime overrides clearer. Next is the directive that makes the `dark:` variant match a custom attribute.
+
+### 2.3 @custom-variant
+
+To make `dark:` driven by `data-theme` rather than system preference, you need to override v4's default `dark` variant. The official documentation gives this form:
+
+```css
+@import 'tailwindcss';
+
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+```
+
+The selector contains two branches: `[data-theme='dark']` matches the root element itself, and `[data-theme='dark'] *` matches all its descendants. `&:where(...)` means the variant applies when the current element satisfies either condition in the parentheses; `:where()` has a specificity of 0[10], so variant utility classes do not gain higher specificity from the extra attribute selector, and override relationships are still determined by Tailwind's layer order and utility class order. With only the root element branch, `dark:bg-surface` on child elements will not match, because the child elements themselves do not have a `data-theme` attribute; the typical symptom is that the root background changes while the inner text and cards do not follow. The attribute value in the official documentation is unquoted[2]; writing `[data-theme=dark]` or `[data-theme='dark']` is equivalent as a CSS selector, and the quoted form makes the boundaries easier to see in syntax highlighting.
+
+Variant names can be changed as needed. In multi-theme scenarios you can define `@custom-variant theme-sepia (&:where([data-theme='sepia'], [data-theme='sepia'] *));`, but since colors are already mapped through semantic tokens, components usually do not need a variant for each theme; such custom variants are better suited to one-off non-color adjustments, such as swapping illustrations or hiding decorative elements. Putting all theme differences into component variants reintroduces the combinatorial explosion discussed in Section 1.3.
+
+The documentation example places `@custom-variant` after `@import 'tailwindcss'`. In my minimal compilation experiment on 4.3.3 I also tested placing it before `@import`, and both cases generated the same attribute selector; therefore this article treats "after `@import`" as a file structure convention rather than describing it as a compatibility constraint that every version must satisfy. Keeping directives together at the top of the entry CSS, with a fixed order relative to the `@theme` block, makes review easier.
+
+Compared with v3, these directives move configuration from JavaScript objects into CSS. The next section compares the two generations in a table.
+
+### 2.4 Differences from v3 Configuration
+
+v4 is a migration of the configuration model: Tailwind v4 replaces v3's `@tailwind base`, `@tailwind components`, and `@tailwind utilities` directives with `@import "tailwindcss";`[5], theme values move from a JavaScript configuration object to CSS theme variables[1], the dark strategy moves from a configuration option to `@custom-variant`[2][6], and content scanning moves from a `content` array to automatic detection supplemented by `@source`[3]. These differences are summarized in Table 2-1.
+
+| Dimension               | v3                                                                      | v4                                                                               |
+| ----------------------- | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Configuration location  | JavaScript object in `tailwind.config.js`                               | `@theme` block in the CSS entry                                                  |
+| Dark mode switch        | `darkMode` configuration; `selector` strategy supported since v3.4.1[6] | `@custom-variant dark` overrides the variant[2]                                  |
+| Token form              | Color values in the configuration object                                | CSS custom properties, overridable at runtime[1]                                 |
+| Content scanning        | `content` array explicitly lists paths                                  | Automatically scans project files; `@source` registers additional sources[3]     |
+| JS config compatibility | Native configuration method                                             | Still supported but no longer auto-detected; loaded explicitly with `@config`[5] |
+| CSS import              | `@tailwind` directives                                                  | `@import "tailwindcss"`[5]                                                       |
+| Browser requirements    | Wider support range                                                     | v4.0 targets Safari 16.4, Chrome 111, Firefox 128 and above[4][5]                |
+
+Table 2-1 describes changes in configuration entry points and default behavior, and every row affects migration steps. Once theme variables become native CSS variables, they can be overridden at runtime with `document.documentElement.style.setProperty` or theme selectors, so components can change values without rebuilding[1]; content scanning automatically discovers template files but still matches complete class names as plain text, so dynamically concatenated class names are not recognized[3], and when using external component libraries or styles in ignored directories you can explicitly register sources with `@source`[3]; JavaScript configuration files can still be loaded through `@config` for compatibility with older projects, but are no longer auto-detected[5].
+
+There are also some easily missed breaking changes in migration. v3's hover variant could be triggered by taps on touch devices; v4 applies `hover` rules only when the primary input device supports hover[5]; `transition` and `transition-colors` now include `outline-color`[5]; places in arbitrary values that previously used commas to represent spaces now use underscores[5]; v4 relies on modern CSS features such as `@property` and `color-mix()`, and the official minimum target browsers are Safari 16.4, Chrome 111, and Firefox 128[4][5]; if you need to support older browsers, you should continue using v3.4[5].
+
+Migration is better done in steps: first wire up the v4 build and CSS entry, then replace utility classes and tokens page by page, so each commit can use visual regression to locate differences; a one-shot rewrite makes it hard to tell where color, border, or shadow deviations come from. After migration, the CSS theme variables are in place, but to keep components from depending directly on the raw palette, you still need the layered design in Chapter 3.
+
+---
+
+## 3. Token Layering
+
+Chapter 2 addressed how values are defined, how utility classes are generated, and how variants match. If components directly write `bg-blue-500` or arbitrary values with literal color values, theme switching still breaks. This chapter divides tokens into three layers—primitives, semantic tokens, and component tokens—and specifies the direction of cross-layer references and quantity control, so that components face a stable semantic interface.
+
+### 3.1 Primitive Layer
+
+The primitive layer is a set of color palettes without usage semantics, such as `--blue-50` through `--blue-950` and `--gray-0` through `--gray-1000`. These variables answer "what is this color," not "where is it used," so they stay unchanged across light and dark themes. What needs to change is the mapping from usage to palette, and that work belongs in the semantic layer.
+
+Primitives are best defined as ordinary CSS custom properties in `:root`, rather than placed in the `--color-*` namespace of `@theme`. The reason comes from Section 2.1: variables in `@theme` that match the color namespace automatically generate utility classes such as `bg-*` and `text-*`[1]. Once a primitive palette generates utility classes, components may bypass the semantic layer and use it directly; placed in `:root`, it exists only as a variable for the semantic layer to reference and does not automatically become a utility class[1]. Making "whether a palette is exposed as utility classes" an explicit convention, then using code checks to forbid components from using primitive palette utility classes, prevents verbal conventions from breaking down.
+
+Primitives are defined with `oklch()`. CSS Color 4 defines `oklch()` as the cylindrical coordinate form of Oklab, describing color with lightness, chroma, and hue[13]; MDN further explains that `L` in `oklch()` is perceptual lightness, unlike the lightness in HSL, which is calculated relative to other colors[13]. Adjusting the `L` value of the same hue makes light and dark changes more visually consistent, and makes it easier to keep the hierarchy even when generating multiple palette steps. Two boundaries need to be remembered here: `L` in `oklch()` is not the same quantity as WCAG relative luminance, and text contrast must still be calculated in sRGB using the formula in Section 4.3[11]; high-chroma values may exceed the target display gamut, and browsers perform gamut mapping, so critical interface colors still need to be checked for final rendering in target browsers.
+
+The number of palette steps is determined by design needs. The common 11 steps from 50 to 950 can cover mappings from light backgrounds to dark foregrounds (author's recommendation, not a standard requirement); when steps are sparse, dark backgrounds and hover states easily lack usable values and can only be patched with opacity stacking. The responsibility of primitives ends here; the next section discusses how to map usages to specific steps.
+
+### 3.2 Semantic Token Layer
+
+The semantic token layer describes interface usage, such as `--surface`, `--surface-raised`, `--text-primary`, `--text-muted`, `--border-subtle`, `--border-strong`, `--action`, `--on-action`, and `--focus-ring`. Each semantic token points to a different primitive in the light and dark themes, and components reference only semantic tokens without caring which color number is behind them. In implementation, these runtime values are written in `:root` and `[data-theme='dark']`, then mapped to the color namespace via `@theme inline`, generating semantic utility classes such as `bg-surface`, `text-ink`, and `border-line-strong`[1].
+
+Names should answer usage and avoid directional and lightness words. `--text-dark` may point to light-colored text in the dark theme, and the name misleads maintainers; names unrelated to light and dark, such as `--text-primary` and `--text-muted`, can stably express hierarchy. There is no universal number for semantic tokens; twenty to forty are enough for most moderately complex admin interfaces (author's recommendation). When there are too few, state and component differences get squeezed into primitives; when there are too many, a large number of near-synonymous variables appear and maintainers struggle to decide which to choose.
+
+Interactive states need paired coverage: default, hover, pressed, disabled, focus, and selected each have corresponding tokens. When only the default state is defined, hover colors in dark mode easily inherit light-mode values or rely on browser default styles. Disabled states have exemptions in WCAG: SC 1.4.3 imposes no contrast requirement on text in inactive interface components[11], and SC 1.4.11 does not apply to inactive components either[12]; an exemption does not mean arbitrary treatment, however—disabled controls still need to be identifiable, and it is unwise to rely only on opacity stacking over complex backgrounds, because the final contrast is unpredictable.
+
+Semantic tokens are best accepted independently of business pages. Build a swatch page that depends only on the token file, display each foreground and background pair side by side, and check item by item while switching between light, dark, and forced colors modes; this is more direct than hunting for colors one by one in business pages. The next section addresses component-specific tokens.
+
+### 3.3 Component Token Layer
+
+The component token layer describes semantics specific to a class of components, such as `--button-primary-bg`, `--card-border`, and `--input-focus-ring`. It builds on the semantic layer, referencing semantic tokens such as `var(--action)` and `var(--border-subtle)`, and does not reference primitives directly. This way, when the brand accent color changes, buttons and links update together; when a component needs an independent fine-tune, there is a separate override entry point.
+
+Component tokens solve the case where "the same semantic needs different values in different components." For example, the primary color of a normal button and a destructive action button are both action colors, but destructive actions need an independent state color; card borders and input borders both involve boundaries, but inputs as form controls must meet non-text contrast requirements, while card dividers can be lighter. Putting such differences in the semantic layer would strip semantic names of their distinguishing power; putting them in the component layer clearly limits the scope of impact. Keeping three to five component tokens per component is usually enough (author's recommendation); when the number keeps rising, first check whether the semantic layer is missing states or hierarchy, rather than continuing to add local variables.
+
+Component tokens are part of a component's API. A name change invalidates consumers' override styles and is a breaking change that must be written into release notes; value adjustments can be made while keeping names unchanged, but contrast and visual regression still need to be rerun. References from component tokens keep pointing downward; the semantic layer does not reference component tokens, avoiding circular dependencies and unpredictable final values. The next section summarizes this reference direction together with naming and quantity control.
+
+### 3.4 Naming and Quantity Control
+
+Naming uses a "usage + variant" structure: `surface`, `surface-raised`, `text-muted`, `border-strong`. Numbered names such as `primary-color-2` express no usage, so recoloring relies on memory; generic abbreviations such as `--c1` and `--bg2` are hard to trace when searching. Names should also be easy to search in the repository: `--surface` finds all reference points, while vague names shift maintenance cost to the handoff stage.
+
+Token counts adjust with interface complexity, with no fixed upper limit. About ten tokens may suffice for a marketing page, while a back-office system with tables, forms, and multiple states needs thirty to fifty semantic tokens (author's suggested value). Beyond that range, first check whether component tokens have been mixed into the semantic layer, then check for duplicate roles. Each token should have a one-sentence documentation note describing its usage, applicable themes, and contrast requirements; design tools and code should share a single token source (a CSS file or exported JSON) to avoid maintaining color values separately on both sides.
+
+| Layer           | Example                       | Changes with theme | Allowed references | Exposed externally                              |
+| --------------- | ----------------------------- | ------------------ | ------------------ | ----------------------------------------------- |
+| Primitive       | `--blue-500`                  | No                 | None               | No, does not generate utility classes           |
+| Semantic token  | `--surface`, `--text-primary` | Yes                | Primitives         | Yes, mapped via `@theme inline`                 |
+| Component token | `--button-primary-bg`         | Yes                | Semantic tokens    | Internal to component, may be exposed as needed |
+
+Table 3-1 fixes the reference direction and exposure scope of the three token layers. Primitives exist only in `:root` as palettes and do not enter the Tailwind color namespace; semantic tokens reference primitives and are exposed as semantic utility classes for components via `@theme inline`; component tokens reference semantic tokens and take effect only inside components. Cross-layer references turn theme switching into a problem of tracing final values, and during troubleshooting it is hard to tell whether a color comes from a theme override, a semantic mapping, or a component-local variable.
+
+<Layers
+  label="Three-layer structure of primitives, semantic tokens, and component tokens"
+  caption="Primitives do not change with the theme, semantic tokens handle theme mapping, and component tokens handle only individual component differences; cross-layer references make switching logic uncontrollable."
+>
+  <Layer title="Primitive" note="blue-500 / gray-950 / palette" />
+  <Layer title="Semantic" note="surface / text / border / action" tone="mint" />
+  <Layer title="Component" note="button / card / input specific" tone="amber" />
+</Layers>
+
+Figure 3-1 represents the dependency direction as a stack: the bottom primitive layer does not change with the theme, the middle semantic layer maps theme values to usages, and the top component layer handles only local differences. The layer order in the figure is also the scope of impact for changes: changing the semantic layer affects all components referencing that token, while changing the component layer affects only a single component; therefore, adjust brand colors in the semantic layer first, and reserve the component layer for temporary exceptions. Writing each layer's ownership into documentation and checking the reference sources of newly added variables during review prevents the component layer from gradually accumulating primitive color values.
+
+---
+
+## 4. Dark Variant and color-scheme
+
+Chapter 3 collects theme values into semantic tokens, but a page still has two sources of color: author styles generated by Tailwind utility classes, and native controls drawn by the browser. Author styles are switched by the `dark:` variant or other custom variants, while native controls are told what to do by `color-scheme`. If either path is missing, a dark page will show light scrollbars, white dropdowns, or insufficient contrast. This chapter covers variant expansion, native control coloring, contrast calculation, forced colors, and printing in turn.
+
+### 4.1 Expansion of the dark Variant
+
+The `dark:` variant compiles into a rule with a conditional selector. After registering the custom variant in Section 2.3, `dark:bg-surface` compiles in Tailwind CSS 4.3.3 to something like:
+
+```css
+.dark\:bg-surface:where([data-theme='dark'], [data-theme='dark'] *) {
+  background-color: var(--surface);
+}
+```
+
+The body of the selector is the utility class itself, with a `:where(...)` condition appended; the rule applies when the element itself carries `data-theme="dark"` or an ancestor carries that attribute. Because `:where()` has a specificity of 0[10], this rule's specificity is close to that of an ordinary single-class utility, so there is no need to fight custom styles with `!important`. Tailwind v4's entry CSS defines the layer order `@layer theme, base, components, utilities;`[1], and utilities live in the `utilities` layer; if custom component styles are written in the `components` layer, they will be overridden by utilities. When you hit an override problem, adjust the layer or selector the style belongs to rather than stacking higher specificity.
+
+Writing `bg-white dark:bg-surface` together in a component is common during migration. Both rules match when the dark condition holds, and the final result depends on the rule order and layer order in the generated stylesheet; even if the `dark:` rule wins in the current version, this pattern still hardcodes the light value into the component. In the semantic token approach you write `bg-surface` directly, and both the light and dark values come from `--surface` in the theme layer, so the component takes no part in the conditional logic. Stacking two theme variants on the same element is also meaningless: a theme has only one current value, and the variant should appear only once.
+
+Variants only handle conditional matching for author styles; native browser controls do not read Tailwind class names. They decide their drawing colors from `color-scheme`, and the next section covers that path.
+
+### 4.2 Role of color-scheme
+
+The `color-scheme` property tells the browser which color schemes an element can be rendered in, and the user agent adjusts browser-provided UI colors accordingly, including the canvas surface color, scrollbars and interactive controls, form controls, and spell-check underlines[8]. The property is inherited[8], so setting it once on `:root` covers the whole document. If you switch only the author tokens without setting it, a dark background will still show white input boxes, light dropdown lists, and light scrollbars, and users will immediately see that the theme is incomplete.
+
+The concrete declaration aligns with the theme attribute:
+
+```css
+:root {
+  color-scheme: light;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+}
+```
+
+You can also write `color-scheme: light dark;` on `:root` to indicate that the page supports both schemes and let the browser choose based on user preference; when the page has already decided the theme explicitly via `data-theme`, stating `light` or `dark` in the corresponding theme selector keeps native controls consistent with the page's resolved result instead of drifting with the system preference. MDN also recommends adding `<meta name="color-scheme" content="light dark">` in `<head>` before any CSS styles, to tell the browser early which color schemes the page supports and help reduce anomalous flicker during loading[8]. The first-paint script is still responsible for writing the resolved `data-theme` to the root element; the two work together.
+
+Embedded content needs separate checking. The `prefers-color-scheme` media query can take effect for embedded SVG and iframes based on the parent element's `color-scheme`[7], but styles inside a cross-origin iframe are still controlled by the other document, and the parent page cannot pass its semantic tokens in; when embedding forms or third-party components, check the color scheme declaration in each document.
+
+Once both the variant path and the native control path are done, there is one more quantifiable acceptance item: contrast. The next section gives the formula and the calculation method.
+
+### 4.3 Contrast and oklch
+
+WCAG 2.2 SC 1.4.3 requires a contrast ratio of at least 4.5:1 for normal text and images of text, and at least 3:1 for large text (18pt regular or 14pt bold, roughly 24px or 18.5px at 1pt = 1.333px)[11]. Contrast thresholds are not rounded: a result like 4.499:1 does not satisfy 4.5:1[11]. SC 1.4.11 extends the 3:1 requirement to the visual information needed to identify UI components, states, and graphical objects, including focus indicators[12]. One common misconception needs correcting here: if secondary text is still body text at a normal size, it counts as normal text under SC 1.4.3 and needs 4.5:1; 3:1 applies to large text and to non-text components, icons, and state boundaries, and cannot be used to relax the requirement for normal body text.
+
+Contrast is computed from relative luminance. For each channel of an sRGB color, linearize first: when the channel value is `c ≤ 0.04045`, take `c ÷ 12.92`; otherwise take `((c + 0.055) ÷ 1.055)^2.4`. Then compute relative luminance as `L = 0.2126R + 0.7152G + 0.0722B`, and compute contrast as `(L_light + 0.05) ÷ (L_dark + 0.05)`, where `L_light` and `L_dark` are the relative luminances of the lighter and darker of foreground and background[11]. The formula assumes opaque colors displayed in sRGB; when using semi-transparent colors, overlays, or shadows, compute the actual composited color first and then plug it into the formula. Contrast ranges from 1:1 to 21:1[11].
+
+Plug in a concrete set of colors. Dark body text uses `#E5E8EB` and the background uses `#0E1216`; by the formula above, their relative luminances are about `0.8037` and `0.0058`, and substituting the unrounded values gives about `15.29:1`, above the 4.5:1 required for normal text. The light primary button text `#FCFCFC` against the button background `#346AAC` has a contrast of about `5.38:1`, which also meets 4.5:1. The full combination table is listed in Section 7.4, with the applicable threshold marked for each combination.
+
+The `L` in `oklch()` is perceptual lightness, which is not the same quantity as WCAG relative luminance[11][13], so you cannot substitute the difference in `L` between two `oklch()` colors for the contrast calculation. The actual workflow is: pick the `oklch()` token values, convert them to sRGB in the target browser or a conversion tool, then compute the ratio with the linearization formula above; if a color falls outside the sRGB gamut, the browser maps it into the visible range, and the mapped color still needs to be rechecked. Relative color syntax lets you adjust lightness within the same hue to generate hover states[13], but each derived state still has to pass the contrast threshold on its own.
+
+Contrast numbers cover only luminance differences and do not guarantee that all states remain distinguishable under color vision differences. The notes to WCAG 1.4.3 point out that for users with color vision deficiencies, hue and saturation have little effect on legibility[11]; states and error messages should provide text, icon shape, or positional differences in addition to color, with the implementation covered in Section 5.3.
+
+### 4.4 Forced Colors and Printing
+
+Scenarios such as Windows High Contrast mode enable forced colors mode, in which the browser overrides page colors with a restricted palette chosen by the user; the `forced-colors` media feature is `active` when the mode is on[9]. In this mode, properties such as `color`, `background-color`, `border-color`, and `outline-color` are drawn with system colors, `box-shadow` and `text-shadow` are forced to `none`, non-url `background-image` is forced to `none`, and `color-scheme` is forced to `light dark`; authors can use system color keywords such as `CanvasText` and `ButtonText`[9]. MDN recommends that authors avoid building a separate full design for forced colors mode and instead make small, targeted fixes where the default forced rendering is still unreadable or unusable[9].
+
+| Cue or element         | Change under forced colors mode                                                 | Handling                                                                                   |
+| ---------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Page and text colors   | Text and background are taken over by system colors[9]                          | Do not rely on specific color values to convey information; keep text labels               |
+| State colors           | Background and text colors are overridden, and hue differences may disappear[9] | Distinguish states with text, icon shape, borders, or texture as well                      |
+| Focus ring             | `box-shadow` is forced to `none`[9]                                             | Keep it visible with `outline` or a border, and check contrast against adjacent colors[12] |
+| Background-image icons | Non-url `background-image` is forced to `none`[9]                               | Provide a text alternative, or switch to inline SVG or border-based shapes                 |
+
+Table 4-1 maps the cues most likely to be lost under forced colors mode to their handling. It relates directly to the state tokens in Chapter 5: if a button's hover, selected, or focus state is distinguished only by background color, forced colors mode will flatten those differences; keeping borders, icons, and text labels leaves identifiable cues even with color removed. You can add borders or use system colors for individual components inside `@media (forced-colors: active)`[9], but this should be limited to fixing readability and should not become a parallel visual system to maintain.
+
+Print styles are another kind of output environment. A dark theme's deep background consumes ink on paper, and text contrast may also get worse; one workable approach is to set `:root`'s `color-scheme` to `light` inside `@media print`, override the surface, text, and border tokens back to light values, and then check pagination and background images in print preview. This is an engineering suggestion; whether decorations need to be hidden and which backgrounds to keep depends on the printing purpose.
+
+At this point, author styles, native browser controls, accessibility forced modes, and print output all have corresponding rules. Chapter 5 shifts the perspective to the component API and discusses what components should expose and what they should not know.
+
+---
+
+## 5. Component API
+
+Chapter 4 covered the two paths of theming at the appearance layer, but if components directly check the current theme, the layering established earlier forks again inside every component. This chapter discusses how to keep the component API orthogonal to the theme: variants express purpose, semantic class names express tokens, state tokens cover interaction, and the component library boundary is maintained through a mapping layer and version discipline.
+
+### 5.1 Variants Instead of Theme Checks
+
+A button's variants should describe purpose and emphasis level, such as `primary`, `secondary`, and `ghost`, along with semantic variants such as `default` and `danger`; the theme is the environment, and the two are orthogonal. A `primary` button uses a dark background with light text in the light theme and a light background with dark text in the dark theme, but in both cases it references `bg-action text-on-action`, with the concrete colors determined by semantic tokens. When a `data-theme` check or a `dark:` conditional class appears inside a component, it means the token layer does not cover that requirement, or the component is taking on the responsibilities of the theme layer.
+
+Packing the theme into variants makes the component's code branches grow multiplicatively. Let the number of themes be `T`, the number of purpose variants be `V`, and the number of sizes be `Z`. When the theme is an explicit branch, the component internally needs to cover `T × V × Z` style branches; with tokens, the component internally keeps `V × Z` variant-and-size combinations, and theme changes land on `T` sets of token values. If every combination requires screenshot acceptance, the number of visual combinations is still `T × V × Z`; what the token system reduces is the component code branches and the number of edit points when adding a theme: adding a theme requires only filling in `S` token values, not modifying `N` components.
+
+Variants with conflicting semantics should be split into orthogonal dimensions. `primary danger` mixes emphasis level with semantic type, and as states are added, a large number of special combinations appear; after splitting into `tone` (for example default, danger) and `emphasis` (primary, secondary, ghost), each dimension takes values independently, and the component internally maps each dimension to complete static class names. Loading states and skeletons likewise use tokens: a submitting button keeps the semantic colors of `primary` while reducing interactivity, and skeletons use surface and border tokens, avoiding a sudden fallback to light colors during loading.
+
+Variant definitions are centralized in the component file and constrained by a type or enum. Pages should not assemble color class names on their own; when adding a variant, first confirm whether it corresponds to a new semantic role or a new state. The next section discusses the scope of semantic class names used directly by components.
+
+### 5.2 Semantic Class Names
+
+Components take their colors from utility classes generated by semantic tokens, such as `bg-surface`, `bg-surface-raised`, `text-ink`, `text-muted`, `border-line`, `border-line-strong`, `bg-action`, `text-on-action`, and `ring-focus`. Raw palette utility classes such as `bg-gray-100` do not change when the theme switches, and arbitrary values with literal color values such as `bg-[#0B0F14]` are likewise fixed in the compiled output; arbitrary values that reference CSS variables (for example `bg-[var(--surface)]`) follow runtime variable changes, but bypass the semantic class name convention and should be treated as exceptions with a stated reason. Code review and lint rules can forbid raw palette classes and literal color values, concentrating exceptions in searchable comments or configuration.
+
+Tailwind treats source files as plain text and only generates class names that appear in full in the source[3]. Dynamically concatenated class names (for example, inserting a color name into a class name with a template string) are not recognized as valid utility classes, and the mapping from props to classes should be written as a complete static string table[3]. This rule is consistent with the component API design: the mapping from `tone` and `emphasis` to class names is listed explicitly inside the component, so it can be picked up by the build scan and is also easy to read and test. The component examples in Chapter 7 use only semantic class names, with no `dark:` prefix.
+
+Using the same set of token names in design files and code reduces translation errors. The design side annotates `surface-raised`, and the code side uses `bg-surface-raised`; if the design file and the code each invent their own names, every review has to reconfirm the correspondence, and it is easier to miss a component when themes are added. The token file is the shared source for both, and the exported JSON or CSS can be used to check naming consistency.
+
+### 5.3 States and Focus
+
+Hover, pressed, disabled, focus, and selected are part of the component API; each state should have corresponding semantic tokens, with values defined separately for the light and dark themes. With only default-state tokens, interaction feedback in dark mode easily reuses light-mode values or falls back to browser default styles, making the interaction look half-finished. Table 5-1 gives a set of state token examples and acceptance points, focusing on state coverage and the corresponding accessibility requirements; concrete color values are determined by the contrast process in Chapter 7.
+
+| State    | Token examples                            | Responsibility           | Acceptance points                                                                           |
+| -------- | ----------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------- |
+| Default  | `--surface`, `--text-primary`             | Resting surface and text | Normal text no lower than 4.5:1, necessary boundaries no lower than 3:1[11][12]             |
+| Hover    | `--surface-hover`, `--action-hover`       | Pointer hover feedback   | Enhancement only; must not carry information required to complete an action[5]              |
+| Focus    | `--focus-ring`                            | Keyboard focus indicator | Contrast with adjacent colors no lower than 3:1[12]                                         |
+| Disabled | `--text-disabled`, `--surface-disabled`   | Non-interactive state    | SC 1.4.3 and 1.4.11 exempt inactive components[11][12], but they must still be identifiable |
+| Selected | `--surface-selected`, `--border-selected` | Selected or active state | Pair with text, icons, or shape to avoid relying on color alone                             |
+
+The tokens in Table 5-1 need to be defined in pairs: defining a hover background means also confirming the hover text and border, and defining a selected background means also checking the text and icons on top of it. Focus rings tend to fade on dark backgrounds, so set `--focus-ring` separately and check it under both themes; prefer `outline` for the implementation, or keep an `outline` fallback alongside it, because forced colors mode removes `box-shadow`[9], and a focus ring drawn only with a shadow disappears in that mode. Disabled states should use explicit token values, avoiding reliance on opacity stacking over complex backgrounds, which makes contrast unpredictable.
+
+Tailwind v4's `hover` variant applies only when the primary input device supports hover[5], which matches the reality of touch interaction; critical hints and action entry points should not appear only on hover. v4's `transition` and `transition-colors` now include `outline-color`[5]; if a focus operation changes the outline color, declare the outline colors for both states explicitly, to avoid a brief low-contrast moment as the color transitions from the default outline color. For keyboard acceptance, traverse the page with the Tab key and check under both light and dark themes that the focus indicator is always visible and maintains sufficient contrast with adjacent backgrounds[12].
+
+### 5.4 Component Library Boundaries
+
+When introducing a third-party component library, first check whether it consumes CSS variables. A library that consumes variables can have tokens wired in; a library with hardcoded colors can only be patched in dark mode, and the patches break with version upgrades. A more robust approach is to maintain an adapter layer file in the project that maps the variables exposed by the third-party library to the project's semantic tokens (for example, pointing the library's primary color variable at `var(--action)`), so business code does not reference the library's private variable names directly; when switching or upgrading libraries, only the adapter layer needs adjusting, with no repository-wide search. Parts that cannot be mapped are concentrated in a single override stylesheet and included in visual regression, so patches do not scatter across pages.
+
+A self-built component library should treat tokens as public API. Renaming component tokens and semantic utility classes is a breaking change and needs to appear in the release notes; the internal structure of components can change freely, but the token names and class names exposed externally should stay stable. The component library should also provide an example page for each component showing light, dark, focus, and disabled states, to facilitate review and regression testing. For further discussion of component abstraction and trade-offs around points of variation, see [Frontend Design Patterns: Engineering Scenarios and Trade-offs](/posts/frontend-design-patterns-guide).
+
+When components consume only semantic tokens and are unaware of the theme, theme computation is concentrated in the application shell and style variables. What remains is a matter of timing: when a user opens the page, which comes first, styles or theme selection, and how the switching process maintains responsiveness and accessibility. Chapter 6 covers the first-paint script, preference merging, persistence, and transitions.
+
+---
+
+## 6. Theme Switching and Flicker
+
+By the end of Chapter 5, components are decoupled from the theme, and theme selection is concentrated entirely in the document root attribute and style variables. What remains is timing: whether the attribute is already written before first paint, how user choice and system preference are merged, how state is persisted and synchronized across tabs, and how the switching process avoids performance and accessibility problems. This chapter follows that timeline.
+
+### 6.1 First-Paint Script
+
+The cause of first-paint flicker can be broken down into two paint moments. The browser first paints the page according to the default state in the HTML and CSS, then the script reads the preference and writes `data-theme`, and the browser paints again according to the new attribute; the color difference between the two paints is the flicker. The condition for eliminating flicker is clear: determine the final theme before the first paint. The official Tailwind documentation also recommends, in its dark mode example, inlining the preference-reading script directly in `head` to avoid FOUC[2].
+
+The first-paint script needs to satisfy several engineering constraints. The script goes in `<head>`, executing synchronously before or immediately after the stylesheet, without `defer` or `async`, and without waiting for framework mount or network requests; reading `localStorage` and `window.matchMedia('(prefers-color-scheme: dark)')` are both synchronous operations, so resolution can complete within the first render cycle and the result can be written to `document.documentElement`. Keep the script small, wrapped in an immediately invoked function to avoid adding variables to the global scope or conflicting with other scripts; make no network requests, because any round trip pushes the theme decision past the first frame.
+
+Security policy needs to be designed together with the inline script. Sites with CSP enabled need a nonce or hash to allow this inline script to execute; otherwise, once the script is blocked, `data-theme` is never written, and the page can only stay on the default theme, or may even fall into an undefined state if the page styles have no default light values. The default token values in `:root` should match the default state on the HTML element (for example, light by default), so that a script failure still leaves a readable fallback; after the build, check the production response headers and script content to confirm the inline script has not been removed by CSP.
+
+### 6.2 System Preference and User Choice
+
+Preference priority can be fixed as: explicit user choice above system preference, system preference above the default. The three states are represented by `light`, `dark`, and `system`, where `system` means no explicit choice, following the system. The initial state should be stored as `system`; it is better not to write the first resolved actual theme as `light` or `dark`, because storing the actual theme leaves the page on the old value after the user switches the system to the other mode, which looks like theme synchronization has failed. The three-state toggle example in the Tailwind documentation reads the system preference with `matchMedia` and initializes from the system result when no explicit stored value exists[2].
+
+Read the system preference synchronously with `window.matchMedia('(prefers-color-scheme: dark)')`. This method returns a `MediaQueryList` whose `matches` property indicates whether it currently matches, and whose `change` event notifies code when the match state changes[16]. When `data-theme-choice="system"`, the page listens for the `change` event and re-resolves and updates `data-theme` after the system preference changes; when the user has explicitly chosen `light` or `dark`, the listener should not override the user's choice even if it fires, and checking `data-theme-choice` is enough to decide whether to update. The page needs to store "intent" and "resolved result" separately: the toggle button modifies the intent, and style rules read only the result.
+
+When the page stays in the background for a long time, the `matchMedia` listener can be attached or removed in `visibilitychange` to reduce pointless updates while invisible; this is an optional optimization, and whether it yields meaningful benefit depends on the page lifecycle and resource budget. When implementing it, confirm that the preference is re-resolved immediately upon becoming visible again, so that system preference changes that occurred while hidden are not missed.
+
+### 6.3 Switching and Persistence
+
+When the user clicks the toggle control, update the DOM attribute first, then attempt to write to storage. Storage access can throw exceptions: MDN notes that `localStorage` throws `SecurityError` when the origin is invalid or the user's policy forbids persistence[14]; on write, if the storage quota is exhausted or the user declines to grant more space, `Storage.setItem()` throws `QuotaExceededError`[18]. Putting the DOM update before the storage call and wrapping the storage operation in `try/catch` guarantees that the current page can still switch themes even when storage is unavailable; on failure, the choice holds only for the current page and the next visit returns to the system preference, rather than making the button appear unresponsive.
+
+The storage key should carry a version prefix, and the value should be validated on read to be one of the three legal values `light`, `dark`, and `system`. The version prefix is used to recognize and discard old values when the theme enum changes; validating the value prevents old or malformed content from being written directly into the attribute, which would cause all style selectors to fail to match. On read failure, a `null` value, or a value outside the enum, always fall back to `system`.
+
+Multiple tabs need to be synchronized. The `storage` event fires when another document sharing the same storage area updates storage, including other tabs of the same origin; the window that triggered the change does not receive the event itself[15]. The listener should check whether `event.key` is the target key, read `event.newValue`, validate it, re-resolve the system preference, and update the page's `data-theme-choice` and `data-theme`. Because the event does not fire in the tab that initiated the change, the current page's button handler must call the same application logic directly to update the DOM, rather than waiting for the `storage` event. The event is not cancelable and does not bubble[15], so registering with `window.addEventListener('storage', ...)` is sufficient.
+
+### 6.4 Transitions and Performance
+
+Theme-switching transitions should apply only to color-related properties, such as `background-color`, `color`, `border-color`, and `outline-color`. Using `transition: all` pulls other properties that change at the same moment into the transition as well; if layout properties are also changed, it introduces unnecessary layout and paint overhead, whereas listing properties explicitly limits the scope. Tailwind v4's `transition` and `transition-colors` now include `outline-color`[5], and the focus color transition mentioned in Section 5.3 needs to be handled explicitly in the style layer.
+
+Transition duration and easing are design parameters. 150 to 200 milliseconds is a common short-switch range (an author recommendation, not a measured conclusion); the specific value should be adjusted to interface density and brand rhythm. More important is to confine the transition to the window in which the user actively switches, for example by adding a temporary class to the root element when switching starts and removing it when it ends, so that the first-paint script's attribute change is not captured by the CSS transition and produces an animation instead. If framework state drives the theme, likewise avoid enabling transition classes during initialization.
+
+When the user has enabled the reduced-motion preference, respect `prefers-reduced-motion: reduce`. MDN explains that this media feature detects the device setting to "reduce non-essential motion," and that animations that scale or pan large objects can cause vestibular discomfort[17]. Theme switching can degrade as follows: under `reduce`, turn off transitions and animations and switch colors directly; when a visual cue must be preserved, use a change with no motion or an extremely short duration. During verification, check switching behavior with the system setting both on and off.
+
+| Strategy                                     | First-paint flicker | Implementation cost | Applicable scenarios                                  |
+| -------------------------------------------- | ------------------- | ------------------- | ----------------------------------------------------- |
+| Media queries only                           | None                | Low                 | No in-site switching needed                           |
+| Inline script + root attribute               | None                | Medium              | Need light, dark, and follow-system three-state       |
+| Deferred script or set after framework mount | Yes                 | Low                 | Not recommended for sites that need manual switching  |
+| Server reads Cookie and writes               | None                | High                | Has SSR and accepts returning different HTML per user |
+
+Table 6-1 compares four common strategies. The cost of the inline script approach comes mainly from CSP configuration, storage exception handling, and cross-tab synchronization; the server-side Cookie approach has no client first-frame timing problem, but requires SSR support and brings extra work such as per-user cache variation, Cookie privacy, and expiration policy. The deferred-script row is included in the table to illustrate how it differs from the first two rows: the first frame has already been painted, the flicker is caused by timing, and CSS cannot fully eliminate it.
+
+The first six chapters have covered implementation, layering, variants, native color schemes, component API, and first-paint timing. Chapter 7 puts these parts into a concrete example and uses reproducible calculations to check token size and contrast.
+
+---
+
+## 7. Complete Example
+
+The first six chapters presented the implementation approaches, configuration directives, token layering, variants and native color scheme, component API, and first-paint initialization. This chapter combines those constraints into a complete example: a site whose HTML is served from a static CDN, which does not read server-side cookies, resolves the theme on first paint with an inline script, and whose components consume only semantic utility classes. The component counts and numeric values in the example are parameter assumptions used to illustrate structure, not statistics from a real site.
+
+### 7.1 Inputs and Constraints
+
+Assume the site uses Tailwind CSS v4, has roughly 40 components, and builds to static HTML and CSS that the CDN returns as the same response; the theme has three settings, `light`, `dark`, and `system`, with `system` as the default; theme flicker is not allowed on first paint; components use only semantic class names and never the `dark:` prefix; native form controls and scrollbars follow the theme. Contrast constraints follow WCAG 2.2: normal text and secondary text at normal size must be at least 4.5:1, and large text, UI components, icons, and focus indicators must be at least 3:1[11][12]. These numbers are parameter assumptions and specification thresholds, not measurements of any production product.
+
+The acceptance method is fixed at the same time. A source check scans for raw palette utility classes, arbitrary literal color values, and `dark:` classes, with migration exceptions requiring registration; a build smoke check confirms that semantic tokens appear in the output CSS and that the first-paint initialization script sits in `head` and is not split by the build; visual regression covers light, dark, and forced colors mode, with the concrete approach given in Chapter 8. We start with the token file.
+
+### 7.2 Token File
+
+The example's CSS entry contains `@import 'tailwindcss';`, `@custom-variant dark`, the `@theme inline` mapping, the raw-value palette in `:root`, the semantic variables for both themes, and the `color-scheme` declarations:
+
+```css
+@import 'tailwindcss';
+
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+
+@theme inline {
+  --color-surface: var(--surface);
+  --color-surface-raised: var(--surface-raised);
+  --color-ink: var(--text-primary);
+  --color-muted: var(--text-muted);
+  --color-line: var(--border-subtle);
+  --color-line-strong: var(--border-strong);
+  --color-action: var(--action);
+  --color-on-action: var(--on-action);
+  --color-focus: var(--focus-ring);
+}
+
+:root {
+  color-scheme: light;
+
+  /* Primitive layer: does not change with the theme, does not enter the color namespace */
+  --palette-gray-0: oklch(1 0 0);
+  --palette-gray-25: oklch(0.99 0.002 250);
+  --palette-gray-50: oklch(0.99 0 0);
+  --palette-gray-150: oklch(0.93 0.005 250);
+  --palette-gray-200: oklch(0.9 0.005 250);
+  --palette-gray-400: oklch(0.7 0.01 250);
+  --palette-gray-550: oklch(0.6 0.012 250);
+  --palette-gray-600: oklch(0.55 0.01 250);
+  --palette-gray-700: oklch(0.45 0.01 250);
+  --palette-gray-800: oklch(0.3 0.01 250);
+  --palette-gray-825: oklch(0.22 0.01 250);
+  --palette-gray-850: oklch(0.22 0.012 250);
+  --palette-gray-900: oklch(0.18 0.01 250);
+  --palette-gray-950: oklch(0.16 0.01 250);
+  --palette-blue-200: oklch(0.78 0.12 255);
+  --palette-blue-300: oklch(0.72 0.11 255);
+  --palette-blue-500: oklch(0.52 0.12 255);
+  --palette-blue-600: oklch(0.5 0.15 255);
+
+  /* Semantic token layer: the light theme references primitive values */
+  --surface: var(--palette-gray-25);
+  --surface-raised: var(--palette-gray-0);
+  --text-primary: var(--palette-gray-825);
+  --text-muted: var(--palette-gray-700);
+  --border-subtle: var(--palette-gray-200);
+  --border-strong: var(--palette-gray-600);
+  --action: var(--palette-blue-500);
+  --on-action: var(--palette-gray-50);
+  --focus-ring: var(--palette-blue-600);
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Semantic token layer: the dark theme references primitive values */
+  --surface: var(--palette-gray-900);
+  --surface-raised: var(--palette-gray-850);
+  --text-primary: var(--palette-gray-150);
+  --text-muted: var(--palette-gray-400);
+  --border-subtle: var(--palette-gray-800);
+  --border-strong: var(--palette-gray-550);
+  --action: var(--palette-blue-300);
+  --on-action: var(--palette-gray-950);
+  --focus-ring: var(--palette-blue-200);
+}
+```
+
+`@theme inline` maps the semantic variables to utility classes such as `bg-surface`, `bg-surface-raised`, `text-ink`, `text-muted`, `border-line`, `border-line-strong`, `bg-action`, `text-on-action`, and `outline-focus`; these utility classes reference the semantic variables directly, so switching themes only changes variable values[1]. The raw-value palette lives in `:root` as ordinary custom properties named `--palette-*` and does not enter Tailwind's color namespace, so no raw palette utility classes are generated automatically; this matches the reference direction in Sections 3.1 through 3.4: primitive values do not change with the theme, semantic tokens reference different primitive values under the light and dark themes, and components consume only semantic utility classes. The example keeps `@custom-variant dark` so that third-party components or leftover `dark:` classes from the migration period work against the same `data-theme` selector; this article's own business components do not depend on that variant. Token names contain no component names; component-specific variables such as `button` and `card` stay in the component layer, and the base token file contains the raw-value palette and the semantic mapping.
+
+`:root` provides the raw-value palette, the light semantic defaults, and `color-scheme: light`, while `[data-theme='dark']` overrides the semantic variables and sets `color-scheme: dark`[8]. The example gives 18 primitive steps and 9 semantic tokens; surface and foreground colors use near-white and near-black values, and the specific values are still adjusted against brand and contrast checks; primitive values are written in `oklch()` to make it easy to adjust lightness at the same hue[13], and semantic tokens compose the light and dark themes through `var(--palette-...)`. The token file can be previewed on its own: build a static page that loads only this CSS, display the foreground and background corresponding to tokens such as `surface`, `text-primary`, `action`, and `focus-ring` side by side, and toggling `data-theme` shows every combination.
+
+### 7.3 Switching Script and Components
+
+The first-paint initialization script runs synchronously in `<head>`. It reads a version-prefixed storage key, validates the value, resolves the system preference, and writes the resolved theme and the user's intent to the root element separately:
+
+```html
+<script>
+  ;(function () {
+    var KEY = 'mz-theme-v1'
+    var choice = 'system'
+    try {
+      var stored = localStorage.getItem(KEY)
+      if (stored === 'light' || stored === 'dark' || stored === 'system') {
+        choice = stored
+      }
+    } catch (error) {
+      choice = 'system'
+    }
+    var systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches
+    var resolved = choice === 'system' ? (systemDark ? 'dark' : 'light') : choice
+    document.documentElement.setAttribute('data-theme', resolved)
+    document.documentElement.setAttribute('data-theme-choice', choice)
+  })()
+</script>
+```
+
+The script blocks parsing and runs synchronously; it writes the attributes as soon as it has read the preference, so the root element already carries the correct theme at first paint; if `localStorage` access fails, it falls back to `system` and the page still works. A real deployment needs a CSP nonce or hash for it and must keep it in `head`. The interactive controller mounts once the page is interactive and handles switching, system preference listening, and cross-tab synchronization:
+
+```js
+const KEY = 'mz-theme-v1'
+const root = document.documentElement
+const media = window.matchMedia('(prefers-color-scheme: dark)')
+const order = ['light', 'dark', 'system']
+
+function resolve(choice) {
+  if (choice === 'system') return media.matches ? 'dark' : 'light'
+  return choice
+}
+
+function applyTheme(choice) {
+  const next = order.includes(choice) ? choice : 'system'
+  root.setAttribute('data-theme', resolve(next))
+  root.setAttribute('data-theme-choice', next)
+  try {
+    localStorage.setItem(KEY, next)
+  } catch (error) {
+    // If storage is unavailable, this page still applies the theme; the next visit returns to the system preference
+  }
+}
+
+media.addEventListener('change', () => {
+  if (root.getAttribute('data-theme-choice') === 'system') {
+    root.setAttribute('data-theme', resolve('system'))
+  }
+})
+
+window.addEventListener('storage', (event) => {
+  if (event.key !== KEY) return
+  const stored = event.newValue
+  const next = order.includes(stored) ? stored : 'system'
+  root.setAttribute('data-theme-choice', next)
+  root.setAttribute('data-theme', resolve(next))
+})
+
+const toggle = document.querySelector('[data-theme-toggle]')
+toggle?.addEventListener('click', () => {
+  const current = root.getAttribute('data-theme-choice') || 'system'
+  const next = order[(order.indexOf(current) + 1) % order.length]
+  applyTheme(next)
+  toggle.setAttribute('aria-label', 'Current theme: ' + next)
+})
+```
+
+The controller updates the DOM before writing to storage, and write exceptions are caught; the `matchMedia` `change` event updates the resolved result only when the user's intent is `system`[16]; the `storage` event handles changes from other tabs, while this page updates directly through `applyTheme`, because the current window does not receive the `storage` event it triggered itself[15]. Component code writes only semantic class names; the toggle button below does not need to know the current theme:
+
+```html
+<button
+  type="button"
+  data-theme-toggle
+  aria-label="Switch theme"
+  class="rounded-md border border-line-strong bg-surface px-3 py-2 text-ink hover:bg-surface-raised focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+>
+  Switch theme
+</button>
+```
+
+The button uses a native `<button>` element with a readable label, so it works with both keyboard and screen readers; all colors come from semantic tokens and switch through variables under the light and dark themes, with no `dark:` conditional classes in the button. Overrides for third-party component libraries are collected in an adapter file rather than modifying business components. The comments and attribute names in the example scripts are for illustration only; production can minify them with the build tool, but the synchronous execution position of the first-paint script and its CSP permission must stay unchanged.
+
+### 7.4 Output and Worked Example
+
+The example's output consists of three parts: the token CSS for both themes, the first-paint resolution script, and the semantic component code. The first-paint HTML's `data-theme` and `data-theme-choice` are written during parsing, so the page paints with the correct theme once the stylesheet loads; native controls follow the theme through `color-scheme`[8]; component code consumes only semantic class names, so changing themes requires no component changes.
+
+**Worked example 1: token size.** Let the number of semantic color tokens be `S = 48`, the number of theme blocks be `T = 2`, and the number of `@theme inline` mappings be `M = 48`. Each theme defines the semantic tokens once, plus one set of mappings, giving `D = T × S + M = 2 × 48 + 48 = 144` declarations. To get a reproducible size, I generated a CSS sample with the same structure: 48 semantic color tokens with names close in length to real ones, defined once in `:root` and once in `[data-theme='dark']`, plus 48 `--color-*` mappings in `@theme inline`, with the file also containing `@import`, selectors, and block structure. The sample's raw size is `6,743` bytes, and after `gzip -9` it is `1,126` bytes, which is `1,126 ÷ 6,743 ≈ 16.7%` of the raw size; including structural overhead, the average raw bytes per declaration is `6,743 ÷ 144 ≈ 46.8` bytes. Estimating raw size from this sample:
+
+`B_raw ≈ 46.8 × (T × S + M)`, in bytes, where `T`, `S`, and `M` are dimensionless counts and the coefficient 46.8 has units of bytes per declaration.
+
+This model assumes token names and value lengths are close to the sample, no extra compression is applied, and the block structure is unchanged. If names get noticeably longer, values become longer function expressions, `@theme static` is enabled to emit unused variables[1], or the build chain uses a different compression algorithm, the coefficient changes; it is suitable for comparing orders of magnitude and observing growth trends, not as a fixed constant. The model counts semantic declarations repeated per theme plus the `@theme inline` mappings; the raw-value palette in the Section 7.2 example does not repeat per theme, so its size is counted once by the number of palette steps and is not included in `T × S`. For example, when the number of themes increases from 2 to 3 with everything else unchanged, the declaration count goes from `2 × 48 + 48 = 144` to `3 × 48 + 48 = 192`, and by the same coefficient the raw size grows by about `48 × 46.8 ≈ 2,246` bytes; adding components does not change this set of declarations, but the different utility classes components use do change the number of rules Tailwind generates[3], so the final total CSS size still has to be assessed together with the scanned class names.
+
+**Worked example 2: contrast.** Convert the `oklch()` tokens from Section 7.2 to 8-bit sRGB hexadecimal values, then compute relative luminance and contrast with the WCAG formula from Section 4.3[11]. The table below lists the main foreground and background combinations of the example tokens; relative luminance and contrast are both computed from the hexadecimal values using the formula, with luminance shown to 4 decimal places and contrast to 2 decimal places, and ratios computed from unrounded luminance values.
+
+| Theme | Combination (foreground / background) | Foreground luminance | Background luminance | Contrast | Applicable threshold | Result |
+| ----- | ------------------------------------- | -------------------: | -------------------: | -------: | -------------------- | ------ |
+| Light | `#171B1F` / `#FBFCFD`                 |               0.0106 |               0.9722 |  16.85:1 | Normal text 4.5:1    | Pass   |
+| Light | `#51565B` / `#FBFCFD`                 |               0.0916 |               0.9722 |   7.22:1 | Normal text 4.5:1    | Pass   |
+| Light | `#FCFCFC` / `#346AAC`                 |               0.9734 |               0.1402 |   5.38:1 | Normal text 4.5:1    | Pass   |
+| Light | `#1762B6` / `#FBFCFD`                 |               0.1229 |               0.9722 |   5.91:1 | Non-text 3:1         | Pass   |
+| Light | `#6D7277` / `#FBFCFD`                 |               0.1662 |               0.9722 |   4.73:1 | Non-text 3:1         | Pass   |
+| Dark  | `#E5E8EB` / `#0E1216`                 |               0.8037 |               0.0058 |  15.29:1 | Normal text 4.5:1    | Pass   |
+| Dark  | `#9A9FA5` / `#0E1216`                 |               0.3438 |               0.0058 |   7.05:1 | Normal text 4.5:1    | Pass   |
+| Dark  | `#0A0E11` / `#74A7E8`                 |               0.0042 |               0.3718 |   7.78:1 | Normal text 4.5:1    | Pass   |
+| Dark  | `#82BAFF` / `#0E1216`                 |               0.4708 |               0.0058 |   9.33:1 | Non-text 3:1         | Pass   |
+| Dark  | `#7B8187` / `#0E1216`                 |               0.2166 |               0.0058 |   4.77:1 | Non-text 3:1         | Pass   |
+
+Table 7-1 covers five kinds of combinations: body text, secondary text, button text, focus ring, and input border, with five groups each for light and dark. The lowest text contrast in the example is the light primary button text against the button background at `5.38:1`, and the lowest non-text contrast is the light input border at `4.73:1`, both meeting their thresholds[11][12]. The decorative divider token `--border-subtle` yields only `1.31:1` in light and `1.38:1` in dark, so it is used for grouping dividers and not as the sole visible boundary of an input or control; inputs use `--border-strong` to meet the 3:1 requirement. The calculation assumes opaque colors evaluated in sRGB; with semi-transparent backgrounds or overlays, determine the actual composited color first and recompute. The conversion and calculation scripts, commands, and output are saved in the evidence file.
+
+The output also needs three manual checks in the browser: open a page containing a `<select>`, a date input, and a scrollbar, and switch between light and dark to confirm native controls follow `color-scheme`[8]; enable the system forced colors mode and check states and focus[9]; open print preview and confirm the light override in `@media print` takes effect. Rolling back only requires replacing the token CSS; component code is unaffected. If any of these fails, locate it using the failure mode table and troubleshooting order in Chapter 8.
+
+---
+
+## 8. Failure Modes and Troubleshooting
+
+Chapter 7 strings the pieces together into a single path, and any misalignment along that path shows up as a visible symptom: a flash, some elements that don't change color, native controls that turn white, or a toggle that does nothing. This chapter organizes common failure modes by symptom, gives a troubleshooting order that runs from the DOM to the browser, and explains how to use visual regression to keep problems from coming back.
+
+### 8.1 Failure Mode Table
+
+| Symptom                                         | Possible Cause                                                                                                                                                                                                  | How to Check                                                                                    | Direction for the Fix                                                                    |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| First paint flashes light or dark               | First-paint script runs late, is deferred by the framework, or is blocked by CSP                                                                                                                                | Record the screen and inspect the first frame; check the console for CSP errors                 | Run the script synchronously in `<head>`, configure a nonce or hash[2]                   |
+| Root background changes but child text does not | The `@custom-variant dark` selector is missing the descendant branch                                                                                                                                            | Inspect the generated CSS selector and check element matching                                   | Include `[data-theme='dark'] *` in the selector[2]                                       |
+| Dropdowns or scrollbars stay light              | `color-scheme` is not set, or it is not updated in the theme selector                                                                                                                                           | Check `color-scheme` in the element's computed style                                            | Declare it separately in `:root` and in the theme selector[8]                            |
+| Clicking the toggle button does nothing         | The storage call throws, or the DOM update is queued after storage and gets interrupted                                                                                                                         | Check console exceptions and storage state                                                      | Update the DOM first, then wrap storage in `try/catch`[14]                               |
+| Page does not follow system changes             | No listener on `matchMedia`'s `change` event, or an explicit choice has been saved                                                                                                                              | Check `data-theme-choice` and the listener                                                      | Listen and update only in the `system` setting[16]                                       |
+| Two tabs show different themes                  | No listener on the `storage` event                                                                                                                                                                              | Open two tabs, toggle, and observe                                                              | Listen for `storage` to re-read and update; update the current page manually[15]         |
+| `@theme` utilities are not generated            | Namespace misspelled, class name not present in full in the source; `@theme` not at the top level as the docs require (in the 4.3.3 compilation experiment it still generated, so it may not error immediately) | Check the generated CSS and scan results; verify whether the `@theme` position matches the docs | Fix the namespace and top-level position, use static full class names or `@source`[1][3] |
+| `@theme inline` switching has no effect         | `inline` is missing, or the utility references a variable that does not update with the theme                                                                                                                   | Check whether the utility rule references `--color-*` or a semantic variable                    | Use the `inline` mapping and put semantic variables in the theme selector[1]             |
+| Insufficient contrast in dark mode              | Light values reused directly, transparent overlays, or missing state colors                                                                                                                                     | Compute foreground/background contrast with the WCAG formula                                    | Define dark tokens separately and verify against 4.5:1 / 3:1[11][12]                     |
+| State is lost in forced colors mode             | State is expressed only through background color or `box-shadow`                                                                                                                                                | Enable forced-colors and check                                                                  | Add border, text, or shape differences, and use system colors[9][12]                     |
+| Print output has a black background             | No print style override                                                                                                                                                                                         | Open print preview                                                                              | Force light mode and light tokens in `@media print`                                      |
+
+Table 8-1 organizes failure modes as "what you see, why it might happen, how to confirm, where to change it." When troubleshooting, locate the closest row from the symptom first, then verify the cause in the order given in Section 8.2; the fix directions in the table correspond to earlier chapters, and the actual change still has to be made in the token, variant, or script source—you cannot just stack `!important` or temporary override classes based on the symptom alone. The requirement in the table that `@theme` be at the top level comes from the official documentation[1]; in the compilation experiment in Section 4.3.3 of this article, nesting it inside `@layer` still generated utilities without an immediate error, so during troubleshooting first check the namespace spelling, whether class names appear in full in the scanned sources, and the generated CSS, and then correct the top-level position as a specification constraint at the same time.
+
+### 8.2 Troubleshooting Order
+
+Start with the attributes on the DOM. Whether the `<html>` element has `data-theme` and `data-theme-choice` and whether their values are valid determines whether the theme selector can match; if an attribute is missing or has the wrong value, there is no need to keep checking the variables and rules downstream. When the attributes are wrong, first check whether the first-paint script is deferred, blocked by CSP, or throws during execution, and whether the switching logic terminates with an exception before writing to storage.
+
+Next, look at the computed variables. Select the target element in DevTools and inspect the computed values of semantic variables such as `--surface` and `--text-primary`; if a variable is undefined or overridden by an ancestor, the utility renders as transparent, inherited, or a fallback value. When a variable is wrong, check whether it is defined in `:root` and `[data-theme='dark']`, whether the theme selector covers the current element, and whether `@theme inline` maps the correct semantic variable to `--color-*`.
+
+Then look at the selectors and generated rules. Confirm whether the utility appears in the final CSS, whether the conditional selector of the `dark:` variant includes the descendant branch, and whether the class name appears as a complete string in the scanned source files[3]. Then check layer order: Tailwind v4's `@layer theme, base, components, utilities;` order determines how utilities and custom components override each other[1], and custom styles placed in the wrong layer get overridden by utilities; fix this by adjusting layers and selectors rather than masking the problem with `!important`. When troubleshooting style overrides, you can temporarily disable the project's custom CSS in DevTools and keep only the Tailwind-generated rules, first distinguishing "the token or utility is not taking effect" from "it is being overridden by other styles," then restore and continue.
+
+Next, check the browser and output environment. Confirm the target browser meets v4's compatibility requirements: core features depend on Chrome 111, Safari 16.4, and Firefox 128 or later[4]; check whether `color-scheme` takes effect in the theme selector, the override rules for forced colors mode and print media, behavior under `prefers-reduced-motion`, and whether the page falls back to the system preference when user storage is unavailable[14][15]. Verifying these layers separately avoids repeatedly editing at the wrong layer.
+
+### 8.3 Visual Regression
+
+Theme problems often surface more readily in screenshot diffs than in unit testing. Take at least one screenshot of each page in light and dark, and compare both themes after any token change; for components involving forms, buttons, and focus styles, add screenshots of focus and disabled states. Before capturing, fix the viewport and font loading state, and wait for web fonts to finish loading so that font substitution does not cause text position differences that interfere with color judgment. The comparison strategy sets separate thresholds for color differences and layout shifts; the color tolerance and shift threshold are calibrated by the team based on browser rendering differences. Setting thresholds too strictly triggers false positives from font antialiasing and subpixel rendering, while setting them too loosely misses real color regressions.
+
+Automated contrast checks can go into continuous integration: parse the foreground/background combinations corresponding to theme tokens, compute them with the WCAG formula, and compare against the 4.5:1 and 3:1 thresholds[11][12], failing the pipeline when they fall below. Automated tools can cover well-defined foreground/background pairs but cannot judge the actual rendering under transparent overlays, image backgrounds, or forced colors mode, so manual spot checks of brand colors, state colors, native controls, and focus rings are still needed. The change record for visual regression should retain screenshots, theme, and token diffs so that the scope of impact can be confirmed during rollback.
+
+---
+
+## 9. Acceptance and Boundaries
+
+Chapter 8 turned troubleshooting and regression into a process. Before release, you still need an executable acceptance checklist and a sense of the boundaries for judging whether this system is worth introducing. This chapter consolidates the constraints scattered earlier into checklist items, monitoring signals, and scope and boundaries.
+
+### 9.1 Acceptance Checklist
+
+The checklist is grouped into four sets—first visit, interaction, accessibility, and output environment—covering the theme behavior users can observe:
+
+- First paint shows no theme flash in any of the `light`, `dark`, and `system` settings; spot-check the first frame by screen recording and confirm `data-theme` is written before first paint[2].
+- The values of `data-theme` and `data-theme-choice` are valid; after switching, the DOM and storage agree, and when storage is unavailable the page can still switch and falls back to the system preference on the next visit[14].
+- Business component source contains no raw palette utilities, literal arbitrary color values, or `dark:` conditional classes; migration exceptions are recorded and cleaned up centrally.
+- Native controls (inputs, dropdowns, date pickers, scrollbars) match `color-scheme` in both light and dark[8].
+- Body text and secondary text at normal size have contrast of at least 4.5:1; large text, UI components, states, and focus indicators have at least 3:1[11][12].
+- In forced colors mode, states are distinguishable and focus indicators are visible; with color removed, text, icon, or border cues remain[9].
+- Print preview uses the light scheme and shows no large dark background areas.
+- When the system preference changes, the `system` setting follows it, and an explicit choice is not overridden by the system; multiple tabs stay consistent after switching[15][16].
+- When the reduced-motion preference is enabled, transitions are disabled or shortened and theme switching takes effect immediately[17].
+
+The checklist should go into release checks and review templates, and items that can be judged by machine should be automated wherever possible: source scanning, contrast computation, and build artifact checks can go into the pipeline; first-paint flash, forced colors, and print preview are visual and interaction checks that need a person to complete in the target browser. A checklist that lives in a document without being wired into the process tends to get skipped under delivery pressure.
+
+### 9.2 Monitoring Metrics
+
+Theme problems are hard to detect through backend business metrics; frontend observability is more targeted. Signals you can collect include first-paint initialization errors (the count and rate of scripts throwing or being blocked), toggle control failures (attributes not changing after a click or storage exceptions), the contrast check failure rate in the pipeline, the visual regression failure rate, and the distribution of theme choices. Storage exceptions can record the type of `localStorage` call failure[14], and first-paint errors help determine whether any users are still stuck on the default theme; the contrast and visual regression failure rates reflect the regression risk of token changes.
+
+When reporting events, include both the `data-theme` and `data-theme-choice` dimensions so you can distinguish whether a problem occurs in the resolved light or dark theme and whether it comes from an explicit user choice or system following. The sampling rate is determined by traffic and storage cost; theme switching is a low-frequency operation, so a low sampling rate (for example, the 1% used in the parameter example) can reduce event volume, and there is no unified baseline for the specific value. Thresholds should be set after collecting a baseline for a period, observing the error rate and the affected theme groups separately, to avoid misreporting "system changes not followed" caused by an explicit user choice as a fault.
+
+### 9.3 Boundaries
+
+Not every project needs this token layering and theme system. For products with no dark mode requirement that maintain only one theme, using utilities directly is simpler; waiting until a clear multi-theme requirement appears before refactoring may cost less than building a layered system up front that nobody maintains. Email templates and legacy embedded pages are also not a good fit for direct adoption: email clients have unstable support for CSS custom properties and `oklch()`, and inline colors are more reliable; such scenarios need their own style constraints and should not have the web token system forced onto them.
+
+Scale and change frequency are another set of criteria. When there are few components (for example, fewer than 20) and the color scheme is adjusted only once or twice a year, the maintenance cost of the `dark:` prefix plus a few overrides may be lower than the fixed investment in token layering, naming reviews, and visual regression; as components multiply, themes increase, or colors change frequently, the benefit of the token approach in reducing duplicate declarations and cross-component synchronization rises. These thresholds are heuristic parameters for discussion, not industry standards, and projects should calibrate them based on the number of maintainers, release frequency, and acceptance capability.
+
+One more easily overlooked condition is ownership. A token system needs someone responsible for naming, reviewing new variables, and maintaining documentation; without a clear maintainer, new colors will bypass the tokens as literal color values or raw palette entries, and after a while the system is left in name only. Browser support range also forms a boundary: v4 targets modern browsers[4], and when compatibility with older browsers is needed the official recommendation is to stay on v3.4[5], so a migration plan should put the browser support matrix ahead of priorities.
+
+<Matrix
+  label="Where the three theme strategies sit in terms of maintenance cost and flexibility"
+  xLabel="Maintenance cost from low to high"
+  yLabel="Flexibility from low to high"
+  caption="Media queries have the lowest cost and the lowest flexibility; data attributes are the workhorse for dual themes and the three-setting switch; multi-theme tokens are the most flexible and have the highest acceptance cost. Positions are qualitative judgments, not measurement results."
+>
+  <MatrixItem x={0.15} y={0.25} title="Media queries" note="Zero script, cannot be overridden in-page" />
+  <MatrixItem x={0.45} y={0.7} title="data attributes" note="Overridable, needs a first-paint script" tone="mint" />
+  <MatrixItem x={0.8} y={0.9} title="Multi-theme tokens" note="Flexible, highest acceptance cost" tone="amber" />
+</Matrix>
+
+Figure 9-1 qualitatively positions the three strategies along the horizontal axis of maintenance cost and the vertical axis of flexibility; the coordinates are relative positions, not measured data. Media queries have no script or storage logic, so maintenance cost is lowest, but they cannot provide in-page overrides; data attributes add a first-paint script, storage, and cross-tab synchronization, putting flexibility and cost in the middle; multi-theme tokens add layering, contrast acceptance, and component adaptation on top of data attributes, giving the highest flexibility and also the highest maintenance and acceptance cost. The matrix is for team discussion of trade-offs; the actual choice should still come back to component count, theme count, color change frequency, and acceptance budget.
+
+---
+
+## 10. Conclusion
+
+The whole article follows the path of "one set of semantics, a different set of values." Whether dark mode is easy to maintain depends on whether components touch only semantic tokens, whether theme values are centralized in one place, whether the first paint resolves the choice before rendering, and whether native controls and accessibility modes are included in acceptance. Tailwind v4's CSS-first configuration turns tokens into native CSS variables, `@theme inline` maps semantic variables to utilities, and `@custom-variant` determines the variant selector[1][2]; these mechanisms lower the implementation cost, while the layering rules and acceptance checklist determine whether the system can stay consistent over the long term.
+
+The first-paint script and `color-scheme` address timing and color consistency for author styles and browser-native UI respectively[2][8]; contrast, forced colors, print, and reduced-motion checks determine whether the theme is usable in edge cases[9][11][12][17]. The cost of multiple themes falls mainly on token definitions and acceptance combinations, and when the number of components grows the layered approach reduces duplicate branches; when there are few components, changes are infrequent, or there is no responsible maintainer, simpler approaches remain reasonable.
+
+For trade-offs around component abstraction and points of variation, see [Frontend Design Patterns: Engineering Scenarios and Trade-offs](/posts/frontend-design-patterns-guide). Before starting implementation, take stock of component count, theme count, and color change frequency, then decide whether to introduce full token layering; for projects that have already introduced it, wiring the Chapter 9 checklist into the release process and regularly checking the token files and build artifacts makes it easier to keep the system consistent than patching styles after the fact.
+
+---
+
+## References
+
+1. Tailwind Labs. Theme variables — Core concepts — Tailwind CSS documentation. Verified on: 2026-12-18. [tailwindcss.com/docs/theme](https://tailwindcss.com/docs/theme)
+2. Tailwind Labs. Dark mode — Core concepts — Tailwind CSS documentation. Verified on: 2026-12-18. [tailwindcss.com/docs/dark-mode](https://tailwindcss.com/docs/dark-mode)
+3. Tailwind Labs. Detecting classes in source files — Core concepts — Tailwind CSS documentation. Verified on: 2026-12-18. [tailwindcss.com/docs/detecting-classes-in-source-files](https://tailwindcss.com/docs/detecting-classes-in-source-files)
+4. Tailwind Labs. Compatibility — Getting started — Tailwind CSS documentation. Verified on: 2026-12-18. [tailwindcss.com/docs/compatibility](https://tailwindcss.com/docs/compatibility)
+5. Tailwind Labs. Upgrade guide — Getting started — Tailwind CSS documentation. Verified on: 2026-12-18. [tailwindcss.com/docs/upgrade-guide](https://tailwindcss.com/docs/upgrade-guide)
+6. Tailwind Labs. Dark Mode — Tailwind CSS v3 documentation. Verified on: 2026-12-18. [v3.tailwindcss.com/docs/dark-mode](https://v3.tailwindcss.com/docs/dark-mode)
+7. MDN Web Docs. prefers-color-scheme CSS media feature. Verified on: 2026-12-18. [developer.mozilla.org/.../prefers-color-scheme](https://developer.mozilla.org/en-US/docs/Web/CSS/@media/prefers-color-scheme)
+8. MDN Web Docs. color-scheme CSS property. Verified on: 2026-12-18. [developer.mozilla.org/.../color-scheme](https://developer.mozilla.org/en-US/docs/Web/CSS/color-scheme)
+9. MDN Web Docs. forced-colors CSS media feature. Verified on: 2026-12-18. [developer.mozilla.org/.../forced-colors](https://developer.mozilla.org/en-US/docs/Web/CSS/@media/forced-colors)
+10. MDN Web Docs. :where() CSS pseudo-class. Verified on: 2026-12-18. [developer.mozilla.org/.../:where](https://developer.mozilla.org/en-US/docs/Web/CSS/:where)
+11. W3C Web Accessibility Initiative. Understanding Success Criterion 1.4.3: Contrast (Minimum) — WCAG 2.2. Verified on: 2026-12-18. [w3.org/WAI/WCAG22/Understanding/contrast-minimum](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html)
+12. W3C Web Accessibility Initiative. Understanding Success Criterion 1.4.11: Non-text Contrast — WCAG 2.2. Verified on: 2026-12-18. [w3.org/WAI/WCAG22/Understanding/non-text-contrast](https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast.html)
+13. MDN Web Docs. oklch() CSS function. Verified on: 2026-12-18. [developer.mozilla.org/.../oklch](https://developer.mozilla.org/en-US/docs/Web/CSS/color_value/oklch)
+14. MDN Web Docs. Window: localStorage property. Verified on: 2026-12-18. [developer.mozilla.org/.../Window/localStorage](https://developer.mozilla.org/en-US/docs/Web/API/Window/localStorage)
+15. MDN Web Docs. Window: storage event. Verified on: 2026-12-18. [developer.mozilla.org/.../Window/storage_event](https://developer.mozilla.org/en-US/docs/Web/API/Window/storage_event)
+16. MDN Web Docs. Window: matchMedia() method. Verified on: 2026-12-18. [developer.mozilla.org/.../Window/matchMedia](https://developer.mozilla.org/en-US/docs/Web/API/Window/matchMedia)
+17. MDN Web Docs. prefers-reduced-motion CSS media feature. Verified on: 2026-12-18. [developer.mozilla.org/.../prefers-reduced-motion](https://developer.mozilla.org/en-US/docs/Web/CSS/@media/prefers-reduced-motion)
+18. MDN Web Docs. Storage: setItem() method. Verified on: 2026-12-18. [developer.mozilla.org/.../Storage/setItem](https://developer.mozilla.org/en-US/docs/Web/API/Storage/setItem)
+
+---
+
+## Appendix: Core Glossary
+
+| Term                | Explanation                                                                             | Relationship to the theme system                                                                     |
+| ------------------- | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Design token        | A variable that describes a design decision with a name and a value                     | The smallest unit of theme switching                                                                 |
+| Primitive layer     | Palette variables that carry no usage semantics                                         | Does not change with the theme; referenced by the semantic layer                                     |
+| Semantic token      | A color variable that describes usage rather than a color value                         | The stable interface consumed by components                                                          |
+| Component token     | A derived variable specific to a single component                                       | Handles local differences and references semantic tokens                                             |
+| `@theme`            | The v4 directive that defines theme variables and utility class mappings in CSS         | Determines which utility classes are generated[1]                                                    |
+| `@theme inline`     | A `@theme` option that makes utility classes reference the referenced variable directly | Makes semantic variables and utility classes switch at runtime[1]                                    |
+| `@custom-variant`   | The directive that registers a custom variant selector in CSS                           | Determines how `dark:` matches[2]                                                                    |
+| `color-scheme`      | The property that tells the browser which color schemes an element supports             | Determines the color scheme of native controls and scrollbars[8]                                     |
+| First-paint flicker | The color jump caused by switching the theme after the first paint                      | Determined by when the first-paint script runs[2]                                                    |
+| oklch               | The cylindrical color representation of Oklab                                           | Perceptual lightness makes color adjustment easier; contrast still has to be computed separately[13] |
+| Relative luminance  | The luminance of an sRGB color after linearization by the WCAG formula                  | The input to contrast calculation[11]                                                                |
+| Contrast ratio      | The ratio of the relative luminance of foreground and background                        | The measure for 4.5:1 for text and 3:1 for large text/non-text[11][12]                               |
+| Forced colors mode  | An accessibility mode in which the browser or system overrides page colors              | Tests whether color is relied on too heavily[9]                                                      |
+| Visual regression   | Detecting style changes by comparing screenshots                                        | The main regression method for multi-theme changes                                                   |

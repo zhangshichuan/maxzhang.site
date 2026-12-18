@@ -1,0 +1,686 @@
+---
+title: 'Agent Frontend: Event Timeline, Tool Preview, and VNC'
+summary: 'Reconstruct the Agent task page as a projection of an event log: from entity state, event normalization, timeline merging, component decomposition, streaming scheduling, VNC takeover, and cursor-based reconnection to reference scenarios and performance boundaries, providing reproducible parameters, failure troubleshooting, and public standard references.'
+category: 'Frontend'
+tags: ['Agent UI', 'SSE', 'Event Timeline', 'VNC', 'Streaming Rendering']
+author: 'Max Zhang'
+date: '2027-01-09'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+An executing Agent task differs from an ordinary chat window not only in output length. The model first produces a plan, then calls tools step by step, receives streaming results, and generates attachments; when it encounters a login, a CAPTCHA, or a complex dialog, the same browser must be handed over to a human for takeover. Every block of content on the page corresponds to one or more state transitions. If each component reads raw server messages directly, protocol field changes, network reconnection, or duplicate delivery of the same step can all cause the UI to diverge from the actual execution state.
+
+A more robust approach is to treat task execution as an event log appended by `seq`, with the page as a projection of that log. The projection layer does three things: normalizes transports such as SSE, WebSocket, and polling into a unified envelope; merges events into ordered timeline entries by stable keys; and notifies subscribed components of changes within the browser's frame budget. The projection can reconnect, rebuild, or move to another device; as long as the log and merge rules are consistent, the resulting task state should be consistent. The VNC picture belongs to a separate side channel: it carries remote desktop pixels and does not enter the event log, but takeover start and end are written to the timeline and bound to the same task, the same sandbox, and authentication.
+
+The discussion centers on the task detail page and covers state entities, event normalization, timeline merging, component responsibilities, streaming rendering, VNC and WebSocket, reconnection cursors, a reference scenario, and performance and applicable boundaries; React basics, design system selection, and component library comparisons are out of scope. Claims in this article about protocols, browser APIs, UI accessibility, and risk governance are grounded in RFCs, WHATWG standards, the official noVNC and React documentation, the WAI-ARIA APG, and NIST AI RMF documents, with specific citations noted at the corresponding mechanisms.
+
+The chapters are organized by data shape: Chapter 1 establishes the state model of the task page; Chapters 2 and 3 cover transport envelopes, validation and deduplication, and timeline merging; Chapters 4 and 5 discuss component boundaries and streaming scheduling; Chapter 6 turns to VNC and WebSocket takeover; Chapter 7 covers cursors, reconnection, and snapshot recovery; Chapter 8 places the preceding parts in a reference scenario; Chapter 9 presents rendering cost, failure modes, observability, and applicable boundaries; and Chapter 10 closes the article.
+
+---
+
+## 1. UI State Model
+
+To ground the event log in concrete fields, we first need to clarify which entities the task page stores, who writes each entity, and when it expires. An ordinary chat page usually has only a message list, whereas a task page adds execution structure: plans, steps, tool calls, messages, and attachments each have their own fields and lifecycle. Stuffing them all into a single array makes update logic and subscription boundaries ambiguous.
+
+### 1.1 Sessions, Tasks, and Entity Tables
+
+The session list and task detail are two kinds of state. The session list stores `sessionId`, title, status, unread count, and last activity time; it updates infrequently and comes from a list endpoint or summary events. Task detail stores the current task, plan, steps, tool calls, messages, and attachments, and keeps appending as the event stream continues. If both live in the same store, the list re-renders with every token or delta.
+
+A common structure is to build a table per entity type: each entity type maintains a `Record<id, Entity>` for constant-time lookup, plus an `ids` array that determines display order; deleting an entity also removes its array entry to avoid dangling ids. Components subscribe to the ids they need rather than to an entire object tree; when an event arrives, only the slice for the corresponding entity changes, and its subscribers update accordingly. Server state and client UI state must be kept separate: task snapshots, step status, and tool results come from the server; input drafts, panel expansion, selected step, and scroll position are local state. Writing the latter into the global event store means a refresh or replay will overwrite what the user is currently doing.
+
+Entity tables also need a reclamation strategy. Once a task reaches a terminal state, you can keep step summaries, tool names, and result references while moving large outputs, full parameters, and raw event payloads out of memory or switching them to on-demand fetching; otherwise, after opening dozens of tasks, browser storage and memory will be filled with historical content. The minimum fields and invalidation methods for sessions, tasks, steps, tool calls, and messages are summarized below, which you can use to check the lifecycle and subscription boundaries of each kind of data.
+
+| Level      | Stable key                       | Key fields                                                 | Write source                       | Invalidation method                 |
+| ---------- | -------------------------------- | ---------------------------------------------------------- | ---------------------------------- | ----------------------------------- |
+| Session    | `sessionId`                      | Title, unread count, last activity time                    | List endpoint, summary events      | Delete, archive                     |
+| Task       | `taskId`                         | Status, `planVersion`, `snapshotSeq`, cursor               | Snapshot, task events              | Task terminal state, expiry cleanup |
+| Plan step  | `planVersion:stepId`             | Index, title, status, start/end time, tool id              | Plan and step events               | Replanning, task reset              |
+| Tool call  | `callId`                         | Name, parameter summary, status, preview, result reference | Tool events                        | Call end, result expiry             |
+| Message    | `messageId` or `clientMessageId` | Role, parts, send status                                   | Send endpoint, message events      | Delete, regenerate                  |
+| Attachment | `attachmentId`                   | Name, type, size, signed URL, thumbnail status             | Upload endpoint, attachment events | Expiry cleanup, message deletion    |
+
+Stable keys serve three purposes at once: entry lookup during event merging, slice keys for component subscriptions, and React keys for list rendering. The `taskId` row keeps `snapshotSeq` and the cursor because task page rebuilds depend on the snapshot boundary; the step key includes `planVersion` because after replanning, steps with the same index or even the same title can appear again. These entities are connected only by id references; upper layers do not copy lower-layer data.
+
+### 1.2 Plans and Steps
+
+A plan is a two-level structure: the plan object holds the goal, version number, and step array; each step holds an index, title, status, associated tool call id, and start and end times. On replanning, the plan version increments, the old plan's steps are kept as read-only history, and new steps use keys under the new version. Using the title or index as the row key means that when the model rewrites a title once or inserts a step, the entire subtree is rebuilt and expansion state and scroll position are lost.
+
+Step status uses a fixed enum: `pending`, `running`, `completed`, `failed`, `skipped`, `cancelled`. State transitions follow terminal-state priority: once `completed`, `failed`, `skipped`, or `cancelled` is written, a later-arriving `running` or `started` event cannot change the entry back to running; it only enters the event record for troubleshooting. When replaying historical events in `seq` order, the merge function applies the same guard, so replay does not re-light a completed step.
+
+Display fields and execution fields need to be stored separately. The title may be rewritten by the model, the index is used for sorting, and `stepId` is used to associate tool calls and messages; the three change at different frequencies and come from different sources. The plan version also participates in concurrency control: a replanning request carries the current `planVersion`, the server rejects writes with a stale version and returns the current version, and on conflict the frontend refetches the snapshot before deciding whether to retry. This way, when two tabs modify the plan at the same time, a later write does not silently overwrite an earlier one.
+
+### 1.3 Tool Calls and Previews
+
+Tool calls are the most underestimated entity on the timeline. A call contains at least `callId`, the owning step, tool name, parameters, status, result reference, and preview summary; parameters may be large, so the list shows only a summary and the detail panel loads the full content on demand. Tool status is divided into `pending`, `running`, `succeeded`, `failed`, `denied`. Here `denied` means rejection by the permission layer, and its copy and retry policy differ from execution failure: rejection usually has no point in retrying and needs to show the policy reason, whereas failure may offer a retry entry based on the server-returned `canRetry`. Merging the two means users repeatedly click a button that is destined to be rejected.
+
+Previews are derived by result type and do not replace the full result. The following are configurable display defaults: text previews are truncated to 2,000 characters; table previews take the first 50 rows and first 8 columns and show the total count; images show a thumbnail and original dimensions; diff views keep added and removed lines; terminal output keeps the last 200 lines and notes the number of omitted lines. These numbers serve quick judgment and memory constraints and should be adjusted by container size and result type. Full results stay behind a separate endpoint or signed download URL, so a single tool call does not bloat the entire event stream.
+
+Parameters and previews are both untrusted input. Tool parameters come from the model and may contain extremely long strings, deeply nested objects, or HTML fragments. The preview layer should limit nesting depth, for example collapsing to plain JSON text beyond 5 levels; all content is rendered as text nodes and escaped by the framework, never handing strings to `innerHTML`. Terminal output first has ANSI control sequences stripped; if colors need to be preserved, a controlled parser should generate allowed styles rather than inserting raw escape sequences into the page.
+
+### 1.4 Messages and Attachments
+
+Messages use a parts structure containing at least four fragment types: `text`, `toolRef`, `attachmentRef`, and `error`. Tool results are not concatenated into the body text; the message only stores a reference, so re-rendering does not parse JSON as Markdown, and folding, jumping, and reuse are easier. Attachment fields include id, name, MIME type, size, signed URL, and thumbnail status; images show a thumbnail with reserved width and height, PDFs and Markdown show an icon and size, and files over 20 MB (a configurable threshold) only offer a download entry rather than in-browser preview. Upload status `uploading`, `ready`, `failed` is maintained independently of message status; the message does not reference the attachment until upload completes, and on failure the file is kept so the user can retry, avoiding entanglement of two retry chains.
+
+Message order is determined by the server sequence number. When the client sends, it first creates a temporary entry with `clientMessageId` and replaces it with the official `messageId` after server acknowledgment; temporary ids use a separate prefix to avoid colliding with server ids. During replacement, the scroll anchor is bound to a stable logical key, and scroll compensation is applied when entry height changes; otherwise the user sees the list jump. Attachment signed URLs have an expiry; the page does not expose object storage paths directly to users, and after expiry it calls a refresh endpoint to re-sign.
+
+<Layers
+  label="Four-layer structure of task page state"
+  caption="Sessions, tasks, steps, and underlying content are linked by id; upper layers do not copy lower-layer fields, and event updates land in the owning layer and then notify components subscribed to the corresponding id."
+>
+  <Layer title="Session list" note="Title / unread / last activity" />
+  <Layer title="Task and snapshot" note="Status / plan version / snapshotSeq / cursor" tone="mint" />
+  <Layer title="Plan and steps" note="planVersion / index / status / duration" />
+  <Layer
+    title="Tools, messages, and attachments"
+    note="Parameter summary / parts / attachments and signed URLs"
+    tone="amber"
+  />
+</Layers>
+
+---
+
+The four-layer structure explains why the session list does not need to handle token-level updates: it reads only the aggregate fields of the session slice, while changes to tasks and steps stay within their own layers. The underlying data is the largest, so it relies more on summaries and on-demand details; replanning affects the plan and step layer, snapshot replacement updates the task and all layers below it in one go, and the session list remains independent.
+
+## 2. Event Normalization
+
+Chapter 1 established which fields and stable keys the task page needs; next we need to address how that data gets into the page. The same task may arrive over SSE or WebSocket in different deployments, with polling snapshots as a fallback when the network is unavailable; the server's field naming, time units, and event wrapping may also differ. The normalization layer keeps transport differences out of the components and provides a single kind of input for deduplication and merging.
+
+### 2.1 Transport Layer and Envelope
+
+SSE has the response type `text/event-stream`, and the event stream is parsed line by line: `event` specifies the event type, `data` accumulates data, `id` updates the most recent event id, and a blank line triggers a dispatch; the HTML standard also defines the `Last-Event-ID` request header and the reconnection interval, and `EventSource` sends the most recent event id when reconnecting[3]. Native `EventSource` establishes the connection with a GET request, and its constructor configuration exposes only `withCredentials`; it cannot specify other request methods or attach custom request headers. When a Bearer Token or custom headers are needed, you can switch to `fetch` to read a `ReadableStream`, parse SSE frames yourself, and manage reconnection and `Last-Event-ID`[3].
+
+WebSocket takes a different path: the client initiates an HTTP/1.1 request carrying `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Key`, and a version number, and after the server returns `101 Switching Protocols` the connection switches to message-frame transport; any response other than 101 means the handshake did not complete and is still handled according to HTTP semantics[2]. Pages that need bidirectional control are a good fit for WebSocket; task event streams dominated by server-side one-way push can use SSE, whose automatic reconnection and text protocol make proxies and debugging more straightforward. Both transports are responsible only for framing and connection management; what they hand to subsequent layers is uniformly an event envelope.
+
+The envelope contains at least six fields: `id`, `seq`, `type`, `taskId`, `ts`, and `payload`. `id` is a globally unique string used for deduplication; `seq` is a monotonically increasing positive integer within a task, used for ordering, cursors, and gap detection; `type` is the domain event name; `taskId` determines routing and isolation; `ts` is the server-side millisecond timestamp, used for display; and `payload` holds the fields specific to that type. The server can put the type in the SSE `event` line or in the JSON `type` field; the client unifies it into the envelope before dispatching, and subsequent code no longer distinguishes the transport source.
+
+<Flow
+  label="Data path from transport frames to timeline components"
+  caption="The transport layer handles framing and connection state; normalization produces a unified envelope; the deduplication layer filters duplicates; the merge layer maintains entries by stable key; components subscribe to slices by id."
+>
+  <FlowStep title="Transport framing" note="Raw SSE / WebSocket frames" />
+  <FlowStep title="Normalization" note="Validation / defaults / time units" tone="mint" />
+  <FlowStep title="Deduplication" note="event id / seq / cursor" />
+  <FlowStep title="Merging" note="Reduce entries by key" />
+  <FlowStep title="Component subscription" note="Fetch slices by id" tone="amber" />
+</Flow>
+
+Every arrow in the diagram is a testable contract. The transport layer parses strings or message frames into candidate objects, and parse failures go into a bad-event record; the normalization layer outputs only valid envelopes; the deduplication layer decides whether to drop, hold, or continue; the merge layer outputs stable entries; and the component layer never sees raw messages, so it cannot depend on temporary fields from any particular transport. The parser can be tested with the same set of raw samples across the SSE, WebSocket, and polling paths; when any channel changes its protocol, the change stops at the normalization boundary.
+
+### 2.2 Event Types
+
+Event types are grouped by domain into task, plan, step, tool, message, and takeover, with names in the stable form "domain.action". The grouping determines processing order and subscription scope: task-level events affect the page frame and list, step-level events affect a single step card, and tool and message events usually affect only a single entry. Paired events stay symmetric, for example `step.started` and `step.completed`; streaming events use a `delta` suffix and are by convention append-only; avoid a catch-all `update` that covers every change, or the merge function cannot tell which field to change and which old values to keep.
+
+A server upgrade may ship before the frontend release, so an old frontend will receive event types it does not yet define. Dropping them outright leaves a gap in the timeline that is hard to troubleshoot; a reasonable approach is to keep them as unrecognized entries, collapsed to show the type, id, and time, while recording a metric. Once the frontend adds the rendering logic, the history can still be restored. The main events, their fields, and their UI actions can be summarized as a set of conventions.
+
+| Event               | Trigger                     | Key fields                         | UI action                                             |
+| ------------------- | --------------------------- | ---------------------------------- | ----------------------------------------------------- |
+| `task.created`      | Task created                | taskId, title, createdAt           | Initialize task frame and session item                |
+| `plan.updated`      | Plan generated or replanned | planVersion, steps, reason         | Replace current plan, archive old steps               |
+| `step.started`      | Step starts                 | stepId, index, startedAt           | Create or mark step entry as running                  |
+| `step.completed`    | Step ends                   | stepId, status, endedAt, summary   | Write terminal state, duration, and summary           |
+| `tool.started`      | Tool call starts            | callId, name, argumentsSummary     | Create tool card under its step                       |
+| `tool.delta`        | Tool streaming output       | callId, chunk, stream              | Append to output buffer, keep the tail                |
+| `tool.completed`    | Tool call ends              | callId, status, resultRef, preview | Switch preview and write terminal state               |
+| `message.delta`     | Assistant text increment    | messageId, text                    | Append to text buffer                                 |
+| `message.completed` | Message ends                | messageId, usage, finishedAt       | Parse Markdown once in full and store entry           |
+| `wait.requested`    | Waiting for human input     | waitId, prompt, stepId             | Open input area and pause step timer                  |
+| `vnc.takeover`      | Human takeover starts       | leaseId, sandboxId, holder         | Mark start of human operation interval                |
+| `vnc.released`      | Human takeover ends         | leaseId, endedAt, reason           | End interval and notify Agent to resume               |
+| `error`             | Execution error             | code, message, stepId, retryable   | Attach error field without overwriting terminal state |
+| `done`              | Task ends                   | status, endedAt                    | Close event stream and update session list            |
+
+These UI actions are all field operations in the merge layer, not directly equivalent to a component call. `tool.delta` and `message.delta` only append to their respective buffers, and the merge layer does not rebuild the entry on every delta; `error` only writes the error field, and even a late error will not turn a completed step back into a failure; `done` closes the connection but does not delete the existing timeline. Subscription scope defines the re-render boundary for these actions: the plan panel does not subscribe to `tool.delta`, and the input box does not subscribe to `step.completed`.
+
+### 2.3 Field Validation and Time
+
+The normalization function does only three things: validate the envelope's required fields, fill in defaults, and organize the payload into an internal structure. Events that fail validation go into a bounded dead-letter queue; the development environment outputs the full error, and the production environment records the event id, seq, and rejection reason before dropping it; one bad event must not block the whole stream. The default-value policy and the rejection policy need to be kept separate: a missing `type` is marked `unknown`, an empty `payload` gets an empty object, and a missing `ts` uses the receive time; reject only when `id` or `seq` is missing, since those are needed to determine deduplication or ordering. Field validation for each type's payload is delegated to the corresponding handler, so a single generic schema does not reject every newly added field.
+
+Timestamps are unified to Unix milliseconds. The server using seconds while the client mistakenly treats them as milliseconds is a common defect, and TypeScript's `number` type alone cannot catch unit errors. During normalization, check the order of magnitude: current second-level timestamps are around 10^9 and millisecond-level ones around 10^12, so a finite number below 10^12 is multiplied by 1,000 as seconds, and a unit-correction counter is recorded to help troubleshoot server version mismatches. This heuristic applies only to modern timestamps after 2001-09-09: earlier valid millisecond timestamps are also below 10^12 and would be wrongly multiplied by 1,000, so a production implementation should also perform a reasonable range check (for example, whether the converted result falls within the business time window, and if not, record an anomaly and reject or verify manually), and historical timestamps in test fixtures should explicitly use milliseconds. Timestamps also need to pass a `Number.isFinite` check to keep `NaN` out of sorting or formatting; display handling for client clock skew is covered in Chapter 3 on ordering and clocks.
+
+Numeric fields must be guarded against out-of-range values. `seq` needs to be a positive safe integer, since a sequence number beyond the safe range could make the cursor skip a large stretch of history; `id` has a length limit to prevent anomalous messages from occupying the deduplication table; payloads are treated as plain objects, and arrays, functions, or prototype-polluting keys are not merged directly. Render safety is also handled at the boundary: model-generated text is escaped by the framework, tool output is displayed as plain text, and HTML fragments are not handed to the browser for parsing. The function below gives a minimal normalization implementation; timeout and exception branches are recorded to the dead-letter queue by the caller.
+
+```ts
+type AgentEvent = {
+  id: string
+  seq: number
+  type: string
+  taskId: string
+  ts: number
+  payload: Record<string, unknown>
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function normalizeEvent(raw: unknown, receivedAt = Date.now()): AgentEvent | null {
+  if (!isRecord(raw)) return null
+  if (typeof raw.id !== 'string' || raw.id.length === 0 || raw.id.length > 128) return null
+  if (typeof raw.seq !== 'number' || !Number.isSafeInteger(raw.seq) || raw.seq <= 0) return null
+  const payload = isRecord(raw.payload) ? raw.payload : {}
+  const rawTs = typeof raw.ts === 'number' && Number.isFinite(raw.ts) ? raw.ts : receivedAt
+  const ts = rawTs < 1e12 ? rawTs * 1000 : rawTs // Only applies to modern timestamps after 2001-09-09
+  const type = typeof raw.type === 'string' && raw.type.length > 0 ? raw.type : 'unknown'
+  const taskId = typeof raw.taskId === 'string' ? raw.taskId : ''
+  return { id: raw.id, seq: raw.seq, type, taskId, ts, payload }
+}
+```
+
+The function injects `receivedAt` as a parameter so tests can fix the time base; `rawTs < 1e12` handles the mixing of seconds and milliseconds; the return value contains only envelope fields, and each event type reads its values from `payload`. When the result is `null`, the caller writes the raw value, length, and reason to the dead-letter queue, and counts unit corrections and unknown types. Nothing is thrown here, so a single bad record does not interrupt the read loop.
+
+### 2.4 Deduplication Keys and Idempotency
+
+Reconnection, proxy retries, browser recovery, and multiple tabs can all deliver the same event more than once. The deduplication table is keyed by `event.id`, with both capacity and time limits, for example keeping the most recent 2,000 ids or the most recent 10 minutes (configurable parameters), using a `Map` together with a queue to record insertion order; on eviction, remove from the head of the queue and remove the corresponding `Map` entry. The value only needs to record the first arrival time; if the same event arrives again after eviction, `seq` and the cursor serve as the fallback.
+
+`seq` increases monotonically within each task. The client maintains two values per task: `cursor` is the largest sequence number that has been applied contiguously, and `maxSeq` is the largest sequence number seen. A duplicate id is ignored directly; an unknown id with `seq <= cursor` falls within an already-applied range, usually from snapshot or replay overlap, and can be dropped or only logged for debugging; when `seq > maxSeq` but greater than `cursor + 1`, a gap has appeared, so briefly wait or fetch a snapshot according to the strategy in Section 7.3. Keeping `cursor` and `maxSeq` separate prevents out-of-order or late events from letting the cursor jump past events that have not yet been processed.
+
+The merge key for timeline entries and the deduplication key are not the same concept. Deduplication looks at `event.id`, while merging looks at the entity's stable key: steps use `planVersion:stepId`, tool calls use `callId`, and messages use `messageId`. Replanning may reuse a stepId, and using only stepId would make old and new steps overwrite each other, showing up as the correct number of steps in the plan panel but one step missing from the timeline. Message increments are not deduplicated by content hash, because the model may output identical fragments consecutively; deduplication recognizes only the event id. On reconnection, filter by cursor first and then send the remaining events into the deduplication table, reducing wasted comparisons and preventing evicted old ids from re-entering the merge layer.
+
+---
+
+## 3. Timeline Merging
+
+Chapter 2 converged the different transports into a unified envelope and removed duplicates. Events arrive in append-only fashion, but the UI needs an ordered, collapsible list of entries that components can subscribe to, and a merging layer sits between the two. The merge rules should be written as pure functions: the input is the existing entries plus a batch of events, and the output is new entries; real-time, replay, reconnection, and replanning all go through the same reduction logic so the results stay consistent.
+
+### 3.1 Events to Entries
+
+Timeline entries are projected from events; the UI does not keep full copies of events. A step may produce multiple events from start to finish, including status changes, tool result summaries, and errors, but after projection it is still a single step entry whose fields are updated by events; tool calls and messages each become their own entries, attached to their owning step or task via `parentId`. The merge function walks events in ascending `seq` order, first computing the entity key, then deciding whether to create, update, or ignore. The entity key rules stay stable: steps use `planVersion` and `stepId`, tools use `callId`, messages use `messageId`, and unrecognized events use `event.id` to form a standalone entry.
+
+An entry stores `key`, `kind`, `status`, `lastSeq`, and business fields. `lastSeq` is used to judge whether an event is newer, and `status` determines the rendering branch; the two are stored separately to avoid inferring order from status or deciding precedence from client timestamps. An entry also needs to keep a bounded list of event references for the detail panel to show status changes; the list stores event ids and seqs, and the full payload is fetched by id when expanded. Attaching full payloads to entries makes memory grow linearly with event volume; limiting the event id list to the most recent few entries lets older history be paged through the server-side event log.
+
+The number of entries in the merge result should be on the same order as the number of steps, tool calls, and messages, and must not grow with the number of events. If a single tool call produces multiple deltas per second, it is still one tool card after merging; if every event generated an entry, virtualization, collapsing, and details would all lose their meaning. During replay, only entries are rebuilt; animations and expand actions are not replayed. Unrecognized events are collapsed into a group of system entries that retain type, id, and time, so that when troubleshooting protocol upgrades you can at least see where something is missing.
+
+### 3.2 Updates to the Same Step
+
+A step's `step.started`, `tool.delta`, and `step.completed` must land on the same entry. `step.started` creates or updates the step and writes the start time; `tool.delta` appends to the corresponding tool card's output buffer; `step.completed` writes the end time and terminal state; if any one is missing, the UI may stay stuck in running. Terminal-state precedence is a hard constraint of the merge layer: once `completed`, `failed`, or `cancelled` arrives, late running events only go into the event record and cannot change the state back. When the server resends historical events, the client judges newer versus older by `seq`; arrival order does not participate in state arbitration.
+
+Conflicting fields are layered by source. Status comes from step events, output summaries come from tool events, and titles and order come from plan events; when all three kinds of events modify the same object, each writes only its own fields, so a late-arriving plan does not overwrite a completed tool result. The status guard function below is a minimal implementation of this constraint; the terminal set and allowed transitions are centralized in one place, which makes unit testing and replay verification easier.
+
+```ts
+type StepStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped' | 'cancelled'
+
+const TERMINAL: ReadonlySet<StepStatus> = new Set(['completed', 'failed', 'skipped', 'cancelled'])
+
+function nextStatus(current: StepStatus, incoming: StepStatus): StepStatus {
+  if (TERMINAL.has(current)) return current
+  if (incoming === 'running' && current !== 'pending') return current
+  return incoming
+}
+```
+
+The function only returns the next status and does not mutate its input; `TERMINAL.has(current)` prevents terminal states from regressing, and a repeated `running` event does not reset an existing state. A real reducer still needs to merge each field by event type, but once state transitions are centralized here, replay and the live stream can share the same tests.
+
+| Event            | Target entry   | Merge method                       | Conflict handling                                          |
+| ---------------- | -------------- | ---------------------------------- | ---------------------------------------------------------- |
+| `step.started`   | Step           | Create entry or set to running     | Existing entry keeps its first start time                  |
+| `tool.delta`     | Tool           | Append to output buffer            | Truncate past the tail limit and record omitted line count |
+| `step.completed` | Step           | Write terminal state and end time  | Terminal state takes precedence over late running events   |
+| `message.delta`  | Message        | Append text fragment               | Aggregate by messageId; fragment order by seq              |
+| `plan.updated`   | Plan and steps | Write new planVersion and step set | Old-version steps become read-only history                 |
+| `error`          | Step or task   | Attach error code and message      | Does not change the terminal state of completed entries    |
+
+The "Target entry" column explains the scope of each event: `plan.updated` affects the plan and steps, tool deltas modify only the corresponding tool card, and `error` does not spread a failure into an error state for the whole timeline. Both the tail limit and `planVersion` migration serve bounded memory and distinguishable history; the actual field names are guaranteed by the payload validation layer, and the reducer does not accept arbitrary structures.
+
+### 3.3 Ordering and Clocks
+
+The timeline is ordered by ascending `seq`; `ts` is used only for display. With writes from multiple instances, host clocks may differ by a few hundred milliseconds, and sorting by `ts` would make adjacent entries swap positions between refreshes; `seq` is assigned by a single writer within a task, or composed of a partition number plus a monotonic counter, decoupling order from clocks. Duplicate `seq` values are rare; when they occur, precedence can be decided by type priority: task status, plan, step, tool, message, system event, in descending order; if priority is also equal, compare `event.id` lexicographically, ensuring the sort function is stable and does not change relative order between two renders.
+
+Display times uniformly use server timestamps, formatted in the user's local time zone, with the time zone labeled in cross-time-zone collaboration scenarios; task duration uses `endedAt - startedAt`, and if the result is less than zero it is clamped to 0 and a clock anomaly is recorded. The timer for a running step is refreshed every second by a separate leaf component that reads the server's `startedAt` to compute the difference; if the server provides `serverNow` in a snapshot or envelope, the client can use it to correct local clock skew and avoid timer drift after long runs. Server timestamps are always authoritative.
+
+The sort function should not be called repeatedly during rendering. Events mostly arrive in increasing `seq` order, so the append path can use constant-time tail appends; only when out-of-order events or historical replay occur does it use binary search to locate the insertion point, then copy the array or use an immutable update. Running a full sort over five hundred items on every render adds CPU cost on every delta and lets reference changes trigger unrelated component updates; keeping order maintenance in the merge layer means the array components receive keeps a stable reference.
+
+### 3.4 Collapsing and Grouping
+
+Collapsing groups by step and distinguishes automatic rules from user choices. By default, running and failed steps are expanded, and completed steps collapse to a single line with title, status, and duration; once the user manually expands or collapses a step, that choice is recorded in local UI state and cannot be overwritten by subsequent events or re-renders. Collapse state is stored by a stable key of task and step, can be restored after a page refresh, and is isolated when switching tasks; it is not written into event entries, because replaying old events would reset it to the default.
+
+Keeping only the tail of tool output is another rule for controlling DOM and memory growth. Suppose a streaming command outputs 20 lines per second; after one minute the raw output is 1,200 lines. The full output stays in the result reference, while the timeline keeps the last 200 lines by default and shows "N lines omitted". When the user expands a selected tool card, the full output can be fetched on demand; collapse state and output truncation are handled separately, so expanding does not cause the entire result to re-enter the event stream. The omitted line count is computed by the server or the merge layer; the frontend does not estimate it. Failed steps are expanded by default, and once expanded the full output can be fetched at once, not subject to the default 200-line tail truncation; normal steps keep tail truncation.
+
+Grouping also has to handle steps that have not yet executed. Steps that exist in the plan but have no events yet must still be shown as `pending`; otherwise the plan panel shows six steps while the timeline shows only three, and the user cannot tell whether they have not started or events were lost. Unrecognized events are uniformly collapsed into a system group so scattered entries do not interrupt reading. Collapsing, expanding, and virtualization change entry heights, so a virtualized list needs to re-measure affected rows and preserve the scroll anchor; this is covered in Section 9.1 together with rendering cost.
+
+---
+
+## 4. Component Decomposition
+
+Chapter 3 reduced events into stable timeline entries, so the component layer no longer handles raw events but reads slices by id and renders them. A task page easily grows into one giant top-level component with all state lifted to the root, where any delta triggers a full-page re-render; splitting by data boundaries and rendering cost means each component cares about only one kind of data, giving testing and reuse a clear place to land.
+
+### 4.1 Plan Panel
+
+The plan panel reads the current plan and `activeStepKey`, renders step numbers, titles, statuses, durations, and tool counts, and scrolls to the corresponding step card on click. It does not request data or modify step status; the selection action is emitted through a callback or route state. A read-only panel can be reused in task details, share pages, and debug pages without each implementing its own read logic. Click-to-scroll uses `scrollIntoView({ block: 'center' })` or in-container scroll calculation, and disables smooth animation when `prefers-reduced-motion` is enabled.
+
+With many steps, the panel needs scrolling and sticky headers; on mobile the panel collapses into a drawer, and on desktop it is fixed on the left. Breakpoint switching should be done through styles and layout, avoiding conditional rendering that unmounts the timeline and remounts it, which would lose scroll position, expand state, and any playing animation. Selection logic also has to distinguish auto-follow from manual selection: by default it follows the currently running step; once the user clicks a step, it enters manual selection, and subsequent changes to the running step no longer steal the scroll position, with the panel providing a "back to current step" entry to clear manual selection. For accessibility, each step item uses button semantics and sets `aria-current="step"`, and the keyboard can move item by item.
+
+| Component       | Input                        | Responsibility                             | Should not be responsible for                     |
+| --------------- | ---------------------------- | ------------------------------------------ | ------------------------------------------------- |
+| Plan panel      | plan, activeStepKey          | Display steps, emit selection events       | Requesting data, modifying execution state        |
+| Step card       | stepKey, version             | Display status, tool list, and errors      | Parsing raw events, retrying on its own           |
+| Tool preview    | callId, preview              | Render preview by type, degrade gracefully | Fetching full results, authentication             |
+| Message list    | messageIds, streaming buffer | Render Markdown, code, and references      | Maintaining task state, sending messages          |
+| Attachment card | attachment, uploadStatus     | Display, preview, download, retry upload   | Deciding file permissions, building storage paths |
+
+The "Should not be responsible for" column draws the boundaries and also explains why these components can be tested independently. If the plan panel cannot access the event stream, it will not drag transport logic into navigation; if the step card cannot access raw events, it can only consume reduced status and error fields; the tool preview is not responsible for authentication, and download and full-result requests are handed to the data layer to attach short-lived credentials uniformly. Once the boundaries are clear, each component's props and subscription slice can be written as a fixed contract.
+
+### 4.2 Step Card
+
+A step card consists of a header, a status area, a tool list, and an error block. The header shows the step number, title, status icon, and duration, with historical plan versions additionally showing a read-only marker; the status area shows the current action, such as "Reading file" or "Waiting for tool result"; the tool list is ordered by call order, and each item references a `callId`. The error block shows the error code, message, whether it is retryable, and the request id; the retry entry appears only when the step has failed, the server's `canRetry` is true, and the task has not been cancelled, and the frontend does not guess permissions from user role strings.
+
+Re-render granularity is controlled at two levels. The outer layer is wrapped in `memo`, passed two primitive values, `stepKey` and `version`; the React documentation states that `memo` skips re-rendering when props are shallow-equal[7]. The inner layer reads the entry by `stepKey` through a store selector, and the selector returns the same reference when the entry has not changed, so the component does not update because of deltas in other steps. A more general subscription approach treats the store as an external data source and uses `useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot?)` to subscribe to a slice; this Hook suits external store scenarios, and during server rendering the third argument provides an initial snapshot to avoid hydration mismatches[5]. A selector that returns a new object breaks this premise, so selectors only project fields or return cached entries and do not create arrays internally.
+
+The step card's expand state is kept in local UI state, recorded by `stepKey`. The default rule is that running and failed steps are expanded and completed steps collapse automatically; steps the user has manually expanded stay expanded until the task is switched, and replay does not repeatedly collapse them. The duration timer is split into a separate leaf component that refreshes once per second, so the heartbeat does not go into the whole card; this way, even if the timer text updates every second, the tool list and error block stay stable. The step card renders the tool list through `useMemo` or cached entries, avoiding recreating list items on every parent update.
+
+### 4.3 Tool Preview
+
+The tool preview branches on `preview.kind`: `text`, `table`, `image`, `diff`, `terminal`, `file`. The shared shell handles the title, tool name, status, duration, collapsing, and download; each branch handles only its own data shape. The table preview limits rows and columns and shows the total in a corner; the image preview reserves space first and then lazy-loads, with the placeholder size taken from the original width and height to avoid layout shift; the diff view uses a monospace font and a separate line-number column, and expresses changes with add/remove symbols plus color; the terminal strips ANSI control sequences and shows the last few lines, marking the omitted line count for the rest. Previews serve quick judgment; full results are obtained through download or a detail endpoint.
+
+Preview failures need local degradation. When an image returns 404, show the filename and a download entry; when table parsing fails, fall back to raw text; each preview card is wrapped in an error boundary so one preview throwing an exception does not bring down the whole timeline. When a single result exceeds 1 MB (a configurable threshold), the server returns only a summary and a signed download URL; when an image exceeds 2,000 pixels wide (a configurable threshold), a thumbnail is provided first and details are requested on demand. Requests for full results are cancelled when the component unmounts, so old requests do not write back into current state after switching tasks.
+
+Data shape determines rendering cost and also the security boundary. Parameters and results may contain HTML, Markdown, or terminal control sequences, so branch renderers should treat untrusted content as plain text and not inject results directly as HTML; links need protocol validation and `rel="noopener noreferrer"`; download URLs come from short-lived server signatures, and the frontend does not concatenate object storage paths. The preview cache is keyed by `callId` and result version, and when a tool call finishes and writes a new result, the old cache is invalidated.
+
+### 4.4 Attachments and Messages
+
+The message component handles Markdown, code blocks, references, and the streaming cursor. Markdown rendering filters raw HTML, links get external-open attributes, and code blocks are highlighted by language; during streaming output, only the trailing unclosed block is parsed incrementally, and the whole message is parsed once after it ends. `toolRef` and `attachmentRef` in a message render as clickable reference entries; clicking jumps to the corresponding tool card or attachment card, and a tool card can also jump back to the message that triggered it; the bidirectional association is done through ids, not saved DOM references, so it remains valid after virtualized scrolling.
+
+The attachment card shows an icon, filename, size, and actions. Clicking an image opens the preview layer, PDFs use the browser's built-in viewer, and other types download directly; files above the preview limit show only a download entry. The preview layer should be a modal dialog: when opened, focus moves into the dialog, Tab and Shift+Tab do not jump to the background, Escape closes it and returns focus to the trigger button, and the container sets `aria-modal="true"` and is associated with a visible title; these are basic requirements of the WAI-ARIA APG modal dialog pattern[8]. On mobile, when the preview layer covers the viewport, keyboard close and focus restoration are likewise preserved.
+
+Attachment upload maintains an independent state machine: `uploading`, `ready`, `failed`. An attachment that is uploading cannot be submitted with the message; after a failure, the file and upload id are retained, and retry reuses the same attachment record; message send state and attachment upload state are separate, so retries do not reset each other. When a signed URL expires, the attachment card obtains a new address through a refresh endpoint and retries the image load once; if it still fails, it shows the filename and a download button. Messages and attachments are both subscribed by id, and the send input box holds only draft text and does not subscribe to history message updates.
+
+---
+
+## 5. Streaming Rendering
+
+Chapter 4 broke down the component boundaries; what remains is the high-frequency path: increments such as `message.delta` and `tool.delta` arrive at the network's pace, while the browser paints at the display refresh rate, and the two paces do not match. Triggering a synchronous state update for every increment slices the main thread into a large number of small tasks, crowding out scrolling and input; streaming rendering needs to separate arrival, parsing, commit, and paint, trading controlled batching and delay for a stable frame rate.
+
+### 5.1 Incremental Text
+
+Incremental text is first written to a buffer, then flushed per frame. Buffers are kept separate by `messageId`, with each message maintaining an array of string fragments; appending a fragment is amortized O(1), and a flush calls `join` once. Repeatedly concatenating long strings directly produces a large number of intermediate objects, and the cost becomes more pronounced the longer the answer. The flush timing uses `requestAnimationFrame` to align with the next paint, or merges at an interval of 16 to 50 milliseconds (configurable); when the page is hidden the browser pauses frame callbacks, so the buffer is retained and flushed once the page becomes visible or the message completes.
+
+Markdown parsing happens after the flush, not triggered as each token arrives. During streaming, the unclosed tail can be shown as plain text or a minimal fragment; when a trailing code block or list block closes, parse that part locally, and once `message.completed` arrives, parse the whole thing once more and cache the result. Completed paragraphs cache their render trees by content version, so subsequent deltas only update the tail without re-parsing the entire answer.
+
+The cursor and auto-scroll need throttling. Auto-follow is enabled only when the user is near the bottom, for example less than 48 pixels from the bottom (configurable threshold); once the user scrolls up manually, following pauses and a "jump to latest" button appears, so reading history is not constantly pulled back to the bottom. Content height changes trigger scroll correction via `ResizeObserver`, with the scroll write performed inside `requestAnimationFrame`; do not read `scrollHeight` in every token callback, or it forces synchronous layout. The streaming cursor sits in its own leaf node, and its animation respects `prefers-reduced-motion`; the screen reader region is marked `aria-busy` while the message is streaming and updated once on completion, reducing repeated announcements.
+
+### 5.2 Optimistic Updates
+
+Optimistic updates are used only for actions the user initiates, such as sending a message, canceling a task, or switching the selected item in the plan panel. Tool state, step state, and plan updates come from the server; if the client guesses ahead and the guess fails, it has to roll back, and briefly showing success is misleading. When sending a message, insert a temporary entry first with status `sending` and a key using a prefixed `clientMessageId`; the server's confirmation event or response returns the official `messageId` together with the same `clientMessageId`, and the client locates and replaces the entry by `clientMessageId` rather than by text matching, because two consecutive messages with identical content are common.
+
+Temporary and official entries share the same render branch and are distinguished by a status field. If replacing the id directly changes the React key, the node unmounts and rebuilds, and both scroll position and selection jump; you can keep the temporary key as the display-time primary key and store the official id in a mapping field, or measure the height at replacement time and compensate the scroll offset. Message confirmation timeout needs an intermediate state: for example, if no confirmation arrives within 30 seconds (configurable), mark the entry `unknown` and prompt the user to check the status rather than resending directly. Both the status query and the retry carry the same `clientMessageId`, and the server returns the existing message idempotently based on it.
+
+Failure handling must preserve the user's input and uploaded attachments. On send failure, mark the entry `failed`, keep the draft and attachment references, and offer retry or delete; retry reuses `clientMessageId`, so the server can recognize a duplicate submission. Optimistic entries participate only in the message list and are not written into plan, step, or tool state; task state still follows server events. Timeout and failure notices appear next to the message rather than in a global modal that interrupts other operations.
+
+### 5.3 Frame Budget and Batching
+
+The frame budget depends on the display refresh rate. On a 60 Hz display one frame is about 1000 ÷ 60 ≈ 16.7 milliseconds, and the browser needs to complete script, style, layout, and paint within that time; reserving roughly half of it for timeline updates, about 8 milliseconds, is a common starting point (the budget is adjustable). High-refresh-rate screens have shorter frame intervals, so calibrate against measured frame times and long-task distribution rather than treating a fixed number of milliseconds as a universal ceiling. The Long Tasks API provides performance entries for tasks occupying the UI thread for 50 milliseconds or more, and engineering practice can observe long tasks using that criterion (browser support needs to be confirmed for the target environment). A set of adjustable budgets and measurement methods follows.
+
+| Item                    | Reference budget                                    | Measurement method                             |
+| ----------------------- | --------------------------------------------------- | ---------------------------------------------- |
+| First frame interactive | Target no more than 1,000 milliseconds (assumption) | PerformanceObserver, custom marks              |
+| Single batch update     | About 8 milliseconds (half-frame budget)            | performance.measure before and after the batch |
+| Replay completion       | Target no more than 500 milliseconds (assumption)   | Custom marks in the merge and commit phases    |
+| Long task               | Recorded at 50 milliseconds or more                 | Long Tasks API                                 |
+
+Batching merges multiple events into a single state commit. The transport callback puts normalized envelopes into a pending queue, and `requestAnimationFrame` or a timer triggers one flush; on flush, sort by `seq` and filter duplicates first, then call the store's batch entry point, and afterward notify only subscribers of affected keys. Large batches of events from replay or reconnection are suited to `startTransition` to mark them as non-urgent updates, letting urgent interactions such as the input box run first; the React documentation states that transition updates are non-blocking, and when a pending indicator is needed, use `useTransition` instead[6]. Updates to what the user is currently typing stay urgent and are not put into a transition. The scheduling snippet below pushes a batch of events to commit on the next frame.
+
+```ts
+const pending: AgentEvent[] = []
+let frameId = 0
+
+function enqueueEvent(event: AgentEvent) {
+  pending.push(event)
+  if (frameId !== 0) return
+  frameId = requestAnimationFrame(() => {
+    frameId = 0
+    const batch = pending.splice(0, pending.length)
+    startTransition(() => store.applyBatch(batch))
+  })
+}
+
+function cancelScheduledFlush() {
+  if (frameId !== 0) cancelAnimationFrame(frameId)
+  frameId = 0
+  pending.length = 0
+}
+```
+
+The queue needs a cap and slicing. Replay may back up hundreds of events at once, and committing all of them in a single frame still produces a long task; batches can be split across multiple frames by entry count or time budget, while keeping a high-priority event channel. `cancelScheduledFlush` clears both the queue and the frame callback on unmount or task switch; otherwise events from the old task land on the new page.
+
+The following set of reproducible parameters illustrates the impact of batching and virtualization. Suppose 500 events are replayed, averaging 1,000 bytes each, for a total payload of 500,000 bytes, or 4,000,000 bits; at an effective throughput of 1 Mbit/s (1,000,000 bits per second, decimal units), transmission takes about 4 seconds. Now suppose a single row costs 2 milliseconds to render: without virtualization, 500 rows require 500 × 2 = 1,000 milliseconds of main-thread work; with virtualization, only 20 visible rows are rendered, requiring 20 × 2 = 40 milliseconds, which split across 16.7-millisecond frames means committing over 3 frames. If every event triggered a full render, the same assumption would amplify this to 500 × 1,000 = 500,000 milliseconds, about 8.3 minutes. The bandwidth and per-row cost in these parameters are assumptions; actual values vary with network, device, and component complexity. The conclusion is that batching and virtualization are structural requirements, not something to leave to after-the-fact tuning.
+
+### 5.4 Interruption and Cancellation
+
+Cancellation has two layers: stopping reads and canceling the task. When a component unmounts, the task is switched, or the panel is closed, only the local connection and scheduler are aborted; the task continues executing on the server and retains its events, so the user can resume by cursor upon returning to the page. Only when the user clicks cancel task is the cancel API called, and the server terminates execution and emits a terminal event. Mixing the two actions into one button or one API easily turns closing the page into canceling the task.
+
+Local cleanup uses `AbortController` to abort the `fetch` stream, closes the `EventSource` or WebSocket, cancels `requestAnimationFrame` and timers, and removes observers and event listeners. Clearing only timers without closing connections leaves the browser holding connections and stream reads, and the connection count keeps rising after a few task switches. After cleanup, prevent in-flight callbacks from writing back: each connection carries an incrementing connection epoch, events check on arrival whether the epoch is still current, and frames arriving late from an old connection are discarded. An `AbortError` caused by cancellation should be distinguished from network errors and must not trigger reconnection.
+
+The server's cancel API returns the task's current state. If the task has already completed or failed, the API returns the real terminal state and explains that no cancellation is needed; if the task has entered a non-cancelable phase, it returns a conflict status and reason. The client updates its notice based on the return value while continuing to wait for the event stream's terminal state; if the cancel request has not yet been processed by the server and the task's terminal `done` event (`status` is `completed`) arrives first, the UI takes that terminal state as authoritative and does not force the status to `cancelled`. The terminal state is decided by the server; the cancel button is disabled during the request and shows an in-progress state, and repeated clicks share the same request id.
+
+---
+
+## 6. VNC and WebSocket
+
+Chapter 5 covered timeline rendering driven by the event stream, but task execution sometimes stops at an interface that requires human judgment: login, CAPTCHA, multi-factor authentication, or a complex dialog. Remote framebuffer provides graphical access at the framebuffer layer and is the protocol VNC uses [1]; the browser side connects through a WebSocket carrying the RFB protocol stream, and noVNC's RFB object manages that connection [4]. VNC is a side-channel for the screen, while the event stream remains the source of truth for the task; the two channels share the task, sandbox, and authentication, and switch control under the constraints of a takeover lease.
+
+### 6.1 Positioning of noVNC
+
+noVNC is a browser-side VNC client library and application whose RFB object represents a single connection to a VNC server, providing a standard RFB protocol stream over WebSocket [4]. It solves the human takeover problem: when the Agent gets stuck on a page, a person can directly operate the same remote Chromium. The Agent's operation channel is usually CDP or DOM-level semantic actions (for browser agent methods, see [Browser Agent: CDP, Element Index, and Action Replay](/posts/browser-agent-cdp-element-index)); VNC handles the screen and keyboard/mouse. The two channels act on the same browser instance, so a click from one side changes the page state seen by the other. Pausing the Agent before takeover, and having the Agent re-read the page and rebuild the element index after takeover, are necessary steps to avoid misoperations from stale references.
+
+The VNC panel loads on demand. noVNC's scripts and canvas rendering are both costly, so the task page shows a "Take over" button by default; only after the user clicks it does the module load and the connection open. The connection closes immediately when the panel is closed or the task reaches a terminal state. Screen frames are large and high-frequency, so they do not enter the event stream; the event stream records only the two boundary events `vnc.takeover` and `vnc.released`, carrying the lease id, sandbox id, holder, and start/end times, and does not record keyboard or mouse content. The two channels are linked by `sandboxId` and `leaseId`, so afterward the timeline can reconstruct "which interval was operated by a human." The takeover button appears only when the task is running, the sandbox is alive, and the user has permission.
+
+### 6.2 Connection and Canvas
+
+The connection address points to the gateway's WebSocket path, for example `/vnc/<sandboxId>`, and carries a one-time ticket when connecting. The browser page connects only to the gateway's WebSocket entry point; the x11vnc and websockify ports inside the sandbox are not exposed directly to the public internet or the client network. Otherwise, anyone who can route to the sandbox port could bypass the ticket and lease, and authentication would degrade to network isolation. noVNC's RFB constructor takes the mount target element and the WebSocket URL: `new RFB(target, urlOrChannel, options)`, where `target` specifies where the remote screen is rendered and `urlOrChannel` is a valid WebSocket URL or an already established channel [4]. After the connection and handshake complete, `connect` fires, at which point the RFB object can receive graphical updates and send input; disconnection fires `disconnect`; a security negotiation failure fires `securityfailure`; and when additional credentials are needed, `credentialsrequired` fires [4]. These states must be handled separately: `connect` enters the operable state; `disconnect` decides, based on the lease and task state, whether a new ticket may be requested; `securityfailure` and credential failures are authentication problems and are not retried automatically, to avoid looping handshakes on a bad ticket.
+
+Scaling, input, and focus behavior need to be checked item by item against their defaults. In the noVNC API, `scaleViewport` controls whether the remote session is scaled locally to the container size, and `resizeSession` controls whether a remote session resize is requested when the container changes; both are off by default. `viewOnly` is off by default (when off, input events may be sent; when on, sending is prohibited); `focusOnClick` controls whether keyboard focus automatically moves to the remote session on click or touch, and is on by default [4]. Setting these options explicitly as needed is more predictable than relying on defaults. Clipboard synchronization is a product policy: off by default, and when enabled the user is explicitly told that content will be sent to the remote side; whether or not it is synchronized, the event stream never records clipboard content. Container size changes should be debounced, for example sending one size request after changes stop for 300 milliseconds (configurable), to avoid triggering repeated remote resizes while dragging the window; on mobile, the dynamic viewport height changes caused by the soft keyboard appearing must also be handled.
+
+| Layer          | Protocol or interface        | Port or display (deployment parameter) | Common failure symptom                      |
+| -------------- | ---------------------------- | -------------------------------------- | ------------------------------------------- |
+| Browser canvas | WebSocket                    | 443                                    | Screen does not update, connection drops    |
+| Gateway        | HTTP Upgrade / reverse proxy | 443                                    | 502, handshake failure, upgrade header lost |
+| websockify     | WebSocket to TCP             | 5901 (example)                         | Connection refused, forwarding interrupted  |
+| x11vnc         | RFB                          | 5900 (example)                         | Black screen, authentication failure        |
+| Xvfb           | X11                          | :1 (example)                           | Browser fails to start, black screen        |
+
+Internal ports and display numbers are common deployment parameters; actual values are determined by the sandbox configuration, and troubleshooting should observe layer by layer. On the browser side, first check whether the WebSocket handshake returns 101, then whether the gateway forwards the upgrade header; if the handshake succeeds and the connection is accepted but the screen does not update, continue checking websockify and x11vnc; if the whole chain is connected but there is no screen, check Xvfb and the browser process. Recording the failure symptoms of each layer separately makes localization easier than showing a generic "VNC connection failed."
+
+### 6.3 Gateway and Authentication
+
+A gateway proxying WebSocket needs to support HTTP/1.1 upgrade: forward the client's `Upgrade`, `Connection`, `Sec-WebSocket-Key` and other request headers, and after the server returns `101 Switching Protocols`, enter bidirectional pass-through; a non-101 status means the handshake did not complete and errors are still returned with HTTP semantics [2]. The reverse proxy must not buffer or rewrite WebSocket frames, its read timeout must exceed the user's likely idle interval, and it should actively close the connection on idle timeout or ticket expiry. Concurrent connections are capped separately by user, task, and sandbox, returning an explicit error code when the cap is exceeded to avoid queueing until timeout; the connection table records the user, task, sandbox, and lease binding to make leaked connections easy to clean up.
+
+Authentication completes during the handshake. The browser's standard `WebSocket` constructor accepts only a URL and an optional subprotocol list, and cannot attach custom request headers the way `fetch` can; same-origin handshakes carry cookies, while for cross-origin or ticket-based cases, authentication information is usually placed in URL query parameters or subprotocols. A more robust flow is to first call a ticket endpoint protected by CSRF, have the server issue a one-time, short-lived ticket bound to the user, task, sandbox, and lease, and then have the browser establish the WebSocket with that ticket. Before upgrading, the gateway validates the ticket signature, expiry time, usage count, and bindings, returning 401 or 403 on any mismatch; it also validates the `Origin` allowlist to prevent cross-site pages from initiating handshakes. A ticket becomes invalid after one use and is revoked immediately when the lease ends or the user disconnects; if placed in a query parameter, access logs and proxy logs must redact that field, and the page should set an appropriate Referrer policy to prevent the ticket from leaking through the Referer.
+
+After the long-lived connection is established, its lifecycle still needs constraints. Ticket validity is measured in minutes, and the maximum connection lifetime aligns with the lease duration; when the lease is renewed, the connection is extended via a control message or a new ticket request, rather than writing a long-lived token into the URL. The gateway sends a close notice before the idle timeout expires, then disconnects following the WebSocket close procedure; on receiving the close, the browser shows a recoverable or ended state and does not automatically retry on an invalidated ticket. All handshake failures, ticket rejections, and abnormal disconnections record the task id, user id (redacted), and reason code, for auditing and capacity statistics.
+
+### 6.4 Takeover Lease
+
+Takeover is a time-limited lease that prevents the user and the Agent from operating the same sandbox simultaneously. The lease record contains at least `leaseId`, `sandboxId`, holder, state, expiry time, and version number (fencing token). A complete takeover flow is: the user clicks take over; the server checks permissions and task state, creates the requested lease in the database under a unique constraint, and sends a pause instruction to the Agent; after the Agent completes or aborts its current action and confirms the pause, the lease becomes active and the server issues a VNC ticket; the user begins operating. If the pause confirmation times out, the lease is cancelled or rolled back; VNC must not be opened without confirmation, otherwise an in-flight Agent click could contend with the human for the page.
+
+Each Agent action request carries the lease version number at the time. The version number increments when the lease activates, and the server rejects Agent actions carrying an old version number; even if a request was sent before the pause, it is blocked by the fence before taking effect. Human clicks and keyboard input through VNC are performed by the browser, produce no Agent events, and do not automatically enter the timeline; the event stream writes only `vnc.takeover` and `vnc.released`, recording the holder role, lease id, and start/end times. Lease creation, activation, renewal, release, and expiry are all maintained by the server; the browser sends periodic heartbeat renewals, and the server detects timeouts and reclaims the lease. When the page is closed or the network drops, the client makes a best-effort release request, with lease expiry as the fallback if it fails.
+
+After the lease ends or expires, the server resumes the Agent and marks the page as "changed." The Agent cannot reuse the element index, screenshot, or DOM snapshot from before takeover; it must re-read the page before continuing the plan. The resume event is written to the event stream so the timeline shows the human-operated interval. A repeated takeover request returns the current holder and expiry time without issuing a duplicate lease; an expired old lease cannot be revived by replaying a request. With this handling, the VNC channel's authentication, control, and event records share one consistent timeline, and also provide a basis for auditing and postmortems. NIST AI RMF 1.0 is intended for voluntary use and helps organizations incorporate trustworthiness considerations into the design, development, use, and evaluation of AI products; its generative AI companion document AI 600-1 is a cross-sector Profile [9]. Human takeover and traceable records can serve as a landing point for this governance requirement in the task interface.
+
+---
+
+## 7. Reconnection and Cursors
+
+Long-running tasks frequently span network switches, laptop sleep, and proxy restarts, so disconnections are the norm. The goal of reconnection is to fill in the events missed during the interruption with as little data as possible, while ensuring the UI does not duplicate entries, skip order, or overwrite new state with an old cursor. The implementation revolves around four things: how the cursor is defined and saved, how the connection state transitions, how gaps are filled with snapshots, and how to estimate the cost of multiple tabs and replay.
+
+### 7.1 Cursor Model
+
+The cursor is the largest `seq` that has been contiguously applied for each task. The client maintains it in memory and persists it together with the snapshot version; on reconnection it tells the server via the query parameter `after=cursor` or a request header, and the server replays starting from `cursor + 1`. Native SSE reconnection uses the `Last-Event-ID` request header, whose value comes from the most recent `id` field sent by the server; by setting the SSE `id` to the string form of `seq`, the server can resume directly from the corresponding position on reconnection[3]. When using a `fetch` stream, you need to parse frames yourself, assemble the request parameters from the cursor, and control the retry cadence yourself.
+
+Cursors are saved per task, not per session. A session may run multiple tasks at the same time; sharing one cursor would make a new task start from an old position and lose its opening events. The task id is the basic scope for cursors and snapshots. On persistence, write `taskId`, `cursor`, and the corresponding `snapshotSeq`; force a flush when tab visibility changes or on `pagehide`, and otherwise throttle writes to about 500 milliseconds (configurable). Synchronously writing every event to `localStorage` would frequently occupy the main thread; with throttling, a crash loses at most a short stretch of cursor, which is filled in on reconnection by the deduplication table and contiguous sequence numbers. The cursor only moves forward, never backward; snapshot replacement is handled separately per the rules in Section 7.3.
+
+A page refresh differs from a network reconnection. On a network reconnection, the in-memory timeline is still there and only incremental replay is needed; after a full page refresh, the UI state is gone, and the cursor alone cannot reconstruct the previous interface. A persisted cursor is suitable for recovery together with a cached snapshot and locally cached entries; when no usable cache exists, the page should first fetch a snapshot and then open the event stream with `snapshotSeq` as the new cursor. Treating the persisted cursor directly as the starting point after a refresh produces the mismatch of "the UI is blank but the client tells the server it has already received event 120."
+
+### 7.2 Reconnection State Machine
+
+Connection state has five values: `connecting`, `open`, `reconnecting`, `gap`, `closed`. The UI only reads the state and displays hints; it does not decide on its own inside components whether to reconnect. State transitions are driven by connection events, server status codes, and task terminal states: permanent errors (such as 401, 403, 404) enter `closed` with a reason and do not retry automatically; transient errors (network failure, 5xx, unexpected disconnect) enter `reconnecting`; on receiving an explicit gap signal or detecting a sequence gap that cannot be filled in the short term, enter `gap`, fetch a snapshot, and then return to `open` or close according to the new state; once the task reaches a terminal state, close the connection and do not reconnect.
+
+Backoff parameters use a starting point of 1 second, multiply by 2 each time, a cap of 30 seconds, and add random jitter of 0 to 500 milliseconds (all configurable); jitter prevents a large number of clients from reconnecting at the same instant and overwhelming a just-recovered service again. After a successful connection and receipt of a valid event, reset the attempt count and delay. A network-recovery event can trigger one early retry, but it does not bypass the state machine; when the server closes the connection normally, the client needs to determine from the most recent task state or the close reason whether it is a terminal state, and must not reconnect indefinitely merely because the connection dropped.
+
+| State        | Trigger                                               | Action                                     | Exit condition                               |
+| ------------ | ----------------------------------------------------- | ------------------------------------------ | -------------------------------------------- |
+| connecting   | First open or task switch                             | Fetch snapshot and establish connection    | Connection succeeds or fails                 |
+| open         | Connection available                                  | Process events, advance cursor             | Disconnect, gap, or task terminal state      |
+| reconnecting | Transient connection failure                          | Reconnect after backoff                    | Connection succeeds or enters terminal state |
+| gap          | Cursor earlier than retention window or sequence jump | Buffer events, fetch snapshot              | Resume after snapshot lands                  |
+| closed       | Task terminal state, active close, or permanent error | Clean up connection, timers, and listeners | None (user must re-enter)                    |
+
+The parser that reads SSE frames must follow the standard event-stream ABNF: ignore a leading BOM, split lines on CRLF, LF, or a lone CR, handle colon comments, multi-line `data`, an optional single leading space, an `id` containing no U+0000, and a `retry` field consisting only of ASCII digits[3]. The implementation below parses the byte stream into raw frames and passes frames and valid reconnection hints to the upper layer via callbacks; it is not responsible for the state machine—cursor updates and reconnection are handled by the upper-layer controller.
+
+```ts
+type SseFrame = { id?: string; event?: string; data: string }
+
+async function readEventStream(
+  response: Response,
+  onFrame: (frame: SseFrame) => void,
+  onRetry?: (milliseconds: number) => void,
+): Promise<void> {
+  if (!response.body) throw new Error('empty response body')
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let atStart = true
+  let id: string | undefined
+  let event: string | undefined
+  let data: string[] = []
+
+  function dispatch() {
+    if (data.length > 0) onFrame({ id, event, data: data.join('\n') })
+    data = []
+    event = undefined
+  }
+
+  function consumeLines(final: boolean) {
+    let start = 0
+    for (let i = 0; i < buffer.length; i += 1) {
+      const ch = buffer[i]
+      if (ch !== '\n' && ch !== '\r') continue
+      if (ch === '\r' && i + 1 === buffer.length && !final) break
+      const line = buffer.slice(start, i)
+      if (ch === '\r' && buffer[i + 1] === '\n') i += 1
+      start = i + 1
+      if (line === '') dispatch()
+      else if (!line.startsWith(':')) {
+        const colon = line.indexOf(':')
+        const field = colon === -1 ? line : line.slice(0, colon)
+        let value = colon === -1 ? '' : line.slice(colon + 1)
+        if (value.startsWith(' ')) value = value.slice(1)
+        if (field === 'data') data.push(value)
+        else if (field === 'event') event = value
+        else if (field === 'id' && !value.includes('\u0000')) id = value
+        else if (field === 'retry' && /^\d+$/.test(value)) onRetry?.(Number(value))
+      }
+    }
+    buffer = buffer.slice(start)
+  }
+
+  function stripLeadingBom() {
+    if (!atStart || buffer.length === 0) return
+    if (buffer.startsWith('\uFEFF')) buffer = buffer.slice(1)
+    atStart = false
+  }
+
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    stripLeadingBom()
+    consumeLines(false)
+  }
+  buffer += decoder.decode()
+  stripLeadingBom()
+  consumeLines(true)
+}
+```
+
+The parser implements the details specified by the standard: dispatch is triggered on an empty line when the data buffer is non-empty, the `event` type resets after the next dispatch, and the `id` value persists until the next event with an `id`; a single space before a field value is ignored; `retry` updates the reconnection interval and notifies the upper layer via the `onRetry` callback only when the value is pure ASCII digits; at stream end, flush the decoder remainder first, then discard trailing data that does not form a complete frame[3]. The parser does not throw business exceptions; decoding errors are left to the upper layer to log and trigger reconnection.
+
+### 7.3 Gaps and Snapshots
+
+The server retains events for a limited time and capacity. When the client cursor is earlier than the retention window, or an explicit gap flag is received, the server should return the latest snapshot and `snapshotSeq`, rather than quietly starting to send from the beginning of the window. Another signal is a sequence jump: the event stream preserves order within a single TCP connection, but server filtering, snapshot merging, or proxy issues can all cause `seq` to be greater than `cursor + 1`. When the client detects a jump, it first buffers for about 500 milliseconds (configurable) waiting for late events; if still not contiguous, it enters the `gap` state and requests a snapshot.
+
+A snapshot covers the task, plan, steps, tool summaries, recent messages, and attachment metadata, and optionally includes summaries of the most recent 50 events (an example default, used only for detail-panel backtracking and not participating in merging); the response must carry `snapshotSeq` and the plan version. Timeline entries are rebuilt from the step, tool, message, and attachment entities in the snapshot, and the event stream fills in increments starting from `snapshotSeq + 1`. The client first puts events arriving during the snapshot into a buffer; when the snapshot arrives, it atomically replaces the entity tables: discard buffered events with `seq <= snapshotSeq`, reset the cursor to `snapshotSeq`, and then replay the remaining events by `seq`. This step requires the server to generate the snapshot at some exact sequence number; if the storage structure cannot provide a consistent boundary, return a version number and a conflict response for the client to retry, avoiding overwriting a new event with an old plan. Snapshot replacement should not clear local UI state: input drafts, panel expansion, and the selected step are preserved; optimistic messages being sent are reconciled with messages in the snapshot by `clientMessageId`.
+
+A snapshot is larger than incremental replay, so it is suitable as a fallback, not as the first choice on every reconnection. Gap handling needs metrics: occurrence count, reason (window expiry, sequence jump, explicit signal), snapshot size, and replacement duration. The server retention window should cover the expected maximum disconnection time with margin; if the product promises resumability after hours offline, event storage needs to be sized for that window, or the user should be explicitly prompted to reload a snapshot when the window is exceeded.
+
+### 7.4 Multiple Tabs and Replay Cost
+
+When the same user opens multiple tabs, each tab maintains its own connection and in-memory cursor. The server counts by connection, so three tabs mean three SSE connections, and capacity planning needs to include that multiplier; shared cookies share only the login state, not event progress. Unread counts live on the server, which records the read sequence number per user and session, and tabs report the latest sequence number they have seen while visible; when one tab clears unread counts, the server computes the result across the states of other tabs and devices, so the user does not miss unread messages. When a tab's visibility changes, it re-fetches unread counts and session summaries.
+
+After one tab performs a cancel or takeover, other tabs receive the terminal-state or takeover event through the task event stream and update their UI; a local `BroadcastChannel` can serve as an in-browser acceleration notification, but server events remain the authoritative source, because tabs on other devices do not receive the broadcast. If a tab disconnects without receiving the terminal state, it should first query the snapshot or task state when it becomes visible again, then decide whether to reconnect, rather than waiting for its own stream to error.
+
+Replay cost can be estimated with a parametric model. Let the disconnection duration be T seconds, the event rate be r events per second, the average size per event be B bytes, the effective throughput be R bits per second, and the merge time per event be m milliseconds; then the backlog event count, replay transfer time, merge time, and total replay time are: N = T × r, S = N × B, t1 = S × 8 ÷ R, t2 = N × m ÷ 1000, t_replay = t1 + t2. As a reproducible parameter example, let T = 30 seconds, r = 4 events per second, B = 1,000 bytes, R = 1,000,000 bits per second (1 Mbit/s, decimal), and m = 0.5 milliseconds; then N = 120 events, S = 120,000 bytes, t1 = 0.96 seconds, t2 = 60 milliseconds, and total replay time is about 1.02 seconds. If instead we fetch a 200,000-byte snapshot and render 500 rows at 2 milliseconds per row, transfer takes 200,000 × 8 ÷ 1,000,000 = 1.6 seconds and rendering takes 1,000 milliseconds, for a total snapshot time of about 2.6 seconds plus one request.
+
+Under the same model, total replay time grows linearly with disconnection duration, t_replay(T) = (4 × 1,000 × 8 ÷ 1,000,000 + 4 × 0.5 ÷ 1000) × T = 0.034 × T seconds; the break-even point where total time equals the snapshot's 2.6 seconds is T = 2.6 ÷ 0.034 ≈ 76.5 seconds. If only data volume is compared, the equality point occurs at T = 200,000 ÷ (4 × 1,000) = 50 seconds, but at T = 50 seconds total replay time is only 0.034 × 50 = 1.7 seconds, still less than the snapshot's 2.6 seconds; therefore, comparing by total time (transfer plus merge/render), a snapshot is only faster after a disconnection of more than about 76.5 seconds. If the disconnection is fixed at 30 seconds and the per-event size B varies, total replay time is 30 × 4 × B × 8 ÷ 1,000,000 + 0.06 = 0.00096 × B + 0.06 seconds, which equals the snapshot's 2.6 seconds at B ≈ 2,646 bytes, whereas the data-volume equality point is only B = 200,000 ÷ (30 × 4) ≈ 1,667 bytes; above about 2,646 bytes per event (under the same model), the snapshot takes less total time. If only transfer volume is compared without counting merge and render, the equality point falls near 50 seconds and 1,667 bytes.
+
+---
+
+These formulas ignore round-trip latency, TLS overhead, server queries, and browser scheduling; actual values should be measured with instrumentation. Their purpose is to give an order of magnitude and a basis for choosing. Incremental replay depends on the client retaining mergeable old state, whereas a snapshot can rebuild the interface independently; once the disconnection time exceeds the event retention window, or local state is untrustworthy, a snapshot should be used regardless of the data-volume estimate.
+
+## 8. Complete Example
+
+Chapter 7 explained the rules for cursors, snapshots, and reconnection. This chapter puts those rules back into a reference design for a task detail page and checks whether the state model, data flow, interfaces, and verification path close the loop. The scenario, interfaces, and parameters are all design assumptions and do not represent statistics from any real project; production deployment still requires authentication, quotas, auditing, and instrumentation.
+
+### 8.1 Scenario and Constraints
+
+The reference scenario is a six-step research task: retrieve materials, read three sources, generate an outline, write a first draft, generate charts, and summarize. The left side of the page is the plan panel, the middle is the timeline, the right side or a drawer holds tool details, and the bottom holds the message input box and the "Take over" button. Assume a single task has no more than 500 events, averaging 1,000 bytes each; the first screen should be interactive within 1 second; the mobile viewport is 375 pixels wide; the user may lose connectivity for 30 seconds and then recover; VNC connects only after the user clicks. The server provides a snapshot endpoint, an event stream endpoint, a cancel endpoint, takeover and ticket endpoints, and attachment upload and download endpoints; identity uses an HttpOnly, SameSite session cookie, write operations carry a CSRF token, and resource downloads use short-lived signed URLs.
+
+These constraints map to the mechanisms described earlier. 500 events with an average payload of 1,000 bytes map to virtualization and batched commits, avoiding rendering all five hundred rows at once; the 1-second first-screen target requires fetching the snapshot first to render a skeleton, then opening the event stream starting from `snapshotSeq`, without waiting for all historical events to arrive; the 375-pixel width requires collapsing the plan panel into a drawer, giving the timeline a fixed height with independent scrolling, and using `100dvh` to handle the mobile browser address bar; the 30-second disconnect maps to the cursor, deduplication, and snapshot fallback from Chapter 7, and the server's event retention window should exceed that duration with margin to spare; connecting VNC on demand means the noVNC module loads lazily, and the takeover entry is hidden once the task ends. Share links are read-only: the page fetches only the snapshot, does not open the event stream, and does not show the input box or takeover button; historical tasks collapse tool output by default, failed steps expand by default, and the full output can be fetched in one request, not subject to the default 200-line tail truncation.
+
+### 8.2 Data Flow
+
+On first load, the page requests the task snapshot, obtaining the task status, `planVersion`, `snapshotSeq`, plan and steps, tool summaries, recent messages, attachment metadata, and optionally the most recent 50 event summaries (an example default, used only for detail backtracking). Timeline entries are rebuilt from the step, tool, message, and attachment entities in the snapshot, and the event stream backfills increments starting from `snapshotSeq + 1`; the store initializes the entity tables from the snapshot, sets the cursor to `snapshotSeq`, the UI renders the skeleton first and then the content, and the event stream is opened immediately afterward. New events may be produced between snapshot generation and event stream establishment; as long as the server's retention window covers that interval, resumption can fill them in, and if the window is insufficient, the gap mechanism triggers a snapshot. If you choose to open the event stream in parallel, you need to buffer events first, discard the portion with `seq <= snapshotSeq` once the snapshot lands, and then merge the remaining events, so that an old snapshot does not overwrite newer state.
+
+After events arrive, they go through normalization, deduplication, and merging in order, and then the frame scheduler notifies components in batches. Each entry modifies only the fields it is responsible for: message entries append to a text buffer, step entries update status and elapsed time, and tool entries update the preview; components subscribe by id, and the plan panel updates only when `planVersion` changes. When the task receives `done` (`status` is `completed`/`failed`/`cancelled`) or a terminal snapshot, the transport layer closes the event stream and the connection state machine, retaining the current snapshot and processed events; refreshing the page goes through the "snapshot plus increments" path again, without relying on the in-memory store.
+
+The data flow also needs a degradation path. When the event stream fails to reconnect repeatedly or the user's network is constrained, the page can poll the snapshot endpoint every 5 seconds (configurable) and show a notice at the top that the real-time connection is unavailable; polling serves as a fallback and stops immediately once the event stream recovers, avoiding two channels making high-frequency requests at the same time. Loading and empty states are handled in order: show the skeleton before the snapshot arrives, buffer first if the event stream is established but the snapshot has not landed, and after the snapshot lands, filter by `snapshotSeq` and then merge in batches.
+
+| Phase           | Request or channel         | Cursor and boundary                        | UI action                                            |
+| --------------- | -------------------------- | ------------------------------------------ | ---------------------------------------------------- |
+| First screen    | Snapshot endpoint          | Cursor initialized to snapshotSeq          | Render skeleton and replace with task content        |
+| Real time       | SSE or WebSocket           | Resume from snapshotSeq + 1                | Merge events per frame, update corresponding entries |
+| Disconnected    | Reconnection state machine | With after parameter or Last-Event-ID      | Show connection status, fetch snapshot on gap        |
+| Terminal        | Terminal event or snapshot | Stop advancing cursor and close connection | Hide takeover and input, update session list         |
+| Read-only share | Snapshot endpoint only     | Do not establish event stream              | Show final result, collapse tool output              |
+
+Each of the five phases enables only the necessary channels: the real-time phase carries increments, the disconnected phase handles recovery, and the terminal and share phases drop unnecessary connections, reducing authentication and resource leak risks. Degraded polling is a branch of the disconnected phase and returns to the real-time phase once the state recovers.
+
+### 8.3 Responsibilities of Each Layer
+
+The implementation is divided into a transport layer, a state layer, and a view layer. The transport layer parses SSE or WebSocket frames, maintains connection state, requests resumption by cursor, and performs backoff reconnection and abort; it understands envelope fields and cursors, but not the business meaning of steps, tools, or messages. The state layer handles normalization, deduplication, merging by stable key, and snapshot replacement, exposes batch-apply and snapshot-read interfaces, and notifies subscribers when entries change. The view layer reads slices by id and renders them without parsing raw messages. The two layers contract on `AgentEvent` and the snapshot object, and the transport layer can be swapped for a WebSocket version or a fake implementation for testing.
+
+The interfaces below give the state layer's external contract: `applyBatch` receives a batch of normalized events and merges them in one go, `replaceSnapshot` atomically replaces the snapshot and cursor, and `subscribe` and `getSnapshot` support the subscription model of `useSyncExternalStore`[5]. During batch replay, call `applyBatch` only once so components receive one update; calling it per event cancels out the benefit of batching. Replay batches can be placed in `startTransition` so that urgent updates such as input take priority[6].
+
+```ts
+interface TaskStore {
+  applyBatch(events: AgentEvent[]): void
+  replaceSnapshot(snapshot: TaskSnapshot): void
+  subscribe(key: string, listener: () => void): () => void
+  getSnapshot(key: string): TimelineItem | undefined
+}
+
+interface EventTransport {
+  start(after: number): void
+  stop(): void
+  onEvent: (event: AgentEvent) => void
+  onStatus: (status: ConnectionState) => void
+  onGap: (snapshotSeq: number) => void
+}
+```
+
+Error ownership between the transport layer and the state layer must be explicit. Frame parse failures, time unit corrections, and envelope validation failures belong to the normalization boundary, where they are written to the dead-letter and counted; duplicate events and cursor regressions belong to the deduplication layer, which records hit counts; terminal conflicts and gaps belong to the merge layer, handled by state protection and the snapshot flow; preview or Markdown rendering failures belong to the view layer, degraded by a local error boundary. A fake transport for testing pushes events according to a script without starting a server, reliably reproducing duplicates, out-of-order delivery, gaps, and terminal conflicts, and covering the same parsing path as the real network.
+
+### 8.4 Verification Path
+
+Verification starts with four scripted event streams: the normal stream pushes plan, steps, tools, messages, and terminal state in order, checking entry counts, states, and previews; the duplicate stream sends the same batch of events again, checking that entry counts, cursor, and timeline are unchanged; the out-of-order stream shuffles the arrival order of some events, checking sorting by `seq`, that terminal state is not rolled back, and that the same step still merges into one entry; the gap stream skips a range of sequence numbers, checking that after a brief wait it enters the gap state, fetches a snapshot, and discards overlapping events by `snapshotSeq`. Each script records the event count, `seq` range, entry snapshot, and snapshot version, so differences can be compared directly during regression.
+
+Three boundary cases are added: a long task with 500 events to observe scrolling, virtualization, and memory; an expired VNC ticket or handshake failure to check that authentication failures are not retried automatically and that lease state is reclaimed correctly; and a two-tab scenario to check that when one tab cancels the task the other receives the terminal state, and that the unread count is not incorrectly reset to zero. Recovering after 30 seconds offline can serve as an end-to-end acceptance case; combined with the parameter example in Section 7.4, set the upper bound for catch-up time at 10 seconds (an assumed acceptance threshold); under that example, transport plus merging takes about 1.02 seconds, leaving the remaining time for scheduling, rendering, and network jitter. Acceptance criteria should be written as executable steps and assertions, for example "after recovery, timeline entries are not duplicated, all six step states are present, and the cursor catches up within 10 seconds," rather than just "reconnection works," which gives no way to judge whether the bar is met.
+
+Verification results need to be archived: event count, sequence range, first-screen time, merge duration, render duration, and memory snapshot saved together; a single screenshot cannot tell whether performance has regressed. Verification scripts should be repeatable locally: after each change to merge rules or normalization functions, rerun the same set of events and compare the output before and after. Test coverage centers on reproducible event scripts, paired with a small amount of real-browser performance measurement, so that both correctness is verified and a regression baseline is locked in.
+
+---
+
+## 9. Performance, Failures, and Boundaries
+
+Chapter 8 gave the reference design and the verification path. Once real tasks begin, event volume, tool output length, disconnection frequency, and device performance will all exceed the range of the test data, so performance and failure handling need to be designed for upper-bound scale and abnormal paths. This chapter discusses rendering cost, common failure modes, observability, and applicable boundaries.
+
+### 9.1 Rendering Cost
+
+Rendering cost comes mainly from the number of entries and the complexity of each entry. The page node count can be approximated as "visible entry count × nodes per entry," where nodes per entry depend on Markdown, tables, code highlighting, and preview structure. With 500 simple messages at 3 nodes each, that is about 1,500 DOM nodes, which a browser can still handle; if each message contains tables and highlighted code at about 60 nodes per entry, the total reaches 30,000 nodes, and scrolling, style computation, and memory usage all rise noticeably. Both nodes per entry and render time should be measured on the target device; the example above only illustrates the order of magnitude.
+
+Enable list virtualization beyond a certain scale: for example, when entries exceed 100 (a configurable threshold), render only the rows near the viewport, keeping 10 buffered entries before and after the viewport (example defaults, configurable). When entry heights are not fixed, estimate an initial height first, then measure the real height with `ResizeObserver` and correct the scroll offset; images and attachments need reserved dimensions, otherwise repeated height changes make the scrollbar jump. Virtualization brings both gains and implementation complexity; when there are few entries, direct rendering is more stable. The threshold should be decided by actual measurement, not by treating 100 entries as a universal rule.
+
+Control re-render granularity per entry. The list container subscribes only to the id array, and each entry component subscribes to its own entry by a stable key, using `memo` with primitive props (such as `stepKey` and `version`) to skip unrelated updates[7]; selectors return cached entry references and do not create objects or arrays internally. Cache Markdown parsing and code highlighting by "entry id + content version," parsing only the tail during streaming and parsing the whole thing once when complete. The scroll container needs a fixed height and independent scrolling, with the header and input area fixed outside it; on mobile, use dynamic viewport units to handle the address bar, so virtualization does not break because of whole-page scrolling.
+
+### 9.2 Failure Modes
+
+Most timeline failures show up as incorrect display, and the root cause may lie in transport, normalization, merging, the view, or the VNC path. Start troubleshooting from the event id and seq, then look at merge keys and state transitions, and then check component rendering and the network, rather than suspecting the framework first. Common symptoms, possible causes, inspection methods, and fix directions are summarized below.
+
+| Symptom                                               | Possible cause                                                               | Inspection method                                              | Fix direction                                                                       |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Duplicate entries in the timeline                     | Duplicate delivery on reconnect replay, deduplication window too small       | Compare event id, stable key, and cursor range                 | Resume from the cursor, enlarge the deduplication window, use stable keys           |
+| A step stays in running for a long time               | step.completed lost, gap did not trigger a snapshot                          | Check the last seq, server logs, and retention window          | Resend the terminal state, pull a snapshot after waiting on the gap                 |
+| Entry order jumps back and forth                      | Sorting by ts, unstable merge keys                                           | Print the order in which seq, ts, and key appear               | Sort only by seq, use type priority for equal sequence numbers, fix the key         |
+| The page gets slower the longer it is used            | Events and output retained in full, DOM keeps growing                        | Check node count, memory snapshots, and long tasks             | Truncate the tool tail, store event ids instead of events, enable virtualization    |
+| SSE or WS connection leak                             | Unmount does not abort requests, reconnect does not clean up old connections | Check network connection count, listeners, and frame callbacks | abort/close on unmount, clear timers, connection epoch                              |
+| VNC 502 or handshake failure                          | Gateway does not forward upgrade headers, timeout too short                  | Check the 101 response, gateway and proxy logs                 | Configure WebSocket upgrade passthrough, adjust the read timeout                    |
+| VNC authentication failure causes repeated reconnects | securityfailure, credential failure treated as a transient disconnect        | Check event type, ticket state, and lease                      | Stop automatic retry on authentication failures, request a new ticket               |
+| Preview or attachment 404                             | Signed URL expired, object cleaned up                                        | Check the network response and signature expiry time           | Refresh the signed URL, degrade to download or retry on failure                     |
+| Wrong time display or negative duration               | Seconds and milliseconds mixed, client clock skew                            | Check the order of magnitude and server timestamps             | Normalize to milliseconds uniformly, compute duration from server time and clamp it |
+| Unknown events cause missing segments                 | Old frontend drops new types, preview exceptions take down the page          | Check dead-letter, unknown-type counts, and error boundaries   | Keep unrecognized entries collapsed, degrade previews locally                       |
+
+Duplicates and missing entries are opposite problems: for duplicates, check the deduplication key and replay start point first; for missing entries, check the cursor, gap handling, and component filtering first; for ordering problems, check seq and stable keys first, then component rendering. Locate the VNC path segment by segment according to the layers in Section 6.2, and handle authentication failures differently from network disconnects. Troubleshooting conclusions should be captured as a replayable event script and added to the regression suite; a one-off fix without a regression sample tends to recur the next time the protocol or merge rules change.
+
+### 9.3 Observability
+
+Observability covers three locations: the frontend, the connection, and the gateway. Frontend metrics include time to interactive on first screen (percentiles), latency from event receipt to application, batch merge time, long task count and timing, deduplication hits, bad event count, unknown event types, reconnect count, gap count, snapshot replacement time, visible entry count after virtualization, and render frame rate. VNC metrics include handshake results, ticket failure reasons, connection setup time, disconnect reasons, lease conflicts, and lease expiration count. Split metric dimensions by task type, device, and network environment; put task id and user id in log or trace fields rather than leaving them as high-cardinality labels for the metrics system.
+
+Log fields should include at least `taskId`, `eventId`, `seq`, `connectionId`, state transitions, and reason codes; logs must not record full payloads, tool parameters, message bodies, clipboard contents, or keyboard and mouse events, to keep privacy and credentials out of the logging system. Frontend exception reporting needs sampling and deduplication: keep full information in development, and in production, for example, sample debug events at 1% (an example value, configurable), deduplicate errors by "task id + error type + message digest," and record first and most recent occurrence times. Connection setup, disconnect, reconnect, and snapshot requests carry a correlation id so server logs and frontend logs can locate each other.
+
+Set alert thresholds by percentile and sustained window. For example, alert when time to interactive on first screen has a p95 above 2 seconds, batch merge p95 exceeds 500 milliseconds, a single task reconnects 3 times within 5 minutes, the gap or snapshot replacement ratio rises noticeably, or the VNC handshake failure rate increases (these numbers are initial configuration examples and should be calibrated against a baseline). Thresholds set on averages are easily diluted by a large volume of normal requests, and spikes from long tasks and weak-network devices may never trigger a reminder. Beyond dashboards, also keep a weekly or per-release replay of failure scripts, to confirm that metric changes correspond to real events rather than missing collection.
+
+### 9.4 Applicable Boundaries
+
+When a task completes within a single conversation turn, with no tool calls, no plan steps, and no need for human takeover, an ordinary chat interface with streaming text is enough; introducing an event envelope, a merger, and a timeline adds state management and testing cost. A read-only share page does not need an event stream; rendering the final snapshot is enough, and bringing a live connection into a share page expands the authentication surface and resource usage. For historical tasks, collapse tool output by default and expand failed steps by default with the option to pull full output; these are reading-experience defaults that users can also toggle.
+
+Scale boundaries need to be determined by measurement. When events exceed several thousand or a single tool result reaches several MB, the browser is not suitable for full replay; use server-side summary projections, paginated loading, on-demand details, or keep only the most recent segment of events and archive earlier records. Long-running tasks need server-side checkpoints and compaction, otherwise the snapshot itself grows too large to transfer. There is no universal entry-count limit here; the criterion is whether node count, memory, merge time, and snapshot size fit within the device and network budget.
+
+Security and accessibility also form boundaries. VNC transmits the entire remote framebuffer, and the screen may contain other tabs, notifications, or sensitive information, which cannot be reliably redacted by frontend masking alone; scenarios involving such content should use an isolated sandbox, explicit authorization, and operation auditing, and should tell the user the screen-sharing scope before takeover. The VNC canvas itself has no semantic accessibility tree, so screen reader users cannot complete key operations through the canvas; therefore the task's essential operations should remain in accessible DOM controls, and previews and confirmation dialogs should follow modal focus rules[8]; takeover state and remaining lease time should be announced to assistive technology through text status. From a generative AI risk governance perspective, human takeover, permission isolation, and audit records are part of system trustworthiness design, consistent with the design and evaluation orientation of NIST AI RMF and AI 600-1[9].
+
+Before launch, you can self-check against the following list:
+
+- Every event contains `id`, `seq`, `type`, `taskId`, `ts`, and `payload`; bad events go into a bounded dead-letter and are counted.
+- The deduplication table has capacity and time limits, so memory for long tasks does not grow linearly with the total number of events.
+- Ordering depends only on `seq`, and `ts` is used only for display; keys for steps, tools, and messages carry a version or call id.
+- The merge function protects terminal states and field ownership, so replay does not turn a completed step back into running.
+- When a component unmounts or the task switches, abort the stream, close the WebSocket, and cancel frame callbacks and timers, so the connection count returns to baseline.
+- Replay merges in batches per frame; a long list of 500 events scrolls stably, and virtualization renders only entries near the viewport.
+- VNC tickets are one-time, short-lived, and bound to the task and sandbox; takeover has a lease and a fencing token, and the Agent re-reads the page after release.
+- The main failures among the failure modes above all have logs or metrics, and first-screen time, merge time, reconnects, gaps, and VNC handshake results can be queried from dashboards.
+
+Each item in the list corresponds to a mechanism described earlier; any item that fails should send you back to the relevant chapter to complete verification before release.
+
+---
+
+## 10. Conclusion
+
+The reliability of a task page comes from one basic choice: treat the event log as the source of truth and the interface as its projection. Around that choice, state entities need stable keys and tiered storage; transport differences are converged into a unified envelope by the normalization layer; duplicates and out-of-order delivery are handled by the cursor, the deduplication table, and a merger ordered by seq; components subscribe to slices by id, and streaming increments are merged and committed within the frame budget; the VNC screen is a side channel that obtains time-limited operating rights through one-time tickets and takeover leases; reconnection resumes from the cursor, and when it cannot catch up, the state is rebuilt from a snapshot carrying snapshotSeq. Every mechanism can be traced to standard documents, React documentation, the noVNC API, or a recomputable parameter model, and together they form a testable, recoverable task interface.
+
+The implementation order can start from the innermost layer: first define the envelope and pure merge functions, and use scripted event streams to cover duplicates, out-of-order delivery, gaps, and terminal-state conflicts; then wire in component subscriptions and virtualization, and measure first-screen time, merge time, and long tasks with real event volume; then add VNC, takeover leases, and observability as needed. Keep a replayable verification record at each step, so that when the protocol or rules change, the source of a regression can be located quickly. The bandwidth, render time, and thresholds in the parameter examples need to be replaced for the actual environment; the defaults in this article provide a starting point and a derivation method, not a capacity commitment.
+
+For server-side event retention, cursor design, and state recovery, continue with [Agent Task Backgrounding: Event Stream, Reconnection, and State Recovery](/posts/agent-task-background-event-stream); for browser operation, element indexing, and page re-reading after takeover, read [Browser Agent: CDP, Element Index, and Action Replay](/posts/browser-agent-cdp-element-index).
+
+---
+
+## References
+
+1. T. Richardson, J. Levine. The Remote Framebuffer Protocol. RFC 6143, IETF, March 2011. [RFC Editor](https://www.rfc-editor.org/rfc/rfc6143.html)
+2. I. Fette, A. Melnikov. The WebSocket Protocol. RFC 6455, IETF, December 2011. [RFC Editor](https://www.rfc-editor.org/rfc/rfc6455.html)
+3. WHATWG. HTML Living Standard — 9.2 Server-sent events. [WHATWG HTML Standard](https://html.spec.whatwg.org/multipage/server-sent-events.html)
+4. noVNC. noVNC API documentation (docs/API.md). GitHub. [novnc/noVNC API](https://github.com/novnc/noVNC/blob/master/docs/API.md)
+5. React. useSyncExternalStore. React Documentation. [react.dev](https://react.dev/reference/react/useSyncExternalStore)
+6. React. startTransition. React Documentation. [react.dev](https://react.dev/reference/react/startTransition)
+7. React. memo. React Documentation. [react.dev](https://react.dev/reference/react/memo)
+8. W3C Web Accessibility Initiative (WAI). Dialog (Modal) Pattern. ARIA Authoring Practices Guide (APG). [W3C WAI APG](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/)
+9. NIST. Artificial Intelligence Risk Management Framework: Generative Artificial Intelligence Profile (NIST AI 600-1). 2024-07-26. [NIST](https://www.nist.gov/publications/artificial-intelligence-risk-management-framework-generative-artificial-intelligence)
+
+---
+
+## Appendix: Core Glossary
+
+| Term                    | Explanation                                                                             | Role on the page                                                            |
+| ----------------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| Event envelope          | The normalized event structure, containing id, seq, type, taskId, ts, payload           | Decouples later layers from specific transport formats                      |
+| seq                     | A monotonically increasing event sequence number within a task                          | Ordering, cursor advancement, and gap detection                             |
+| Cursor                  | The largest seq applied contiguously                                                    | Determines the starting point for reconnection and resumption               |
+| Normalization           | Validates required fields, fills defaults, converts time and payload                    | Converges multiple transports into one input                                |
+| Timeline entry          | A UI unit formed by merging multiple events by stable key                               | Avoids one DOM node per event                                               |
+| Terminal-state priority | Once a state such as completed or failed is written, no rollback to running is accepted | Prevents replay from turning the interface back to running                  |
+| Virtualization          | A list technique that renders only entries near the viewport                            | Controls node count and scroll cost for long task lists                     |
+| Takeover lease          | A time-limited authorization allowing only one user to operate a given sandbox          | Prevents a human and the Agent from operating at the same time              |
+| Fencing token           | A version number that increments with the lease, rejecting actions from old holders     | Blocks in-flight Agent requests from before the pause from taking effect    |
+| Gap                     | The cursor is earlier than the retention window, or sequence numbers are discontinuous  | Triggers waiting and snapshot replacement, avoiding silently dropped events |
+| Snapshot boundary       | snapshotSeq, identifying the event sequence number the snapshot covers up to            | Determines the boundary for discarding and replaying                        |
+| Optimistic update       | Update the local interface first, then wait for server confirmation                     | Gives immediate input feedback and can roll back on failure                 |
+| Frame budget            | The time available per frame for scripts and rendering                                  | Determines batch commit and frame-splitting strategy                        |
+| dead-letter             | A bounded staging area for events that fail validation                                  | Bad events do not block the whole stream and are easy to investigate        |

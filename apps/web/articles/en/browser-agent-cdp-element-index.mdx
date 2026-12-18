@@ -1,0 +1,743 @@
+---
+title: 'Browser Agents: CDP, Element Indexing, and Action Replay'
+summary: 'Decompose browser agents into four layers: protocol, indexing, action, and verification. Compare three page representations (DOM, accessibility tree, and screenshot), explain the division of labor and version constraints among CDP, Playwright, and agent frameworks, and provide parameter examples for interactive element indexing, action result structures, wait conditions, multi-tab handling, and multimodal cost. Use a login-and-submit-ticket workflow to tie together failure fallback and compliance boundaries.'
+category: 'AI'
+tags: ['Browser Agents', 'Playwright', 'CDP', 'Element Indexing', 'Interaction']
+author: 'Max Zhang'
+date: '2026-12-28'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+Consider a concrete task: log in to an admin system, create a ticket, and return the ticket number to the caller. The page is rendered by scripts, login depends on a session cookie, and the submit action leaves a record on the server. The agent needs to open the page, read the current state, find the account and password input fields, click login, wait for the redirect, fill in the form, select a priority, submit, and then confirm that the ticket has been created. Among these steps, the parts that actually go wrong are concentrated in how page state is represented, how elements are located, and how the agent waits for and verifies results after an action; the click itself is usually just one call at the end of the flow.
+
+The browser is a runtime environment with strong capabilities and equally high privileges. It holds a logged-in session, read-write forms, and requests that may trigger external side effects. The official Chrome DevTools Protocol (CDP) documentation explicitly states that the protocol exposes a large number of high-privilege capabilities and therefore assumes the protocol client is trusted [1]. When handing a browser to an autonomous agent, design under the same assumption: protect session files as credentials, classify actions by risk, treat page text and screenshots as sensitive data, and keep only the necessary auditable fields in logs.
+
+The scope of this article is limited to how an agent observes the page, numbers interactive elements, executes actions, and verifies results. It covers the division of labor among CDP, driver libraries such as Playwright, and agent frameworks; the injection and invalidation of element indexes; the structure of action results; waiting and retries; multiple tabs, iframes, shadow DOM, and screenshot multimodality; and failure troubleshooting and compliance boundaries. Script reverse engineering for scraping, browser fingerprint spoofing, and CAPTCHA solving are out of scope; for request analysis, scheduling, and distribution of collection tasks, see [Python Web Scraping Engineering: JS Reverse Engineering, Scheduling, and Distribution](/posts/python-web-scraping-reverse-engineering).
+
+The article proceeds as follows: Chapter 1 determines the applicable boundaries of the browser, compares several representations of page state, and settles tool granularity and session isolation; Chapter 2 separates the three layers of protocol, driver library, and agent framework, explaining the stability and responsibilities of each; Chapter 3 discusses page text extraction and token budgets; Chapter 4 presents interactive element indexing, invalidation detection, and numbering stability; Chapter 5 defines the semantics and result structures of actions such as clicking, typing, scrolling, and dropdowns; Chapter 6 discusses wait conditions, verification assertions, retries, and idempotency; Chapter 7 handles multiple tabs, popups, iframes, shadow DOM, screenshots, and multimodal cost; Chapter 8 strings the layers together with a flow that logs in and submits a ticket; Chapter 9 gives failure modes, troubleshooting order, anti-scraping and compliance boundaries, and an acceptance checklist; Chapter 10 closes the article.
+
+The numbers in this article fall into three categories: clauses and version information from public documentation, parameter examples with variables, formulas, and assumptions, and author recommendations that are explicitly labeled as such. Parameter examples are meant to show the structure of a calculation; they can only be used for capacity and cost decisions after being replaced with measurements from the actual site or deployment.
+
+## 1. The Browser as a Tool
+
+Chapter 0 located the difficulty of browser agents in making page state indexable and verifiable. To turn the browser into a tool that a model can call, four questions must be answered first: which scenarios justify launching a browser, in which forms page state is handed to the model, how finely the tool interface should be cut, and how sessions for different tasks are isolated. These four decisions define the room available for element indexing and action design later on.
+
+### 1.1 Capabilities and Costs
+
+A browser tool can navigate to a target address, read rendered text, click and type, upload files, scroll the page, capture screenshots, and execute page scripts. For pages that require a logged-in state, depend on client-side rendering, or involve multi-step interaction, these capabilities are hard to replace with direct HTTP requests. For example, a login page writes a session via script after submission, an order list loads on demand as it scrolls, and form fields trigger validation requests after input; all of these behaviors happen inside the browser runtime.
+
+The costs are equally obvious. Launching a browser consumes processes and memory, and the exact consumption varies with the number of open pages, caches, extensions, and page complexity. In deployment, use the measured resident set for the target site rather than applying some fixed number. Page loading is affected by network jitter, site redesigns change selectors and layout, and a single click may trigger a request, a redirect, or a popup. After an action is issued, the interface needs some time to reach a stable state, and the agent's result determination must be built on top of that wait.
+
+The selection order can be fixed in three tiers: when the target system provides a stable API, prefer the API; when the page is server-rendered, structurally stable, and needs no session, use HTTP fetching and parsing; only when scripts must be executed or an interactive session must be maintained should a browser be launched. This order filters out most browser calls and also makes testing and rate limiting easier. Counterexamples are when the API returns only a summary, when the detail page is rendered only on the client, or when an operation spans multiple pages and depends on a login cookie; in those cases switching to the browser is a reasonable choice.
+
+The risk of browser tools comes from side effects. A click may submit an order, delete a record, or send a message; typing may overwrite a draft or trigger an external notification. The tool layer can classify actions into three levels by reversibility: read actions (navigation, snapshot, extraction, scrolling) execute automatically by default; reversible writes (filling fields, selecting options, saving drafts) execute automatically within the task context and record values before and after modification; irreversible writes (submitting, paying, deleting, sending messages, changing permissions) require explicit authorization, an idempotency key, or post-submission confirmation.
+
+| Risk level         | Typical actions                                         | Default policy                                                  | Logging requirements                          |
+| ------------------ | ------------------------------------------------------- | --------------------------------------------------------------- | --------------------------------------------- |
+| Read               | Navigation, snapshot, extraction, scrolling, screenshot | Execute automatically                                           | Address, time, snapshot ID                    |
+| Reversible write   | Fill field, select dropdown, save draft                 | Execute within task, can be overridden                          | Field name, length of redacted value          |
+| Irreversible write | Submit form, pay, delete, send message                  | Explicit authorization, idempotency key, or result confirmation | Authorization source, idempotency key, result |
+
+The purpose of this table is to let the runtime separate "can click" from "should click": an element being visible and enabled only means the conditions for execution are met; whether execution is permitted is decided by the policy layer. The specific authorization method depends on the business, for example showing the user a summary of fields to be submitted before submission, or requiring the caller to declare the allowed scope of write operations in the task parameters.
+
+### 1.2 Three Representations of Page State
+
+A page can be handed to the model in three main forms: the DOM, the accessibility tree (often called the AX tree), and a screenshot. They describe different aspects of the same page. The DOM contains the full structure, scripts, styles, and hidden nodes; it has the most complete information and the most precise targeting, but handing it directly to the model introduces a lot of noise, and virtual lists render only the nodes within the visible area. The accessibility tree is computed by the browser from element roles, states, and names; the WAI-ARIA specification organizes roles, states, and properties into an ontology for expressing accessible user interface elements to assistive technologies [8]. CDP provides the Accessibility domain for reading this tree; enabling the domain keeps node IDs consistent across subsequent calls, and it also turns on accessibility support for the page, which may affect performance until it is disabled [3]. A screenshot preserves layout and visual appearance and is suitable for judging misalignment, occlusion, CAPTCHAs, and canvas content, but pixels contain no selectors, and coordinates must be converted through scaling and scrolling.
+
+| Representation     | Source                                 | Advantages                                             | Limitations                                                      | Questions it is suited to answer               |
+| ------------------ | -------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------- | ---------------------------------------------- |
+| DOM                | Node tree parsed by the browser        | Complete structure, precise targeting                  | Noisy, includes hidden nodes, missing nodes in virtualized lists | Where is the control, what generates the index |
+| Accessibility tree | Computed by the browser from semantics | Roles and names close to user understanding            | Custom component semantics may be missing or mislabeled          | What is the semantic role of this control      |
+| Screenshot         | Viewport or page pixels                | Preserves layout and visual detail                     | Not indexable, consumes tokens, coordinates need conversion      | Is the page misaligned, is something occluded  |
+| Visible text       | Rendered text and structure            | Controllable length, suitable for reading and citation | Loses control state and interaction relationships                | What does the page say, did the result appear  |
+
+This table corresponds to different next actions. When reading content, use visible text or converted Markdown; when deciding where to click, use the element index, whose roles and names can borrow from the accessibility tree; when judging whether the layout is broken, whether a CAPTCHA has appeared, or what is drawn on a canvas, use a screenshot. A single snapshot can return text, an index, and an optional screenshot at the same time, with the length of each part trimmed to the task budget so that the whole page is not stuffed into the context at every step.
+
+Disagreements arise among the three representations. The accessibility tree may mark a custom dropdown as a plain container, while the DOM has the full node but lacks semantics; a screenshot may look like it has a button, while in the DOM it may be a background image or a pseudo-element; the page text may contain the word "Submit" while actually corresponding to a disabled button. Indexing and verification logic must treat these disagreements as normal, keep the source and confidence in the fields, and fall back to another representation for cross-checking when something fails.
+
+### 1.3 Granularity of the Tool Interface
+
+The granularity of the tool interface determines how large a decision the model can make at each step. Fine-grained tools split navigation, snapshot, click, type, scroll, wait, screenshot, and extraction into separate calls, each doing one thing; composition is flexible and failure points are clear, at the cost of more calls and more context turns. Coarse-grained tools accept a natural-language task and let the tool or the model plan the action sequence internally; there are fewer calls, but intermediate state is opaque, and both verification and error correction become harder.
+
+Starting with fine-grained tools is more reliable, keeping the number of tools within ten, for example the eight basic tools of navigate, snapshot, click, type, scroll, wait, screenshot, and extract. Adding more tools creates selection difficulty: the model has to choose among several similar tools, and the cost of picking the wrong one is sometimes higher than the benefit of splitting steps. Each tool returns a uniform structure containing at least success or failure, the current address, the page title, a message, and an optional data field, which makes logging, replay, and upper-layer judgment easier.
+
+| Tool     | Key inputs                                     | Key outputs                                                         | Information on failure                             |
+| -------- | ---------------------------------------------- | ------------------------------------------------------------------- | -------------------------------------------------- |
+| navigate | Address, wait stage, timeout                   | Final address, title, status code                                   | Stage and error type                               |
+| snapshot | Text limit, index limit, whether to screenshot | Text, element index, snapshot ID and version                        | Reason extraction failed                           |
+| click    | Snapshot ID, element ID, timeout               | Action result, whether anything changed, whether re-fetch is needed | Failure stage and occlusion/visibility information |
+| type     | Snapshot ID, element ID, text                  | Length after writing and validation result                          | Read-only, not found, value overwritten            |
+| wait     | Condition type, condition parameters, limit    | Whether the condition was met, wait duration                        | Last observed page state                           |
+
+Composite tools are a compromise. Take fill_form as an example: one call fills multiple fields, but internally it still executes in field order and returns each field's result, the name of the failed field, and an error code. If it returned only overall success or failure, the model could not tell which field needs to be refilled and would have to redo the whole form, wasting steps and possibly overwriting values that already passed validation. Composite tools must also write intermediate state to the action log; otherwise replay cannot show what happened inside.
+
+### 1.4 Sessions, Contexts, and Isolation
+
+Each task should be assigned an independent browser context (BrowserContext) so that cookies, localStorage, caches, and permissions are isolated between contexts. Playwright runs tests in mutually isolated BrowserContexts to improve reproducibility and avoid cascading failures [5]; non-persistent contexts do not write browsing data to disk [10]. When the default context is shared, the login state, form drafts, and local caches of two tasks contaminate each other, and during troubleshooting it is impossible to tell which task wrote a given local storage entry.
+
+A context should be bound to a task ID and, when the task ends, uniformly clean up pages, downloaded files, permission grants, and background timers. Non-persistent contexts do not touch disk, but they still consume process memory and rendering resources; if a long-running service closes pages without closing contexts, zombie contexts accumulate over time. Cleanup logic should live in a finalization block that also runs on exception paths, and the queue layer should set a maximum number of concurrent contexts, queuing rather than creating more when capacity is exceeded.
+
+Reusing login state depends on exporting browser state. Playwright's storage state (storageState) contains a snapshot of current cookies and localStorage, and can include snapshots such as IndexedDB [10]; IndexedDB is not included in the snapshot by default, so if a site stores authentication tokens in IndexedDB (as some frontend authentication implementations do), the export must explicitly include IndexedDB [5]. The official documentation also warns that state files may contain sensitive cookies and request headers that can impersonate an account, and should not be committed to a code repository [5]. At runtime, store them encrypted, isolate them per user, record issuance and expiration times, and check whether the session is still valid before reuse.
+
+Concurrency control locks per context. Only one action may be in flight in a context at a time; parallel actions contend for focus, scroll position, and popups, making results hard to reproduce. When parallelism is needed, create an independent context for each concurrent task and let the queue limit the total load on browser processes; sharing one browser process reduces startup overhead, but the isolation boundary must still sit at the context layer.
+
+The snapshot interface and the context conventions draw the tool boundary; when the same set of tools is placed on different technology stacks, the troubleshooting paths differ, because the protocol layer, the driver library, and the agent framework each hold different capabilities and bear different compatibility responsibilities.
+
+---
+
+## 2. CDP, Playwright, and BrowserUse
+
+Chapter 1 established the conditions under which a browser tool is appropriate and the session boundaries. Putting the same tool on different technology stacks makes troubleshooting dramatically harder: some problems originate in the protocol layer, some in the driver library's waiting strategy, and some in the index and prompts the agent framework generates itself. This chapter splits the stack into three layers—protocol, driver library, and agent framework—explains the capability scope and compatibility responsibility of each, and then discusses CDP versions and experimental interfaces, Playwright's connection modes, and the costs of adopting an agent framework directly.
+
+### 2.1 Division of Labor Across Three Layers
+
+The bottom layer is the Chrome DevTools Protocol. The official documentation defines it as a JSON-based protocol for connecting debugging and automation targets (such as browser contexts and workers) with trusted debugging or automation clients, enabling tools to instrument, inspect, debug, and profile Chromium, Chrome, and other Blink-based browsers[1]. Protocol capabilities are organized by domain; each domain defines commands and events, and both commands and events are serialized as JSON objects with fixed structures[1]. The catalog page lists dozens of domains, including Browser, DOM, Input, Network, Page, Runtime, Target, and Accessibility[1].
+
+The official page also states several limitations that directly affect architecture choices. CDP exposes a large number of high-privilege capabilities, so clients are assumed to be trusted; it is not a publicly supported API of Chrome and does not guarantee backward compatibility, and its syntax and semantics may change with Chromium's needs and Chrome's product requirements; third-party applications using CDP directly are unsupported, and what is officially supported are products built on CDP, such as the Chrome DevTools frontend, Chrome DevTools for agents, Lighthouse, Puppeteer, and ChromeDriver, with the recommendation that third parties use these supported products when automating Chrome[1]. These statements separate "can I connect to CDP" from "should I build my business directly on CDP."
+
+The middle layer is the driver library. Tools such as Playwright, Puppeteer, and ChromeDriver wrap browser launch and connection, selectors, waiting, assertions, and cross-browser differences on top of the protocol. Take Playwright: it provides full capabilities through its own protocol connection; connectOverCDP merely attaches Playwright to an existing Chromium instance, and the official documentation explicitly states that the fidelity of this connection is significantly lower than a Playwright protocol connection established via browserType.connect, and that the standard connection should be used when problems arise or advanced features are needed[6]. Treating Playwright as a thin wrapper over CDP misjudges its capability boundaries.
+
+The top layer is the agent framework, such as BrowserUse-style projects that bundle element indexing, the action space, model prompts, screenshots, and history together. They turn a single task description into multi-step operations, which suits rapid validation of a flow; but how elements are numbered, how actions are retried, and how failures are fed back are defined by the framework, and changing a detail often means reading source code or waiting for a release.
+
+| Approach                          | Control     | Compatibility and upgrade responsibility                      | Troubleshooting entry point                    | Suitable scenarios                                                |
+| --------------------------------- | ----------- | ------------------------------------------------------------- | ---------------------------------------------- | ----------------------------------------------------------------- |
+| Using CDP directly                | Highest     | Bear protocol change and experimental interface risk yourself | Protocol sessions, commands, and event streams | Embedding into an existing browser, listening to low-level events |
+| Driver library (e.g., Playwright) | Medium-high | Driver authors track browser upgrades                         | Selectors, action logs, wait traces            | In-house tools, stable replay and acceptance                      |
+| Agent framework                   | Medium-low  | Framework authors decide indexing, actions, and retries       | Framework logs and source code                 | Prototype validation, internal trials, and low-code flows         |
+
+The "control" and "upgrade responsibility" columns in the table move in the same direction: the closer you are to the protocol, the finer the events and state you can obtain, and the more version differences you must absorb. Selection can be reasoned backward from which layer the team wants to control: when you need stable replay, custom indexing, and audit logs, use a driver library as the foundation and fill extensibility gaps in an adapter layer; when you need to embed into an existing browser or listen to network events, add CDP calls on top of the driver layer; when you are only doing prototype validation, trade development speed for an agent framework. In-house projects should pin down an adapter interface early, covering three kinds of operations—locating, acting, and snapshotting—so that replacing the driver or framework later does not require rewriting tool definitions and model prompts.
+
+### 2.2 Stable and Experimental Domains of CDP
+
+"Stable domains and experimental domains" is a common engineering shorthand that easily suggests there is a set of core domains that never change and a set of peripheral domains that can be ignored at will. The official documentation actually manages stability along two dimensions: protocol version lines, and experimental markers on commands and events.
+
+On the version dimension, the protocol viewer offers several version options: tip-of-tree (the latest protocol) tracks the Chromium trunk, captures the full set of capabilities, changes frequently, and may break compatibility at any time; stable 1.3 is a historical snapshot tagged at Chrome 64 and contains a smaller subset of capabilities; there is also a v8-inspector protocol for Node.js[1]. So "stable" does not mean a stable version synchronized with current Chrome, but a snapshot from long ago. The tip-of-tree documentation also states outright that it evolves with Chromium and does not guarantee backward compatibility[1].
+
+On the command dimension, protocol pages mark experimental and deprecated status item by item, and experimental interfaces exist even in commonly used domains. For example, the Target domain's attachToTarget takes a flatten parameter; the documentation states that with flatten enabled, commands can carry a sessionId to access a session, and that the plan is to make flat mode the default, deprecate non-flat mode, and eventually remove it; the same domain's sendMessageToTarget is already marked deprecated[2]. Capability probing must therefore read the protocol description provided by the target browser—for example, confirming whether methods and fields exist via the Schema domain or a protocol definition file—rather than guessing from the browser version number; probe results can be cached at startup as a capability table for subsequent calls.
+
+Targets and sessions are another error-prone area when using CDP directly. A browser instance has multiple targets, and pages, iframes, and workers may each be independent targets; calling attachToTarget returns an assigned session ID (sessionId), and subsequent commands must specify the session to reach the right target, which flatten mode accomplishes by carrying a sessionId property on the command object[2]. If commands for an iframe or worker reuse the page session, or the session ID is omitted, commands may act on the wrong document or fail silently. In engineering practice, maintain a target list, detach the old session before attaching a new target, and remove closed targets from the table promptly; set an explicit scope for auto-attach policies so that unrelated extensions or background pages are not pulled into session management.
+
+Calling strategy for production paths can be summarized in a few actionable rules: use only verified protocol methods on business-critical paths, and put experimental methods behind a debug switch with independent timeouts and metrics; run protocol capability probes and regression cases before upgrading the browser or driver; and for failures caused by protocol changes, retain the original command, session ID, and error text so you can tell whether it is version drift or a problem with the page itself.
+
+### 2.3 Connection Modes in Playwright
+
+Playwright offers several ways to establish a browser connection, and they differ in process ownership and cleanup responsibility.
+
+Launch mode starts a new browser instance from the current process, suitable for single or short tasks inside a sandbox; the browser process shares the task's lifecycle, and the caller is responsible for closing it when the task ends. Persistent context mode (launchPersistentContext) launches the browser with a specified user data directory and returns a single context; the official documentation states that closing that context automatically closes the browser[6], which suits scenarios that need to preserve local configuration or debugging state, but user data directories must be isolated per task.
+
+The service connection mode (connect) connects to an already running Playwright browser service, with the browser process outside the current task; when the client closes, it cleans up the contexts it created and disconnects, while whether to terminate the browser process is decided by the server. CDP connection mode (connectOverCDP) attaches Playwright to an existing Chromium instance; the official documentation states that the default browser context can be obtained via browser.contexts(), and that the fidelity of this connection is significantly lower than a Playwright protocol connection, recommending browserType.connect instead when problems arise or advanced features are needed[6]. Browsers in desktop environments or launched externally usually expose a CDP endpoint through a debugging port, and the connection parameter can be an HTTP address or a WebSocket address[6].
+
+| Connection mode         | Browser process ownership | Context source                                      | Cleanup responsibility                                        | Suitable scenarios                                        |
+| ----------------------- | ------------------------- | --------------------------------------------------- | ------------------------------------------------------------- | --------------------------------------------------------- |
+| launch                  | Current task process      | Newly created; multiple isolated contexts possible  | Caller closes browser and contexts                            | Sandbox tasks, batch unattended runs                      |
+| launchPersistentContext | Current task process      | Single context tied to the user data directory      | Closing the context closes the browser                        | Debugging or resuming runs that need local state          |
+| connect                 | External browser service  | Created by client; process retained by server       | Client cleans up its own contexts and disconnects             | Shared browser pools, long-running services               |
+| connectOverCDP          | External Chromium process | Default context coexists with self-created contexts | Lower connection fidelity; process ownership must be explicit | Attaching to an existing browser, debugging and migration |
+
+This table reminds the orchestration layer to first determine "who is responsible for terminating the browser process" and only then decide timeout and retry strategy. Mixing launch and external connections in the same cleanup logic easily leads to a disconnected connection with the browser still running, or a shared browser being killed by mistake when a task ends. After a connection is established, also set default timeouts, isolate download directories per task, and close contexts at task wrap-up; when the connection drops or the browser restarts, all old page handles, snapshot IDs, and element numbers become invalid, and the context must be rebuilt and snapshots recollected. Playwright and browser build versions should be pinned and included in upgrade regression testing; version differences often show up as changed selector behavior, wait timeouts, or connection parameter changes, and error messages do not necessarily point at the version.
+
+### 2.4 Trade-offs of BrowserUse-Style Frameworks
+
+BrowserUse-style frameworks package element indexing, the action set, system prompts, screenshots, and operation history into a complete loop, so that a single task description can drive multi-step operations automatically. For projects whose flows are not yet settled and that need rapid feasibility validation, such frameworks save most of the work of index injection, action orchestration, and prompt debugging, and usually come with retries and history built in.
+
+The cost is a thick abstraction layer. How elements are numbered, how many elements go into one snapshot, how action failures are fed back to the model, and how many retries before stopping—these decisions are made by the framework; adjusting a detail means reading source code, submitting a patch, or waiting for a new release. Framework upgrades may also change the index format and prompts at the same time, invalidating existing regression cases. The browser context hidden by the framework also competes with in-house tools for focus and page state; if some actions go through the framework and others through in-house scripts, the two sides may see inconsistent indexes and page state.
+
+When evaluating a framework for production, you can check three capabilities: whether each step's snapshot, action parameters, and results can be exported and used for replay; whether the model and provider can be swapped and whether prompts and tool definitions are configurable; and whether, on failure, the run can pause, request human handoff, and resume from the interruption point. If any one of the three is missing, troubleshooting will be blocked. The safer approach is to let the framework handle the model loop and prompt management while keeping element indexing, action execution, and result verification in an in-house adapter layer; or use the framework during prototyping to validate task feasibility, then migrate critical paths onto a driver library before going to production.
+
+With the three-layer division settled, the first material the agent receives is usually the rendered page text. Sending the entire raw page into the context quickly exceeds the budget, so it must be trimmed and chunked while preserving structure, and Token usage must be accounted for by page type.
+
+---
+
+## 3. Page Content Extraction
+
+Chapter 2 explained where the text comes from: the browser renders the page, and the driver library hands the rendered result to the runtime. The model cannot read the live page; all it can read is the text or structure processed by the runtime. The extraction stage therefore has to turn the page into material that is bounded in length, structurally legible, and traceable to its source, while preserving the element information needed for further actions. This chapter discusses, in order, the definition of visible text, the rules for converting HTML to Markdown, truncation and pagination, and a Token budget calculation using a set of assumed parameters.
+
+### 3.1 Visible Text and Readability
+
+When reading page text, innerText and textContent have different semantics. innerText returns text affected by rendering: hidden elements, display:none nodes, and scripts and styles do not enter the result. textContent concatenates the text in the node tree directly, regardless of whether CSS hides it. For elements that are not rendered at all, innerText falls back to the same result as textContent. An agent needs to understand the page as the user sees it, so the extraction definition should be built around rendered text, avoiding mixing template source, hidden menus, and tracking copy into the body.
+
+Readability algorithms suit article pages: they use body-text density, paragraph length, and link ratio to strip navigation, sidebars, and footers. Application pages are less structured, form labels are often short, and summary fields and button text are easily misjudged as noise and deleted by the algorithm. Choosing the extractor by page type is more reliable: article and documentation pages use body extraction plus structure preservation; admin and form pages use region rules to keep form labels, field values, and buttons; list pages prioritize extracting table or list structure. Every extractor must record its version and configuration so the same text can be reproduced.
+
+During extraction, preserve heading levels, lists, tables, code blocks, and link targets. The model relies on these structures to judge content relationships: headings divide sections, lists indicate parallel options, tables maintain row-column correspondence, and link addresses support citation. Flattening structure into one continuous block of text makes citation and localization harder. Form pages must also preserve control labels, current values, and disabled state, because when a "Submit" button and a "Submitted successfully" message appear in the same block of text, the model may mistake a pending state for a completed one.
+
+For multilingual pages, the page's lang attribute can be used to select tokenization and punctuation rules; mixed-language content keeps its original text and is not forcibly translated. Repeated copyright notices, related recommendations, comment sections, and customer-service overlays can be removed by region during extraction, with rules recorded as "selector or region feature, removal reason, applicable template"; when a site has multiple templates, configure each separately. Extraction results should carry the page title, final URL, and collection time so that later citation or replay has a basis.
+
+### 3.2 Rules for HTML-to-Markdown Conversion
+
+The goal of converting HTML to Markdown is to preserve reading structure, reduce markup noise, and make length estimable. Common mappings can be fixed, with the converter executing the table and then validating anomalous results.
+
+| Source content   | Markdown handling                                                      | Points to watch                                                    |
+| ---------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| Headings         | Map to hash headings by level                                          | Fill in or demote skipped levels to avoid broken hierarchy         |
+| Lists            | Preserve unordered or ordered bullets                                  | Flatten one level when nesting is too deep                         |
+| Links            | Text plus absolute address; external links may carry a marker          | Link text must keep context; avoid "click here"                    |
+| Tables           | Keep header and first several rows; limit column count and cell length | Convert overly wide tables to key-value lists                      |
+| Code blocks      | Preserve indentation and language tag                                  | Remove extra markup from line numbers and highlighting             |
+| Images and video | Images keep alt and absolute address; video keeps title and duration   | Decorative images may be skipped; content images keep descriptions |
+| Form controls    | Output label, type, current value, and enabled state                   | Do not output values for password fields; mark only as filled      |
+
+Before conversion, remove navigation, footers, ads, and cookie prompts. Removal criteria can combine semantic tags (nav, footer, aside), class-name rules, and readability scores; class-name removal alone tends to break after a redesign, and scoring rules may also delete body text after a redesign, so typical pages must be kept in a test suite for regression. Both image and link addresses must be made absolute, otherwise citations generated by the model cannot be accessed; external links get a source marker to remind the model not to treat them as on-site sources.
+
+Table conversion must limit column count and cell length, collapsing line breaks inside cells into spaces; when there are too many columns, switch to one record per row with field names and values side by side. Link-dense navigation lists convert to bullets so the model does not treat link addresses as body text. After conversion, run basic checks on character count, heading count, link count, and empty-paragraph ratio; when abnormal inflation or an entirely empty page appears, fall back to the previous extractor version and record the failing sample. Code blocks keep indentation and language tag; line numbers may be dropped, and long code is truncated by line with the omitted range noted.
+
+### 3.3 Truncation and Pagination
+
+When a page exceeds the budget it must be truncated, and the truncation strategy affects the model's understanding of the page. Simply keeping the beginning loses confirmation buttons, error messages, and totals at the bottom of the page; keeping only the end loses context. A common approach is to keep the beginning and the end, separated by an ellipsis marker, and also return the original length, a truncation flag, and the retained ranges so the model knows the content is incomplete.
+
+Longer pages are chunked by section or scroll position. Chunking prefers splitting by heading level, falls back to paragraph splitting when headings are missing, and splits by character boundary when paragraphs are also too long, avoiding cutting through code blocks and tables. Each chunk carries its parent heading, start and end offsets, a continuation cursor, the page version number, and the total chunk count; when the model needs the next chunk it requests it with the cursor rather than re-fetching the whole page. Adjacent chunks keep a small overlap so that a paragraph cut in two does not lose its meaning, and deduplication by offset happens on concatenation. The chunk count has an upper limit to prevent a task from reading indefinitely on a long page.
+
+The cursor must be bound to the page version. After a page refresh, route navigation, or large-scale reflow of a key region, the old cursor's offsets no longer correspond to the original content, and reading should restart from the first chunk. Truncation is length control, distinct from summarization: truncation keeps original fragments and explicitly marks the omitted ranges, whereas summarization rewrites content and introduces information that cannot be verified. If the task only needs a few rows or one field from a table, prefer targeted extraction; narrowing the query range saves more context than raising the whole-page budget.
+
+### 3.4 Token Budget Example
+
+Below is a budget example with assumed parameters, showing how the parts of a snapshot divide the Token budget. Assume the page's mixed Chinese-English text and markup average 1 Token per 1.6 characters after tag stripping; each interactive element's index entry is about 45 Tokens; a single snapshot budget is 16,000 Tokens, with additional space reserved for the system prompt, tool definitions, and the previous turn's messages.
+
+| Stage                                    | Scale assumption     | Conversion   | Estimated Tokens | Decision                                 |
+| ---------------------------------------- | -------------------- | ------------ | ---------------- | ---------------------------------------- |
+| Raw HTML                                 | 80,000 characters    | 80,000 ÷ 1.6 | 50,000           | Not sent to the model                    |
+| After removing scripts, styles, and tags | 32,000 characters    | 32,000 ÷ 1.6 | 20,000           | Truncate or chunk                        |
+| Markdown after navigation cleanup        | 18,000 characters    | 18,000 ÷ 1.6 | 11,250           | Truncate to 7,000 Tokens                 |
+| Element index (200 elements)             | 200 × 45 Tokens      | 200 × 45     | 9,000            | Keep 120 by visibility and role priority |
+| Combined after truncation                | 7,000 + 5,400 Tokens | Direct sum   | 12,400           | Within the 16,000 budget                 |
+
+The calculation can be checked step by step. 18,000 characters of Markdown is about 11,250 Tokens, plus about 9,000 Tokens for 200 elements, totaling 20,250 Tokens, which exceeds the 16,000 budget. Truncating the body to 7,000 Tokens (about 11,200 characters at 1.6 characters/Token) and keeping 120 element index entries (120 × 45 = 5,400 Tokens) gives 12,400 Tokens, leaving 3,600 Tokens to cover other content.
+
+The conversion factor strongly affects the result. If the actual page is heavy in technical content and code, the characters/Token ratio drops to 1.2, and the same 18,000 characters of Markdown would take 15,000 Tokens, so a 7,000-Token body cap would hold only about 8,400 characters; if the page is dominated by long Chinese sentences, the ratio rises to 2.0, and 7,000 Tokens can hold about 14,000 characters. The 45 Tokens per index entry is also only an estimate: with names truncated to 40 characters and fields simplified it may drop to around 30 Tokens, while adding the DOM path and full state may push it above 70 Tokens. At deployment, measure the characters/Token ratio and index length on samples of the target pages, then replace the constants in the budget table with measured values; the numbers above illustrate the allocation structure and must not be taken directly as fixed thresholds across sites.
+
+Text describes what the page says, but it is not enough to support precise localization. Before clicking a button, the runtime needs to know which interactive controls exist on the page, what they are called, what state they are in, and when this list becomes invalid after the page changes.
+
+---
+
+## 4. Interactive Element Indexing
+
+Chapter 3 turned the page into text the model can read, solving the problem of "what the page says." When the model needs to click buttons and fill in fields, it also needs a list of controls with numbers, roles, names, positions, and states, turning page state into a set that actions can reference. This chapter discusses how the indexing script is injected and marked, which nodes count as interactive, when snapshots become invalid, and how numbering stays interpretable when referenced across snapshots.
+
+### 4.1 Injected Scripts and Marking
+
+The indexing script runs in the page context: it traverses candidate elements, filters out invisible nodes, writes a prefixed attribute (for example, data-agent-id) to each selected element, and returns the number, tag, role, name, position, and state. Numbering starts at 1 and is regenerated on every snapshot; the model sees the numbers, and the runtime keeps a mapping from numbers to actual locators. The snippet below shows a minimal implementation, omitting framework-specific handling and traversal of embedded framework documents.
+
+```javascript
+function buildIndex() {
+  var SELECTOR = [
+    'a[href]',
+    'button',
+    'input:not([type="hidden"])',
+    'select',
+    'textarea',
+    '[role="button"]',
+    '[role="link"]',
+    '[role="checkbox"]',
+    '[role="menuitem"]',
+    '[contenteditable="true"]',
+  ].join(',')
+
+  document.querySelectorAll('[data-agent-id]').forEach(function (el) {
+    el.removeAttribute('data-agent-id')
+  })
+
+  var nodes = Array.prototype.slice.call(document.querySelectorAll(SELECTOR))
+  var index = []
+  nodes.forEach(function (el) {
+    var rect = el.getBoundingClientRect()
+    var style = window.getComputedStyle(el)
+    var visible =
+      rect.width > 0 &&
+      rect.height > 0 &&
+      style.display !== 'none' &&
+      style.visibility !== 'hidden' &&
+      Number(style.opacity) > 0 &&
+      el.getAttribute('aria-hidden') !== 'true'
+    if (!visible) return
+
+    var id = index.length + 1
+    el.setAttribute('data-agent-id', String(id))
+
+    var tag = el.tagName.toLowerCase()
+    var type = (el.getAttribute('type') || '').toLowerCase()
+    var isInput = tag === 'input'
+    var buttonInput = isInput && (type === 'submit' || type === 'button' || type === 'reset')
+    var sensitiveAutocomplete = /(^|\s)(current-password|new-password|one-time-code)(\s|$)/.test(
+      (el.getAttribute('autocomplete') || '').toLowerCase(),
+    )
+    var labelText = el.labels && el.labels.length ? el.labels.item(0).innerText : ''
+
+    // Only button-like inputs use value as their visible label; other controls never expose the current value.
+    var valueLabel = buttonInput ? el.value : ''
+    var rawName =
+      el.getAttribute('aria-label') ||
+      labelText ||
+      el.getAttribute('placeholder') ||
+      valueLabel ||
+      (tag === 'textarea' ? '' : el.innerText) ||
+      ''
+
+    var textEntryTypes = [
+      'text',
+      'search',
+      'email',
+      'url',
+      'tel',
+      'password',
+      'number',
+      'date',
+      'datetime-local',
+      'month',
+      'week',
+      'time',
+    ]
+    var isTextControl =
+      (isInput && textEntryTypes.indexOf(type || 'text') !== -1) ||
+      tag === 'textarea' ||
+      el.isContentEditable === true ||
+      el.getAttribute('contenteditable') === 'true'
+    var enabled = !el.disabled && el.getAttribute('aria-disabled') !== 'true'
+    var editable = isTextControl && enabled && !el.readOnly && el.getAttribute('aria-readonly') !== 'true'
+    var sensitive = isInput && (type === 'password' || sensitiveAutocomplete)
+
+    index.push({
+      id: id,
+      tag: tag,
+      type: type,
+      role: el.getAttribute('role') || '',
+      name: rawName.trim().replace(/\s+/g, ' ').slice(0, 40),
+      bbox: [Math.round(rect.x), Math.round(rect.y), Math.round(rect.width), Math.round(rect.height)],
+      enabled: enabled,
+      editable: editable,
+      sensitive: sensitive,
+      filled: sensitive ? el.value.length > 0 : undefined,
+    })
+  })
+  return { page: location.href, count: index.length, items: index }
+}
+```
+
+This script first clears old data-agent-id attributes, then writes new numbers. Clearing and writing happen in the same synchronous execution with no network request in between, so a snapshot never sees a mix of old and new markers. The selector covers native interactive tags and common ARIA roles; the visibility check combines dimensions, display, visibility, opacity, and aria-hidden. Name sources are tried in order: aria-label, associated label, placeholder, the value of button-like inputs (submit, button, reset), and visible text; the current values of ordinary input fields, textareas, password fields, one-time codes, and token fields never feed into the name, and when a sensitive field is matched the entry is marked sensitive with filled recording whether it is non-empty, so the runtime can determine "already filled" without reading back plaintext. editable is true only for writable text input controls (common input types, textarea, and contenteditable regions) and false for non-input controls such as buttons, links, and dropdowns, avoiding mislabeling action-executing controls as editable. The prefixed attribute name reduces the chance of colliding with the site's own data attributes, and the page structure is left unchanged apart from that attribute.
+
+The minimal implementation has several known limitations. The script queries on document and cannot enter open shadow roots or same-origin iframes; elementsFromPoint hit testing is not performed, so elements covered by popups still enter the list; virtual lists render only the visible area, so unrendered items cannot be indexed; clickable divs bound via event delegation without a role are missed. A production implementation should split these capabilities into layers, keep the script itself reentrant and side-effect free, and return execution exceptions to the runtime as error objects, so callers never receive an empty array and mistakenly conclude the page has no elements. Indexing and text extraction should run against the same DOM state at the same moment, with matching snapshot numbers, so that paragraph and control references from the model do not drift out of alignment.
+
+### 4.2 Interactivity Determination Rules
+
+Native interactive elements include links with href, buttons, input fields, dropdowns, textareas, file inputs, and editable regions. Many frontend components simulate controls with div or span, which need to be supplemented via the role attribute: role="button", role="link", role="checkbox", role="menuitem", and so on. WAI-ARIA defines roles, states, and properties as an ontology of accessible user interface elements [8]; the role field in the index can be inferred from an explicit role combined with tag semantics, while the name field prefers accessible name sources such as aria-labelledby, aria-label, associated label elements, button text, and placeholder. The name is the model's primary basis for judging "what this control does," so it needs whitespace compression, a length limit, and preservation of the original language.
+
+Visibility determination must combine dimensions, styles, and occlusion. Elements with zero width or height, hidden by a parent (display or visibility), or with zero opacity do not enter the index; elements covered by popups, fixed headers, or overlays still exist in the DOM and require hit testing to detect. The WebDriver standard distinguishes "another element obscures the element being clicked" from "the element is not pointer- or keyboard-interactable" as two error codes: element click intercepted and element not interactable [7]. Indexing and action validation can follow the same distinction: the former suggests closing an overlay or scrolling, the latter suggests the element is disabled or currently inoperable; separating the error codes keeps the model from repeatedly retrying the same action.
+
+Disabled and read-only states must be marked separately. A disabled button cannot be clicked, and a readonly input can be read but not written; aria-disabled and aria-readonly express similar semantics. The index provides two booleans, enabled and editable, so the model does not have to guess state from grayed-out styling; editable is true only for writable text input controls and editable regions, and returns false for buttons, links, and dropdowns, keeping non-input controls out of input actions. Password, one-time code, and token fields carry a sensitive marker in the index, their current values never enter the name field, and the runtime records at most whether they are filled. Nodes with aria-hidden="true" usually do not participate in interaction and can be skipped in the index, while their text can remain in the page text for understanding context. Some sites set cursor:pointer on clickable containers or bind click events without providing a role; heuristic rules can include them as candidates and mark their source, accepting the resulting false positives.
+
+False positives and false negatives are both hard to eliminate entirely. A div with a click event may be missed, and a decorative button may be falsely reported; the index retains tag, role, name, type, and source fields so the model and runtime have a chance to judge from context, and action results in turn refine the indexing rules. The accessibility tree can serve as a cross-check source: CDP's Accessibility domain can export computed nodes, and AXNodeId stays consistent while the domain is enabled, until it is disabled; the official documentation also notes that enabling accessibility support affects page performance [3]. Treating the AX tree as the sole indexing source runs into missing semantics for custom components or mislabeled roles; the more robust approach is to use the DOM index as the primary source, the AX tree to supplement roles and names, and the runtime to validate hit testing and state before actions.
+
+### 4.3 Index Snapshots and Invalidation
+
+A snapshot needs to carry context: snapshot number, page number, final URL, page title, capture time, DOM version, and element list. The DOM version can be tracked with MutationObserver counting key changes, or by hashing key regions; before executing an action, compare versions, and when the version has changed noticeably, first signal that a fresh snapshot may be needed. The snapshot number links action results, screenshots, verification records, and logs to the same moment of page state.
+
+Number invalidation mainly comes from four situations: an element is removed or replaced, the page re-renders extensively, the page navigates or the route changes, or a number is reused by a new element. Before executing an action, the runtime checks whether the target still exists, is visible and enabled, and is not occluded; on failure it returns a specific invalidation type such as stale_index, blocked, disabled, or navigated, rather than a generic click failed. Different invalidation types correspond to different recovery actions, and the decision tree below organizes them into a handling order from low cost to high cost.
+
+<Tree
+  label="Handling tree after element invalidation"
+  root="Validate the target element before the action"
+  caption="First determine which state the target is in: execute directly if still usable, restore conditions first if occluded or disabled, take a fresh snapshot if removed or the page switched, and compare composite features if the number was reused."
+>
+  <TreeNode title="Node still exists" note="Check visibility, enabled state, and hit testing">
+    <TreeNode title="All checks pass" note="Execute the action" />
+    <TreeNode title="Occluded or disabled" note="Close overlays, scroll, or wait until usable" tone="amber" />
+  </TreeNode>
+  <TreeNode title="Node removed or rebuilt" note="Return stale_index and take a fresh snapshot" tone="mint" />
+  <TreeNode title="URL or route changed" note="Renavigate and extract text and index" tone="mint" />
+  <TreeNode
+    title="Number reused by a new element"
+    note="Compare role, name, and position; treat a mismatch as invalid"
+    tone="danger"
+  />
+</Tree>
+
+The decision tree is read branch by branch from the root downward: the root is the validation performed before every action; the first branch, "Node still exists," continues to check visibility, enabled state, and hit testing, executing the action once they pass, and when occluded or disabled first tries closing overlays, scrolling into the viewport, or waiting for the state to recover; the second and third branches handle node disappearance and page switching, corresponding to taking a fresh snapshot and renavigating and extracting; the fourth branch handles number reuse, requiring comparison of role, name, and position features, never executing merely because the number exists. The depth of the tree only represents the level of judgment; after an action fails, control still returns to the root for revalidation.
+
+The runtime should not automatically map an old number to a new element. Proximity in position and identical text are not enough to prove it is the same target; automatic mapping may click an adjacent delete button or the submit button of another list item. Taking a fresh snapshot costs one page read, whereas a misoperation often costs an irreversible submission. When an action fails the same kind of validation several times in a row, the runtime should save the current screenshot and page summary and hand off to a human, writing the attempted numbers, failure types, and timestamps into the result.
+
+### 4.4 Stability of Element Numbering
+
+Incrementing numbers are unique only within a single snapshot and are not stable across snapshots. When the model references elements across consecutive steps, the runtime can maintain stability in two ways: first, resolve numbers into selectors or element handles kept in a runtime mapping table while the model continues to use snapshot numbers; second, generate a composite key for elements that need cross-snapshot identification, composed of role, name, position, and containing container. The mapping table updates with each snapshot, old mappings are retained briefly for retrying in-flight actions, and entries are cleaned up after expiry or snapshot invalidation; mappings exist only in the runtime and are never sent to the model, reducing context usage and selector leakage.
+
+Number conflicts should be exposed as much as possible during indexing. When two elements share a name and are close in position, the name alone cannot distinguish them; the index needs to add tag, type, containing form, adjacent text, and containing frame, and the runtime matches by priority. When the page has multiple tabs or multiple iframes, numbers should be namespaced by page number and frame path, for example page_id:frame_path:id, so that number 3 in different documents does not point to different controls.
+
+| Field  | Meaning                                                   | Source                                       | Purpose                                            |
+| ------ | --------------------------------------------------------- | -------------------------------------------- | -------------------------------------------------- |
+| id     | Number within the snapshot                                | Generated sequentially by the script         | Model references and action parameters             |
+| tag    | Element tag name                                          | DOM                                          | Determine control category                         |
+| role   | Semantic role                                             | Explicit role or inferred from tag semantics | Distinguish buttons, links, input fields           |
+| name   | Readable name                                             | aria-label, label, text, or placeholder      | Match task intent and disambiguate conflicts       |
+| bbox   | Position and dimensions                                   | getBoundingClientRect                        | Scrolling, hit testing, and coordinate fallback    |
+| state  | Visible, enabled, editable, sensitive, and occluded state | Computed styles, attributes, and hit testing | Pre-action validation and error classification     |
+| source | Index source and containing frame                         | Injected script and frame path               | Handle multiple documents and audit indexing rules |
+
+Not every field in this table needs to be sent to the model. The model usually needs only the number, role, name, and a few state flags; tag, full coordinates, frame path, and source fields stay in the runtime for resolution and validation, and are written to logs only when troubleshooting. The more fields there are, the more tokens each index entry consumes and the more noise the model faces when choosing; providing a compact view and a debug view by task type is the trade-off that balances context cost against troubleshooting efficiency.
+
+With referenceable targets, actions have a chance to execute accurately. Clicking, typing, scrolling, and dropdowns produce different side effects on the page, and the runtime needs to record their results with unified phases and failure codes so that subsequent waiting and verification have a basis.
+
+---
+
+## 5. Action Semantics
+
+Chapter 4 turned targets on the page into referenceable numbers, but a number is only an address; what actually changes the page is actions such as clicking, typing, scrolling, and selecting. Every action has to answer three questions: what locates the target, what conditions must hold before the action is issued, and what signal determines whether it succeeded after the action returns. The more vaguely these are defined, the more easily the model mistakes "the click command was sent" for "the operation is complete." This chapter discusses the semantics of clicking, typing and key presses, and scrolling and dropdowns in turn, and ends with a unified action result structure.
+
+### 5.1 Three Ways to Click
+
+By locating method, clicks fall into index clicks, selector clicks, and coordinate clicks. An index click has the runtime look up the corresponding locator or element handle from the snapshot number and hand it to the driver library for execution; it is the most stable and makes it easy to validate state before the action. A selector click lets the model write its own CSS or XPath; the model may invent selectors that do not exist, and it will also hard-code hierarchical paths that break easily when the page is redesigned. A coordinate click clicks at a pixel position on the screenshot and is affected by scroll position, device scaling, fixed headers, and viewport changes, so it is usually reserved for scenarios where the DOM is unreachable, such as canvas controls, areas inside a closed shadow root, or custom-drawn components with no semantic nodes.
+
+Before clicking, check visibility and event receptivity. Playwright automatically waits for the relevant actionability checks to pass before executing an action; the checks include the locator resolving to exactly one element, the element being visible, stable (not animating), not inert, receiving pointer events (not obscured by another element), and enabled and editable (as appropriate to the action type); if the checks do not pass within the timeout, it throws TimeoutError[4]. The runtime can map these check results to its own failure codes and provide repair hints such as "scroll into view," "close the overlay," and "wait until enabled."
+
+After clicking, wait for an observable change. A click may trigger navigation, form submission, partial rendering, a request, or a native dialog, and the page is usually not yet stable when the action returns. The runtime needs to choose the wait condition according to the expectation: navigation clicks wait for a change in the address or page lifecycle, in-list operations wait for a DOM change or a change in the target element's state, and submission clicks wait for a visible success or failure message. Taking the next snapshot immediately without waiting may capture the old page, and the model will think the click had no effect and click again.
+
+Failures should be distinguished by stage and cause. The WebDriver standard maps two typical failures to different error codes: when the element receiving the event is not the element requested to be clicked (obscured), it returns element click intercepted; when the element is not pointer- or keyboard-interactable, it returns element not interactable[7]. An agent's error codes can be finer-grained: stale_index means the number is invalid, not_visible means not visible, blocked means obscured, disabled means unavailable, and timeout means the wait after the action timed out. Collapsing these into a single click failed leaves the model unable to tell whether to take a new snapshot, close a popup, wait, or stop, and it can only retry the same action over and over.
+
+When a click is intercepted, force clicking should not be enabled by default. A forced click bypasses visibility, stability, and hit testing, and may click an overlay, a transparent mask, or an empty area, or even trigger a dangerous control behind the overlay. The correct order is to close popups, scroll to the target, and wait for animations to finish before performing a normal click; in the rare special cases that genuinely require a forced click, the reason should be declared explicitly in the tool parameters and written to the action log for later review.
+
+### 5.2 Typing, Clearing, and Key Presses
+
+The semantics of a typing action depend on whether the field relies on keyboard events. Interfaces like fill set the input value directly and fire input events; they are fast and suitable for most text boxes. Interfaces like type, or per-key typing, generate keyboard events character by character and are suitable for fields with autocomplete, input masks, shortcut listeners, or content-editable areas. With both approaches, input boxes controlled by frameworks such as React and Vue may need extra events for the component state to synchronize; after writing, read the current value once to confirm the component has not reformatted, truncated, or rolled back the value.
+
+A field can be cleared by setting it to an empty string or by selecting all and deleting. Custom rich-text editors, multi-select inputs with tags, and amount components may retain internal state after clearing, so an additional input event or a call to the component's clear state is needed; between clearing and the subsequent typing, confirm the field is actually empty to avoid the old value ending up in front of the new one. Fields with automatic formatting (phone numbers, bank card numbers, dates) may rewrite the format after each input; when validating, compare against the format actually displayed on the page, not against the original input text.
+
+Key presses are used to submit, move focus, and close overlays. Enter may submit a form in a text box, while in a multiline text area or editable area it inserts a newline; Escape may close the current popup, or cancel an in-flight request, or exit fullscreen. Before sending a key, confirm which element has focus; focus drift can cause a shortcut to fire a page-level listener or another control. Global shortcuts, Tab order, and modal focus traps can all change the outcome, so for critical steps, re-read the focused element and page state after the key press.
+
+Password, one-time code, and token fields should not be read back in plaintext, nor written to logs or the model context. The runtime receives a credential reference, resolves it to plaintext at the moment of typing, and after writing records only the field name, length, and whether it is non-empty; error messages should avoid leaking field values. Chinese input methods trigger composition events, and setting the value directly may bypass the composition process, so read the field value again before submitting to confirm. A form validation failure should return the specific field number, field name, and error type, so the model can fix a single field instead of refilling the whole form.
+
+### 5.3 Scrolling, Hovering, and Dropdowns
+
+Scrolling first requires knowing which layer is scrolling. The page, modals, sidebars, and tables may each have their own scroll container, and page scrolling may be locked while a modal is open. A scroll action should find the target element's nearest scrollable ancestor and then decide the scroll distance and direction; if it only scrolls the window, the target may stay outside the viewport the whole time. Record the scroll position before scrolling, and after scrolling confirm that the position changed or new content appeared; for infinite lists, trigger scrolling in segments and wait for new items to load, stop when two consecutive scrolls add no new content, and write the scroll count and the reason for stopping into the result.
+
+Hovering is used to expand menus, tooltips, and action button groups. After hovering, wait for the menu or overlay to appear before taking a snapshot; moving the mouse away may make the menu disappear immediately, so keep the pointer position as stable as possible between the snapshot and the click; touch environments have no hover state, so use a click or an expand button instead. Hovering may also trigger prefetch requests; the action log records the hover target and duration to help troubleshoot intermittent failures.
+
+Dropdowns fall into native selects and custom comboboxes. A native select is chosen by option value or display text, and the success signal is a change in the selected value; a custom dropdown usually requires clicking the trigger first, then finding the target item in the option list and clicking it. The option list may be rendered in an overlay at the document root, not near the trigger, so indexing and clicking must both cover these overlays; a combobox with search requires typing a filter term, waiting for the option list to update, and then selecting the matching item. After selection, validate the final display text and the underlying value; some components support multi-select, so appending must be distinguished from replacing.
+
+| Control type    | Recommended action sequence                                              | Success signal                          | Common failures                                            |
+| --------------- | ------------------------------------------------------------------------ | --------------------------------------- | ---------------------------------------------------------- |
+| Page scroll     | Locate the scroll container, scroll in segments and wait                 | Position changes or new content appears | Scrolling the wrong container, scrolling locked by a modal |
+| Infinite list   | Scroll in segments, stop after two consecutive scrolls with no new items | New item count increases                | Lazy-load request fails, stopping too early                |
+| Hover menu      | Hover the trigger, wait for the menu to be visible, then snapshot        | Overlay appears                         | Pointer movement makes it disappear, no hover on mobile    |
+| Native dropdown | Select an option by value or label                                       | Selected value updates                  | Option not rendered, value disabled                        |
+| Custom dropdown | Click the trigger, search, and click the option                          | Display text and selected value update  | Option inside an overlay, virtual list not rendered        |
+
+This table spells out the "signals" for scrolling and selection actions up front, so that action implementations and verification assertions align on the same table. Scroll containers and overlay implementations vary widely across sites, and the failures listed in the table need to be supplemented with cases per site.
+
+### 5.4 Structure of Action Results
+
+Action results should be returned with fixed fields, so that the model and the upper layers judge the next step by the same rules. Recommended fields include: ok, indicating whether the action stage succeeded; action, recording the action type; target, recording the page number, snapshot number, and element number; stage, recording which stage the failure occurred in; url and title, giving the page location after the action; message, giving an explanation useful for troubleshooting; page_changed, indicating whether the page navigated or updated extensively; needs_snapshot, indicating whether a new snapshot should be taken; failure_code, giving an enumerable failure type; and retryable, indicating whether the current failure is worth retrying.
+
+stage is more useful than error text. A locating failure means the number is invalid or the target does not exist, so a new snapshot should be taken; a visibility failure means the element exists but is hidden or obscured, so scroll or close the overlay; an execution failure means the browser refused to perform the click or typing, possibly because the element is disabled or not editable; a wait failure means the action was issued but the expected condition did not appear; a verification failure means the page entered a state that does not match expectations. Seeing the stage lets the model choose the repair direction directly, without parsing natural-language error messages.
+
+needs_snapshot is computed by the runtime from page changes, so the model does not have to request a full index every time. When the page only updated a line of hint text and the target element still exists, the current snapshot can continue to be used; when navigation, a route switch, a list refresh, or extensive reflow occurs, the old numbers are unreliable and needs_snapshot should be returned as true. This judgment depends on the snapshot version and DOM changes, and it is more stable in the runtime than in the model.
+
+| Action | Key parameters                                | Success signal                            | Common failure types                           | Needs a new snapshot?                           |
+| ------ | --------------------------------------------- | ----------------------------------------- | ---------------------------------------------- | ----------------------------------------------- |
+| click  | Number, mouse button, timeout                 | Navigation, DOM change, or state change   | stale_index, blocked, timeout                  | Yes when the route or list changes              |
+| type   | Number, text, whether to press Enter          | Field value updates and passes validation | readonly, value reformatted, stale             | Yes when validation causes partial re-rendering |
+| scroll | Container, direction, distance, steps         | Scroll position changes or new items load | Reached the end, wrong container, load timeout | Yes when new items appear                       |
+| select | Number, option value or text                  | Selected value or display text changes    | Option not rendered, control disabled          | Usually yes for custom dropdowns                |
+| wait   | Condition type, condition parameters, timeout | Condition satisfied                       | timeout, condition written incorrectly         | Yes when the condition involves new content     |
+
+The "Needs a new snapshot?" column describes the default policy; in practice it is determined by page changes. An action returning ok only means the command execution stage passed; whether the page is stable, whether the operation met expectations, and whether a failure can be safely retried are all still unanswered. Waiting, verification, and retry form a set of mutually constraining judgments: waiting confirms the page has moved to the next step, verification confirms the result matches expectations, and retry decides the next path after a failure.
+
+---
+
+## 6. Waiting and Verification
+
+Chapter 5 defined how actions are issued and how results are returned. After an action is issued, the page state rarely stabilizes immediately: requests are still in flight, components are re-rendering, animations are still playing, and route changes may happen with a delay. The job of waiting is to find an observable signal that confirms the page has moved to the next step; verification goes one step further and confirms that the operation achieved the expected result, such as a successful login, a submitted form, or a new item in a list. This chapter discusses wait conditions, verification assertions, retries, and idempotency, and uses formulas to account for latency and screenshot costs.
+
+### 6.1 Four Types of Wait Conditions
+
+Wait conditions can be divided into four types by what they observe. Navigation and lifecycle conditions wait for a page navigation to complete, the URL to change, or the document to reach a parseable state; element conditions wait for the target to appear, disappear, mount, or unmount; visibility and actionability conditions wait for an element to be visible, enabled, stable, and able to receive events, corresponding to the actionability checks of driver libraries; text and value conditions wait for specified copy, a title, a list count, or a field value to appear or change. Network conditions (such as network idle) can serve as auxiliary signals, but should not bear the readiness determination on their own.
+
+| Condition Type           | Typical Signal                                 | Applicable Scenario                       | Known Risk                                                           |
+| ------------------------ | ---------------------------------------------- | ----------------------------------------- | -------------------------------------------------------------------- |
+| Navigation and lifecycle | URL change, DOMContentLoaded, load             | Opening a page, navigating after a click  | Single-page app route changes do not trigger a full load             |
+| Element existence        | Target node mounts or unmounts                 | Dynamic rendering, popups appearing       | The node mounts first and its content fills in later                 |
+| Visible, enabled, stable | Visible, enabled, stable, receives events      | Readiness check before clicking or typing | Briefly satisfied during animations or transitions                   |
+| Text and values          | Specified text, title, list count, field value | Result confirmation, validation messages  | Copy revisions and localization differences cause match failures     |
+| Network idle             | No active requests within an idle window       | Auxiliary judgment for static pages       | Long polling, analytics beacons, and WebSocket keep the network busy |
+
+The first three types in the table map directly to the preconditions of the next action, the fourth maps to the operation result, and network idle sits in an auxiliary position. Long polling, heartbeat reporting, real-time messages, and streaming responses keep the network busy for long periods; the page is long since operable, yet waiting for network idle times out. Conversely, a quiet network does not mean rendering is complete, since the frontend may still be waiting on timers or local computation. Playwright's auto-waiting mechanism checks, before an action, whether the locator matches uniquely, whether the element is visible and stable, whether it is in a non-inert state, whether it receives events, and whether it is enabled and editable (as appropriate to the action type), throwing a TimeoutError when a check fails[4]; this mechanism works well as the default wait before an action, but cross-page navigation, list refreshes, and result confirmation still require explicitly defined wait conditions.
+
+Every wait needs an upper bound and diagnostic information. After a timeout, return the current address, title, the last condition checked, the elapsed wait time, and a truncated page summary, so the model can decide whether to keep waiting, switch conditions, or give up. The wait condition itself should be written into the action result and logs, so that replay can reproduce what was being waited on at the time. Waiting indefinitely occupies the worker process and prevents a faulty connection from being released; action-level timeouts can start at a few seconds and then be adjusted according to site response time and the overall task budget, with a total time limit set at the task level.
+
+### 6.2 Verification Assertions
+
+Waiting only shows that some condition holds; verification shows that the operation achieved the expected result. The expectation for a login operation is reaching the post-login page and seeing the account entry point, not merely that the login button click succeeded; the expectation for submitting a form is a success message or ticket number appearing, or an explicit field error appearing. Verification should be based on results the user can observe: address changes, titles, visible text, list counts, and element states can all serve as assertion evidence, while DOM attributes and internal variables can assist troubleshooting, with the final judgment still resting on page behavior.
+
+Assertions should cover both success and failure signals. When only the success message is matched, a page with a validation failure stays where it is, and after the wait times out the model may mistakenly believe it is still loading and resubmit; when the error message is matched as well, the failure is immediately identified as a field validation problem, and the model can make a targeted correction. For the login scenario, check the post-redirect address, whether the account menu appears, and whether an error message appears; for the submission scenario, check the success message and the ticket number format, along with the error copy for each field.
+
+Assertion order affects latency and stability. Address and route changes are usually fastest and can serve as the first layer; key text and element states as the second layer; list data or backend identifiers as the third layer. When the address has not changed, do not immediately judge failure, since an asynchronous submission may simply not have returned yet; when the address has changed, do not immediately judge success, since the navigation may have landed on an error page. The second and third layers eliminate these two kinds of misjudgment.
+
+A failed assertion should return verifiable evidence. The result should give the expected condition, the actual observed value, the last wait condition, the current address, and a page summary, with a screenshot and snapshot number attached when necessary. If it only returns assert failed, the model does not know which step the page stopped at and is prone to resubmitting or clicking again. Verification records and action results should use the same set of fields, so that replay can align the three segments of "action, wait, verification" to the same snapshot number.
+
+### 6.3 Retries and Idempotency
+
+Retrying a failed read operation carries low risk; a write operation requires first determining whether the previous attempt already took effect. If a timeout occurs after clicking submit, the page may already have created a ticket, charged a payment, or sent a message; resending the request directly produces duplicate side effects. A retry strategy must treat "result unknown" as an independent state: query the result or wait for stable evidence first, then decide whether to submit again.
+
+Retry counts and backoff need upper bounds. At the action level, retries can be scheduled with exponential backoff plus random jitter, for example waiting 0.5 seconds on the first retry and 1.5 seconds on the second, with one or two retries per action; before each retry, take a fresh snapshot or confirm the target state, since retrying with a stale index has a higher failure rate. At the task level, set a total retry budget, for example at most three retries, and stop when the same action fails twice in a row, so the budget is not spent on the same unusable control. These numbers are the author's suggested starting points and should be adjusted according to interface response time, failure type, and operation risk; the retry count, the reason for each failure, and the final state should all be written into the action result.
+
+Idempotency should be considered on both the server and client sides. When the server supports it, carry an idempotency key (in a request header or hidden field) on submission, and let the server deduplicate by the unique key; the idempotency window should cover the time range over which the client may retry. When the server does not support it, the client records the query conditions before submitting, and after a timeout confirms through the list, detail page, or search whether the record already exists; if it can confirm the record was created, it reads and returns the result directly, if it confirms the record was not created, retrying is allowed, and if it cannot confirm, it stops and hands off to a human or an upper-layer reconciliation process. For irreversible operations, continuing to retry when the state cannot be confirmed costs more than pausing and waiting.
+
+Retry counts can also be estimated with a probability model. Let the probability of a single attempt failing be p, allow at most two retries (three attempts in total), and assume the attempts are independent; then the expected number of attempts is 1 + p + p², and the probability that all three fail is p³. With p = 0.15, the expected number of attempts is 1 + 0.15 + 0.0225 = 1.1725, and the probability that all fail is 0.003375, about 0.34%. This model explains why a small number of retries can significantly reduce sporadic failures, but the independence assumption does not hold during system failures: network outages, service circuit breaking, or page redesigns make failed attempts highly correlated, in which case adding retries yields limited benefit and the system should stop and report the error. Retries also add about 17% to the average request volume, and both latency and quota must be counted in the budget.
+
+### 6.4 Latency Example
+
+The following uses a set of assumed parameters to estimate the latency budget for a single task. Suppose the task contains 10 serial actions, each taking 1.2 seconds to execute and 0.8 seconds to verify afterward; the task requires 2 independent snapshots at 1.5 seconds each; and retries add an estimated 15% of the total path. The latency formula can be written as:
+
+L = (A × (t_act + t_verify) + S × t_snap) × (1 + r)
+
+where A = 10 is the number of actions, t_act = 1.2 seconds, t_verify = 0.8 seconds, S = 2 is the number of snapshots, t_snap = 1.5 seconds, and r = 0.15 is the additional latency ratio. Substituting gives A × (t_act + t_verify) = 10 × 2.0 = 20 seconds and S × t_snap = 2 × 1.5 = 3 seconds, for a base latency of 23 seconds; adding the retry overhead of 23 × 0.15 = 3.45 seconds gives an expected total latency of about 26.45 seconds. If the task budget is set to 30 seconds, about 3.55 seconds of headroom remains, roughly 13% of the expected latency, so 30 seconds can serve as the timeout limit.
+
+Under an alternative estimation basis, counting "15% of actions each retried once," the number of retried actions is 10 × 15% = 1.5, each adding 2.0 seconds of execution and verification, so the additional latency is 1.5 × 2.0 = 3.0 seconds and the total latency is 26 seconds. The difference between the two bases comes from the different denominators: the former also amplifies slow pages and waits, while the latter amplifies only the actions themselves; the parameter assumptions should state the basis explicitly, to avoid mistaking the difference for a model error during review. Latency grows linearly with the number of serial actions and snapshots; eliminating unnecessary snapshots, merging verification steps, and taking screenshots only on failure usually compress end-to-end time more than switching to a faster model.
+
+Screenshot and multimodal costs should be accounted for separately. Using the assumed pricing model from Section 7.4, image tokens are approximately 85 + 1,000 × megapixels. A 1280×800 viewport screenshot has an area of 1.024 megapixels, which converts to 85 + 1,024 = 1,109 tokens. If a screenshot is taken after every action, 10 actions total 10 × 1,109 = 11,090 tokens; assuming an image price of 2 CNY per million tokens, the per-task screenshot cost is 11,090 ÷ 1,000,000 × 2 ≈ 0.0222 CNY. At 10,000 tasks per day, the daily cost is about 221.8 CNY. If instead screenshots are taken only on failure, assuming 15% of tasks each take one screenshot, the average per task is 0.15 × 1,109 ≈ 166.4 tokens, or about 1,663,500 tokens for 10,000 tasks, for a daily cost of about 3.33 CNY. The difference between the two strategies is close to two orders of magnitude, but a single screenshot on failure lacks a before-action comparison; key steps can retain a before-action screenshot, while ordinary steps rely on snapshots and logs to reconstruct the scene. The pricing model and unit price are both assumptions and should be replaced with the vendor's billing basis in actual use.
+
+The latency and cost models above are all built on a single-page assumption. Real sessions open new tabs, pop up native dialogs, embed iframes, and encapsulate controls inside shadow DOM; screenshots and multimodality take on different roles at these boundaries, and the token budget and coordinate conversion must be adjusted accordingly.
+
+---
+
+## 7. Multiple Tabs, Screenshots, and Multimodality
+
+Chapter 6 discussed waiting and verification under a single-page assumption. Real sites often spread a flow across multiple documents and layers: clicking a target="\_blank" link opens a new tab, submitting a form may pop up a native confirmation dialog, third-party payment and login are embedded in iframes, and custom components seal internal nodes inside shadow DOM. Visual content at these boundaries is both a fallback and an additional cost. This chapter discusses multi-tab and context management, popups and embedded documents, screenshot coordinates and redaction, and the multimodal pricing model.
+
+### 7.1 Multiple Tabs and Contexts
+
+Opening a new tab is usually initiated by the page, so the agent must register a listener for a new page before clicking, or call the driver library's wait-for-new-page event interface; otherwise the event may occur before the listener is attached and be missed. After capturing the new page, assign it an independent page number (page_id), wait for the new document to reach a parseable state and complete a snapshot, and have subsequent actions explicitly carry the page_id. Element numbers form a namespace of "page number plus index": the number 3 in two tabs very likely points to different controls, and omitting the page number lets actions land on the wrong page.
+
+The number of tabs should be capped and all tabs closed together when the task ends. Each new tab consumes renderer process memory and connection resources; OAuth logins, payment redirects, preview windows, and help-document links can all open new pages. Closing only the current page leaves the remaining tabs in the context, and memory keeps growing over long runs. Before closing, check the address and title, especially the result page reached after submission, to avoid closing a freshly generated ticket number or order confirmation page and only then discovering the result was not saved; references that fail to close should be removed from the context's page list to prevent leaks.
+
+Multi-tab logs record page_id, opener, opening order, final address, and title. The path a user sees is often "main page → new tab → back to the original page"; without the opening order in the logs, replay cannot reconstruct focus and context switches. Tabs may share localStorage and cookies (within the same context) and may involve cross-domain login state; the isolation boundary is still the BrowserContext, and page numbers are unique only within the current context.
+
+### 7.2 Popups, iframes, and Shadow DOM
+
+JavaScript native dialogs (alert, confirm, prompt) block page execution: until the dialog is handled, page scripts pause, and subsequent clicks or navigations may hang until timeout. The runtime should register a dialog handler before actions and decide whether to accept, dismiss, or fill in text according to the task policy: confirmation dialogs are dismissed by default, irreversible operations such as deletion and payment require explicit permission; prompt dialogs return an empty string or non-sensitive content supplied by the caller; the handling result is recorded together with the dialog type, message text, and time. On sites without a registered handler, check whether a dialog appears before clicking and handle it according to policy, rather than relying on browser default behavior.
+
+An iframe is an independent document embedded in the main document; same-origin iframes can be accessed by parent page scripts, while cross-origin iframes are restricted by the same-origin policy and the parent document cannot directly read their internal DOM. Index entries should carry a frame path (for example the frame index or name chain from the main document), and action parameters should carry the path as well; cross-origin iframes can only be entered through the driver library's frame targeting interface, and what can be read depends on the boundary the browser exposes. Cross-origin documents that cannot be entered must not be bypassed by blind coordinate clicks; instead, call the corresponding system's interface, open a standalone page, or hand off to a human. Frame paths may change after a page redesign, so also recording the frame address (when obtainable) in the index helps with locating.
+
+Shadow DOM provides encapsulation for custom elements. In open mode, the host element's shadowRoot property returns the shadow root and scripts can continue traversing internal nodes; in closed mode the property returns null and page scripts cannot obtain the shadow root. Some built-in elements also carry user-agent shadow roots that are closed to scripts, whose shadowRoot is likewise empty. The WebDriver standard has a dedicated Shadow Roots section, noting that automation needs to handle shadow root boundaries[7]. The index can recursively traverse open shadow roots and record the host element, penetration path, and origin; for closed shadow roots, internal nodes cannot be read directly, so it can start from the host element and try clicking, keyboard operations, or reading the accessible name, falling back to screenshot coordinates only when still unreachable, and marking the boundary in the index to avoid mistaking "empty index" for "the page has no controls."
+
+### 7.3 Screenshots and Visual Fallback
+
+Screenshots are suited to questions that text and the index cannot answer: whether the layout is misaligned, whether a button is obscured, what a CAPTCHA or canvas displays, and whether the page appearance changed before and after submission. A viewport screenshot covers the currently visible area and suits interaction and failure replay; a full-page screenshot preserves long pages but may reach thousands of pixels in height, consuming more tokens, and is usually used for document review or offline troubleshooting; an element crop captures only the target component and suits local verification and human review. The failure path can save one screenshot before the action and one after the failure, to judge whether the page changed.
+
+Converting screenshot coordinates to page coordinates requires conversion. Between screenshot pixels and page CSS pixels lie the device pixel ratio and the screenshot scale factor, and page coordinates also need the scroll offset added. Let the screenshot pixel width be W_img and the viewport CSS width be W_css; then the scale factor is s = W_img ÷ W_css. The image coordinates (x_img, y_img) given by the vision model are first converted to CSS coordinates (x_img ÷ s, y_img ÷ s), then the scroll position is added as needed to obtain document coordinates. For example, a 1280×800 viewport at device pixel ratio 2 produces a screenshot 2560 pixels wide, with scale factor s = 2, so image coordinates (512, 300) from the model correspond to CSS coordinates (256, 150). After conversion, also check whether a fixed header covers the target, whether the target has scrolled out of the viewport, and whether the hit test lands on the expected element, and only then perform the click.
+
+Screenshot comparison suits checking layout regressions, not verifying copy. Font rendering differences, ads, animations, timestamps, and lazy-loaded images all amplify pixel differences, and a threshold set too strictly produces many false positives; restrict the comparison region to the main content area, ignore dynamic regions, and save the diff image with the result, which makes human review much faster. Verification of page text should still rely on visible text extracted from the DOM, with screenshots serving only as supplementary evidence.
+
+Screenshots may contain user names, phone numbers, tokens, internal tickets, and chat content. Before saving and transmitting, mask sensitive regions or retain only structural wireframes and dimension information; screenshots and text snapshots are subject to the same access control, encrypted storage, and expiration deletion policies, and logs should not contain plaintext descriptions of image content.
+
+### 7.4 Multimodal Cost
+
+Multimodal cost is determined jointly by resolution, screenshot count, and the model's pricing method. Most vision models bill by image tiles or scaled pixel size: the larger the dimensions and the more tiles, the higher the token consumption; repeatedly screenshotting the same page accumulates cost linearly with the number of actions. For ease of estimation, assume a simplified pricing model: image tokens ≈ 85 + 1,000 × megapixels. Here 85 represents the minimum tile overhead and 1,000 represents the tokens per megapixel; these two constants serve only the parameter examples in this section, and actual billing should follow the pricing rules of the model and vendor in use.
+
+| Screenshot Type      | CSS Size  | Megapixels | Estimated Tokens (by the model above) | Typical Use                               |
+| -------------------- | --------- | ---------- | ------------------------------------- | ----------------------------------------- |
+| Viewport screenshot  | 1280×800  | 1.024      | 85 + 1,024 = 1,109                    | Failure replay, layout checks             |
+| Full-page screenshot | 1280×2400 | 3.072      | 85 + 3,072 = 3,157                    | Long-page review, offline troubleshooting |
+| Element crop         | 400×200   | 0.080      | 85 + 80 = 165                         | Local state confirmation                  |
+| CAPTCHA region       | 200×80    | 0.016      | 85 + 16 = 101                         | Human or vision-model recognition         |
+
+The values in the table can be recomputed directly from the formula; for example, a full-page screenshot has an area of 1280 × 2400 = 3,072,000 pixels, or 3.072 megapixels, converting to 85 + 3,072 = 3,157 tokens. A full-page screenshot costs about 2.85 times the tokens of a viewport screenshot, and a CAPTCHA crop costs about 101 tokens even though its area is tiny, because of the minimum tile overhead; this explains why "screenshot only when necessary" and "crop to the target region" can significantly reduce cost.
+
+Control strategies include: screenshot only on failure or at key steps; cap the maximum screenshot edge length and downsample for non-critical scenarios; crop to the target element; reuse the previous screenshot and snapshot number when asking consecutive questions about the same page; keep original resolution for steps that must be viewed, such as CAPTCHAs and payment confirmations, and use crops for the rest. Screenshot cost should be counted in the task budget alongside text and the index; when the budget is tight, reduce resolution and count first, then consider adjusting the model. If the vendor uses fixed tile billing, thumbnail caps, or an OCR pipeline, the linear pixel model in the table above will deviate from reality and should be recalibrated against the billing basis.
+
+Tool boundaries, the protocol layer, text and indexing, action semantics, waiting and verification, and page boundaries have each been discussed separately; only by assembling them into a single task do the coupling points between interfaces become visible. The flow of logging in and submitting a ticket covers these stages and also exposes the constraints among credentials, retries, and result confirmation.
+
+---
+
+## 8. Complete Example
+
+The previous chapters defined page representation, indexing, actions, waiting and verification, and page boundaries separately, and each layer is self-consistent on its own; only by fitting them into a single task can we test whether the interfaces close the loop. This chapter uses a flow that logs in and submits a ticket to string together navigation, extraction, indexing, actions, verification, and failure fallback. The example omits site-specific details and keeps the flow structure, key parameters, and failure branches.
+
+### 8.1 Scenario and Constraints
+
+The flow has nine steps: open the login page; fill in the account and password; click login; wait for the redirect; verify that the post-login page is reached; open the new-ticket page; fill in the title and description; select the priority; submit and verify success, then read the ticket number. Inputs include a credential reference and the ticket content; outputs include the ticket number and the page URL. The site is assumed not to enable CAPTCHA; if the target site presents a CAPTCHA or second-factor authentication, the flow stops and hands off to a human.
+
+The constraints are written as checkable rules: credentials are read as a reference from the secrets management service and resolved to plaintext at the moment of input at runtime, never written to the model context or logs; each step retries at most twice; the total task budget is 60 seconds; screenshots are saved only on failure; the ticket number must be confirmed after submission; the account lockout policy is confirmed in advance, and attempts stop when consecutive authentication failures approach the threshold. Ticket content may contain personal information, so logs and returned summaries are redacted by field, keeping only the ticket number and necessary status.
+
+### 8.2 Navigation and Extraction
+
+When opening the login page, specify the wait stage and timeout, wait for DOMContentLoaded, then take a snapshot. Extraction truncates the text to 6,000 characters, keeping the language, page title, and login form region; an element index is generated at the same time, marking the numbers of the account input, password input, and login button. The runtime saves the mapping from numbers to locators; the model sees numbers, roles, and names, while locator details stay in the runtime. The extraction result also validates key structure: whether the page language matches expectations and whether the login form exists; if the text is empty or the form cannot be found, return an explicit error rather than letting the model keep guessing.
+
+Navigation failures are classified by stage: DNS resolution, connection, certificate, HTTP status code, and timeout; the failure result carries the URL, stage, and error code, avoiding repeated retries when there is no network. Extraction failures return an error code and the current page summary rather than empty text, preventing the model from misreading "extractor misconfiguration" as "the page has no content."
+
+The following flow diagram summarizes the five stages of one operation loop and their order.
+
+<Flow
+  label="One operation loop of a browser agent"
+  caption="Every action is followed by a verification; when verification fails, return to the snapshot or re-navigate rather than clicking the next element."
+>
+  <FlowStep title="Navigate" note="URL / timeout" />
+  <FlowStep title="Extract" note="text / truncation" tone="mint" />
+  <FlowStep title="Index" note="number / visibility" />
+  <FlowStep title="Act" note="click / type / select" tone="amber" />
+  <FlowStep title="Verify" note="URL / text / state" />
+</Flow>
+
+The diagram reads left to right as sequence, not parallelism: navigation produces the final URL and document, extraction turns the document into length-controlled text, indexing turns interactive elements into a numbered set, actions consume numbers from the index and return results, and verification consumes the action result and snapshot version. Only after the verification stage obtains the URL, key text, or element state can the task confirm that this step is complete; if it fails, return to an earlier step according to the failure stage rather than continuing to the next step. The diagram shows only the main path; failure branches are expanded in the decision tree in Section 4.3 and in Section 8.4 of this chapter.
+
+### 8.3 Indexing, Actions, and Verification
+
+When typing the account and password, the runtime resolves the field numbers, and after writing reads the field length and whether it is non-empty, without writing the password value into model messages or logs. After clicking login, wait for the URL to enter the post-login route, then take another snapshot to confirm the account menu is visible; if an error prompt appears on the page, read the prompt text and classify it: stop and report on credential errors, retry once within budget on network or server errors, and check the wait condition and network requests if the page stays loading.
+
+After entering the new-ticket page, take a fresh snapshot first, then fill in the title and description. After writing each field, read the current value once to confirm it was not reformatted, truncated, or cleared; if a field-level validation prompt appears, return the field number, field name, and error type so the model can correct a single field. After selecting the priority, verify the displayed text of the selected item rather than relying on "the click on the trigger succeeded" as evidence that selection succeeded.
+
+Before submission, the runtime checks whether a submit action is already in flight to avoid duplicate triggering. After clicking submit, wait for the success prompt and ticket number to appear while listening for field errors and failure prompts. After reading the ticket number, validate it against the agreed format; if the success prompt appears but the ticket number fails to parse, first check whether the page text was truncated, then look for the corresponding record in the first row of the list by title and creation time; if still not found, return the page summary and screenshot and hand off to manual verification rather than retrying submission directly.
+
+### 8.4 Failure Fallback
+
+On login failure, read the error prompt first before deciding whether to retry. Continuing to retry on credential errors will trigger account lockout, so stop immediately and report to the caller; network timeouts or server 5xx can be retried once after backoff, with a fresh snapshot to confirm page state. After two failures, stop and hand the completed steps and error classification to the upper layer.
+
+When an element becomes stale, take a fresh snapshot and re-select the target. If the target disappears or the page structure no longer matches, save a screenshot and page summary and hand off to a human rather than substituting a hard coordinate click; after a layout change, coordinates may land on an adjacent button, and a misoperation costs more than taking one more snapshot.
+
+On submission timeout, first check the ticket list or search interface to confirm whether the record was already created. If created, read the ticket number directly and return it; if not created and idempotency protection is in place, allow one retry; if the state cannot be confirmed, stop and report, waiting for a human or reconciliation process. Fallback paths are written into tool descriptions and action logs so the model and on-call staff can see what each attempt did and what the result was.
+
+The code snippet below is the minimal skeleton of the success path, locating elements by number with built-in waiting and success assertions; a production implementation also needs error classification, retry budgets, redacted logs, and the fallback logic discussed above wrapped around each step.
+
+```python
+import re
+from playwright.sync_api import sync_playwright
+
+TICKET_ID = re.compile(r"[A-Z]{2}-\d{6}")
+
+def submit_ticket(base_url, ticket, credential):
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        context = browser.new_context()
+        page = context.new_page()
+        try:
+            page.goto(base_url + "/login", wait_until="domcontentloaded", timeout=15000)
+            page.locator('[data-agent-id="3"]').fill(credential["user"])
+            page.locator('[data-agent-id="4"]').fill(credential["password"])
+            page.locator('[data-agent-id="5"]').click()
+            page.wait_for_url("**/dashboard", timeout=15000)
+
+            page.goto(base_url + "/tickets/new", wait_until="domcontentloaded", timeout=15000)
+            page.locator('[data-agent-id="1"]').fill(ticket["title"])
+            page.locator('[data-agent-id="2"]').fill(ticket["body"])
+            page.locator('[data-agent-id="6"]').select_option(label=ticket["priority"])
+            page.locator('[data-agent-id="7"]').click()
+
+            page.get_by_text("Submission successful").wait_for(timeout=10000)
+            text = page.locator("main").inner_text()
+            match = TICKET_ID.search(text)
+            if not match:
+                raise RuntimeError("ticket id not found after submit")
+            return {"ticket_id": match.group(0), "url": page.url}
+        finally:
+            context.close()
+            browser.close()
+```
+
+The numbers in the example come from one snapshot; actual values follow the snapshot returned by the runtime, and the numbers in the example must not be treated as fixed selectors. Waiting and verification live inside the tool, so the model does not need to assemble selectors itself; ticket number parsing happens after the success prompt appears, and on parse failure the page text and screenshot are returned rather than an empty value. A real implementation should also clear sensitive fields before closing the context and write each action's stage and result into the same task log.
+
+The success path and fallback logic cover common cases, but page redesigns, overlay occlusion, iframe restrictions, oversized content, and risk-control triggers still produce new failure samples. These samples need to be classified by symptom, investigated in order, and turned into checkable acceptance items before launch.
+
+---
+
+## 9. Failures and Boundaries
+
+Chapter 8 fitted the components of each layer into a flow that logs in and submits a ticket. Real failures often stack multiple factors: page redesigns, slower networks, moving elements, and popup occlusion may occur at the same time, and a single error message is rarely enough to locate the cause. This chapter organizes common failure modes by symptom, gives an investigation order from symptom to reproduction, covers anti-scraping and compliance boundaries, and lists the pre-launch acceptance checklist and scope and boundaries.
+
+### 9.1 Failure Mode Table
+
+The table below lists common causes, inspection methods, and fix directions by observable symptom; the error codes and action result structure correspond to the fields in Chapter 5.
+
+| Symptom                                           | Possible Cause                                                    | Inspection Method                                             | Fix Direction                                                                |
+| ------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Stale index (stale_index)                         | Page re-render, list refresh, node replaced                       | Compare DOM version and index state                           | Validate before acting, take a fresh snapshot                                |
+| Locator failure                                   | Site redesign, A/B experiment, multilingual copy changes          | Compare snapshot, screenshot, and page text                   | Composite matching by role and name, maintain site test cases                |
+| iframe content unreadable                         | Cross-origin restriction, frame path change, lazy loading         | Check frame tree, console, and network requests               | Fix frame path, call the API, or hand off to a human                         |
+| Lazy loading not triggered                        | Wrong scroll container, not scrolled to bottom, request failed    | Check scroll container, scroll position, and network requests | Find the scroll container, scroll in segments, wait for new content          |
+| Click intercepted (blocked)                       | Cookie banner, campaign overlay, fixed header                     | Check screenshot, hit test, and occluding element             | Close the overlay or scroll first, then perform a normal click               |
+| Coordinate click misaligned                       | Device pixel ratio, page zoom, scroll offset                      | Compare screenshot dimensions and coordinate conversion       | Switch to number-based locating, convert coordinates by formula and validate |
+| Content too long or truncated, losing information | No truncation, whole block sent to model, poor chunk boundaries   | Check tokens, truncation flag, and chunk offsets              | Chunking, targeted extraction, reset budget based on measurements            |
+| Blocked by anti-scraping or CAPTCHA               | Excessive frequency, risk-control policy, automation fingerprints | Check status codes, page prompts, and rate-limit responses    | Slow down, stop, hand off to a human per the authorized process              |
+| Duplicate submission                              | Blind retry after timeout, missing idempotency protection         | Check action logs and duplicate records in the list           | Query to confirm before retrying, use idempotency keys and deduplication     |
+
+In the table, "stale index" and "locator failure" need to be handled separately. A stale index is a snapshot-dimension problem: the page is still within the original flow, and taking a fresh snapshot usually recovers it. A locator failure is a rule-dimension problem: the page structure or copy has changed, and refreshing the snapshot repeatedly will still select the wrong target, so matching rules need adjustment or site test cases need to be added. Merging the two into one error code leads the system to keep refreshing after a site redesign while the problem persists. For distinguishing an intercepted click from an unavailable element, refer to WebDriver error semantics: occlusion corresponds to element click intercepted, and non-interactability to element not interactable[7]; keeping such fine-grained codes in action results makes the fix direction clearer.
+
+The failure mode table should be maintained per site. Popups, iframes, lazy loading, and scroll container behavior differ greatly across sites, and generic rules cover only part of the scenarios; for each new site, adding the first failure samples, locator rules, and recovery actions to the site configuration is more effective than repeatedly editing the global prompt.
+
+### 9.2 Troubleshooting Order
+
+Investigation starts with the observation closest to the scene: first look at the current screenshot, URL, and title to confirm where the page stopped; then check the last action result and wait condition to determine whether the click missed, the wait timed out, or the verification was written wrong; then check the console and network, since script errors, cross-origin blocks, and 4xx and 5xx responses can all make the page behave abnormally; if the problem is still not located, replay with the same snapshot and the same action sequence—if it reproduces, treat it as a tool or rule problem; if it does not, check page state, data differences, or timing changes.
+
+Action logs should record, in chronological order, the snapshot number, page number, element number, action parameters (with sensitive values redacted), wait condition, result stage, and elapsed time. Replay depends on three pieces of information: page number, snapshot number, and element number; missing any one of them leaves only guesswork. Logs are aggregated by task, with records from different tasks stored separately, which both eases replay and avoids mixing sensitive data. Replay itself has limits: dynamic data, time-dependent content, A/B experiments, login state, and CAPTCHAs can all make two executions differ, so logs must also record page state sufficient to explain the difference rather than assuming replay will necessarily reproduce.
+
+Projects using CDP directly must also include the protocol layer in troubleshooting. Missing commands, ignored fields, or changed response structures may come from browser build upgrades and experimental interface changes, and the official documentation does not guarantee backward compatibility[1]; during troubleshooting, check the protocol description to confirm whether methods and parameters exist, and keep the raw command, session number, and target information[2]. Driver library versions and browser build versions should likewise be written into task metadata; otherwise behavior changes after an upgrade are hard to distinguish from page changes.
+
+### 9.3 Anti-Scraping and Compliance Boundaries
+
+Confirm the basis for authorization before accessing a target site. RFC 9309 specifies the Robots Exclusion Protocol as a Proposed Standard; sites use robots.txt to express access rules to automated clients (crawlers), and it explicitly states that these rules are not a form of access authorization[9]. Following robots.txt is basic etiquette and an industry convention, but actual authorization also depends on terms of service, contractual agreements, account permissions, and the scope of data use. Agents should not bypass CAPTCHAs, forge browser fingerprints, crack logins, or access unauthorized data; when large-scale access is needed, apply for an API or a data partnership first rather than treating the browser agent as a general-purpose way around API limits.
+
+Rate limiting is configured separately by domain and by task. The author's suggested starting point is no more than two concurrent requests per domain, a per-task request interval of at least one second, and batch execution with cooldown between batches. This set of parameters can be used to estimate an upper bound with a simple relation: if the average round-trip time is 1.5 seconds, concurrency is 2, and each task waits for a response before sending the next request, then domain-level throughput is about 2 ÷ 1.5 ≈ 1.33 requests/second; at that point, even with a one-second per-task interval, the actual bottleneck is still response time. Actual values are affected by resource loading, redirects, and retries, and should be calibrated against site monitoring and your own logs at deployment; request intervals and concurrency limits only reduce pressure and do not replace authorization.
+
+Stop immediately when risk-control signals trigger: 403, 429, CAPTCHA pages, abnormal redirects, and account security alerts all indicate that the target does not want the current access to continue. Switching proxy pools to keep requesting amplifies pressure on the site and blurs behavior and accountability; the right approach is to record the scene, reduce frequency or stop the task, and contact the site or hand off to a human if necessary. Compliance checks belong at the task entry point: do not launch the browser when authorization, credentials, or a basis for data use are missing.
+
+Credentials and personal information are managed as sensitive data. Login credentials are read from the secrets service and cleared from memory when the run ends; session state is stored encrypted, isolated per user, and given an expiration time; screenshots and page text may contain names, contact details, tokens, and internal records, so mask or crop them before storage and transmission, and log field names and lengths rather than plaintext. Collection, retention, and deletion of personal information may also be subject to applicable laws and industry norms; this article gives engineering-side controls and does not constitute legal advice, and specific compliance requirements should be confirmed by legal or compliance staff.
+
+### 9.4 Acceptance Checklist and Boundaries
+
+Check the following items one by one before launch; if any item cannot be met, register the gap under the corresponding module and assign a clear owner:
+
+1. Each task uses an independent browser context, and the page, context, and downloaded files are closed on exception paths as well; the number of concurrent contexts is capped.
+2. Snapshots include URL, title, capture time, snapshot number, and DOM version; before acting, validate that the number exists, is visible, is enabled, and passes the hit test.
+3. Element numbers are namespaced by page and frame; the index covers popups, overlays, iframes, and shadow DOM, and states its coverage boundaries and sources.
+4. Click, type, select, and scroll all have pre-checks, success signals, failure stages, and enumerable failure codes.
+5. Wait conditions have timeouts and diagnostic information; verification covers both success and failure signals and returns the page summary and snapshot number.
+6. Write operations have an idempotency key or a post-submit query confirmation; retries have action-level and task-level budgets and do not blindly resubmit.
+7. Screenshots are captured and saved on demand, coordinates are converted and hit-tested, sensitive regions are redacted, and retention periods are explicit.
+8. Action logs can be replayed by page number, snapshot number, and element number, and sensitive fields are redacted before writing.
+9. The task entry point checks authorization, robots rules, terms of service, and rate-limit policy; stop on risk-control signals and allow handoff to a human.
+10. When using CDP directly, pin the browser build, probe protocol capabilities at startup, isolate experimental methods and include them in upgrade regression testing; prefer supported driver libraries or products for production paths[1][6].
+
+Scope and boundaries can be judged from both cost and necessity. When the target system has a stable API, the API is superior to the browser in speed, testability, rate limiting, and error semantics; when the page is read-only, server-rendered, and structurally stable, HTTP fetching plus parsing costs less; for simple pages where content is fetched once, introducing a browser adds failure surface and maintenance burden. Browser agents suit flows that must execute scripts, maintain sessions, or perform multi-step interaction, such as operations requiring login, cross-page state transitions, frontend rendering, or human approval interfaces.
+
+Scale and governance are another boundary. Flows with dozens of pages and a little human assistance can be maintained by the team's own rules; batch operations in the thousands or tens of thousands require evaluating target site limits, proxy and compute costs, the load from failure retries, and legal requirements, and designating a clear owner, audit logs, and a human takeover window. Operations involving funds, privacy, permission changes, or regulated industries should add human confirmation and traceable records, and be reviewed according to organizational policy and applicable regulations.
+
+---
+
+## 10. Conclusion
+
+The reliability of browser agents comes from layered design. The protocol and driver layer determines which page capabilities are available and who bears the compatibility burden of browser upgrades; snapshots and element indexing turn page state into a set that the model can reference and verify; action semantics make the result of each action observable and classifiable; waiting, verification, and retry allow failures to recover at bounded cost. The official CDP documentation's notes on the limits of direct use point to the same conclusion: on critical paths, choose a supported driver or product and keep protocol details in a controlled adaptation layer[1].
+
+The token conversions, latency budgets, retry probabilities, and screenshot pricing in this article are all parameter models with assumptions; their purpose is to lay out the decision variables: conversion factors depend on page language and markup density, pricing depends on the vendor's chunking rules, retry gains depend on whether failures are independent, and the value of screenshots depends on how much on-site information must be reconstructed when a failure occurs. Only after replacing these with actual measurements and checking whether the assumptions hold can the tables and formulas support budgeting and acceptance.
+
+For collection engineering beyond browser automation, including request analysis, anti-scraping boundaries, scheduling, and distributed storage, you can continue reading [Python Web Scraping Engineering: JS Reverse Engineering, Scheduling, and Distribution](/posts/python-web-scraping-reverse-engineering). Whether you use in-house tools, driver libraries, or agent frameworks, retaining snapshots, action results, and verification records is the common basis for replay, troubleshooting, and launch acceptance.
+
+---
+
+## References
+
+1. Chrome DevTools Protocol. Protocol overview (Scope and support, Protocol API docs, domain list). [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/)
+2. Chrome DevTools Protocol. Target Domain (attachToTarget, flatten, sessionId, and deprecation markers). [Target domain documentation](https://chromedevtools.github.io/devtools-protocol/tot/Target/)
+3. Chrome DevTools Protocol. Accessibility Domain (enable, getFullAXTree, AXNodeId). [Accessibility domain documentation](https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/)
+4. Playwright Documentation. Auto-waiting (actionability checks, Not Inert, unique match, and TimeoutError). [Auto-waiting](https://playwright.dev/docs/actionability)
+5. Playwright Documentation. Authentication (BrowserContext isolation, storageState, and IndexedDB). [Authentication](https://playwright.dev/docs/auth)
+6. Playwright Documentation. BrowserType API (connectOverCDP, launchPersistentContext, and notes on connection fidelity). [BrowserType](https://playwright.dev/docs/api/class-browsertype)
+7. W3C. WebDriver. W3C Working Draft (latest published version 2026-11-26). [WebDriver](https://www.w3.org/TR/webdriver2/)
+8. W3C. Accessible Rich Internet Applications (WAI-ARIA) 1.2. W3C Recommendation, 2023-06-06. [WAI-ARIA 1.2](https://www.w3.org/TR/wai-aria-1.2/)
+9. IETF. RFC 9309: Robots Exclusion Protocol. Proposed Standard. [RFC 9309](https://www.rfc-editor.org/rfc/rfc9309.html)
+10. Playwright Documentation. BrowserContext API (newContext, non-persistent contexts, storageState, and setStorageState). [BrowserContext](https://playwright.dev/docs/api/class-browsercontext)
+
+---
+
+## Appendix: Core Glossary
+
+| Term                                | One-sentence explanation                                                                       | Why the reader should care                                                                           |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| CDP                                 | Chrome DevTools Protocol, a JSON-based debugging protocol                                      | The lowest-level control channel for browser automation; changes are not guaranteed to be compatible |
+| Playwright                          | A browser automation driver library                                                            | Encapsulates selectors, waiting, assertions, and connection management                               |
+| BrowserContext                      | An isolated browser session                                                                    | Cookies, storage, and permissions do not leak across tasks                                           |
+| Element index                       | A numbered list of interactive elements on a page                                              | The main basis for the model to locate elements and action parameters                                |
+| Snapshot                            | Page text, index, version, and address at a given moment                                       | The baseline for before/after comparison and invalidation judgment                                   |
+| Accessibility tree (AX tree)        | A semantic tree computed by the browser from roles, states, and names                          | Supplements roles and names, and identifies missing semantics                                        |
+| Actionability check (actionability) | Precondition checks such as visible, stable, not inert, receives events, enabled, and editable | Explains why clicks and input are rejected or waited on by the driver                                |
+| Idempotent                          | Repeating the same operation produces no extra side effects                                    | The safety precondition for timeout retries and submission confirmation                              |
+| iframe                              | An independent document embedded in a page                                                     | Crossing document boundaries requires frame paths and awareness of limitations                       |
+| shadow DOM                          | An encapsulated DOM tree inside a custom element                                               | Open and closed modes determine whether the index can penetrate                                      |
+| networkidle                         | No active network requests for a period of time                                                | Long-lived connections and pages with analytics beacons are unsuitable for using it as the sole wait |
+| Multimodal                          | Using inputs such as text and images together                                                  | Screenshot fallback must account for token, latency, and privacy costs                               |
+| Replay                              | Reproducing an operation using snapshots and an action sequence                                | The core evidence for failure localization, acceptance, and postmortems                              |
