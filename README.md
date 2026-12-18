@@ -9,7 +9,7 @@ Max 的个人技术网站：中英双语技术文章、评论与阅读统计、�
 - **Web**：TanStack Start（TanStack Router + Vite + Nitro）、React 19、TypeScript
 - **样式**：Tailwind CSS 4
 - **数据**：Prisma + SQLite（Better-SQLite3 驱动适配器）
-- **内容**：MDX 构建期编译，中英各 28 篇；支持 remark-gfm 与 Mermaid 图表
+- **内容**：MDX 构建期编译，中英各 63 篇；支持 remark-gfm 与 Mermaid 图表
 - **国际化**：自建薄 i18n 层，en 为默认语言、无 URL 前缀，zh 走 `/zh` 前缀；语言完全由 URL 决定，不做浏览器语言自动跳转
 - **TTS**：`apps/services/tts`（FastAPI + edge-tts，依赖用 uv 管理），按内容哈希缓存、流式返回 MP3
 - **夜宴**：`apps/services/chat`（Go 标准库 + DeepSeek，事件流式转发、无状态），14 位已蒸馏人物的提示词见 `apps/services/chat/personas/`
@@ -22,7 +22,7 @@ Max 的个人技术网站：中英双语技术文章、评论与阅读统计、�
 ```text
 apps/
   web/               # TanStack Start 网站（路由/功能域/共享代码/服务端基础设施）
-    articles/        # MDX 文章（zh/en 各 28 篇）
+    articles/        # MDX 文章（zh/en 各 63 篇）
     messages/        # i18n 翻译文件（zh.json / en.json）
     src/routes/      # 文件路由（en 无前缀，zh 带 /zh）
     src/features/    # 业务功能域（components/queries/services/server-functions/model）
@@ -102,8 +102,9 @@ Web 默认访问 `http://localhost:8001` 的 TTS 服务、`http://localhost:9000
 
 - 文章放在 `apps/web/articles/{zh,en}/`，文件名即 slug
 - frontmatter 必填：`title`、`date`、`summary`、`tags`、`category`、`author`
-- `category` 仅允许 `Frontend` / `Backend` / `DevOps`，标签自由
+- `category` 仅允许 `Frontend` / `Backend` / `DevOps` / `AI`，标签自由
 - 文章语音按需生成：以文本 SHA-256 为缓存键，内容更新后自动重新生成，仓库不保存任何音频文件
+- 国际化和 SEO：公开页面输出 canonical、hreflang（en / zh-CN / x-default）、Open Graph、Twitter Card 与 JSON-LD 结构化数据；`/sitemap.xml`、`/rss.xml`、`/zh/rss.xml` 与 `/robots.txt` 由站点自动生成
 
 ## 文章批注与 AI 回复
 

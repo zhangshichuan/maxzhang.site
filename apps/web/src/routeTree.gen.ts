@@ -10,6 +10,8 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as EnRouteRouteImport } from './routes/_en/route'
+import { Route as RssDotxmlRouteImport } from './routes/rss[.]xml'
+import { Route as SitemapDotxmlRouteImport } from './routes/sitemap[.]xml'
 import { Route as ZhRouteRouteImport } from './routes/zh/route'
 import { Route as EnIndexRouteImport } from './routes/_en/index'
 import { Route as EnAboutRouteImport } from './routes/_en/about'
@@ -32,6 +34,7 @@ import { Route as ZhMdxDemoRouteImport } from './routes/zh/mdx-demo'
 import { Route as ZhMdxInstrumentsRouteImport } from './routes/zh/mdx-instruments'
 import { Route as ZhPhotosRouteRouteImport } from './routes/zh/photos/route'
 import { Route as ZhPostsRouteRouteImport } from './routes/zh/posts/route'
+import { Route as ZhRssDotxmlRouteImport } from './routes/zh/rss[.]xml'
 import { Route as ZhSearchRouteImport } from './routes/zh/search'
 import { Route as EnPhotosIndexRouteImport } from './routes/_en/photos/index'
 import { Route as EnPhotosSlugRouteImport } from './routes/_en/photos/$slug'
@@ -50,6 +53,16 @@ import { Route as ApiTtsLocaleSlugRouteImport } from './routes/api/tts/$locale/$
 
 const EnRouteRoute = EnRouteRouteImport.update({
   id: '/_en',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const RssDotxmlRoute = RssDotxmlRouteImport.update({
+  id: '/rss.xml',
+  path: '/rss.xml',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SitemapDotxmlRoute = SitemapDotxmlRouteImport.update({
+  id: '/sitemap.xml',
+  path: '/sitemap.xml',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ZhRouteRoute = ZhRouteRouteImport.update({
@@ -162,6 +175,11 @@ const ZhPostsRouteRoute = ZhPostsRouteRouteImport.update({
   path: '/posts',
   getParentRoute: () => ZhRouteRoute,
 } as any)
+const ZhRssDotxmlRoute = ZhRssDotxmlRouteImport.update({
+  id: '/rss.xml',
+  path: '/rss.xml',
+  getParentRoute: () => ZhRouteRoute,
+} as any)
 const ZhSearchRoute = ZhSearchRouteImport.update({
   id: '/search',
   path: '/search',
@@ -241,6 +259,8 @@ const ApiTtsLocaleSlugRoute = ApiTtsLocaleSlugRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof EnIndexRoute
   '/zh': typeof ZhRouteRouteWithChildren
+  '/rss.xml': typeof RssDotxmlRoute
+  '/sitemap.xml': typeof SitemapDotxmlRoute
   '/photos': typeof EnPhotosRouteRouteWithChildren
   '/posts': typeof EnPostsRouteRouteWithChildren
   '/zh/photos': typeof ZhPhotosRouteRouteWithChildren
@@ -260,6 +280,7 @@ export interface FileRoutesByFullPath {
   '/zh/mdx-animations': typeof ZhMdxAnimationsRoute
   '/zh/mdx-demo': typeof ZhMdxDemoRoute
   '/zh/mdx-instruments': typeof ZhMdxInstrumentsRoute
+  '/zh/rss.xml': typeof ZhRssDotxmlRoute
   '/zh/search': typeof ZhSearchRoute
   '/zh/': typeof ZhIndexRoute
   '/photos/$slug': typeof EnPhotosSlugRoute
@@ -278,6 +299,8 @@ export interface FileRoutesByFullPath {
   '/api/tts/$locale/$slug': typeof ApiTtsLocaleSlugRoute
 }
 export interface FileRoutesByTo {
+  '/rss.xml': typeof RssDotxmlRoute
+  '/sitemap.xml': typeof SitemapDotxmlRoute
   '/about': typeof EnAboutRoute
   '/admin': typeof EnAdminRoute
   '/chat': typeof EnChatRoute
@@ -293,6 +316,7 @@ export interface FileRoutesByTo {
   '/zh/mdx-animations': typeof ZhMdxAnimationsRoute
   '/zh/mdx-demo': typeof ZhMdxDemoRoute
   '/zh/mdx-instruments': typeof ZhMdxInstrumentsRoute
+  '/zh/rss.xml': typeof ZhRssDotxmlRoute
   '/zh/search': typeof ZhSearchRoute
   '/': typeof EnIndexRoute
   '/zh': typeof ZhIndexRoute
@@ -315,6 +339,8 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/_en': typeof EnRouteRouteWithChildren
   '/zh': typeof ZhRouteRouteWithChildren
+  '/rss.xml': typeof RssDotxmlRoute
+  '/sitemap.xml': typeof SitemapDotxmlRoute
   '/_en/photos': typeof EnPhotosRouteRouteWithChildren
   '/_en/posts': typeof EnPostsRouteRouteWithChildren
   '/zh/photos': typeof ZhPhotosRouteRouteWithChildren
@@ -334,6 +360,7 @@ export interface FileRoutesById {
   '/zh/mdx-animations': typeof ZhMdxAnimationsRoute
   '/zh/mdx-demo': typeof ZhMdxDemoRoute
   '/zh/mdx-instruments': typeof ZhMdxInstrumentsRoute
+  '/zh/rss.xml': typeof ZhRssDotxmlRoute
   '/zh/search': typeof ZhSearchRoute
   '/_en/': typeof EnIndexRoute
   '/zh/': typeof ZhIndexRoute
@@ -357,6 +384,8 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/zh'
+    | '/rss.xml'
+    | '/sitemap.xml'
     | '/photos'
     | '/posts'
     | '/zh/photos'
@@ -376,6 +405,7 @@ export interface FileRouteTypes {
     | '/zh/mdx-animations'
     | '/zh/mdx-demo'
     | '/zh/mdx-instruments'
+    | '/zh/rss.xml'
     | '/zh/search'
     | '/zh/'
     | '/photos/$slug'
@@ -394,6 +424,8 @@ export interface FileRouteTypes {
     | '/api/tts/$locale/$slug'
   fileRoutesByTo: FileRoutesByTo
   to:
+    | '/rss.xml'
+    | '/sitemap.xml'
     | '/about'
     | '/admin'
     | '/chat'
@@ -409,6 +441,7 @@ export interface FileRouteTypes {
     | '/zh/mdx-animations'
     | '/zh/mdx-demo'
     | '/zh/mdx-instruments'
+    | '/zh/rss.xml'
     | '/zh/search'
     | '/'
     | '/zh'
@@ -430,6 +463,8 @@ export interface FileRouteTypes {
     | '__root__'
     | '/_en'
     | '/zh'
+    | '/rss.xml'
+    | '/sitemap.xml'
     | '/_en/photos'
     | '/_en/posts'
     | '/zh/photos'
@@ -449,6 +484,7 @@ export interface FileRouteTypes {
     | '/zh/mdx-animations'
     | '/zh/mdx-demo'
     | '/zh/mdx-instruments'
+    | '/zh/rss.xml'
     | '/zh/search'
     | '/_en/'
     | '/zh/'
@@ -471,6 +507,8 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   EnRouteRoute: typeof EnRouteRouteWithChildren
   ZhRouteRoute: typeof ZhRouteRouteWithChildren
+  RssDotxmlRoute: typeof RssDotxmlRoute
+  SitemapDotxmlRoute: typeof SitemapDotxmlRoute
   ApiPhotosDeleteRoute: typeof ApiPhotosDeleteRoute
   ApiPhotosLoginRoute: typeof ApiPhotosLoginRoute
   ApiPhotosLogoutRoute: typeof ApiPhotosLogoutRoute
@@ -486,6 +524,20 @@ declare module '@tanstack/react-router' {
       path: ''
       fullPath: '/'
       preLoaderRoute: typeof EnRouteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/rss.xml': {
+      id: '/rss.xml'
+      path: '/rss.xml'
+      fullPath: '/rss.xml'
+      preLoaderRoute: typeof RssDotxmlRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/sitemap.xml': {
+      id: '/sitemap.xml'
+      path: '/sitemap.xml'
+      fullPath: '/sitemap.xml'
+      preLoaderRoute: typeof SitemapDotxmlRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/zh': {
@@ -640,6 +692,13 @@ declare module '@tanstack/react-router' {
       path: '/posts'
       fullPath: '/zh/posts'
       preLoaderRoute: typeof ZhPostsRouteRouteImport
+      parentRoute: typeof ZhRouteRoute
+    }
+    '/zh/rss.xml': {
+      id: '/zh/rss.xml'
+      path: '/rss.xml'
+      fullPath: '/zh/rss.xml'
+      preLoaderRoute: typeof ZhRssDotxmlRouteImport
       parentRoute: typeof ZhRouteRoute
     }
     '/zh/search': {
@@ -847,6 +906,7 @@ interface ZhRouteRouteChildren {
   ZhMdxAnimationsRoute: typeof ZhMdxAnimationsRoute
   ZhMdxDemoRoute: typeof ZhMdxDemoRoute
   ZhMdxInstrumentsRoute: typeof ZhMdxInstrumentsRoute
+  ZhRssDotxmlRoute: typeof ZhRssDotxmlRoute
   ZhSearchRoute: typeof ZhSearchRoute
   ZhIndexRoute: typeof ZhIndexRoute
 }
@@ -861,6 +921,7 @@ const ZhRouteRouteChildren: ZhRouteRouteChildren = {
   ZhMdxAnimationsRoute: ZhMdxAnimationsRoute,
   ZhMdxDemoRoute: ZhMdxDemoRoute,
   ZhMdxInstrumentsRoute: ZhMdxInstrumentsRoute,
+  ZhRssDotxmlRoute: ZhRssDotxmlRoute,
   ZhSearchRoute: ZhSearchRoute,
   ZhIndexRoute: ZhIndexRoute,
 }
@@ -871,6 +932,8 @@ const ZhRouteRouteWithChildren =
 const rootRouteChildren: RootRouteChildren = {
   EnRouteRoute: EnRouteRouteWithChildren,
   ZhRouteRoute: ZhRouteRouteWithChildren,
+  RssDotxmlRoute: RssDotxmlRoute,
+  SitemapDotxmlRoute: SitemapDotxmlRoute,
   ApiPhotosDeleteRoute: ApiPhotosDeleteRoute,
   ApiPhotosLoginRoute: ApiPhotosLoginRoute,
   ApiPhotosLogoutRoute: ApiPhotosLogoutRoute,

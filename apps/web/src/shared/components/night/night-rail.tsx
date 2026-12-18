@@ -1,10 +1,11 @@
 'use client'
 
-import { useRouter, useRouterState } from '@tanstack/react-router'
+import { useRouterState } from '@tanstack/react-router'
 import { Menu, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { localizePath, stripLocale } from '@/i18n/routing'
+import { stripLocale } from '@/i18n/routing'
 import { Link, useLocale, useTranslations } from '@/src/i18n/client'
+import { HTML_LANG } from '@/src/i18n/seo'
 import { cn } from '@/src/shared/utils/cn'
 import { LOCALE_STORAGE_KEY } from './locale'
 import { ThemeToggle } from './theme-toggle'
@@ -31,7 +32,6 @@ export function NightRail({ onNavigate, onClose }: { onNavigate?: () => void; on
   const locale = useLocale()
   const tn = useTranslations('Common.nav')
   const t = useTranslations('Common.rail')
-  const router = useRouter()
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const internalPath = stripLocale(pathname)
   const active = activeKey(internalPath)
@@ -41,14 +41,14 @@ export function NightRail({ onNavigate, onClose }: { onNavigate?: () => void; on
     setMenuOpen(false)
   }, [internalPath])
 
-  const toggleLocale = () => {
-    const nextLocale = locale === 'zh' ? 'en' : 'zh'
+  const nextLocale = locale === 'zh' ? 'en' : 'zh'
+  const nextLocaleLabel = tn('switchLanguage')
+  const rememberLocale = () => {
     try {
       window.localStorage.setItem(LOCALE_STORAGE_KEY, nextLocale)
     } catch {
       // Storage can be unavailable in private contexts; navigation still works.
     }
-    router.navigate({ href: localizePath(internalPath, nextLocale), replace: true })
   }
 
   return (
@@ -59,9 +59,18 @@ export function NightRail({ onNavigate, onClose }: { onNavigate?: () => void; on
         </Link>
         <div className="ni-mobile-actions">
           <ThemeToggle />
-          <button type="button" className="ni-locale" onClick={toggleLocale} aria-label={tn('switchLanguage')}>
+          <Link
+            className="ni-locale"
+            href={internalPath}
+            locale={nextLocale}
+            hrefLang={HTML_LANG[nextLocale]}
+            lang={HTML_LANG[nextLocale]}
+            aria-label={nextLocaleLabel}
+            title={nextLocaleLabel}
+            onClick={rememberLocale}
+          >
             {tn('switchLanguageShort')}
-          </button>
+          </Link>
           <button
             type="button"
             className="ni-menu-toggle"
@@ -114,9 +123,18 @@ export function NightRail({ onNavigate, onClose }: { onNavigate?: () => void; on
       </div>
       <div className="ni-rail-end">
         <div className="ni-rail-prefs">
-          <button type="button" className="ni-locale" onClick={toggleLocale} aria-label={tn('switchLanguage')}>
+          <Link
+            className="ni-locale"
+            href={internalPath}
+            locale={nextLocale}
+            hrefLang={HTML_LANG[nextLocale]}
+            lang={HTML_LANG[nextLocale]}
+            aria-label={nextLocaleLabel}
+            title={nextLocaleLabel}
+            onClick={rememberLocale}
+          >
             {tn('switchLanguageShort')}
-          </button>
+          </Link>
           <ThemeToggle />
         </div>
         <span>N°01</span>

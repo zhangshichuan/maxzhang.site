@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MotionConfig } from 'framer-motion'
 import * as React from 'react'
 import { getLocaleFromPathname } from '@/i18n/routing'
+import { HTML_LANG } from '@/src/i18n/seo'
 import { LOCALE_BOOT_SCRIPT, NightShell, THEME_BOOT_SCRIPT } from '@/src/shared/components/night'
 import { NotFoundPage } from '@/src/shared/components/not-found'
 import '@/src/styles/design-system.css'
@@ -19,6 +20,7 @@ import '@/src/styles/mdx-instruments.css'
  * 只负责 HTML 骨架 + 全局 Query 容器。
  * 所有页面都渲染 Night Instrument shell；语言由 URL 决定：
  * en 为默认语言（无前缀），zh 走 `/zh`，不做浏览器语言自动跳转。
+ * 默认 robots 设为 noindex，公开页面通过 buildSeoHead 覆盖为 index。
  */
 export const Route = createRootRoute({
   head: () => ({
@@ -31,8 +33,12 @@ export const Route = createRootRoute({
       },
       { name: 'theme-color', content: '#0a0e11' },
       { name: 'color-scheme', content: 'dark light' },
+      { name: 'robots', content: 'noindex, nofollow' },
     ],
-    links: [{ rel: 'icon', href: '/favicon.ico' }],
+    links: [
+      { rel: 'icon', href: '/favicon.ico' },
+      { rel: 'apple-touch-icon', href: '/apple-touch-icon.png', sizes: '180x180' },
+    ],
   }),
   shellComponent: RootDocument,
   notFoundComponent: RootNotFound,
@@ -67,7 +73,7 @@ function RootDocument({ children }: { children: React.ReactNode }) {
   }, [locale])
 
   return (
-    <html lang={locale} className="js ni-active" suppressHydrationWarning>
+    <html lang={HTML_LANG[locale]} className="js ni-active" suppressHydrationWarning>
       <head>
         <HeadContent />
         {/* Preferences are resolved before first paint: stored choice, then device. */}

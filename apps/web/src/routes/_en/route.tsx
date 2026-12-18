@@ -1,4 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
+import { getMessage } from '@/src/i18n/messages'
 import { SiteLayout } from '@/src/shared/components'
 
 /**
@@ -10,6 +11,9 @@ export const Route = createFileRoute('/_en')({
   beforeLoad: () => ({ locale: 'en' as const }),
   component: SiteLayout,
   head: () => ({
-    meta: [{ title: 'Max Zhang — Product-minded AI builder' }],
+    meta: [
+      { title: getMessage('en', 'HomePage.meta.title') ?? 'Max Zhang' },
+      { name: 'description', content: getMessage('en', 'HomePage.meta.description') ?? '' },
+    ],
   }),
 })

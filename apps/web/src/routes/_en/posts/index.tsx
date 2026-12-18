@@ -1,6 +1,7 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { loadPostsIndexFn, PostsClient } from '@/src/features/posts'
-import { pageHead } from '@/src/i18n/messages'
+import { getMessage } from '@/src/i18n/messages'
+import { breadcrumbJsonLd, collectionPageJsonLd, pageSeoHead } from '@/src/i18n/seo'
 
 export const Route = createFileRoute('/_en/posts/')({
   validateSearch: (search: Record<string, unknown>) => {
@@ -8,7 +9,23 @@ export const Route = createFileRoute('/_en/posts/')({
     return q ? { q } : {}
   },
   loader: ({ context }) => loadPostsIndexFn({ data: { locale: context.locale } }),
-  head: () => pageHead('en', 'PostsPage'),
+  head: () => {
+    const title = getMessage('en', 'PostsPage.meta.title') ?? 'Notes — Max Zhang'
+    const description = getMessage('en', 'PostsPage.meta.description') ?? ''
+    return pageSeoHead({
+      locale: 'en',
+      path: '/posts',
+      namespace: 'PostsPage',
+      type: 'website',
+      jsonLd: [
+        collectionPageJsonLd('en', { path: '/posts', name: title, description }),
+        breadcrumbJsonLd('en', [
+          { name: getMessage('en', 'Common.nav.home') ?? 'Home', path: '/' },
+          { name: getMessage('en', 'Common.nav.posts') ?? 'Notes', path: '/posts' },
+        ]),
+      ],
+    })
+  },
   component: PostsIndexComponent,
 })
 
