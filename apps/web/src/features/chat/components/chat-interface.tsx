@@ -3,7 +3,7 @@ import { useRouter } from '@tanstack/react-router'
 import { getThumbmark } from '@thumbmarkjs/thumbmarkjs'
 import { MoreVertical, Send } from 'lucide-react'
 import { localizePath } from '@/i18n/routing'
-import { Link, useLocale, useTranslations } from '@/src/i18n/client'
+import { useLocale, useTranslations } from '@/src/i18n/client'
 import { cn } from '@/src/shared/utils/cn'
 import { chatStream } from '@/src/features/chat/server-functions'
 import type { ChatErrorCode } from '@/src/features/chat/services/chat-stream.server'
@@ -444,7 +444,7 @@ export function ChatInterface() {
         finalizeCurrent()
       } catch (error) {
         // 上游/网络失败是预期状态，用 warn 记录，避免在控制台留下 error。
-        console.warn('Night banquet request failed:', error)
+        console.warn('Long table request failed:', error)
         finalizeCurrent()
         showError('UPSTREAM_ERROR')
       } finally {
@@ -628,23 +628,28 @@ export function ChatInterface() {
                   </div>
                   <p className="ch-empty-text">{t('emptyText')}</p>
                   <div className="ch-starters">
-                    {(['starter1', 'starter2', 'starter3'] as const).map((key) => (
-                      <button
-                        key={key}
-                        type="button"
-                        className="ch-starter"
-                        onClick={() => {
-                          setInput(t(key))
-                          inputRef.current?.focus()
-                        }}
-                      >
-                        {t(key)}
-                      </button>
-                    ))}
+                    {guests.slice(0, 3).map((id) => {
+                      const guest = getGuest(id)
+                      const starter = localizedText(guest.starter, locale)
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          className="ch-starter"
+                          onClick={() => {
+                            setInput(starter)
+                            inputRef.current?.focus()
+                          }}
+                        >
+                          <span className="ch-mono ch-starter-name">{guestName(guest, locale, true)}</span>
+                          <span>{starter}</span>
+                        </button>
+                      )
+                    })}
                   </div>
                   <div className="ch-empty-meta">
                     <span className="ch-mono">{t('privacyShort')}</span>
-                    <span className="ch-mono">{t('localOnly')}</span>
+                    <span className="ch-mono">{t('disclaimer')}</span>
                   </div>
                 </div>
               )}
@@ -666,7 +671,6 @@ export function ChatInterface() {
                             <GuestMark guest={guest} size="sm" />
                             <span className="ch-msg-name">{guestName(guest, locale, true)}</span>
                             <span className="ch-mono ch-msg-field">{localizedText(guest.field, locale)}</span>
-                            <span className="ch-mono ch-msg-ai">{t('aiTag')}</span>
                             {isLive && <span className="ch-mono ch-msg-live">{t('speaking')}</span>}
                           </span>
                         ) : (
@@ -766,7 +770,7 @@ export function ChatInterface() {
 
               {messages.length === 0 && (
                 <p className="ch-privacy">
-                  {t('privacyNote')} <Link href="/about">{t('privacySource')}</Link>
+                  {t('privacyNote')} {t('disclaimer')}
                 </p>
               )}
 

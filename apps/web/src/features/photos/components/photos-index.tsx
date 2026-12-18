@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { PhotoWorkSummary } from '@/src/features/photos/model'
 import { parsePhotoHash, photoHash } from '@/src/features/photos/model/photo-hash'
-import { useLocale, useTranslations } from '@/src/i18n/client'
+import { Link, useLocale, useTranslations } from '@/src/i18n/client'
 import { PhotoLightbox } from './photo-lightbox'
 
 interface PhotosIndexProps {
@@ -160,13 +160,16 @@ export function PhotosIndex({ works }: PhotosIndexProps) {
               </button>
             ))}
           </div>
-
-          <div className="ni-status" style={{ marginTop: 20 }}>
-            <span className="ni-status-count">{t('archiveFooter', { author: t('author') })}</span>
-            <span className="ni-status-count">{t('rangeFooter', { range })}</span>
-          </div>
         </section>
       )}
+
+      <div className="ni-status" style={{ marginTop: 20 }}>
+        <span className="ni-status-count">{t('archiveFooter', { author: t('author') })}</span>
+        <Link className="ni-section-link" href="/admin">
+          {t('manage')} ↗
+        </Link>
+        <span className="ni-status-count">{t('rangeFooter', { range })}</span>
+      </div>
 
       <PhotoLightbox slug={activeSlug} locale={locale} onClose={close} />
     </div>

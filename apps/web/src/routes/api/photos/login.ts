@@ -45,6 +45,10 @@ export const Route = createFileRoute('/api/photos/login')({
           })
         }
 
+        if (!process.env.ADMIN_PASSWORD) {
+          return new Response(JSON.stringify({ error: 'not_configured' }), { status: 503, headers: jsonHeaders })
+        }
+
         if (!verifyPassword(body.password ?? '')) {
           await recordLoginAttempt(request, false).catch(() => {})
           // 失败响应人为延迟，拖慢自动化爆破。

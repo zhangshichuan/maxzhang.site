@@ -14,16 +14,10 @@ interface TimelineItem {
   note: string
 }
 
-interface Capability {
-  title: string
-  body: string
-}
-
 export function AboutPage() {
   const t = useTranslations('AboutPage')
   const intro = t.raw<string[]>('intro') ?? []
   const facts = t.raw<Fact[]>('facts') ?? []
-  const capabilities = t.raw<Capability[]>('capabilities') ?? []
   const timeline = t.raw<TimelineItem[]>('timeline') ?? []
 
   return (
@@ -64,28 +58,9 @@ export function AboutPage() {
         </figure>
       </section>
 
-      <section className="ni-section" aria-labelledby="ni-about-capabilities-title">
-        <header className="ni-section-head">
-          <span className="ni-index ni-mono">02</span>
-          <h2 id="ni-about-capabilities-title">{t('capabilitiesTitle')}</h2>
-          <span className="ni-section-link" aria-hidden="true">
-            {t('capabilitiesMeta')}
-          </span>
-        </header>
-        <div className="ni-principles">
-          {capabilities.map((item, index) => (
-            <div className="ni-principle" key={item.title}>
-              <span className="ni-index ni-mono">{String(index + 1).padStart(2, '0')}</span>
-              <h3>{item.title}</h3>
-              <p>{item.body}</p>
-            </div>
-          ))}
-        </div>
-      </section>
-
       <section className="ni-section" aria-labelledby="ni-about-facts-title">
         <header className="ni-section-head">
-          <span className="ni-index ni-mono">03</span>
+          <span className="ni-index ni-mono">02</span>
           <h2 id="ni-about-facts-title">{t('factsTitle')}</h2>
           <span className="ni-section-link" aria-hidden="true">
             {t('factsCount', { facts: facts.length, entries: timeline.length })}
@@ -124,7 +99,7 @@ export function AboutPage() {
 
       <section className="ni-section" id="contact" aria-labelledby="ni-about-contact-title">
         <header className="ni-section-head">
-          <span className="ni-index ni-mono">04</span>
+          <span className="ni-index ni-mono">03</span>
           <h2 id="ni-about-contact-title">{t('contactLabel')}</h2>
           <span className="ni-section-link" aria-hidden="true">
             {t('contactEmail')}

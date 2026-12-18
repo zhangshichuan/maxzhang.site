@@ -1,19 +1,11 @@
-import { createFileRoute } from '@tanstack/react-router'
-import { getAllPostsWithViewsFn, SearchClient } from '@/src/features/posts'
-import { pageHead } from '@/src/i18n/messages'
+import { createFileRoute, redirect } from '@tanstack/react-router'
 
 export const Route = createFileRoute('/zh/search')({
   validateSearch: (search: Record<string, unknown>) => {
     const q = typeof search.q === 'string' ? search.q : ''
     return q ? { q } : {}
   },
-  loader: ({ context }) => getAllPostsWithViewsFn({ data: { locale: context.locale } }),
-  head: () => pageHead('zh', 'SearchPage'),
-  component: SearchComponent,
+  beforeLoad: ({ search }) => {
+    throw redirect({ to: '/zh/posts', search: search.q ? { q: search.q } : {} })
+  },
 })
-
-function SearchComponent() {
-  const posts = Route.useLoaderData()
-  const search = Route.useSearch()
-  return <SearchClient posts={posts} initialSearch={search} />
-}

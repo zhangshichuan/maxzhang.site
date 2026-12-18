@@ -5,18 +5,7 @@ import { stripLocale } from '@/i18n/routing'
 import { useTranslations } from '@/src/i18n/client'
 
 type Section =
-  | 'home'
-  | 'posts'
-  | 'article'
-  | 'about'
-  | 'photos'
-  | 'search'
-  | 'chat'
-  | 'admin'
-  | 'login'
-  | 'demo'
-  | 'motion'
-  | 'instruments'
+  'home' | 'posts' | 'article' | 'about' | 'photos' | 'chat' | 'admin' | 'login' | 'demo' | 'motion' | 'instruments'
 
 function getSection(internalPath: string): Section {
   if (internalPath === '/') return 'home'
@@ -24,7 +13,7 @@ function getSection(internalPath: string): Section {
   if (internalPath.startsWith('/posts/')) return 'article'
   if (internalPath === '/about') return 'about'
   if (internalPath === '/photos') return 'photos'
-  if (internalPath === '/search') return 'search'
+  if (internalPath === '/search') return 'posts'
   if (internalPath === '/chat') return 'chat'
   if (internalPath === '/admin') return 'admin'
   if (internalPath === '/login') return 'login'

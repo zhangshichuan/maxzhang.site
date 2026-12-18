@@ -1,8 +1,8 @@
-// 夜宴聊天服务
+// 长桌聊天服务
 //
 // 接收 web 端的完整消息历史与宾客名单（{messages, guests}），按顺序让每位
 // 宾客调用 DeepSeek（deepseek-v4-flash，关闭思考模式），把上游 SSE 中的
-// delta.content 翻译成夜宴自己的事件流，交给 web 端逐段渲染。
+// delta.content 翻译成长桌自己的事件流，交给 web 端逐段渲染。
 //
 // 事件格式（每行一条 data: JSON）：
 //
@@ -670,7 +670,7 @@ func writeCommentReply(w http.ResponseWriter, reply string) {
 
 var errCommentReplyBudget = errors.New("comment reply daily budget exhausted")
 
-// 批注回复和夜宴共用 CHAT_DAILY_BUDGET_CHARS、DEEPSEEK_DAILY_LIMIT 与并发闸门。
+// 批注回复和长桌共用 CHAT_DAILY_BUDGET_CHARS、DEEPSEEK_DAILY_LIMIT 与并发闸门。
 // 先按最坏情况预留，再按输入加实际输出结算。
 func estimateCommentReplyChars(messages []map[string]string) int64 {
 	return messagesRunes(messages) + int64(maxCommentReplyTokens*3)
@@ -950,7 +950,7 @@ func main() {
 	quota.load(cfg.stateFile)
 	port := envOr("PORT", defaultPort)
 	log.Printf(
-		"夜宴聊天服务 listening on :%s (budget=%d chars/day, concurrency=%d)",
+		"长桌聊天服务 listening on :%s (budget=%d chars/day, concurrency=%d)",
 		port,
 		cfg.dailyBudgetChars,
 		cfg.maxConcurrency,

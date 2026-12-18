@@ -14,7 +14,6 @@ export function NightFooter() {
           <Link href="/posts">{tn('posts')}</Link>
           <Link href="/photos">{tn('photos')}</Link>
           <Link href="/about">{tn('about')}</Link>
-          <Link href="/search">{tn('search')}</Link>
         </nav>
         <span>
           <a href="https://github.com/zhangshichuan" target="_blank" rel="noreferrer">

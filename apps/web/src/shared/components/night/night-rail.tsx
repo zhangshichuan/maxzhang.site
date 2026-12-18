@@ -15,7 +15,6 @@ const NAV_ITEMS = [
   { index: '03', key: 'photos', href: '/photos' },
   { index: '04', key: 'chat', href: '/chat' },
   { index: '05', key: 'about', href: '/about' },
-  { index: '06', key: 'search', href: '/search' },
 ] as const
 
 function activeKey(internalPath: string): string {
@@ -23,7 +22,7 @@ function activeKey(internalPath: string): string {
   if (internalPath.startsWith('/posts')) return 'posts'
   if (internalPath.startsWith('/photos')) return 'photos'
   if (internalPath.startsWith('/about')) return 'about'
-  if (internalPath.startsWith('/search')) return 'search'
+  if (internalPath.startsWith('/search')) return 'posts'
   if (internalPath.startsWith('/chat')) return 'chat'
   return ''
 }

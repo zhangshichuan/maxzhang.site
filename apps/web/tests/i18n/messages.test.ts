@@ -64,7 +64,7 @@ describe('message catalogs', () => {
   })
 
   it('keeps every page namespace backed by SEO metadata', () => {
-    const pages = ['HomePage', 'AboutPage', 'PostsPage', 'SearchPage', 'PhotosPage', 'Chat']
+    const pages = ['HomePage', 'AboutPage', 'PostsPage', 'PhotosPage', 'Chat']
     const missing = pages.flatMap((page) =>
       ['title', 'description'].filter((field) => !enMessages.has(`${page}.meta.${field}`)),
     )

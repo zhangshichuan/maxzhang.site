@@ -1,18 +1,19 @@
 import { ArrowRight, Loader2, Lock } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { useLocale, useTranslations } from '@/src/i18n/client'
+import { Link, useLocale, useTranslations } from '@/src/i18n/client'
 import { localizePath } from '@/i18n/routing'
 
 /**
  * 管理登录页 — Night Instrument 私有入口
  *
- * 已登录：显示“前往摄影页”与“退出登录”（保留跳转逻辑）；
- * 未登录：口令表单，失败次数过多时展示锁定倒计时。
+ * 已登录：直接跳管理后台；未登录：口令表单，失败次数过多时展示锁定倒计时。
+ * 后台口令未配置时明确提示配置方式，而不是笼统报「口令错误」。
  */
 export function AdminLoginPage() {
   const t = useTranslations('AdminPage')
   const locale = useLocale()
   const [checking, setChecking] = useState(true)
+  const [configured, setConfigured] = useState(true)
   const [password, setPassword] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -21,7 +22,8 @@ export function AdminLoginPage() {
   useEffect(() => {
     fetch('/api/photos/status')
       .then((response) => response.json())
-      .then((data) => {
+      .then((data: { admin?: boolean; configured?: boolean }) => {
+        if (data.configured === false) setConfigured(false)
         if (data.admin) {
           window.location.replace(localizePath('/admin', locale))
           return
@@ -43,7 +45,10 @@ export function AdminLoginPage() {
         headers: { 'x-admin-request': '1', 'Content-Type': 'application/json' },
         body: JSON.stringify({ password }),
       })
-      const data = (await response.json().catch(() => ({}))) as { error?: string; retryAfter?: number }
+      const data = (await response.json().catch(() => ({}))) as {
+        error?: string
+        retryAfter?: number
+      }
       if (response.ok) {
         window.location.href = localizePath('/admin', locale)
         return
@@ -54,7 +59,8 @@ export function AdminLoginPage() {
       } else if (response.status === 403) {
         setError(t('ipNotAllowed'))
       } else if (response.status === 503) {
-        setError(t('unavailable'))
+        if (data.error === 'not_configured') setConfigured(false)
+        setError(data.error === 'not_configured' ? t('notConfigured') : t('unavailable'))
       } else {
         setError(t('wrongPassword'))
       }
@@ -112,8 +118,8 @@ export function AdminLoginPage() {
 
         <label className="ni-field" htmlFor="ni-password">
           <span className="ni-field-label">
-            <span>Passphrase</span>
-            <span>Required</span>
+            <span>{t('passphrase')}</span>
+            <span>{t('required')}</span>
           </span>
           <input
             id="ni-password"
@@ -128,6 +134,11 @@ export function AdminLoginPage() {
           />
         </label>
 
+        {!configured && !error && (
+          <div className="ni-dialog-error" role="alert">
+            {t('notConfigured')}
+          </div>
+        )}
         {error && (
           <div className="ni-dialog-error" role="alert">
             {error}
@@ -143,6 +154,10 @@ export function AdminLoginPage() {
           )}
           {submitting ? t('submitting') : t('submit')}
         </button>
+
+        <Link className="ni-section-link" href="/photos">
+          ← {t('backToPhotos')}
+        </Link>
 
         <div className="ni-auth-foot" aria-hidden="true">
           <span>Max Zhang</span>

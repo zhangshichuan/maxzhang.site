@@ -229,8 +229,8 @@ func TestStreamProxiesDeepSeek(t *testing.T) {
 	if !ok || system["role"] != "system" || !strings.Contains(system["content"].(string), "查理·芒格") {
 		t.Fatalf("system message = %v", messages[0])
 	}
-	if !strings.Contains(system["content"].(string), "夜宴") {
-		t.Fatalf("system message should contain the banquet rules")
+	if !strings.Contains(system["content"].(string), "长桌") {
+		t.Fatalf("system message should contain the table rules")
 	}
 }
 
