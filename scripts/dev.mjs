@@ -6,6 +6,8 @@
  *   - Web 开发服务器（Vite + TanStack Start，:3000）
  *   - TTS 服务（uv + uvicorn，:8001，自动热重载）
  *   - 夜宴聊天服务（go run .，:9000）
+ *   - 摄影存储服务（Storage，:9001）
+ *   - AI 资讯服务（go run .，:9002）
  *
  * 环境变量按服务放在各自目录的 .env（均被 gitignore），
  * 示例文件见各服务目录下的 .env.example。
@@ -25,6 +27,7 @@ const clean = args.has('--clean')
 const skipTts = args.has('--skip-tts')
 const skipChat = args.has('--skip-chat')
 const skipStorage = args.has('--skip-storage')
+const skipNews = args.has('--skip-news')
 
 const children = []
 let stopping = false
@@ -33,6 +36,7 @@ const TAG_COLORS = {
   tts: 36,
   chat: 35,
   storage: 32,
+  news: 31,
   web: 34,
   dev: 33,
 }
@@ -225,6 +229,19 @@ function startChat() {
   start('chat', 'go', ['run', '.'], { cwd: chatDir, env })
 }
 
+function startNews() {
+  if (!hasBin('go', ['version'])) {
+    log('dev', '未安装 Go，跳过 AI 资讯服务')
+    return
+  }
+  const fileEnv = envFromFiles(['apps/services/news/.env'])
+  const env = mergeEnv(process.env, fileEnv)
+  if (!env.NEWS_DATA_FILE) env.NEWS_DATA_FILE = path.join(root, 'tmp', 'news-dev.json')
+  const newsDir = path.join(root, 'apps/services/news')
+  log('news', '正在启动（go run . :9002）…')
+  start('news', 'go', ['run', '.'], { cwd: newsDir, env })
+}
+
 function startStorage() {
   const fileEnv = envFromFiles(['apps/services/storage/.env'])
   const env = mergeEnv(process.env, fileEnv)
@@ -294,17 +311,21 @@ async function main() {
     if (!skipTts) await killPort(8001, 'TTS')
     if (!skipChat) await killPort(9000, '聊天')
     if (!skipStorage) await killPort(9001, '存储')
+    if (!skipNews) await killPort(9002, '资讯')
     if (!skipTts) startTts()
     if (!skipChat) startChat()
     if (!skipStorage) startStorage()
+    if (!skipNews) startNews()
     await startWeb()
   } else {
     if (!skipTts) await killPort(8001, 'TTS')
     if (!skipChat) await killPort(9000, '聊天')
     if (!skipStorage) await killPort(9001, '存储')
+    if (!skipNews) await killPort(9002, '资讯')
     if (!skipTts) startTts()
     if (!skipChat) startChat()
     if (!skipStorage) startStorage()
+    if (!skipNews) startNews()
     log('dev', 'services-only 模式：Web 未启动，Ctrl+C 退出')
   }
 
@@ -313,11 +334,13 @@ async function main() {
     if (!skipTts) log('dev', '  TTS  : http://localhost:8001/healthz')
     if (!skipChat) log('dev', '  Chat : http://localhost:9000/healthz')
     if (!skipStorage) log('dev', '  Storage : http://localhost:9001/healthz')
+    if (!skipNews) log('dev', '  News : http://localhost:9002/healthz')
   } else {
     log('dev', '  Web  : http://localhost:3000')
     if (!skipTts) log('dev', '  TTS  : http://localhost:8001/healthz')
     if (!skipChat) log('dev', '  Chat : http://localhost:9000/healthz')
     if (!skipStorage) log('dev', '  Storage : http://localhost:9001/healthz')
+    if (!skipNews) log('dev', '  News : http://localhost:9002/healthz')
   }
   log('dev', '按 Ctrl+C 一键停止全部服务')
 }

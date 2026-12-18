@@ -96,6 +96,22 @@ function MdxPre({ children, ...props }: React.ComponentPropsWithoutRef<'pre'>) {
   return <CodeBlock {...props}>{children}</CodeBlock>
 }
 
+function MdxLink({ href, children, ...props }: React.ComponentPropsWithoutRef<'a'>) {
+  if (typeof href === 'string' && /^https?:\/\//i.test(href)) {
+    return (
+      <a href={href} {...props} target="_blank" rel="noopener noreferrer">
+        {children}
+      </a>
+    )
+  }
+
+  return (
+    <a href={href} {...props}>
+      {children}
+    </a>
+  )
+}
+
 function ScrollTable(props: React.ComponentPropsWithoutRef<'table'>) {
   return (
     <div className="table-scroll">
@@ -169,6 +185,7 @@ export const mdxComponents = {
   RagFailureModesAnimation,
   RagEvaluationLoopAnimation,
   SignalFusionAnimation,
+  a: MdxLink,
   h2: HeadingAnchor,
   pre: MdxPre,
   table: ScrollTable,

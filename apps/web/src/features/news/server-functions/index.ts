@@ -1,0 +1,1 @@
+export { getHomeNewsFn } from './news'

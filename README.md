@@ -14,6 +14,7 @@ Max 的个人技术网站：中英双语技术文章、评论与阅读统计、�
 - **TTS**：`apps/services/tts`（FastAPI + edge-tts，依赖用 uv 管理），按内容哈希缓存、流式返回 MP3
 - **夜宴**：`apps/services/chat`（Go 标准库 + DeepSeek，事件流式转发、无状态），14 位已蒸馏人物的提示词见 `apps/services/chat/personas/`
 - **摄影存储**：`apps/services/storage`（NestJS + sharp，Provider 抽象），v1 用服务器本地磁盘适配器，七牛适配器保留待接入
+- **AI 资讯**：`apps/services/news`（Go 标准库），每天定时抓取公开 RSS/Atom 源并按模型、工具、具身智能、行业动态分类，首页 Hero 下方展示信息流
 - **部署**：Docker Compose 多服务编排，GitHub Actions 在 push `main` 时自动构建部署
 
 ## 目录结构
@@ -32,6 +33,7 @@ apps/
     tts/             # FastAPI + edge-tts 流式语音服务（uv 管理）
     chat/            # Go 夜宴聊天服务（DeepSeek 流式转发，端口 9000）
     storage/         # NestJS 图片加工与对象存储服务（Provider 抽象，v1 本地磁盘，端口 9001）
+    news/            # Go AI 资讯抓取服务（公开 RSS/Atom 定时抓取，端口 9002）
 docs/
   adr/               # 架构决策记录
 ```
@@ -42,23 +44,24 @@ docs/
 
 ```bash
 pnpm install        # 安装依赖（postinstall 自动 prisma generate）
-pnpm dev            # 一键拉起 Web + TTS + 聊天服务
+pnpm dev            # 一键拉起 Web + TTS + 聊天 + 存储 + 资讯服务
 ```
 
-`pnpm dev` 会通过 `scripts/dev.mjs` 同时启动四部分：
+`pnpm dev` 会通过 `scripts/dev.mjs` 同时启动五部分：
 
 - **Web**：Vite + TanStack Start 开发服务器（http://localhost:3000，热更新）；
 - **TTS**：`uv run uvicorn app.main:app --port 8001 --reload`，自动热重载；
 - **聊天**：`go run .`（:9000），需要 `DEEPSEEK_API_KEY`，写入 `apps/services/chat/.env` 即可（`.env` 优先于环境变量，避免残留 key 干扰）。
 - **存储**：`pnpm --filter storage dev`（:9001），`STORAGE_API_KEY` 与 `PHOTOS_DIR` 写在 `apps/services/storage/.env`。
+- **资讯**：`go run .`（:9002），默认每 24 小时抓取一次公开 AI 资讯源，状态文件默认写入 `tmp/news-dev.json`；可通过 `apps/services/news/.env` 覆盖端口、周期与数据文件。
 
-启动前脚本会自动清理 3000 / 8001 / 9000 / 9001 上的残留进程（先优雅 SIGTERM，1 秒后仍占用再 SIGKILL），避免上次没退干净的旧实例占住端口。
+启动前脚本会自动清理 3000 / 8001 / 9000 / 9001 / 9002 上的残留进程（先优雅 SIGTERM，1 秒后仍占用再 SIGKILL），避免上次没退干净的旧实例占住端口。
 
 常用变体：
 
 ```bash
 pnpm dev:web          # 只起 Web
-pnpm dev:services     # 只起 TTS + 聊天，方便单独联调后端
+pnpm dev:services     # 只起 TTS + 聊天 + 存储 + 资讯，方便单独联调后端
 pnpm dev:clean        # 清理 TanStack/Vite 缓存后启动（遇到 Invalid server function ID 等脏状态时用）
 pnpm dev:otel         # 起可观测性全家桶（Collector/Jaeger/Prometheus/Grafana/Loki）
 pnpm dev:otel:stop    # 停掉可观测性全家桶
@@ -68,20 +71,21 @@ pnpm dev:otel:stop    # 停掉可观测性全家桶
 
 环境变量按服务放各自的 `.env`（均已被 gitignore，示例文件见各目录下的 `.env.example`）：
 
-- `apps/web/.env`：`DATABASE_URL`、`PUSH_API_KEY`（可选 `TTS_BASE_URL`、`CHAT_BASE_URL`），由 Vite/Nitro 开发时自动读取；
+- `apps/web/.env`：`DATABASE_URL`、`PUSH_API_KEY`（可选 `TTS_BASE_URL`、`CHAT_BASE_URL`、`STORAGE_BASE_URL`、`NEWS_BASE_URL`），由 Vite/Nitro 开发时自动读取；
 - `apps/services/chat/.env`：`DEEPSEEK_API_KEY`、`DEEPSEEK_MODEL`、`DEEPSEEK_BASE_URL` 等，由 `scripts/dev.mjs` 读取并注入 `go run .`（**`.env` 优先于环境变量**，避免终端/父进程残留的旧 key 覆盖服务配置）；
 - `apps/services/tts/.env`：`TTS_CACHE_DIR` 等可选配置，由 `scripts/dev.mjs` 注入。
 - `apps/services/storage/.env`：`STORAGE_API_KEY`、`STORAGE_PROVIDER=local`、`PHOTOS_DIR` 等，由 `scripts/dev.mjs` 注入。
+- `apps/services/news/.env`：`NEWS_REFRESH_HOURS`、`NEWS_MAX_ITEMS`、`NEWS_DATA_FILE`、`NEWS_REFRESH_TOKEN` 等可选配置，由 `scripts/dev.mjs` 注入。
 
-Web 默认访问 `http://localhost:8001` 的 TTS 服务、`http://localhost:9000` 的聊天服务与 `http://localhost:9001` 的存储服务。生产环境不读取 `.env`，密钥由部署平台/CI 注入。
+Web 默认访问 `http://localhost:8001` 的 TTS 服务、`http://localhost:9000` 的聊天服务、`http://localhost:9001` 的存储服务与 `http://localhost:9002` 的资讯服务。生产环境不读取 `.env`，密钥由部署平台/CI 注入。
 
 ## 常用命令
 
 | 命令                                     | 说明                                                            |
 | ---------------------------------------- | --------------------------------------------------------------- |
-| `pnpm dev`                               | 一键拉起 Web + TTS + 聊天                                       |
+| `pnpm dev`                               | 一键拉起 Web + TTS + 聊天 + 存储 + 资讯                         |
 | `pnpm dev:web`                           | 只起 Web 开发服务器（:3000）                                    |
-| `pnpm dev:services`                      | 只起 TTS（:8001）+ 聊天（:9000）                                |
+| `pnpm dev:services`                      | 只起 TTS（:8001）+ 聊天（:9000）+ 存储（:9001）+ 资讯（:9002）  |
 | `pnpm dev:otel` / `pnpm dev:otel:stop`   | 起 / 停可观测性全家桶                                           |
 | `pnpm build`                             | 生成 MDX → 构建 `.output` → 类型检查                            |
 | `pnpm start`                             | 运行生产服务（`node .output/server/index.mjs`）                 |
@@ -90,6 +94,7 @@ Web 默认访问 `http://localhost:8001` 的 TTS 服务、`http://localhost:9000
 | `pnpm test` / `pnpm test:watch`          | Vitest 单次 / 监听                                              |
 | `pnpm db:migrate` / `pnpm db:studio`     | Prisma 迁移 / 可视化数据库                                      |
 | `cd apps/services/chat && go test ./...` | Go 聊天服务测试                                                 |
+| `cd apps/services/news && go test ./...` | Go 资讯服务测试                                                 |
 
 提交时 Husky 的 pre-commit 只对已暂存文件运行 ESLint/Prettier（`lint-staged`），不会格式化或暂存工作区里的无关修改。
 
@@ -135,14 +140,23 @@ Web 默认访问 `http://localhost:8001` 的 TTS 服务、`http://localhost:9000
 - **错误码**：`BUSY`（同指纹/IP 已有流）、`SERVICE_BUSY`（全局并发满）、`DAILY_LIMIT`（单客户端点数用完）、`SERVICE_DAILY_LIMIT`（全局预算/请求量用完）。页面显示 `Quota 已用 / 100` 和「每轮 N 点额度」。
 - 详细设计与取舍见 `docs/adr/0016-chat-quota-and-abuse-guards.md`。如果出现持续攻击，优先在 Cloudflare/WAF 层加人机验证，或临时调低全局预算/并发。
 
+## 首页 AI 资讯
+
+- 首页只保留 Hero 与人员卡片，下方为 AI 资讯信息流，按 `models` / `tools` / `embodied` / `industry` 分类，支持前端筛选。
+- `apps/services/news` 每天定时抓取公开的 RSS/Atom 源（OpenAI、Google DeepMind、Google AI、Hugging Face、TechCrunch AI、The Verge AI、MIT Technology Review、Ars Technica AI、TechCrunch Robotics、IEEE Spectrum Robotics、量子位），解析后按标题与摘要关键词粗分类、按链接去重、按发布时间排序，最多保留 120 条（30 天）。
+- 资讯只保存标题、短摘要、来源、发布时间与原文链接，首页标题都指向原始出处；抓取失败会保留上一次成功的数据，单源失败记录在 healthz 的 `lastError`/`failedFeeds` 中。
+- 微服务接口：`GET /healthz`、`GET /api/news?limit=30&category=models`、`POST /api/news/refresh`（配置 `NEWS_REFRESH_TOKEN` 后需携带 `Authorization: Bearer <token>` 或 `X-Refresh-Token`）。
+- Web 端通过 `NEWS_BASE_URL`（默认 `http://localhost:9002`）在服务端读取并做 4.5 秒超时兜底；资讯服务不可用时首页仍正常渲染 Hero，并显示暂不可用提示。
+
 ## 部署
 
-`docker compose up -d` 编排四个服务：
+`docker compose up -d` 编排五个服务：
 
 - `app`：TanStack Start 应用（:3000），SQLite 数据卷 `sqlite_data`
 - `tts`：语音合成服务（仅内网），音频缓存卷 `tts_data`（30 天 / 1GB 自动清理）
 - `chat`：夜宴聊天服务（仅内网，:9000），需注入 `DEEPSEEK_API_KEY`，模型默认 `deepseek-v4-flash`
 - `storage`：摄影存储服务（仅内网，:9001），展示副本卷 `photos_data`，需注入 `STORAGE_API_KEY`、`ADMIN_PASSWORD`
+- `news`：AI 资讯服务（仅内网，:9002），缓存与抓取状态卷 `news_data`，首次启动后自动抓取，之后每天刷新
 
 push `main` 后 GitHub Actions 自动执行：构建 → 打包源码 → SCP 到服务器 → `docker compose build` → 迁移 → 重启。
 

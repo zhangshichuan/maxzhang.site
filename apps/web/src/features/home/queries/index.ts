@@ -1,1 +1,0 @@
-export { getFeaturedPosts } from './home'

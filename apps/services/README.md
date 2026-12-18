@@ -4,6 +4,8 @@
 
 - `tts/` — 流式语音合成服务（FastAPI + edge-tts，依赖用 uv 管理）
 - `chat/` — 夜宴聊天服务（Go 标准库，转发 DeepSeek，端口 9000；人物提示词在 `chat/personas/`）
+- `storage/` — 摄影图片加工与对象存储服务（NestJS + sharp，端口 9001）
+- `news/` — AI 资讯抓取服务（Go 标准库，每天定时抓取公开 RSS/Atom 源，端口 9002）
 
 ## 约定
 

@@ -12,17 +12,17 @@ Contributor guide for the Max Zhang personal-site monorepo. Deeper references: `
 - Alias `@/*` maps to `apps/web/*`: imports are `@/src/features/...`, `@/i18n/routing`, `@/messages/en.json`.
 - Content: `apps/web/articles/{en,zh}/*.mdx`, paired by slug. Required frontmatter: `title`, `date`, `summary`, `tags`, `category` (`Frontend` | `Backend` | `DevOps` | `AI`), `author`. Optional: `updated`, `aiAssisted`. Writing is published immediately. MDX is compiled into gitignored `src/features/posts/generated/`.
 - Article components are injected from `apps/web/src/shared/components/mdx/`; the authoring reference is `docs/mdx-components.md`. Prefer these components over one-off visuals for a single article.
-- Backends: `apps/services/tts` (FastAPI + edge-tts, :8001), `apps/services/chat` (Go stdlib + DeepSeek, :9000), `apps/services/storage` (NestJS + sharp, :9001).
+- Backends: `apps/services/tts` (FastAPI + edge-tts, :8001), `apps/services/chat` (Go stdlib + DeepSeek, :9000), `apps/services/storage` (NestJS + sharp, :9001), `apps/services/news` (Go stdlib, daily RSS/Atom AI news, :9002).
 
 ## Commands
 
 - Requires Node 22+, pnpm 10, Python 3.12+/uv, Go 1.22+.
 - Setup: copy `apps/web/.env.example` to `apps/web/.env` before `pnpm install`; postinstall runs `prisma generate` and needs `DATABASE_URL`.
 - First run: `pnpm db:migrate` creates `apps/web/prisma/dev.db`. `pnpm dev` warns but does not migrate.
-- `pnpm dev` — `scripts/dev.mjs` starts Web :3000, TTS :8001, chat :9000, storage :9001. It kills whatever already holds those ports; missing `uv`/`go` skips that service. Variants: `pnpm dev:web`, `pnpm dev:services`, `pnpm dev:otel`; use `pnpm dev:clean` when Vite/TanStack cache causes stale "Invalid server function ID" errors.
+- `pnpm dev` — `scripts/dev.mjs` starts Web :3000, TTS :8001, chat :9000, storage :9001, news :9002. It kills whatever already holds those ports; missing `uv`/`go` skips that service. Variants: `pnpm dev:web`, `pnpm dev:services`, `pnpm dev:otel`; use `pnpm dev:clean` when Vite/TanStack cache causes stale "Invalid server function ID" errors.
 - `pnpm build` — generate MDX → Vite build → `tsc --noEmit`; `pnpm start` serves `.output/`. Quick typecheck: `pnpm lint:tsc` (also regenerates MDX).
 - `pnpm lint` is check-only: tsc → eslint → prettier --check → prisma format --check. `pnpm format` applies fixes. Husky's pre-commit runs `lint-staged` on staged files only; it never runs `git add -u`.
-- Tests: `pnpm test` / `pnpm test:watch`. Single file: `pnpm --filter web exec vitest run tests/features/posts/queries/posts.test.ts`. Go: `cd apps/services/chat && go test ./...`. Storage has no tests; run `pnpm --filter storage typecheck`.
+- Tests: `pnpm test` / `pnpm test:watch`. Single file: `pnpm --filter web exec vitest run tests/features/posts/queries/posts.test.ts`. Go: `cd apps/services/chat && go test ./...` or `cd apps/services/news && go test ./...`. Storage has no tests; run `pnpm --filter storage typecheck`.
 
 ## Temporary Files
 
