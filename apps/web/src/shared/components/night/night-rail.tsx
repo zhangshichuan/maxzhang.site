@@ -2,7 +2,7 @@
 
 import { useRouterState } from '@tanstack/react-router'
 import { Menu, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { stripLocale } from '@/i18n/routing'
 import { Link, useLocale, useTranslations } from '@/src/i18n/client'
 import { HTML_LANG } from '@/src/i18n/seo'
@@ -37,84 +37,9 @@ export function NightRail({ onNavigate, onClose }: { onNavigate?: () => void; on
   const internalPath = stripLocale(pathname)
   const active = activeKey(internalPath)
   const [menuOpen, setMenuOpen] = useState(false)
-  const navRef = useRef<HTMLElement>(null)
-
   useEffect(() => {
     setMenuOpen(false)
   }, [internalPath])
-
-  // Line-sidebar proximity: nav items brighten and slide as the pointer passes near the rail.
-  useEffect(() => {
-    const navEl = navRef.current
-    if (!navEl) return
-
-    const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
-    const wideQuery = window.matchMedia('(min-width: 1121px)')
-    let frame = 0
-    let pointer: { x: number; y: number } | null = null
-    let active = false
-    const links = Array.from(navEl.querySelectorAll<HTMLElement>('a'))
-
-    const clear = () => {
-      if (!active) return
-      active = false
-      links.forEach((link) => link.style.setProperty('--nav-near', '0'))
-    }
-
-    const apply = () => {
-      frame = 0
-      if (!pointer || !wideQuery.matches || motionQuery.matches) {
-        clear()
-        return
-      }
-      const { x, y } = pointer
-      const navRect = navEl.getBoundingClientRect()
-      const dx = x > navRect.right + 90 ? x - (navRect.right + 90) : 0
-      if (dx > 120) {
-        clear()
-        return
-      }
-      active = true
-      links.forEach((link) => {
-        const rect = link.getBoundingClientRect()
-        const dy = Math.abs(y - (rect.top + rect.height / 2))
-        const near = Math.max(0, 1 - Math.hypot(dx, dy) / 120)
-        link.style.setProperty('--nav-near', near.toFixed(3))
-      })
-    }
-
-    const schedule = () => {
-      if (!frame) frame = requestAnimationFrame(apply)
-    }
-
-    const onPointerMove = (event: PointerEvent) => {
-      if (event.pointerType === 'touch') return
-      pointer = { x: event.clientX, y: event.clientY }
-      schedule()
-    }
-
-    const reset = () => {
-      pointer = null
-      schedule()
-    }
-
-    window.addEventListener('pointermove', onPointerMove, { passive: true })
-    window.addEventListener('blur', reset)
-    window.addEventListener('resize', schedule)
-    document.documentElement.addEventListener('pointerleave', reset)
-    wideQuery.addEventListener('change', schedule)
-    motionQuery.addEventListener('change', schedule)
-    return () => {
-      if (frame) cancelAnimationFrame(frame)
-      window.removeEventListener('pointermove', onPointerMove)
-      window.removeEventListener('blur', reset)
-      window.removeEventListener('resize', schedule)
-      document.documentElement.removeEventListener('pointerleave', reset)
-      wideQuery.removeEventListener('change', schedule)
-      motionQuery.removeEventListener('change', schedule)
-      links.forEach((link) => link.style.removeProperty('--nav-near'))
-    }
-  }, [])
 
   const nextLocale = locale === 'zh' ? 'en' : 'zh'
   const nextLocaleLabel = tn('switchLanguage')
@@ -161,12 +86,7 @@ export function NightRail({ onNavigate, onClose }: { onNavigate?: () => void; on
           <X size={17} aria-hidden="true" />
         </button>
       </div>
-      <nav
-        ref={navRef}
-        id="ni-rail-nav"
-        className={cn('ni-rail-nav', menuOpen && 'is-open')}
-        aria-label={tn('primary')}
-      >
+      <nav id="ni-rail-nav" className={cn('ni-rail-nav', menuOpen && 'is-open')} aria-label={tn('primary')}>
         {NAV_ITEMS.map((item) => {
           const isActive = active === item.key
           return (
