@@ -234,7 +234,11 @@ describe('entity JSON-LD', () => {
       '@type': 'Person',
       name: 'Max Zhang',
       email: 'mailto:zsc.guru@qq.com',
-      sameAs: ['https://github.com/zhangshichuan'],
+      sameAs: [
+        'https://github.com/zhangshichuan',
+        'https://www.linkedin.com/in/maxzhang1010/',
+        'https://x.com/maxzhang1010',
+      ],
     })
     expect(person.knowsAbout).toContain('Retrieval-augmented generation (RAG)')
     expect(person.knowsAbout).toContain('Model Context Protocol (MCP)')
@@ -254,7 +258,11 @@ describe('entity JSON-LD', () => {
       '@type': 'Person',
       name: 'Max Zhang',
       url: 'https://maxzhang.site/about',
-      sameAs: ['https://github.com/zhangshichuan'],
+      sameAs: [
+        'https://github.com/zhangshichuan',
+        'https://www.linkedin.com/in/maxzhang1010/',
+        'https://x.com/maxzhang1010',
+      ],
     })
   })
 

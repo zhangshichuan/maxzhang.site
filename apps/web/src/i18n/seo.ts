@@ -15,7 +15,9 @@ export const SITE_NAME = 'Max Zhang'
 export const AUTHOR_GITHUB = 'https://github.com/zhangshichuan'
 export const AUTHOR_EMAIL = 'zsc.guru@qq.com'
 /** Public profiles that identify the same person (extend when more profiles exist). */
-export const AUTHOR_SAME_AS = [AUTHOR_GITHUB]
+export const AUTHOR_LINKEDIN = 'https://www.linkedin.com/in/maxzhang1010/'
+export const AUTHOR_X = 'https://x.com/maxzhang1010'
+export const AUTHOR_SAME_AS = [AUTHOR_GITHUB, AUTHOR_LINKEDIN, AUTHOR_X]
 /** Topics the author writes about; helps search engines and LLMs disambiguate the Person entity. */
 export const PERSON_KNOWS_ABOUT = [
   'AI product management',
