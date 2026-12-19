@@ -11,7 +11,7 @@ Contributor guide for the Max Zhang personal-site monorepo. Deeper references: `
 - Pages and other features should import a feature through its `index.ts`, not deep paths. Server-only modules MUST end in `.server.ts`; importing one from client code fails the build. Public barrels must not re-export `.server.ts` modules.
 - Alias `@/*` maps to `apps/web/*`: imports are `@/src/features/...`, `@/i18n/routing`, `@/messages/en.json`.
 - Content: `apps/web/articles/{en,zh}/*.mdx`, paired by slug. Required frontmatter: `title`, `date`, `summary`, `tags`, `category` (`Frontend` | `Backend` | `DevOps` | `AI`), `author`. Optional: `updated`, `aiAssisted`. Writing is published immediately. MDX is compiled into gitignored `src/features/posts/generated/`.
-- Article components are injected from `apps/web/src/shared/components/mdx/`; the authoring reference is `docs/mdx-components.md`. Prefer these components over one-off visuals for a single article.
+- Article components are injected from `apps/web/src/shared/components/mdx/`; the authoring reference is `docs/mdx-components.md`. Prefer these components over one-off visuals for a single article. Chinese article style rules (AI-style sentence patterns and rewrite examples) live in `docs/article-rewrite/ai-style-rules.md` and are checked by `node scripts/check-ai-style.mjs`.
 - Backends: `apps/services/tts` (FastAPI + edge-tts, :8001), `apps/services/chat` (Go stdlib + DeepSeek, :9000), `apps/services/storage` (NestJS + sharp, :9001), `apps/services/news` (Go stdlib, daily RSS/Atom AI news, :9002).
 
 ## Commands

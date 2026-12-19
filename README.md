@@ -103,6 +103,7 @@ Web 默认访问 `http://localhost:8001` 的 TTS 服务、`http://localhost:9000
 - 文章放在 `apps/web/articles/{zh,en}/`，文件名即 slug
 - frontmatter 必填：`title`、`date`、`summary`、`tags`、`category`、`author`
 - `category` 仅允许 `Frontend` / `Backend` / `DevOps` / `AI`，标签自由
+- 中文文章句式规范见 `docs/article-rewrite/ai-style-rules.md`，提交前用 `node scripts/check-ai-style.mjs` 检查；结构检查用 `node scripts/check-articles.mjs --all`
 - 文章语音按需生成：以文本 SHA-256 为缓存键，内容更新后自动重新生成，仓库不保存任何音频文件
 - 国际化和 SEO：公开页面输出 canonical、hreflang（en / zh-CN / x-default）、Open Graph、Twitter Card 与 JSON-LD 结构化数据；`/sitemap.xml`、`/rss.xml`、`/zh/rss.xml` 与 `/robots.txt` 由站点自动生成
 
