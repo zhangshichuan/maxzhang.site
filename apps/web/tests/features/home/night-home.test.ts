@@ -27,6 +27,8 @@ describe('NightHome hero', () => {
     expect(html).toContain('data-text="BUILD HARDER."')
     expect(html).toContain('data-text="GLITCH LOUDER."')
     expect(html).toContain('ni-hero-field')
+    expect(html).not.toContain('<canvas')
+    expect(html).not.toContain('ni-hero-canvas')
     expect(html).toContain('href="mailto:zsc.guru@qq.com"')
     expect(html).not.toContain('ni-cn-line')
     expect(html.match(/data-text=/g)).toHaveLength(2)

@@ -1,6 +1,5 @@
 import { useTranslations } from '@/src/i18n/client'
 import Avatar from '@/src/features/about/avatar.jpg'
-import { HeroSignalField } from './hero-signal-field'
 
 interface HeroCopy {
   titleLead: string
@@ -19,7 +18,7 @@ interface PersonnelCopy {
 
 /**
  * 首页 Hero 与人员卡片：左侧「信号舞台」承载口号与联系入口，右侧是人物卡；下方承接精选笔记。
- * 粒子场与 glitch 切片只出现在首页口号背后，其余页面保持 Night Instrument 的安静版式。
+ * 口号背后只保留很轻的扫描线与噪点，其余页面保持 Night Instrument 的安静版式。
  */
 export function NightHome() {
   const t = useTranslations('HomePage')
@@ -31,7 +30,7 @@ export function NightHome() {
   return (
     <section className="ni-hero ni-hero--solo" aria-labelledby="ni-hero-title">
       <div className="ni-hero-main">
-        <HeroSignalField />
+        <div className="ni-hero-field" aria-hidden="true" />
         <div className="ni-hero-copy">
           <h1 id="ni-hero-title" className="ni-glitch" lang="en" aria-label={`${lead} ${accent}`}>
             <span className="ni-glitch-line" data-text={lead}>
