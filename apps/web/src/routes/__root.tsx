@@ -15,6 +15,9 @@ import '@/src/styles/mdx-motion.css'
 import '@/src/styles/mdx-instruments.css'
 import '@/src/styles/seo-hubs.css'
 
+const GA_MEASUREMENT_ID = 'G-9N7CP87XXG'
+const GA_INIT_SCRIPT = `window.dataLayer = window.dataLayer || []; function gtag() { window.dataLayer.push(arguments); } gtag('js', new Date()); gtag('config', '${GA_MEASUREMENT_ID}');`
+
 /**
  * 根路由
  *
@@ -80,6 +83,8 @@ function RootDocument({ children }: { children: React.ReactNode }) {
         {/* Preferences are resolved before first paint: stored choice, then device. */}
         <script dangerouslySetInnerHTML={{ __html: THEME_BOOT_SCRIPT }} />
         <script dangerouslySetInnerHTML={{ __html: LOCALE_BOOT_SCRIPT }} />
+        <script async src={`https://www.googletagmanager.com/gtag/js?id=${GA_MEASUREMENT_ID}`} />
+        <script dangerouslySetInnerHTML={{ __html: GA_INIT_SCRIPT }} />
       </head>
       <body className="ni-body">
         <QueryClientProvider client={queryClient}>
