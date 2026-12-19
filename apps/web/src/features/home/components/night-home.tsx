@@ -1,10 +1,10 @@
 import { useTranslations } from '@/src/i18n/client'
 import Avatar from '@/src/features/about/avatar.jpg'
+import { HeroSignalField } from './hero-signal-field'
 
 interface HeroCopy {
   titleLead: string
   titleAccent: string
-  cnLine: string
   contactCta: string
 }
 
@@ -18,26 +18,34 @@ interface PersonnelCopy {
 }
 
 /**
- * 首页 Hero 与人员卡片：口号、一行定位和联系入口；下方承接精选笔记。
- * 版面文字仍由消息目录维护，组件只负责结构与跳转。
+ * 首页 Hero 与人员卡片：左侧「信号舞台」承载口号与联系入口，右侧是人物卡；下方承接精选笔记。
+ * 粒子场与 glitch 切片只出现在首页口号背后，其余页面保持 Night Instrument 的安静版式。
  */
 export function NightHome() {
   const t = useTranslations('HomePage')
   const hero = t.raw<HeroCopy>('hero')
   const personnel = t.raw<PersonnelCopy>('personnel')
+  const lead = hero.titleLead.trim()
+  const accent = hero.titleAccent.trim()
 
   return (
     <section className="ni-hero ni-hero--solo" aria-labelledby="ni-hero-title">
-      <div>
-        <h1 id="ni-hero-title" lang="en">
-          {hero.titleLead}
-          <span className="ni-mint-text">{hero.titleAccent}</span>
-        </h1>
-        <p className="ni-cn-line">{hero.cnLine}</p>
-        <div className="ni-actions">
-          <a className="ni-btn" href="mailto:zsc.guru@qq.com">
-            {hero.contactCta}
-          </a>
+      <div className="ni-hero-main">
+        <HeroSignalField />
+        <div className="ni-hero-copy">
+          <h1 id="ni-hero-title" className="ni-glitch" lang="en" aria-label={`${lead} ${accent}`}>
+            <span className="ni-glitch-line" data-text={lead}>
+              {lead}
+            </span>
+            <span className="ni-glitch-line ni-glitch-line--accent" data-text={accent}>
+              {accent}
+            </span>
+          </h1>
+          <div className="ni-actions">
+            <a className="ni-btn" href="mailto:zsc.guru@qq.com">
+              {hero.contactCta}
+            </a>
+          </div>
         </div>
       </div>
 
