@@ -25,7 +25,7 @@ const GA_INIT_SCRIPT = `(function () {
   gtag('config', '${GA_MEASUREMENT_ID}');
   var s = document.createElement('script');
   s.async = true;
-  s.src = 'https://www.googletagmanager.com/gtag/js?id=' + GA_MEASUREMENT_ID;
+  s.src = 'https://www.googletagmanager.com/gtag/js?id=${GA_MEASUREMENT_ID}';
   document.head.appendChild(s);
 })();`
 
