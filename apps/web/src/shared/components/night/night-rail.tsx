@@ -13,14 +13,16 @@ import { ThemeToggle } from './theme-toggle'
 const NAV_ITEMS = [
   { index: '01', key: 'home', href: '/' },
   { index: '02', key: 'posts', href: '/posts' },
-  { index: '03', key: 'photos', href: '/photos' },
-  { index: '04', key: 'chat', href: '/chat' },
-  { index: '05', key: 'about', href: '/about' },
+  { index: '03', key: 'news', href: '/news' },
+  { index: '04', key: 'photos', href: '/photos' },
+  { index: '05', key: 'chat', href: '/chat' },
+  { index: '06', key: 'about', href: '/about' },
 ] as const
 
 function activeKey(internalPath: string): string {
   if (internalPath === '/') return 'home'
   if (internalPath.startsWith('/posts')) return 'posts'
+  if (internalPath.startsWith('/news')) return 'news'
   if (internalPath.startsWith('/photos')) return 'photos'
   if (internalPath.startsWith('/about')) return 'about'
   if (internalPath.startsWith('/search')) return 'posts'

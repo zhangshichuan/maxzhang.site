@@ -12,6 +12,7 @@ import { getAllPostSummaries } from './posts.server'
 const STATIC_PAGES: Array<{ path: string; changefreq: SitemapChangeFreq; priority: number; withLastmod?: boolean }> = [
   { path: '/', changefreq: 'daily', priority: 1, withLastmod: true },
   { path: '/posts', changefreq: 'daily', priority: 0.9, withLastmod: true },
+  { path: '/news', changefreq: 'daily', priority: 0.6 },
   { path: '/about', changefreq: 'monthly', priority: 0.7 },
 ]
 

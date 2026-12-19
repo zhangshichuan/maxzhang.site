@@ -24,6 +24,8 @@ const CORE_PATHS = [
   '/zh',
   '/posts',
   '/zh/posts',
+  '/news',
+  '/zh/news',
   '/about',
   '/zh/about',
   '/categories/ai',

@@ -134,6 +134,8 @@ describe('site SEO surfaces', () => {
     }
     const en = postsServer.getAllPostSummaries('en')
     expect(en).toHaveLength(enSlugs.length)
+    expect(FEATURED_POST_SLUGS).toContain('ai-product-manager-role-guide')
+    expect(FEATURED_POST_SLUGS).toContain('ai-large-model-fundamentals-guide')
     const featured = selectFeaturedPosts(en, FEATURED_POST_SLUGS, FEATURED_LIMIT)
     expect(featured.map((post) => post.slug)).toEqual([...FEATURED_POST_SLUGS])
   })
@@ -144,7 +146,7 @@ describe('site SEO surfaces', () => {
     expect(paths).not.toContain('/photos')
     expect(paths).not.toContain('/chat')
 
-    for (const required of ['/', '/posts', '/about']) {
+    for (const required of ['/', '/posts', '/news', '/about']) {
       const entry = entries.find((item) => item.path === required)
       expect(entry, required).toBeDefined()
       expect(entry?.locales).toEqual(['en', 'zh'])
@@ -168,7 +170,7 @@ describe('site SEO surfaces', () => {
       expect(entry?.lastmod).toMatch(/^\d{4}-\d{2}-\d{2}$/)
     }
 
-    expect(entries).toHaveLength(3 + enSlugs.length + CATEGORIES.length)
+    expect(entries).toHaveLength(4 + enSlugs.length + CATEGORIES.length)
     expect(entries.every((entry) => entry.locales.every((locale) => locale === 'en' || locale === 'zh'))).toBe(true)
   })
 
@@ -178,6 +180,8 @@ describe('site SEO surfaces', () => {
     expect(text).toContain('## Core pages')
     expect(text).toContain('https://maxzhang.site/about')
     expect(text).toContain('https://maxzhang.site/zh/about')
+    expect(text).toContain('https://maxzhang.site/news')
+    expect(text).toContain('https://maxzhang.site/zh/news')
     expect(text).toContain('## Notes (English)')
     expect(text).toContain('## 笔记（中文）')
     expect(text).toContain('https://maxzhang.site/sitemap.xml')

@@ -5,10 +5,16 @@ import { CATEGORIES, categoryDescription, categoryTitle, type CategoryMeta } fro
 import { getAllPostSummaries } from '../queries/posts.server'
 
 const CORE_PAGES: Array<{ title: string; url: string; note: string }> = [
-  { title: 'Overview', url: SITE_URL + '/', note: 'Home page: background, selected notes and AI news feed.' },
+  { title: 'Overview', url: SITE_URL + '/', note: 'Home page: background and selected notes.' },
+  {
+    title: 'AI News',
+    url: SITE_URL + '/news',
+    note: 'Daily AI news sweep: models, tools, embodied AI and industry moves.',
+  },
   { title: 'Notes (English)', url: SITE_URL + '/posts', note: 'All English notes, newest first.' },
   { title: 'About', url: SITE_URL + '/about', note: 'Background, experience and current focus.' },
-  { title: '概览（中文）', url: SITE_URL + '/zh', note: '中文首页：背景、精选笔记与 AI 资讯。' },
+  { title: '概览（中文）', url: SITE_URL + '/zh', note: '中文首页：背景与精选笔记。' },
+  { title: 'AI 资讯（中文）', url: SITE_URL + '/zh/news', note: '每日 AI 资讯汇总：模型、工具、具身智能与行业动态。' },
   { title: '笔记（中文）', url: SITE_URL + '/zh/posts', note: '全部中文笔记，按时间倒序。' },
   { title: '关于（中文）', url: SITE_URL + '/zh/about', note: '背景、经历与当前方向。' },
 ]

@@ -12,6 +12,7 @@ export function NightFooter() {
         <span>{t('brand')}</span>
         <nav className="ni-foot-nav" aria-label={tn('footer')}>
           <Link href="/posts">{tn('posts')}</Link>
+          <Link href="/news">{tn('news')}</Link>
           <Link href="/photos">{tn('photos')}</Link>
           <Link href="/about">{tn('about')}</Link>
         </nav>
