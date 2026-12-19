@@ -10,12 +10,8 @@ export function NewsPage({ feed }: { feed: NewsFeedData }) {
     <div className="ni-page">
       <header className="ni-page-head">
         <p className="ni-kicker ni-mono ni-page-kicker">{t('kicker')}</p>
-        <div className="ni-page-head-grid">
+        <div className="ni-page-head-grid ni-page-head-grid--solo">
           <h1 className="ni-page-title">{t('title')}</h1>
-          <div className="ni-page-aside">
-            <p className="ni-page-desc">{t('description')}</p>
-            <p className="ni-page-note">{t('note')}</p>
-          </div>
         </div>
       </header>
       <NewsFeed feed={feed} index="03" heading={t('latest')} />

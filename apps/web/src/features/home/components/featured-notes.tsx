@@ -7,13 +7,11 @@ const COPY = {
     index: '02',
     title: 'Selected notes',
     all: 'All notes',
-    description: 'Long-form field notes on AI products, agents and engineering. Start with these.',
   },
   zh: {
     index: '02',
     title: '精选笔记',
     all: '全部笔记',
-    description: '关于 AI 产品、Agent 与工程的长期笔记，从这里开始读。',
   },
 } as const
 
@@ -32,7 +30,6 @@ export function FeaturedNotes({ posts }: { posts: PostSummary[] }) {
           {copy.all} ↗
         </Link>
       </header>
-      <p className="ni-home-notes-desc">{copy.description}</p>
       <div className="ni-list">
         {posts.map((post, idx) => (
           <PostItem key={post.slug} post={post} idx={idx} />

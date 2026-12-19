@@ -535,7 +535,6 @@ export function ChatInterface() {
             </div>
             <div className="ch-title-row">
               <h1 className="ch-title">{t('title')}</h1>
-              <span className="ch-sub">{t('subtitle')}</span>
             </div>
             {hydrated && view === 'chat' && guests.length > 0 && (
               <div className="ch-table">

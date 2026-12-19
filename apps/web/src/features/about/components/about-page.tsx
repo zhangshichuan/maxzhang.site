@@ -24,18 +24,8 @@ export function AboutPage() {
     <div className="ni-page">
       <header className="ni-page-head">
         <p className="ni-kicker ni-mono ni-page-kicker">{t('kicker')}</p>
-        <div className="ni-page-head-grid">
+        <div className="ni-page-head-grid ni-page-head-grid--solo">
           <h1 className="ni-page-title">{t('heading')}</h1>
-          <div className="ni-page-aside">
-            <div className="ni-page-stat">
-              <span>{t('asideStatus')}</span>
-              <b>{t('status')}</b>
-            </div>
-            <div className="ni-page-stat">
-              <span>{t('asideLocation')}</span>
-              <b>{t('location')}</b>
-            </div>
-          </div>
         </div>
       </header>
 
@@ -114,7 +104,6 @@ export function AboutPage() {
             </a>
           </div>
           <div className="ni-contact-side">
-            <span className="ni-mono">{t('status')}</span>
             <p>{t('contactText')}</p>
             <Link className="ni-section-link" href="https://github.com/zhangshichuan" target="_blank" rel="noreferrer">
               {t('contactGithub')} ↗

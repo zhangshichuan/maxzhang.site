@@ -62,12 +62,8 @@ export function PhotosIndex({ works }: PhotosIndexProps) {
     <div className="ni-page">
       <header className="ni-page-head">
         <p className="ni-kicker ni-mono ni-page-kicker">{t('kicker')}</p>
-        <div className="ni-page-head-grid">
+        <div className="ni-page-head-grid ni-page-head-grid--solo">
           <h1 className="ni-page-title">{t('title')}</h1>
-          <div className="ni-page-aside">
-            <p className="ni-page-desc">{t('description')}</p>
-            <p className="ni-page-note">{t('summary', { works: pad(works.length), frames: pad(totalPhotos) })}</p>
-          </div>
         </div>
       </header>
 
@@ -121,9 +117,6 @@ export function PhotosIndex({ works }: PhotosIndexProps) {
           <header className="ni-section-head">
             <span className="ni-index ni-mono">01</span>
             <h2 id="ni-archive-index">{t('index')}</h2>
-            <span className="ni-section-link" aria-hidden="true">
-              {t('summary', { works: pad(works.length), frames: pad(totalPhotos) })}
-            </span>
           </header>
 
           <div className="ni-archive-grid">
