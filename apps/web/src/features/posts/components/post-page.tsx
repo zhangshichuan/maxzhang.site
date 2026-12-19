@@ -21,7 +21,10 @@ export function PostPage({ post, commentCount, locale }: PostPageProps) {
   return (
     <div className="ni-page">
       <div className="ni-article-layout">
-        <ArticleToc content={post.content} />
+        <div className="ni-article-rail">
+          <ArticleToc content={post.content} />
+          <BackToTop />
+        </div>
         <div className="ni-article-body ni-article">
           <article>
             <header className="ni-article-head">
@@ -73,8 +76,6 @@ export function PostPage({ post, commentCount, locale }: PostPageProps) {
           </section>
         </div>
       </div>
-
-      <BackToTop />
     </div>
   )
 }

@@ -25,6 +25,7 @@ interface SelectionAnchor {
   quoteSuffix: string | null
   triggerX: number
   triggerY: number
+  triggerAbove: boolean
   panelStyle: CSSProperties
 }
 
@@ -73,14 +74,16 @@ export function SelectionComment({ slug, locale }: SelectionCommentProps) {
       }
 
       const rects = Array.from(range.getClientRects())
-      const rect = rects[rects.length - 1] ?? range.getBoundingClientRect()
+      const firstRect = rects[0] ?? range.getBoundingClientRect()
+      const rect = rects[rects.length - 1] ?? firstRect
       if (rect.width === 0 && rect.height === 0) {
         setSelected(null)
         return
       }
 
-      const triggerX = Math.min(Math.max(rect.right, 110), window.innerWidth - 12)
-      const triggerY = Math.min(rect.bottom + 8, window.innerHeight - 52)
+      const triggerX = (firstRect.left + rect.right) / 2
+      const triggerAbove = firstRect.top >= 84
+      const triggerY = triggerAbove ? firstRect.top - 10 : Math.min(rect.bottom + 10, window.innerHeight - 58)
 
       setSelected({
         text,
@@ -90,6 +93,7 @@ export function SelectionComment({ slug, locale }: SelectionCommentProps) {
         quoteSuffix: anchor?.quoteSuffix ?? null,
         triggerX,
         triggerY,
+        triggerAbove,
         panelStyle: quotePanelStyle(rect, true),
       })
     })
@@ -196,8 +200,11 @@ export function SelectionComment({ slug, locale }: SelectionCommentProps) {
     return (
       <button
         type="button"
-        className="selection-comment-trigger"
-        style={{ left: selected.triggerX, top: selected.triggerY }}
+        className={selected.triggerAbove ? 'selection-comment-trigger is-above' : 'selection-comment-trigger is-below'}
+        style={{
+          left: 'clamp(112px, ' + selected.triggerX + 'px, calc(100vw - 112px))',
+          top: selected.triggerY,
+        }}
         onMouseDown={(event) => event.preventDefault()}
         onClick={() => {
           setIsComposing(true)
@@ -205,8 +212,10 @@ export function SelectionComment({ slug, locale }: SelectionCommentProps) {
           setError(null)
         }}
       >
-        <MessageSquarePlus className="size-3" aria-hidden="true" />
-        {t('quoteSelection')}
+        <span className="selection-comment-trigger-icon">
+          <MessageSquarePlus className="size-4" aria-hidden="true" />
+        </span>
+        <span className="selection-comment-trigger-label">{t('quoteTrigger')}</span>
       </button>
     )
   }

@@ -20,11 +20,17 @@ export function BackToTop() {
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
-  if (!isVisible) return null
-
   return (
-    <button onClick={scrollToTop} aria-label={t('backToTop')} title={t('backToTop')} className="ni-backtop">
+    <button
+      onClick={scrollToTop}
+      aria-label={t('backToTop')}
+      title={t('backToTop')}
+      className={isVisible ? 'ni-backtop' : 'ni-backtop is-hidden'}
+      aria-hidden={!isVisible}
+      tabIndex={isVisible ? undefined : -1}
+    >
       <ArrowUp className="size-4" />
+      <span>{t('backToTop')}</span>
     </button>
   )
 }
