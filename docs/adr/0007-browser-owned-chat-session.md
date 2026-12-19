@@ -1,10 +1,10 @@
-# 会话由浏览器持有，聊天服务保持无状态
+# Browser-Owned Session, Stateless Chat Service
 
 Status: accepted
 
-算命是多轮对话，但聊天服务不保存任何会话状态：前端每次请求携带完整消息数组，服务端把数组原样拼进 DeepSeek 请求后即忘。会话历史由浏览器按日期存入 localStorage（仅保留最近 3 天），刷新不丢、次日自动开新会话。这样服务无状态、可水平扩展、重启无副作用；代价是无法跨设备续聊，且限额逻辑必须留在 web 层（按浏览器指纹统计，每个指纹每日 100 轮、每小时 50 条）。
+Fortune-telling is a multi-turn conversation, but the chat service stores no session state: the frontend carries the full message array on every request, and the server inserts the array as-is into the DeepSeek request and then forgets it. Session history is stored by the browser in localStorage by date (keeping only the most recent 3 days), survives page refreshes, and automatically starts a new session the next day. This keeps the service stateless, horizontally scalable, and free of side effects on restart; the cost is that conversations cannot continue across devices, and rate-limiting logic must remain in the web layer (counted by browser fingerprint: 100 turns per day and 50 messages per hour per fingerprint).
 
 Considered Options:
 
-- 服务端按指纹存会话：前端零改动，但有状态、重启丢记忆、需要过期清理。
-- 单轮无记忆：服务最简单，但算命无法连续对话。
+- Store sessions server-side by fingerprint: zero frontend changes, but stateful, loses memory on restart, and requires expiration cleanup.
+- Single-turn with no memory: simplest service, but fortune-telling cannot hold a continuous conversation.

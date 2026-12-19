@@ -5,8 +5,8 @@ Article components are injected into every compiled MDX module by
 tags without imports:
 
 ```mdx
-<Callout type="warning" title="Demo 不是验证">
-  真实分布上的失败率，才是上线判断的依据。
+<Callout type="warning" title="A demo is not validation">
+  The failure rate on the real distribution is the basis for deciding whether to ship.
 </Callout>
 ```
 
@@ -112,8 +112,9 @@ A short note that supplements the main argument: a caveat, a product judgment,
 or a failure mode.
 
 ```mdx
-<Callout type="warning" title="不要把 Demo 当验证">
-  可行性验证的目标不是证明模型能做，而是证明它在真实分布上稳定做到可接受的水平。
+<Callout type="warning" title="Don't mistake a demo for validation">
+  The goal of feasibility validation is not to prove that the model can do something, but to prove that it consistently
+  performs at an acceptable level on the real distribution.
 </Callout>
 ```
 
@@ -134,9 +135,9 @@ the end, not both.
 ```mdx
 <Takeaways>
 
-- 大模型的能力来自规模，但产品价值来自场景。
-- 幻觉是生成机制的副产物，只能管理，不能消灭。
-- 训练决定上限，推理决定体验，评测决定能否上线。
+- Large models derive their capability from scale, but product value comes from the use case.
+- Hallucination is a byproduct of the generative mechanism; it can be managed, not eliminated.
+- Training sets the ceiling, inference shapes the experience, and evaluation determines whether you can ship.
 
 </Takeaways>
 ```
@@ -156,10 +157,10 @@ action per item.
 ```mdx
 <Steps>
 
-1. **先定义基线**：不用 AI 时，用户如何完成这个任务？
-2. **收集真实样本**：抽取 30–100 条覆盖常见、边界和异常的输入。
-3. **定义成功标准**：任务完成率、事实准确率、格式合规率。
-4. **估算成本与延迟**：单次 Token、峰值并发、P95 延迟。
+1. **Define the baseline first**: How do users complete this task without AI?
+2. **Collect real samples**: Draw 30–100 inputs covering common, edge, and anomalous cases.
+3. **Define success criteria**: Task completion rate, factual accuracy, and format compliance.
+4. **Estimate cost and latency**: Tokens per request, peak concurrency, and P95 latency.
 
 </Steps>
 ```
@@ -205,8 +206,8 @@ An image with a caption, credit, and full-size dialog.
 ```mdx
 <Figure
   src="/photos/eval-dashboard.png"
-  alt="评测面板显示任务成功率和失败分类"
-  caption="离线评测按失败类型分组，避免只看一个总分。"
+  alt="Evaluation dashboard showing task success rates and failure categories"
+  caption="Offline evaluation grouped by failure type, so you do not rely on a single overall score."
   credit="Source: internal evaluation set, 2026"
   width={1600}
   height={900}
@@ -231,17 +232,17 @@ meaningful in both languages.
 Two or three alternatives where the contrast itself is the point.
 
 ```mdx
-<Compare label="传统 AI 与大模型" caption="对比的是默认工作方式，不是绝对边界。">
-  <CompareItem label="Traditional AI" title="单一任务">
+<Compare label="Traditional AI vs. large language models" caption="This compares default ways of working, not absolute boundaries.">
+  <CompareItem label="Traditional AI" title="Single-task">
 
-    - 任务专用，输入输出稳定。
-    - 换场景通常需要重新训练。
+    - Task-specific, with stable inputs and outputs.
+    - Changing use cases usually requires retraining.
 
   </CompareItem>
-  <CompareItem label="Large language model" title="通用任务" tone="mint">
+  <CompareItem label="Large language model" title="General-purpose" tone="mint">
 
-    - 通过自然语言指令切换任务。
-    - 输出是概率性的，需要评测和兜底。
+    - Switch tasks with natural-language instructions.
+    - Output is probabilistic and needs evaluation and fallbacks.
 
   </CompareItem>
 </Compare>
@@ -262,12 +263,12 @@ Two or three alternatives where the contrast itself is the point.
 A dated sequence where order carries meaning.
 
 ```mdx
-<Timeline caption="时间线只保留对当前能力有解释力的事件。">
+<Timeline caption="The timeline keeps only events that explain current capabilities.">
   <TimelineItem date="2017" title="Transformer">
-    自注意力让大规模并行训练成为可能。
+    Self-attention made large-scale parallel training possible.
   </TimelineItem>
   <TimelineItem date="2022" title="ChatGPT">
-    对话界面把模型能力翻译成普通人可直接使用的产品。
+    The chat interface turned model capabilities into a product ordinary people can use directly.
   </TimelineItem>
 </Timeline>
 ```
@@ -283,10 +284,10 @@ A dated sequence where order carries meaning.
 A small set of numbers that support the argument.
 
 ```mdx
-<Stats caption="按公开价格估算，仅用于说明成本结构。">
-  <Stat value="0.004" unit="USD" label="单次请求成本" note="2,000 输入 + 500 输出 Token" />
-  <Stat value="92" unit="%" label="任务成功率" note="内部评测集，n=120" tone="neutral" />
-  <Stat value="1.8" unit="s" label="P95 延迟" note="峰值时段" tone="amber" />
+<Stats caption="Estimated from public pricing and intended only to illustrate the cost structure.">
+  <Stat value="0.004" unit="USD" label="Cost per request" note="2,000 input + 500 output tokens" />
+  <Stat value="92" unit="%" label="Task success rate" note="Internal evaluation set, n=120" tone="neutral" />
+  <Stat value="1.8" unit="s" label="P95 latency" note="Peak periods" tone="amber" />
 </Stats>
 ```
 
@@ -305,8 +306,9 @@ Use two to six stats. For more, use a table with a source column.
 Optional depth that would interrupt the main argument if expanded.
 
 ```mdx
-<Details title="如何估算一次请求的成本？">
-  单次成本 = 输入 Token × 输入单价 + 输出 Token × 输出单价。按百万 Token 计价时，先把 Token 数除以 1,000,000。
+<Details title="How do I estimate the cost of a request?">
+  Cost per request = input tokens × input unit price + output tokens × output unit price. When pricing is per million
+  tokens, divide the token count by 1,000,000 first.
 </Details>
 ```
 
@@ -327,8 +329,8 @@ A substantial reading recommendation or reference.
 <LinkCard
   href="/zh/posts/ai-product-manager-role-guide"
   meta="Related"
-  title="AI 产品经理岗位指南：职责、工作流与能力模型"
-  description="从岗位起源到能力模型，给出可执行的拆解方法与入门路径。"
+  title="AI Product Manager Role Guide: Responsibilities, Workflows, and Competency Model"
+  description="From the origins of the role to a competency model, with actionable breakdowns and a path to get started."
 />
 ```
 
@@ -350,7 +352,9 @@ An inline glossary term. Use it instead of a parenthetical aside when the term
 will recur in the article.
 
 ```mdx
-<Term note="模型一次请求里能引用的全部文本，包括系统提示、工具定义、历史和输出预留。">上下文窗口</Term>
+<Term note="All the text a model can reference in one request, including the system prompt, tool definitions, history, and output reserve.">
+  context window
+</Term>
 ```
 
 | Prop       | Type        | Default  | Notes                                      |
@@ -399,11 +403,8 @@ essay site, not a product manual. The essay-specific additions are `Takeaways`,
 `Compare`, `Timeline`, `Stats`, `Figure`, `LinkCard`, and `Term`. The
 AI-specific instruments are in `docs/mdx-instruments.md`.
 
-The broader survey of publishing and documentation component systems, plus the
-repo-specific adoption decisions, is in
-[`docs/research/content-components-research.md`](research/content-components-research.md)
-and
-[`docs/research/content-components-absorption.md`](research/content-components-absorption.md).
+The final component set reflects that survey; one-off research notes are not
+kept in the repository.
 
 ## Implementation map
 

@@ -1,34 +1,34 @@
-# 夜宴：把树洞改成可选的已蒸馏人物圆桌
+# Night Banquet: turning Tree Hollow into an optional roundtable of distilled personas
 
-`/chat` 原本是单一「树洞」倾听者。现在改成「夜宴」：用户从 14 位已蒸馏人物中选 1 位对谈，或选 2–3 位开一桌；每位宾客按顺序发言，能看见前面宾客说过什么，也可以互相反驳。
+`/chat` was originally a single "Tree Hollow" listener. It is now "Night Banquet": users choose 1 of 14 distilled personas for a one-on-one conversation, or choose 2–3 to start a table; each guest speaks in order, can see what earlier guests have said, and can rebut one another.
 
-## 决策
+## Decision
 
-- 保留 `/chat` 路由与本地会话机制，模块名与导航改为「夜宴 / Night Banquet」。
-- 人物提示词改编自 [alchaincyf/nuwa-skill](https://github.com/alchaincyf/nuwa-skill) 的公开示例（MIT），只保留身份、心智模型、决策启发式、表达方式和盲区；去掉工具调用、调研工作流与案例索引等运行时无关内容。
-- 提示词放在 `apps/services/chat/personas/*.md`，由 Go 服务 `go:embed` 加载；网页只保留名单、领域、短评等展示信息，不把提示词打进客户端 bundle。
-- 单聊和群聊共用一条事件流：`guest_start` → `delta` → `guest_end` → `done`。群聊由 chat 服务串行编排：一位宾客一次 DeepSeek 调用，后面的人能看到前面的发言（其他宾客的消息以 `【姓名】` 前缀转成 user 角色）。
-- 一桌最多 3 位。群聊每轮最多 3 次上游调用，单次请求总超时 180 秒；每位宾客的回答上限比单聊短。
-- 网页按「桌子」（排序后的宾客组合）+ 日期保存会话，最多保留 3 天；换桌不会清掉另一桌。发送时只带最近 200 条、15 万字符以内的上下文，避免群聊无限变贵。
-- 页面始终展示「所有宾客都是基于公开资料提炼的 AI 视角，不是本人，也不代表本站立场」。系统提示词另带共同安全底线。
-- 群聊顺序默认是用户的选择顺序；用户点名某位宾客时，该宾客仍按选择顺序出现，但所有宾客都能看到点名内容。
+- Keep the `/chat` route and local session mechanism; rename the module and navigation to "Night Banquet."
+- Persona prompts are adapted from the public examples (MIT) in [alchaincyf/nuwa-skill](https://github.com/alchaincyf/nuwa-skill), keeping only identity, mental models, decision heuristics, communication style, and blind spots; runtime-irrelevant content such as tool calling, research workflows, and case indexes is removed.
+- Prompts live in `apps/services/chat/personas/*.md` and are loaded by the Go service via `go:embed`; the web app keeps only display information such as the roster, fields, and short blurbs, and does not bundle the prompts into the client.
+- One-on-one and group chats share a single event stream: `guest_start` → `delta` → `guest_end` → `done`. Group chat is orchestrated serially by the chat service: one DeepSeek call per guest, and later guests can see earlier messages (other guests' messages are converted to the user role with the guest's name in brackets as a prefix).
+- A table seats at most 3 guests. Each group-chat round makes at most 3 upstream calls, with a total request timeout of 180 seconds; each guest's answer limit is shorter than in a one-on-one chat.
+- The web app stores sessions by "table" (the sorted guest combination) + date, keeping them for at most 3 days; switching tables does not clear another table. Requests include only context from the most recent 200 messages and within 150,000 characters, to keep group chats from becoming endlessly more expensive.
+- The page always displays: "All guests are AI perspectives distilled from public material; they are not the person themselves and do not represent this site's position." The system prompt also carries a shared safety baseline.
+- Group-chat order defaults to the user's selection order; when the user names a specific guest, that guest still appears in selection order, but all guests can see the named content.
 
-## 原因
+## Rationale
 
-- 单一树洞的「只倾听」定位已经稳定，但用户希望有更主动、更有观点的对话；名人圆桌把「和谁聊」变成产品的一部分。
-- 单次调用让模型同时扮演多人，容易出现声音趋同、格式漂移和解析脆弱；逐位调用更接近真实饭桌，也能准确标注发言人。
-- 把人物提示词留在服务端，既能控制上下文和成本，也避免客户端被篡改或绕过。
+- The single Tree Hollow's "listening only" positioning had stabilized, but the user wanted more proactive, opinionated conversation; a celebrity roundtable makes "who you talk to" part of the product.
+- A single call asking the model to play multiple people tends to produce converging voices, format drift, and fragile parsing; calling guest by guest is closer to a real dinner table and also allows accurate speaker attribution.
+- Keeping persona prompts server-side controls context and cost and prevents client-side tampering or bypass.
 
-## 代价
+## Trade-offs
 
-- 群聊成本与延迟是单聊的 N 倍（N = 宾客数），因此上限设为 3，并对群聊回答设更短的 token 上限。
-- 人物提示词是公开资料的二手提炼，存在时效、误读和「公开表达 ≠ 真实想法」的局限；必须在 UI 和提示词里明确标注。
-- 旧树洞提示词（只倾听、不评判）不再作为独立角色使用；如果以后需要，可作为第 15 位特殊宾客重新接入。
+- Group-chat cost and latency are N times those of a one-on-one chat (N = number of guests), so the cap is set to 3 and group-chat answers have a shorter token limit.
+- Persona prompts are second-hand distillations of public material, with limitations around timeliness, misreading, and "public statements ≠ real thoughts"; this must be clearly labeled in both the UI and the prompts.
+- The old Tree Hollow prompt (listening without judging) is no longer used as a standalone persona; if needed later, it can be reintroduced as a 15th special guest.
 
-## 考虑过的方案
+## Considered Options
 
-- **保留树洞 + 新增独立页面**：两个入口、两套会话与限额，定位分裂，放弃。
-- **一次调用让模型输出多个 `【姓名】` 段落**：更便宜，但多人声音容易趋同，流式解析也脆弱，放弃。
-- **把提示词放网页端并传给 Go**：前端 bundle 变大，且服务端无法阻止任意 system prompt，放弃。
+- **Keep Tree Hollow + add a separate page**: two entry points, two sets of sessions and quotas, and a split positioning; rejected.
+- **Have the model output multiple name-prefixed sections in one call**: cheaper, but multiple voices tend to converge and streaming parsing is fragile; rejected.
+- **Put prompts in the web app and send them to Go**: the frontend bundle grows, and the server cannot prevent arbitrary system prompts; rejected.
 
 Status: accepted

@@ -1,66 +1,66 @@
 # Architecture
 
-本项目采用“路由入口 / 业务功能 / 跨业务复用 / 服务端基础设施”四层分离的结构。
-目标是保持边界清晰、降低耦合、便于扩展，并避免业务逻辑、通用能力和基础设施代码相互污染。
+This project uses a four-layer structure: route entry points / business features / cross-feature shared code / server-side infrastructure.
+The goal is to keep boundaries clear, reduce coupling, make the codebase easy to extend, and prevent business logic, shared capabilities, and infrastructure code from contaminating one another.
 
-## 1. 架构目标
+## 1. Architecture Goals
 
-1. 业务规则与核心流程必须集中管理，不能分散在页面和组件中。
-2. 页面层只负责组装，业务逻辑下沉到 feature 层。
-3. 跨业务复用代码与业务专属代码严格分离，避免 `lib` 式大杂烩目录回潮。
-4. 服务端基础设施独立收口，避免数据库、鉴权、缓存等能力被业务代码反向污染。
+1. Business rules and core flows must be managed centrally and must not be scattered across pages and components.
+2. The page layer is responsible only for composition; business logic belongs in the feature layer.
+3. Cross-feature reusable code and feature-specific code must be strictly separated to prevent a `lib`-style catch-all directory from creeping back in.
+4. Server-side infrastructure is consolidated independently, so capabilities such as databases, authentication, and caching are not contaminated in reverse by business code.
 
-## 2. 当前分层
+## 2. Current Layers
 
 ```text
 src/routes/
-  ... TanStack Router 路由入口（含 Server Route）
+  ... TanStack Router route entry points (including Server Routes)
 
 src/
   features/
-    ... 业务功能代码
+    ... business feature code
   shared/
-    ... 跨业务复用代码
+    ... cross-feature reusable code
   server/
-    ... 纯服务端基础设施
+    ... pure server-side infrastructure
 
 tests/
-  ... 测试
+  ... tests
 ```
 
 ### `src/routes`
 
-`src/routes` 只放 TanStack Router 约定文件（由文件系统自动生成路由树）：
+`src/routes` only contains TanStack Router convention files (the route tree is generated automatically from the filesystem):
 
-- `__root.tsx`（根文档壳）
-- `{locale 布局}/...`（en 无前缀、zh 带 `/zh` 前缀）
-- `*.tsx`（页面路由）
-- `api/**`（Server Route，如 `/api/tts/{locale}/{slug}.mp3`）
-- `routeTree.gen.ts`（构建时自动生成）
+- `__root.tsx` (root document shell)
+- `{locale layout}/...` (no prefix for en, `/zh` prefix for zh)
+- `*.tsx` (page routes)
+- `api/**` (Server Routes, e.g. `/api/tts/{locale}/{slug}.mp3`)
+- `routeTree.gen.ts` (auto-generated at build time)
 
-职责：
+Responsibilities:
 
-- 页面组装
-- 布局组合
-- HTTP 入口暴露
-- 路由参数接入
-- 路由 loader 数据预取
+- Page composition
+- Layout composition
+- Exposing HTTP entry points
+- Wiring route parameters
+- Route loader data prefetching
 
-禁止：
+Prohibited:
 
-- 在路由文件里堆复杂业务编排
-- 在页面里直接查库
-- 在页面里直接实现认证、权限、校验等复杂细节
-- 在 `src/routes` 下新增可复用业务 Hook
+- Piling complex business orchestration into route files
+- Querying the database directly in pages
+- Implementing complex details such as authentication, authorization, and validation directly in pages
+- Adding reusable business Hooks under `src/routes`
 
 ### `src/features`
 
-`features` 是业务主战场。
-每个 feature 表示一个清晰的业务域，例如 `posts`、`search`、`comments`、`chat`。
+`features` is the main battleground for business logic.
+Each feature represents a clear business domain, such as `posts`, `search`, `comments`, or `chat`.
 
-一个 feature 内允许同时包含客户端和服务端代码，只要它们都服务于同一个业务目标。
+A single feature may contain both client-side and server-side code, as long as they serve the same business goal.
 
-可包含的子目录：
+Possible subdirectories:
 
 - `components`
 - `hooks`
@@ -68,39 +68,39 @@ tests/
 - `model`
 - `queries`
 - `services`
-- `server-functions`（TanStack Server Function 包装，`createServerFn`）
-- 其他业务专属目录，例如 `filters`、`editor`、`analytics`
+- `server-functions` (TanStack Server Function wrappers, `createServerFn`)
+- Other feature-specific directories, such as `filters`, `editor`, `analytics`
 
-判断标准：
+Rule of thumb:
 
-如果代码明显只服务某一个业务能力，就优先放进对应 feature。
+If code clearly serves only one business capability, prefer putting it in the corresponding feature.
 
 ### Feature Public API
 
-如果某个 feature 提供了 `index.ts`，这个文件就是该 feature 的公共入口（public API）。
+If a feature provides an `index.ts`, that file is the feature's public entry point (public API).
 
-约定：
+Conventions:
 
-- 页面层默认通过 `@/src/features/<feature>` 使用该 feature
-- 其他 feature 默认也通过 `@/src/features/<feature>` 使用它
-- `index.ts` 只导出稳定、明确希望对外暴露的能力
-- feature 内部实现细节默认不通过 `index.ts` 暴露
+- By default, the page layer consumes the feature through `@/src/features/<feature>`
+- By default, other features consume it through `@/src/features/<feature>` as well
+- `index.ts` only exports stable capabilities that are explicitly meant to be exposed
+- Feature-internal implementation details are not exposed through `index.ts` by default
 
-这是一条架构约定，不是当前阶段的强制 lint 规则。
+This is an architectural convention, not an enforced lint rule at this stage.
 
-因此：
+Therefore:
 
-- 允许在 feature 内部继续深层 import 自己的实现文件
-- 不推荐页面层和其他 feature 深层 import `features/<feature>/*`
+- Deep imports of a feature's own implementation files inside the feature are allowed
+- Deep imports of `features/<feature>/*` from the page layer and other features are discouraged
 
-例如 `src/features/posts/index.ts` 暴露 `getAllPostsWithViewsFn`、`loadPostPageFn`、`PostsClient` 等公共能力；
-而格式转换、排序细节、内部映射函数等实现细节继续留在内部模块中。
+For example, `src/features/posts/index.ts` exposes public capabilities such as `getAllPostsWithViewsFn`, `loadPostPageFn`, and `PostsClient`;
+while implementation details such as format conversion, sorting details, and internal mapping functions remain in internal modules.
 
 ### `src/shared`
 
-`shared` 只收跨业务复用代码。
+`shared` only holds cross-feature reusable code.
 
-当前约定目录：
+Current agreed directories:
 
 - `shared/components`
 - `shared/api`
@@ -110,191 +110,191 @@ tests/
 - `shared/types`
 - `shared/utils`
 
-进入 `shared` 的条件：
+Requirements for moving into `shared`:
 
-1. 已经跨多个 feature 复用
-2. 不带明显业务语义
-3. 抽象边界已经稳定
+1. Already reused across multiple features
+2. Carries no obvious business semantics
+3. Its abstraction boundary is already stable
 
-默认策略：
+Default policy:
 
-宁可先留在 feature，也不要过早抽进 `shared`。
+Prefer keeping code in a feature first rather than extracting it into `shared` prematurely.
 
 ### `src/server`
 
-`server` 只放纯服务端基础设施。
+`server` only contains pure server-side infrastructure.
 
-例如：
+For example:
 
-- Prisma 客户端
-- 缓存与队列客户端
-- 第三方服务端 SDK 封装
-- 邮件、搜索、对象存储等服务端适配层
+- Prisma client
+- Cache and queue clients
+- Wrappers around third-party server-side SDKs
+- Server-side adapter layers for email, search, object storage, etc.
 
-判断标准：
+Rule of thumb:
 
-如果脱离某个具体 feature 仍然成立，它更可能属于 `src/server`。
+If it still holds independently of any specific feature, it more likely belongs in `src/server`.
 
-## 3. 业务层内部边界
+## 3. Boundaries Within the Business Layer
 
 ### `queries`
 
-`queries` 负责读取数据。
+`queries` is responsible for reading data.
 
-适合放：
+Good fit for:
 
-- 服务端组件要用的查询函数
-- 业务页面需要的聚合读取逻辑
-- Prisma 查询封装与结果映射
+- Query functions used by server components
+- Aggregated read logic needed by business pages
+- Prisma query wrappers and result mapping
 
-约束：
+Constraints:
 
-- 只读，不写
-- 可以依赖 `src/server/db`
-- 不承载 UI 状态
-- 服务端查询模块以 `.server.ts` 结尾（如 `queries/posts.server.ts`）；
-  TanStack 构建会在客户端引用时报错，确保 fs/Prisma 不进浏览器 bundle
+- Read-only, no writes
+- May depend on `src/server/db`
+- Does not hold UI state
+- Server query modules end with `.server.ts` (e.g. `queries/posts.server.ts`);
+  the TanStack build errors if they are referenced on the client, ensuring fs/Prisma never enter the browser bundle
 
 ### `services`
 
-`services` 负责业务编排。
+`services` is responsible for business orchestration.
 
-适合放：
+Good fit for:
 
-- 多步骤业务动作
-- 校验、读取、转换、持久化的组合流程
-- 被 Server Function、Server Route、其他服务共同复用的业务逻辑
+- Multi-step business actions
+- Combined flows of validation, reading, transformation, and persistence
+- Business logic reused by Server Functions, Server Routes, and other services
 
-约束：
+Constraints:
 
-- 可以读，也可以写
-- 可以依赖 `queries`
-- 可以依赖 `src/server/*`
+- May read and may write
+- May depend on `queries`
+- May depend on `src/server/*`
 
 ### `server-functions`
 
-`server-functions` 是用 `createServerFn` 暴露给前端调用的服务端入口（客户端编译为 RPC 存根）。
+`server-functions` are server entry points exposed to the frontend via `createServerFn` (compiled to RPC stubs on the client).
 
-约束：
+Constraints:
 
-- 入口尽量薄
-- 不把复杂业务细节直接堆在 Server Function 中
-- 真实业务流程优先下沉到 `services`
-- handler 内只引用 `*.server.ts` 模块；公共 barrel 不得转发服务端模块
+- Keep entry points as thin as possible
+- Do not pile complex business details directly into Server Functions
+- Push real business flows down into `services` first
+- Handlers only reference `*.server.ts` modules; public barrels must not re-export server modules
 
-### Server Route（`src/routes/api/**`）
+### Server Route (`src/routes/api/**`)
 
-Server Route 是 HTTP 边界，不是业务逻辑仓库（如 `/api/tts/{locale}/{slug}.mp3`）。
+A Server Route is an HTTP boundary, not a repository for business logic (e.g. `/api/tts/{locale}/{slug}.mp3`).
 
-职责：
+Responsibilities:
 
-- 参数解析
-- 权限校验入口
-- 响应格式控制
+- Parameter parsing
+- Authorization check entry point
+- Response format control
 
-复杂读取逻辑优先下沉到 `queries`，复杂写入逻辑优先下沉到 `services`。
+Prefer pushing complex read logic down into `queries` and complex write logic down into `services`.
 
-## 4. 页面、组件、Hook 规则
+## 4. Page, Component, and Hook Rules
 
-### 页面
+### Pages
 
-页面只做组装。
+Pages only handle composition.
 
-允许：
+Allowed:
 
-- 调用业务 Hook
-- 调用查询结果
-- 处理跳转与布局
+- Calling business Hooks
+- Consuming query results
+- Handling navigation and layout
 
-不允许：
+Not allowed:
 
-- 大段表单流程堆在页面里
-- 直接查库
-- 直接写复杂业务规则或权限逻辑
+- Piling large form flows into pages
+- Querying the database directly
+- Writing complex business rules or permission logic directly
 
-### 业务组件
+### Business Components
 
-业务组件放在 `features/<feature>/components`。
+Business components live in `features/<feature>/components`.
 
-职责：
+Responsibilities:
 
-- 展示
-- 交互
-- 调用 Hook
+- Presentation
+- Interaction
+- Calling Hooks
 
-不直接承担：
+Not directly responsible for:
 
-- 数据库访问
-- 底层权限判断
-- 与业务无关的底层算法或基础能力实现
+- Database access
+- Low-level permission checks
+- Implementation of business-agnostic low-level algorithms or foundational capabilities
 
-### Hook
+### Hooks
 
-Hook 只承载 React 状态逻辑。
+Hooks only carry React state logic.
 
-适合写成 Hook：
+Good candidates for Hooks:
 
-- 表单状态
-- 弹窗状态
-- 搜索筛选状态
-- 解锁状态
-- 与生命周期绑定的交互逻辑
+- Form state
+- Modal state
+- Search and filter state
+- Unlock state
+- Interaction logic tied to the lifecycle
 
-不适合写成 Hook：
+Not suitable as Hooks:
 
-- 纯函数工具
-- 纯函数规则
-- 与 React 无关的独立算法
-- 数据库访问
+- Pure utility functions
+- Pure rule functions
+- Standalone algorithms unrelated to React
+- Database access
 
-判断标准：
+Rule of thumb:
 
-如果明天不用 React，这段代码仍然成立，它大概率不应该是 Hook。
+If the code would still hold tomorrow without React, it most likely should not be a Hook.
 
-## 5. 数据库访问规则
+## 5. Database Access Rules
 
-推荐访问顺序：
+Recommended order of access:
 
-1. 读取逻辑优先进入 `features/*/queries`
-2. 写入与编排优先进入 `features/*/services`
-3. 页面和组件不直接访问 Prisma
+1. Read logic goes into `features/*/queries` first
+2. Write and orchestration logic goes into `features/*/services` first
+3. Pages and components do not access Prisma directly
 
-允许直接调 Prisma 的层：
+Layers allowed to call Prisma directly:
 
 - `features/*/queries`
 - `features/*/services`
-- 必要时的 Server Route（`src/routes/api/**`）
+- Server Routes (`src/routes/api/**`) when necessary
 
-服务端组件如果要查库，优先调用 `queries`，不要在组件文件里直接内联 Prisma 查询。
+If a server component needs to query the database, prefer calling `queries` rather than inlining Prisma queries directly in the component file.
 
-## 6. 核心能力约束
+## 6. Core Capability Constraints
 
-以下能力应该集中放置、可定位、可测试：
+The following capabilities should be placed centrally, easy to locate, and testable:
 
-- 数据访问客户端
-- 权限与访问控制
-- 限流、防刷、审计日志
-- 第三方服务调用封装
-- 核心业务规则与状态转换
+- Data access clients
+- Permissions and access control
+- Rate limiting, anti-abuse protection, and audit logging
+- Third-party service call wrappers
+- Core business rules and state transitions
 
-UI 层只调用明确暴露的能力，不直接实现底层细节。
+The UI layer only calls explicitly exposed capabilities and does not implement low-level details directly.
 
-## 7. 新文件放置决策顺序
+## 7. Decision Order for Placing New Files
 
-新增一个文件时，按下面顺序判断：
+When adding a new file, decide in the following order:
 
-1. 它是不是 TanStack Router 路由入口文件（页面 / Server Route）？
-   如果是，放 `src/routes`
+1. Is it a TanStack Router route entry file (page / Server Route)?
+   If so, put it in `src/routes`
 
-2. 它是不是某个业务专属代码？
-   如果是，放对应 `src/features/<feature>`
+2. Is it code specific to a business feature?
+   If so, put it in the corresponding `src/features/<feature>`
 
-3. 它是不是跨业务复用代码？
-   如果是，放 `src/shared`
+3. Is it cross-feature reusable code?
+   If so, put it in `src/shared`
 
-4. 它是不是纯服务端基础设施？
-   如果是，放 `src/server`
+4. Is it pure server-side infrastructure?
+   If so, put it in `src/server`
 
-如果仍然犹豫：
+If you are still unsure:
 
-默认先放 feature，不要抢先放 shared。
+Default to putting it in a feature first; do not rush it into shared.

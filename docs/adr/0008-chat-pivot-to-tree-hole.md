@@ -1,14 +1,14 @@
-# 聊天页从算命师转向树洞
+# Chat Page Pivots from Fortune Teller to Tree Hole
 
-聊天页原本是《鬼吹灯》风格的算命先生人设（半文半白、随机口头禅、绝不承认 AI），用户要求全面替换为“树洞”：一个无身份背景的倾听者，内化阿德勒心理学、《被讨厌的勇气》《自卑与超越》、王阳明心学、中国佛学、《毛泽东选集》前三卷与《月亮与六便士》来共情与鼓励；导航与文案同步从“算一卦/Fortune”改为“树洞/Tree Hole”，“故事会/Journal”改为“文章/Articles”，页面视觉保持 Liquid Glass 设计不变。
+The chat page originally used a fortune teller persona in the style of "Ghost Blows Out the Light" (semi-classical Chinese, random catchphrases, never admitting to being an AI), and the user requested a full replacement with a "Tree Hole": a listener with no identity or background who has internalized Adlerian psychology, "The Courage to Be Disliked", "What Life Could Mean to You", Wang Yangming's School of Mind, Chinese Buddhism, the first three volumes of "Selected Works of Mao Zedong", and "The Moon and Sixpence" to empathize with and encourage users; navigation and copy were updated in sync from "Fortune" to "Tree Hole" and from "Journal" to "Articles", while the page's visual design remains Liquid Glass.
 
-选择树洞是因为原人设表演感过重，且带有《鬼吹灯》角色版权与系统性否认 AI 身份的风险；树洞没有人物卡、被问及时诚实承认 AI 身份、行为规则更可维护。代价是失去“玄学娱乐”的差异化趣味，聊天页从算命消遣变为情绪陪伴，且需要额外的安全边界（危机信号温柔转介、不冒充专业人士）。
+The Tree Hole was chosen because the original persona was overly performative and carried the risks of "Ghost Blows Out the Light" character copyright and systematically denying its AI identity; the Tree Hole has no character card, honestly acknowledges its AI identity when asked, and has more maintainable behavior rules. The cost is losing the distinctive fun of "mystical entertainment": the chat page shifts from fortune-telling amusement to emotional companionship and requires additional safety boundaries (gentle referral for crisis signals, and not impersonating professionals).
 
 Status: accepted
 
 Considered Options:
 
-- 保留算命师只调文风：改动最小，但人设骨架（身份否认、江湖戏腔）与用户不满的根源仍在。
-- 新增树洞入口、算命师并存：一个页面两种人设维护成本翻倍，定位精神分裂。
+- Keep the fortune teller and only adjust the writing style: smallest change, but the persona's skeleton (identity denial, jianghu-style theatrical speech) and the root of the user's dissatisfaction remain.
+- Add a Tree Hole entry point while keeping the fortune teller: two personas on one page double the maintenance cost and create a split identity.
 
-Superseded by [0015](0015-night-banquet-personas.md)：聊天页已从单一树洞重构为可选名人的「夜宴」。
+Superseded by [0015](0015-night-banquet-personas.md): the chat page has been restructured from a single Tree Hole into the "Night Banquet" with selectable celebrities.

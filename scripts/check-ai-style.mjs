@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Check Chinese articles for AI-style sentence patterns listed in
- * docs/article-rewrite/ai-style-rules.md.
+ * docs/article-style-guide.md.
  *
  * Usage:
  *   node scripts/check-ai-style.mjs

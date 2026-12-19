@@ -1,38 +1,38 @@
-# ADR-0014: Flow Field 纸面粒子场设计
+# ADR-0014: Flow Field paper particle field design
 
 Status: accepted
 
 Date: 2026-10-20
 
-Supersedes: ADR-0013（MZ/OS 工作台）
+Supersedes: ADR-0013 (MZ/OS workspace)
 
 ## Context
 
-MZ/OS 版把站点做成了「可操作界面」：系统栏、路径、面板、终端。它证明了界面隐喻能建立差异，但也让访客先看到「界面」，再看到人；客户明确否定了这个主题，并要求酷炫的特效、转场、动画或 3D，并进一步指定「粒子主题类似或相关」。
+The MZ/OS version turned the site into an "operable interface": system bar, paths, panels, terminal. It proved that an interface metaphor can create differentiation, but it also made visitors see the "interface" before the person; the client explicitly rejected this theme and asked for cool special effects, transitions, animations, or 3D, and further specified a "particle theme similar or related to that."
 
-设计探索中做了三个粒子方向（粒子体 / 粒子场 / 粒子字），客户选定 **02 粒子场 / FLOW FIELD**：暖纸上的墨点流场，光标是风源，滚动是风，章节切换是冲击波。
+During design exploration, three particle directions were developed (particle body / particle field / particle type), and the client chose **02 particle field / FLOW FIELD**: an ink-dot flow field on warm paper, where the cursor is the wind source, scrolling is wind, and section changes are shock waves.
 
 ## Decision
 
-1. **主题切换为 Flow Field**：暖纸 `#f2eee6` + 墨 `#141414` + 朱红 `#d33a1e`；1px 细线、mono 小标签、纸色 sheet 面板；放弃 MZ/OS 的深色界面语言。
-2. **粒子是氛围与转场，不是正文**：所有文字是真实 HTML；粒子在章节进入时被压暗、在 hero/contact 的空白处可见。
-3. **动效引擎独立为客户端组件** `features/home/components/flow-field.tsx`：Canvas 2D curl-noise 流场、pointer/touch 风场、滚动风、章节 IntersectionObserver 冲击波、`+80%` 文字采样聚形、联系页句号收束。完整 cleanup，支持 React 19 StrictMode；不使用 GSAP，wipe 用 Web Animations API。
-4. **页面重排**：首页为 hero → 数字 → 案例 → 判断 → 方法 → 写作 → 关于 → 联系；写作列表与文章页改为纸面编辑排版（760px 正文）；关于页改为纸面个人档案。低频页面保留功能，只用 token 换肤。
-5. **降级链**：`prefers-reduced-motion` / `?static=1` 渲染静态墨迹海报；`document.hidden` 暂停 rAF；Canvas 2D 不可用时退化为纯 HTML。
-6. **样式落地**：新增 `styles/flow.css` 覆盖旧 token 与页面语法；写作/关于页各自新增 `paper-posts.css` / `paper-about.css`；导航与页脚改为纸面语法。保留旧样式文件以支撑未重写的低频页面。
+1. **Switch the theme to Flow Field**: warm paper `#f2eee6` + ink `#141414` + vermilion `#d33a1e`; 1px hairlines, small mono labels, paper-colored sheet panels; abandon the dark interface language of MZ/OS.
+2. **Particles are atmosphere and transitions, not body text**: all text is real HTML; particles are dimmed when a section enters and are visible in the whitespace of the hero/contact areas.
+3. **Extract the motion engine into a standalone client component** `features/home/components/flow-field.tsx`: Canvas 2D curl-noise flow field, pointer/touch wind field, scroll wind, section IntersectionObserver shock waves, text-sampled formation for `+80%`, and period convergence on the contact page. Thorough cleanup, supports React 19 StrictMode; no GSAP, with wipes implemented using the Web Animations API.
+4. **Restructure pages**: the home page runs hero → numbers → case studies → theses → method → writing → about → contact; the writing list and article pages switch to paper editorial typography (760px body column); the About page becomes a paper-style personal dossier. Low-frequency pages keep their functionality and only get token-level re-skinning.
+5. **Degradation chain**: `prefers-reduced-motion` / `?static=1` renders a static ink poster; `document.hidden` pauses rAF; when Canvas 2D is unavailable, it falls back to plain HTML.
+6. **Style implementation**: a new `styles/flow.css` overrides old tokens and page grammar; the writing/About pages each add `paper-posts.css` / `paper-about.css`; navigation and footer switch to the paper grammar. Legacy style files are kept to support low-frequency pages that have not been rewritten.
 
 ## Consequences
 
-- 首页在桌面/移动均保持 100svh hero + 章节 sheet；粒子数桌面 2200、移动 950。
-- 中文标题需要控制断行（避免「产品」被拆开），已在首页标题用 `keep` span 处理。
-- 站点仍有旧页面（摄影/搜索/树洞/后台）沿用旧组件，只做了 paper token 换肤；后续可逐个重写。
-- 字体仍以 Inter + 系统中文字体为主，没有引入新的网络字体。
-- 粒子引擎依赖 DOM 契约（`#heroCopy`、`.glyph-stage`、`[data-chapter]` 等），首页 markup 改动时需同步。
+- The home page keeps a 100svh hero + section sheets on both desktop and mobile; particle count is 2200 on desktop and 950 on mobile.
+- Chinese headlines need controlled line breaks (avoiding splitting the Chinese word for "product" across lines); this is handled in the home headline with a `keep` span.
+- The site still has legacy pages (photography/search/Tree Hollow/admin) using old components, re-skinned only with paper tokens; they can be rewritten one by one later.
+- Typography remains primarily Inter + system Chinese fonts; no new web fonts were introduced.
+- The particle engine depends on a DOM contract (`#heroCopy`, `.glyph-stage`, `[data-chapter]`, etc.); home page markup changes must keep it in sync.
 
-## Follow-up（2026-10-20）
+## Follow-up (2026-10-20)
 
-客户要求固定深色模式，并完善摄影 / 搜索 / 树洞 / 后台（含移动端）。据此追加：
+The client requested a fixed dark mode and improvements to photography / search / Tree Hollow / admin (including mobile). The following were added:
 
-- **固定深色：** `flow.css`、`paper-posts.css`、`paper-about.css` 与流场引擎全部切换为暖黑色板：底 `#0b0a08`、面板 `#12100d`、sheet `#14110d`、文字 `#ece7dc`、次要 `rgba(236,231,220,.62)`、线 `.14/.28`、强调 `#ff4b2f`；`color-scheme: dark`，不提供浅色模式或切换。
-- **摄影 / 搜索 / 树洞 / 后台：** 各自新增深色 scoped CSS（`paper-photos.css` / `paper-search.css` / `paper-chat.css` / `paper-admin.css`），保留原有数据与交互逻辑；移动端（390）逐页验收。
-- 首页、写作、文章、关于只在同一套深色 token 内重着色，不改变结构。
+- **Fixed dark mode:** `flow.css`, `paper-posts.css`, `paper-about.css`, and the flow-field engine all switch to a warm-black palette: background `#0b0a08`, panel `#12100d`, sheet `#14110d`, text `#ece7dc`, secondary `rgba(236,231,220,.62)`, lines `.14/.28`, accent `#ff4b2f`; `color-scheme: dark`, with no light mode or toggle.
+- **Photography / search / Tree Hollow / admin:** each adds dark scoped CSS (`paper-photos.css` / `paper-search.css` / `paper-chat.css` / `paper-admin.css`), keeping existing data and interaction logic; mobile (390) is verified page by page.
+- The home, writing, article, and About pages are only recolored within the same dark token set; their structure is unchanged.

@@ -1,16 +1,16 @@
-# 摄影存储首个后端：服务器本地磁盘（七牛延后）
+# First backend for photography storage: server-local disk (Qiniu deferred)
 
-摄影存储 v1 使用 `StorageProvider` 的 local 适配器，把展示副本写到服务器本地卷（`photos_data`），由 Web 同源代理输出。原因是国内对象存储/CDN 的自定义域名普遍要求 ICP 备案，而站主当前无法备案；本地磁盘零备案、零额外成本，且本来就在现有服务器上。
+Photography storage v1 uses the local adapter of `StorageProvider`, writing display copies to a server-local volume (`photos_data`) and serving them through the web app's same-origin proxy. The reason is that custom domains for object storage/CDN in mainland China generally require ICP filing, which the site owner currently cannot obtain; local disk requires zero filing and zero extra cost, and is already on the existing server.
 
 Status: accepted
 
 ## Considered Options
 
-- **七牛 Kodo**：价格与国内体验俱佳，但大陆 CDN 需要已备案域名，暂不可行；适配器已实现，备案就绪后可切换。
-- **Cloudflare R2 / Backblaze B2**：总价更低，但大陆直连不稳定，且 B2 注册需外币卡。
-- **GitHub 私有仓库**：适合做离线备份，但不能作为公开伺服源（raw 只对公开仓库开放），且仓库体积有硬上限。
+- **Qiniu Kodo**: great pricing and experience in mainland China, but mainland CDN requires an ICP-filed domain, so it is not feasible for now; the adapter is already implemented and can be switched in once filing is ready.
+- **Cloudflare R2 / Backblaze B2**: lower total cost, but direct connections from mainland China are unstable, and B2 registration requires a foreign-currency card.
+- **Private GitHub repository**: suitable for offline backups, but cannot serve as a public origin (raw is only available for public repositories), and repositories have a hard size limit.
 
 ## Consequences
 
-- 展示副本持久化在 `photos_data` 卷，删除作品时同步删除文件；原图不落服务器，本地仍为唯一真源。
-- 切换七牛等厂商时只需改 `STORAGE_PROVIDER` 并新增适配器（已具备），DB 里的 URL 由存储客户端按需映射。
+- Display copies are persisted in the `photos_data` volume, and deleting a work deletes the files as well; originals never land on the server, so the local copy remains the single source of truth.
+- Switching to Qiniu or another vendor only requires changing `STORAGE_PROVIDER` and adding an adapter (already available); URLs in the DB are mapped on demand by the storage client.

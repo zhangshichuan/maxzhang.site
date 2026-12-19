@@ -1,9 +1,10 @@
 # Design System: Max Zhang
 
-> **Source of truth:** the two approved homepage renders
-> `variant-night.png` (Night) and `variant-night-light.png` (Day).
-> Everything in this document is derived from those two images first;
-> inner-page patterns are the same primitives applied to new content.
+> **Source of truth:** this document plus the Night Instrument implementation in
+> `apps/web/src/styles/instrument.css`, `instrument-pages.css`, `mdx.css`,
+> `mdx-motion.css`, `mdx-instruments.css`, and the components named in
+> [§11 Implementation Map](#11-implementation-map). When code and this document
+> disagree, update this document first, then bring the code in line.
 >
 > **Status:** Night Instrument is the site-wide theme. `/` and `/zh` are the
 > reference implementation; every other route uses the same shell, rail, meta
@@ -11,24 +12,32 @@
 >
 > **Replaces:** Fashion Editorial, AI Native, Flow Field, MZ/OS, Kinetic Index,
 > Glitch Core, Liquid Glass.
+>
+> **Design-change protocol:** every visual change starts here. Update the
+> affected tokens, layout, typography, component, motion, or page template in
+> this file before editing CSS/TSX; then implement the code, verify both
+> Day/Night modes and `prefers-reduced-motion`, and include the doc update in
+> the same change.
 
 ---
 
 ## 1. Product Context
 
 - **What this is:** Max Zhang's personal site, a TanStack Start monolith with
-  writing, photography, about, search, night banquet, admin, and login.
+  writing (`/posts`), AI news (`/news`), photography, about, the Long
+  Table (`/chat`), admin, and login.
 - **Who it is for:** hiring teams, AI product peers, readers of product writing,
   and photography/design peers.
 - **Brand position:** Product-minded AI builder in Chengdu. Turning model
   capability into products people actually trust.
 - **Job of the homepage:** within 30 seconds, show who you are, what you shipped,
-  how you work, and make the next step obvious: read a piece or send an email.
+  how you work, and make the next step obvious: send an email or read a note.
 - **Languages:** English by default, Chinese under `/zh`. On a first visit to
-  an unprefixed path, the device's primary language decides: `zh-*` redirects
-  to `/zh`, everything else stays English. A stored `mz-locale` choice wins,
-  and explicit `/zh` URLs always stay Chinese. Both locales share one type
-  system; Chinese never shrinks its type just to fit a Latin layout.
+  an unprefixed path, a stored `mz-locale` choice wins; otherwise the device's
+  primary language decides (`zh-*` redirects to `/zh`, everything else stays
+  English). Explicit `/zh` URLs always stay Chinese, and the URL is
+  authoritative on every request. Both locales share one type system; Chinese
+  never shrinks its type just to fit a Latin layout.
 
 ---
 
@@ -40,20 +49,24 @@ The page behaves like a well-used instrument: numbered sections, status lights,
 measured bars, and hairline rules. The person and the judgment stay in front;
 the interface only points attention at the right place.
 
-### Principles visible in the demos
+### Principles visible in the implementation
 
-1. **Person before system.** The portrait, name, and claim dominate the hero.
+1. **Person before system.** The hero slogan and portrait dominate `/`; other
+   routes stay editorial and quiet.
 2. **Instrument, not dashboard.** Bars, indices, and status dots explain
    something. They are never decoration.
 3. **Hairlines, not cards.** Hierarchy comes from 1px rules, whitespace, and
-   contrast. No shadows, glass, or large radii.
+   contrast. No shadows, glass panels, or large radii.
 4. **Two lights, one instrument.** Day and Night share one layout and one set
    of roles. Light is not a color inversion.
-5. **Hold still.** Motion is limited to color, rule drawing, and short reveals.
+5. **Hold still.** Motion is limited to color, rule drawing, short reveals, and
+   pointer-reactive details confined to the hero.
 
 ### Non-negotiables
 
-- No purple, aurora gradients, glassmorphism, neon glow, scanlines, or glitch.
+- No purple, aurora gradients, glassmorphism, neon glow, scanlines, or
+  full-page glitch effects. The hero wordmark is the one sanctioned glitch
+  gesture: a restrained mint/red chromatic echo revealed only near the pointer.
 - No Bodoni, fashion mastheads, vermilion rules, or magazine issue numbers.
 - No card shadows, large rounded corners, or floating glass toolbars.
 - No fake live data, fake terminals, or fake monitoring walls.
@@ -126,6 +139,7 @@ the interface only points attention at the right place.
   --ni-amber-dim: rgba(255, 179, 92, 0.14);
   --ni-red: #ff6b5a;
   --ni-on-mint: #07100c;
+  --ni-grid: rgba(233, 229, 220, 0.025);
 }
 
 html[data-theme='light'] {
@@ -143,6 +157,7 @@ html[data-theme='light'] {
   --ni-amber-dim: rgba(138, 90, 0, 0.12);
   --ni-red: #b42318;
   --ni-on-mint: #f9fbfa;
+  --ni-grid: rgba(16, 22, 19, 0.03);
 }
 ```
 
@@ -161,18 +176,19 @@ html[data-theme='light'] {
 
 ### Scale in use
 
-| Role               | Size                       | Weight | Tracking   | Notes                        |
-| ------------------ | -------------------------- | ------ | ---------- | ---------------------------- |
-| Hero H1            | `clamp(48px, 6vw, 78px)`   | 480    | `-0.055em` | Max 12.5ch, line-height 1.01 |
-| Page H1            | `clamp(40px, 5vw, 64px)`   | 470    | `-0.05em`  | Inner pages, same rhythm     |
-| Section title      | `clamp(22px, 2.3vw, 29px)` | 470    | `-0.035em` | Section header               |
-| Case H3            | `clamp(34px, 3.8vw, 50px)` | 450    | `-0.055em` | Max 10ch                     |
-| Metric value       | `clamp(34px, 3.3vw, 50px)` | 430    | `-0.06em`  | Tabular numerals             |
-| Body               | `15.5px`                   | 400    | `-0.012em` | Line-height 1.55             |
-| Secondary body     | `12.5–13px`                | 400    | 0          | Line-height 1.55             |
-| Mono label         | `9–10px`                   | 400    | `0.1em`    | Uppercase, JetBrains Mono    |
-| Article prose (zh) | `19px`                     | 400    | `0`        | Line-height 1.8, max 1000px  |
-| Article prose (en) | `18px`                     | 400    | `0`        | Line-height 1.75, max 880px  |
+| Role               | Size                        | Weight    | Tracking   | Notes                                                                                                |
+| ------------------ | --------------------------- | --------- | ---------- | ---------------------------------------------------------------------------------------------------- |
+| Hero H1            | `clamp(42px, 5.45vw, 80px)` | 450 / 340 | `-0.038em` | Two-line uppercase slogan; line 2 mint and 340; line-height 0.97; mobile `clamp(34px, 10.8vw, 54px)` |
+| Hero H1 (zh pages) | same                        | same      | same       | Slogan stays Latin with `lang="en"`; Chinese chrome never shrinks the hero                           |
+| Page H1            | `clamp(42px, 5.4vw, 70px)`  | 470       | `-0.055em` | Inner pages, max 16ch, line-height 1.02; zh `clamp(32px, 4.2vw, 54px)`                               |
+| Section title      | `clamp(22px, 2.3vw, 29px)`  | 470       | `-0.035em` | Section header, line-height 1.1                                                                      |
+| Case H3            | `clamp(34px, 3.8vw, 50px)`  | 450       | `-0.055em` | Max 10ch                                                                                             |
+| Metric value       | `clamp(34px, 3.3vw, 50px)`  | 430       | `-0.06em`  | Tabular numerals                                                                                     |
+| Body               | `15.5px`                    | 400       | `-0.012em` | Line-height 1.55                                                                                     |
+| Secondary body     | `12.5–13px`                 | 400       | 0          | Line-height 1.55                                                                                     |
+| Mono label         | `9–10px`                    | 400       | `0.12em`   | Uppercase, JetBrains Mono; zh tracking `0.04em`                                                      |
+| Article prose (zh) | `19px`                      | 400       | `0`        | Line-height 1.8, max 1000px                                                                          |
+| Article prose (en) | `18px`                      | 400       | `0`        | Line-height 1.75, max 880px                                                                          |
 
 - Mono labels are always uppercase in English and keep `0.04em` tracking in
   Chinese.
@@ -190,71 +206,87 @@ html[data-theme='light'] {
 - **Desktop rail:** 216px, fixed to the viewport, full viewport height.
 - **Rail background:** `--ni-panel-2`; right border `1px solid --ni-line`.
 - **Main column:** starts after the rail; inner content centered inside the
-  1160px column with `clamp(22px, 4vw, 58px)` gutters.
-- **Meta row:** 34px top padding, bottom hairline; path on the left, status and
-  Day/Night control on the right.
+  1160px column with `clamp(22px, 4vw, 58px)` gutters and 34px top padding.
+- **Meta row:** 34px top padding, bottom hairline; a single mono path label with
+  a mint dot on the left. There is no status or action cluster in the meta row;
+  the Day/Night and locale controls live in the rail.
 - **Footer:** hairline top, mono links, always at the end of the content column.
-- **Breakpoints:** `1120px` rail collapses to a top bar; `900px` hero and case
-  stack; `700px` single column, compact meta, rail becomes a top bar with a
-  menu button that expands the full navigation.
+- **Breakpoints:** `1120px` rail collapses to a top bar and the rail end hides;
+  `900px` legacy two-column blocks stack; `700px` hero stacks to one column and
+  the rail nav collapses behind a 44px menu button that expands the full
+  navigation as a vertical hairline list.
 
 ### Rail contents (top to bottom)
 
 1. `MZ®` wordmark.
-2. Role and year: `Product-minded AI builder` / `Portfolio / 2026`.
-3. Primary navigation, each row numbered `01–06` and separated by hairlines:
-   `01 Overview → /`, `02 Writing → /posts`, `03 Photography → /photos`,
-   `04 Night Banquet → /chat`, `05 About → /about`, `06 Search → /search`.
-   The active destination uses `--ni-mint` and `aria-current="page"`.
-4. Availability block: live dot, location (`Chengdu, China`), working scope,
-   last update.
-5. Locale switch, Day/Night toggle, and issue number pinned to the bottom.
-6. At `700px` and below: brand, Day/Night toggle, locale, and a 44px menu button;
-   the same six links expand below the top bar as a vertical hairline list.
+2. Primary navigation, each row numbered `01–06` and separated by hairlines:
+   `01 Overview → /`, `02 Notes → /posts`, `03 News → /news`,
+   `04 Photography → /photos`, `05 Long Table → /chat`,
+   `06 About → /about`. The active destination uses `--ni-mint`, a 2px mint left
+   rule, and `aria-current="page"`. Hover and focus are color-only—no
+   translation, scale, or floating.
+3. Bottom preferences: locale switch and Day/Night toggle (`ni-rail-prefs`), and
+   `N°01` at the end.
+4. At `1120px` and below: brand, nav row, and compact controls live in a top bar.
+   At `700px` and below: brand, Day/Night, locale, and a 44px menu button; the
+   same six links expand below the bar as a vertical hairline list.
 
 ### Meta row copy
 
-| Page          | Left label                                   |
-| ------------- | -------------------------------------------- |
-| Home          | `Chengdu / 2026 / Product-minded AI builder` |
-| Writing       | `Writing / 2026 / Index`                     |
-| Article       | `Writing / 2026 / File`                      |
-| About         | `File / 2026 / About`                        |
-| Photography   | `Archive / 2026 / Photography`               |
-| Search        | `Index / 2026 / Search`                      |
-| Night Banquet | `Channel / 2026 / Night Banquet`             |
-| Admin         | `Private / 2026 / Admin`                     |
-| Login         | `Private / 2026 / Access`                    |
+| Page          | Left label                                               |
+| ------------- | -------------------------------------------------------- |
+| Home          | `Chengdu / 2026`                                         |
+| Notes         | `Notes / 2026 / Index`                                   |
+| News          | `News / 2026 / Index`                                    |
+| Article       | `Notes / 2026 / Article`                                 |
+| About         | `Profile / 2026 / About`                                 |
+| Photography   | `Archive / 2026 / Photography`                           |
+| Long Table    | `Channel / 2026 / Long Table`                            |
+| Admin         | `Private / 2026 / Admin`                                 |
+| Login         | `Private / 2026 / Access`                                |
+| MDX galleries | `Lab / 2026 / MDX components` (and Motion / Instruments) |
 
-The right side shows `Open to AI product collaborations`. On small screens the
-status hides; the Day/Night control lives in the rail/top bar instead.
+Chinese pages mirror these labels through `Common.meta.labels` in
+`apps/web/messages/zh.json`. The path label starts with a mint dot; no right-side
+status text is shown.
 
 ---
 
 ## 6. Homepage Anatomy (reference implementation)
 
-1. **Hero** — 7/4 grid.
-   - Left: mint rule + mono kicker, H1 with mint final phrase, Chinese line,
-     lede, primary mint button `Inspect the work ↗`, ghost button `Open channel`.
-   - Right: personnel card. Panel border, 11px inset, top row with live dot and
-     `Fig. 01`, full-color portrait (4:4.5 crop), caption with name, role,
-     location, and a mint `OPEN / 2026` tag.
-2. **Metrics** — four equal panels separated by hairlines.
-   - Mono label and mint index, large value with mono unit, 2px bar, mono note.
-   - The retention metric uses amber.
-3. **Section header** — mint index, title, right-aligned underlined mono link.
-   Used unchanged by every following section.
-4. **Selected signal** — 1.05/0.95 grid.
-   - Left: large H3 with mint phrase, lede, two fact columns (`Context`,
-     `Decision`) with amber labels.
-   - Right: panel with header (`Case 01 / AI video pipeline`, year), three
-     measured bars, and a four-step flow with mint dots.
-5. **Operating principles** — three rows: amber index, 19–24px title, muted body.
-6. **Method** — four columns with mint dots on the top rule, index, title, body.
-7. **Writing** — list rows: index, title, category, date, mint arrow. Hover
-   shifts the row 8px and turns the title mint.
-8. **Footer** — mono row with brand, page links, GitHub/email/night banquet, and
-   copyright/location.
+Homepage renders exactly two blocks inside the shell, then the shared footer:
+
+1. **Hero** — two-column cover, `minmax(0, 1fr) clamp(280px, 33%, 356px)`,
+   vertically centered, gap `clamp(24px, 3.2vw, 48px)`, padding
+   `clamp(34px, 4.2vw, 56px)` top and `clamp(30px, 3.4vw, 46px)` bottom.
+   - **Left copy column:** two-line uppercase slogan `BUILD HARDER.` (ink,
+     weight 450) and `GLITCH LOUDER.` (mint, weight 340), `lang="en"` in both
+     locales. No kicker, lede, Chinese subline, or secondary buttons.
+   - **Single CTA:** outline mint hairline with a 7% mint wash, mono 11px
+     uppercase, 48px minimum height, `44px` arrow compartment separated by a
+     hairline; hover/focus fills mint with page-colored text, the arrow nudges
+     3px up-right, and a one-shot sheen sweeps across. A hairline extends to the
+     right of the CTA row.
+   - **Right personnel card:** 1px hairline panel, full-bleed full-color portrait
+     in a 4 / 4.85 crop (mobile 4 / 4.15, `object-position: 50% 22%`). A dark
+     top/bottom scrim carries the overlay text: top row `● Based in Chengdu` and
+     `Fig. 01`; bottom caption with `Max Zhang`, role, location in mono white,
+     and a white hairline tag such as `Open to AI PM roles`.
+   - **Pointer-reactive details (fine pointers only):** the page grid lights up
+     inside a 240px mint spotlight following the cursor; a mint/red chromatic
+     echo appears around the title inside a 170px circle; the portrait shifts up
+     to 7px against the pointer and catches a 210px white spotlight inside the
+     photo. All of it resets on pointer leave or window blur.
+   - **Entrance:** slogan lines reveal with a blur + 28px rise (1s), CTA fades
+     and its hairline draws (0.9s), portrait frame reveals (1.05s).
+   - At `700px` and below the grid collapses to one column; the CTA hairline
+     hides; slogan becomes `clamp(34px, 10.8vw, 54px)`.
+2. **Selected notes (`#notes`)** — section header with index `02`, title
+   `Selected notes` (localized), and right link `All notes ↗` to `/posts`.
+   Below is the shared `PostItem` list: index, title, category, date, mint
+   arrow; hover shifts the row 8px and turns the title mint. Section index `01`
+   is reserved for the hero. No metrics, case panel, principles, method, writing
+   list, or contact block live on the homepage; AI news lives at `/news`.
 
 ---
 
@@ -268,8 +300,10 @@ page and major section intro.
 ### Button
 
 - Primary: mint fill, `--ni-on-mint` text, mono 10px uppercase, 44px minimum
-  height, square corners.
+  height, square corners; hover raises brightness slightly.
 - Ghost: 1px `--ni-line` border, ink text; hover turns mint.
+- Hero CTA: outline variant described in [§6](#6-homepage-anatomy-reference-implementation);
+  it is the homepage's only action.
 - Text link: mono label with a 1px bottom border; hover turns mint.
 
 ### Panel
@@ -413,90 +447,97 @@ Authoring reference: `docs/mdx-instruments.md`.
 These are the same primitives applied to the rest of the site. They are not
 separate visual systems.
 
-### Writing index (`/posts`)
+### Notes index (`/posts`)
 
-1. Page head: kicker `Personnel file / Writing`, H1 `Writing`, description and
-   note in the right column.
-2. Metrics row: entries, categories, tags, latest update.
-3. `01 Writing plan`: three-column series grid, same as Method.
-4. `02 Index`: filter chips for categories and tags, then list rows.
-   Each row: index, title, summary, date · reading time · views · comments,
-   category, tags, mint arrow.
-5. Empty state: panel with mono code `000`, a short line, and a clear action.
+1. Page head: kicker `Notes 002 / Index`, H1 `Notes` in a solo page-head grid
+   (no right-hand description or note), then category navigation chips with
+   counts.
+2. Metrics pair: `Notes` count and `Latest` date, using the same metric
+   primitives as the homepage.
+3. `01 Index`: section header with `Index` title and count label; search field
+   filters titles and summaries with Fuse and keeps `?q=` in the URL.
+4. When a query is active, a status row shows the result count and a clear
+   action; results reuse the list-row layout (index, title, summary, meta,
+   category, tags, mint arrow).
+5. Empty states: `000 / No notes` and `000 / No match` panels.
+6. Legacy `/search?q=` redirects to `/posts?q=`; there is no separate search
+   page.
 
 ### Article (`/posts/$slug`)
 
 1. Kicker: category / reading time.
 2. H1 in page-title scale, max 18ch.
-3. Meta row: date, author, views, comments, AI-assisted tag.
-4. Meta row: date, author, views, comments, then audio player inline in the same
-   mono metadata style; wraps naturally on narrow screens.
-5. Reading layout: at `min-width: 1121px` the rail leaves the page entirely
-   and becomes an overlay drawer, opened by a fixed 40px menu button at the
-   top-left. The shell breadcrumb is hidden so the row reads menu + availability
-   status. The article canvas is 1000px; Chinese prose is 1000px at 19px / 1.8
-   and English prose is 880px at 18px / 1.75. MDX figures are 100% of the prose
-   measure, so text and instruments share identical edges. Below 1121px the rail
-   returns to the top bar with its breadcrumb and the button disappears.
-6. Prose details: hairline code blocks with a hover/focus copy control, mint
+3. Meta row: date, author, views, comments, AI-assisted tag, then audio player
+   inline in the same mono metadata style; wraps naturally on narrow screens.
+4. Reading layout: at `min-width: 1121px` the rail leaves the page entirely and
+   becomes an overlay drawer, opened by a fixed 40px menu button at the
+   top-left. The meta row keeps only the path label. The article canvas is
+   1000px; Chinese prose is 1000px at 19px / 1.8 and English prose is 880px at
+   18px / 1.75. MDX figures are 100% of the prose measure, so text and
+   instruments share identical edges. Below 1121px the rail returns to the top
+   bar and the reading button disappears.
+5. Prose details: hairline code blocks with a hover/focus copy control, mint
    links, tables with hairline borders, figures with mono captions, and a
    hover/focus `#` section link on every H2.
-7. Comments section below a section header; comment cards use hairline
+6. Comments section below a section header; comment cards use hairline
    separators, mono fingerprints, and mint reply actions.
-8. Selection comment: selecting prose opens an inline quote composer at the
+7. Selection comment: selecting prose opens an inline quote composer at the
    selection; posting keeps the reader in place and refreshes the comments list.
-9. Mobile commentary: quote discussions and the selection composer become
+8. Mobile commentary: quote discussions and the selection composer become
    full-width bottom sheets (92dvh / 78dvh max) over a dim scrim. Tapping a
    highlight opens the sheet; tapping the scrim, the close control, or dragging
    the header down closes it. Page scroll locks while open, inputs are 16px,
    controls are at least 44px, and the composer stays above the keyboard via
    `interactive-widget=resizes-content`. While a reply is generated, the thread
    shows the pending message plus an AI typing state.
-10. Back-to-top as a square hairline button aligned to the content column's
-    right edge, never pinned to the viewport edge on wide screens.
+9. Back-to-top as a square hairline button aligned to the content column's
+   right edge, never pinned to the viewport edge on wide screens.
 
 ### About (`/about`)
 
-1. Page head: kicker `Profile`, H1 `About`, status and location on the right.
-2. `01 Intro`: two-column, copy left, full-color portrait panel right with
-   `Plate 01` caption.
+1. Page head: kicker `Personnel file 001 / Profile`, H1 `About` in a solo
+   page-head grid.
+2. `01 Intro`: two-column copy on the left and a full-color portrait panel on
+   the right with `Max Zhang` / `Plate 01` caption.
 3. `02 Record`: facts list on the left (mono labels, ink values), experience
    timeline on the right (period, role, company, note). Hairline rows.
 4. `03 Contact`: the site's contact panel — large statement, underlined email,
    status and short body on the right, with a GitHub link. Contact lives here
-   now, not on the homepage.
+   and in the homepage hero CTA, not in a separate page.
+
+### News (`/news`)
+
+1. Page head: kicker `News 003 / Daily sweep`, H1 `News` in a solo page-head
+   grid.
+2. `03 Latest dispatches`: `NewsFeed` section with a mono update/status label,
+   category filters (`All`, `Models`, `Tools`, `Embodied AI`, `Industry`) with
+   counts, and a hairline-divided list.
+3. Each item: category tag, source, timestamp, external title link with a mint
+   arrow (`rel="nofollow noopener noreferrer"`), and optional summary. Empty and
+   unavailable states render inside the same section frame.
 
 ### Photography (`/photos`)
 
-1. Page head: kicker `Archive`, H1 `Photography`, description and facts
-   (works, frames, author, year) on the right.
-2. Metrics row: works, frames, author, range.
+1. Page head: kicker `Archive 003 / Photography`, H1 `Photography` in a solo
+   page-head grid.
+2. Metrics row: works, frames, author, year range.
 3. Grid: 3 columns on desktop, 2 on tablet, 1 on mobile. Each tile is a
    1px-bordered panel with a full-color image, index `01`, optional frame
    count, caption, date/location, tags, and comment count.
 4. Lightbox: portal overlay, image left and instrument rail right. Close button
-   top right, arrow keys, swipe, ESC. EXIF is a collapsed details row.
-5. Empty state: `000` panel with a short line.
+   top right, arrow keys, swipe, ESC. EXIF is a collapsed details row. Hash deep
+   links use `#photo/<slug>`; legacy `/photos/<slug>` URLs 302 to the list hash.
+5. Empty state: `000 / Archive empty` panel with a short line.
 
-### Search (`/search`)
-
-1. Page head: H1 `Search` and a full-width hairline search field with a mint
-   focus ring.
-2. Filter panels: Category and Tag chip rows, each with a count.
-3. Status row: result count on the left, active filters and `Clear all` on the
-   right.
-4. Results: the same list row as Writing, with title, meta, summary, and tags.
-5. Empty states: `Enter a keyword` and `No results`, both in a panel.
-
-### Night Banquet (`/chat`)
+### Long Table (`/chat`)
 
 - Full-height app page inside the shell; no footer.
 - Lobby: guest list (14 distilled minds) with field filters, curated tables,
-  selection tray, and a mint `Take a seat` button. A 1px hairline and a
+  selection tray, and a mint `Start talking` button. A 1px hairline and a
   monogram identify each guest; selected cards use a mint border and
   `--ni-mint-dim` surface.
-- Header: live dot, table date, round count, title `Night Banquet`, subtitle,
-  status pill, and a menu for changing/clearing the table.
+- Header: live dot, table date, round count, title `The Long Table` (localized),
+  subtitle, status pill, and a menu for changing/clearing the table.
 - Table strip: selected guests as compact numbered hairlines; the current
   speaker's monogram is mint.
 - Body: local-only message thread. User messages align right with a mint-dim
@@ -534,11 +575,20 @@ separate visual systems.
 ## 9. Motion
 
 - Theme changes transition background, border, and color over 200ms.
-- Section links and list rows may shift 8px on hover; titles turn mint.
+- Navigation links change color only; they never shift, scale, or float.
+- Section links change border/color; list rows (`.ni-post`) may shift 8px and
+  turn mint on hover/focus.
+- Hero entrance: slogan lines rise 28px with a 12px blur over 1s; CTA row fades
+  in and its hairline draws over 0.9s; portrait frame reveals over 1.05s.
+- Hero pointer details: 72px grid spotlight (240px radius), title chromatic
+  echo (170px radius, mint/red 3px text-shadow), portrait ±7px parallax and
+  210px white spotlight. No touch, no autoplay; resets on pointer leave/blur.
 - Bars draw from 0 to their width once on first paint, 500ms, ease-out.
-- No parallax, no scroll-jacking, no looping background animation.
+- No scroll parallax, scroll-jacking, particles, or looping background
+  animation. The portrait offset is pointer-reactive only.
 - Under `prefers-reduced-motion: reduce`, all transforms and reveals are
-  disabled; content is fully visible immediately.
+  disabled, hero spotlight/echo/sheen layers are hidden, and content is fully
+  visible immediately.
 - Focus states are always visible: 2px mint outline, 2px offset, square corners.
 
 ### Animated figure timing
@@ -583,34 +633,40 @@ separate visual systems.
 
 ## 11. Implementation Map
 
-| Concern                 | File                                                           |
-| ----------------------- | -------------------------------------------------------------- |
-| Tokens, shell, homepage | `apps/web/src/styles/instrument.css`                           |
-| Inner-page primitives   | `apps/web/src/styles/instrument-pages.css`                     |
-| Theme boot + toggle     | `apps/web/src/shared/components/night/theme.ts`                |
-| Language boot + choice  | `apps/web/src/shared/components/night/locale.ts`               |
-| Rail                    | `apps/web/src/shared/components/night/night-rail.tsx`          |
-| Meta row                | `apps/web/src/shared/components/night/night-meta.tsx`          |
-| Shell + footer          | `apps/web/src/shared/components/night/night-shell.tsx`         |
-| Homepage                | `apps/web/src/features/home/components/night-home.tsx`         |
-| Writing index           | `apps/web/src/features/posts/components/posts-client.tsx`      |
-| Article                 | `apps/web/src/features/posts/components/post-page.tsx`         |
-| MDX article components  | `apps/web/src/shared/components/mdx/` + `src/styles/mdx.css`   |
-| About                   | `apps/web/src/features/about/components/about-page.tsx`        |
-| Photography             | `apps/web/src/features/photos/components/photos-index.tsx`     |
-| Search                  | `apps/web/src/features/posts/components/search-client.tsx`     |
-| Night Banquet           | `apps/web/src/features/chat/components/chat-interface.tsx`     |
-| Admin                   | `apps/web/src/features/photos/components/admin-console.tsx`    |
-| Login                   | `apps/web/src/features/photos/components/admin-login-page.tsx` |
-| 404                     | `apps/web/src/shared/components/not-found.tsx`                 |
+| Concern                 | File                                                                    |
+| ----------------------- | ----------------------------------------------------------------------- |
+| Tokens, shell, homepage | `apps/web/src/styles/instrument.css`                                    |
+| Inner-page primitives   | `apps/web/src/styles/instrument-pages.css`                              |
+| Theme boot + toggle     | `apps/web/src/shared/components/night/theme.ts`                         |
+| Language boot + choice  | `apps/web/src/shared/components/night/locale.ts`                        |
+| Rail                    | `apps/web/src/shared/components/night/night-rail.tsx`                   |
+| Meta row                | `apps/web/src/shared/components/night/night-meta.tsx`                   |
+| Shell + footer          | `apps/web/src/shared/components/night/night-shell.tsx`                  |
+| Homepage hero           | `apps/web/src/features/home/components/night-home.tsx`                  |
+| Homepage selected notes | `apps/web/src/features/home/components/featured-notes.tsx`              |
+| Notes index             | `apps/web/src/features/posts/components/posts-client.tsx`               |
+| Article                 | `apps/web/src/features/posts/components/post-page.tsx`                  |
+| AI news                 | `apps/web/src/features/news/components/news-feed.tsx` + `news-page.tsx` |
+| MDX article components  | `apps/web/src/shared/components/mdx/` + `src/styles/mdx.css`            |
+| About                   | `apps/web/src/features/about/components/about-page.tsx`                 |
+| Photography             | `apps/web/src/features/photos/components/photos-index.tsx`              |
+| Long Table              | `apps/web/src/features/chat/components/chat-interface.tsx`              |
+| Admin                   | `apps/web/src/features/photos/components/admin-console.tsx`             |
+| Login                   | `apps/web/src/features/photos/components/admin-login-page.tsx`          |
+| 404                     | `apps/web/src/shared/components/not-found.tsx`                          |
 
-### Rules for migration
+### Rules for changes
 
-1. Every page renders inside `NightShell`; no page keeps the old navbar or
+1. **Design system first.** When a visual change is requested, update this
+   document (tokens, type scale, layout, component, motion, page template) in the
+   same change before editing CSS or TSX. If code and doc disagree, fix the doc
+   first, then align the code.
+2. Every page renders inside `NightShell`; no page keeps the old navbar or
    footer.
-2. All page markup uses `ni-` classes and tokens. Legacy `fx-`, `pp-`, `se-`,
+3. All page markup uses `ni-` classes and tokens. Legacy `fx-`, `pp-`, `se-`,
    `ph-`, `ab-`, `ch-`, `ad-` classes are removed as each page moves.
-3. New colors or sizes are added to this document before they are added to CSS.
-4. Light mode is verified on every page, not just the homepage.
-5. No page ships without a `prefers-reduced-motion` check and a 44px mobile
-   touch target.
+4. New colors or sizes are added to this document before they are added to CSS.
+5. Light mode and `prefers-reduced-motion` are verified on every changed page,
+   and every primary control keeps a 44px mobile touch target.
+6. Page copy, rails, and metadata stay in `apps/web/messages/{en,zh}.json`;
+   no hard-coded CJK labels in TSX.

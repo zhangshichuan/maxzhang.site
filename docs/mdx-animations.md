@@ -66,11 +66,14 @@ visible explanation. `kicker` and `title` are optional; the demo uses them as
 ### Flow
 
 ```mdx
-<Flow label="一次请求从网关到模型再到校验的路径" caption="任何一段变慢，用户看到的都是整体延迟。">
-  <FlowStep title="Gateway" note="鉴权 / 限流" />
-  <FlowStep title="Service" note="编排" tone="mint" />
-  <FlowStep title="Model" note="生成" />
-  <FlowStep title="Guard" note="校验 / 拒答" tone="amber" />
+<Flow
+  label="Request path from gateway to model to validation"
+  caption="If any stage slows down, the user experiences the total latency."
+>
+  <FlowStep title="Gateway" note="Auth / rate limiting" />
+  <FlowStep title="Service" note="Orchestration" tone="mint" />
+  <FlowStep title="Model" note="Generation" />
+  <FlowStep title="Guard" note="Validation / refusal" tone="amber" />
 </Flow>
 ```
 
@@ -80,11 +83,11 @@ failure paths only. Desktop is horizontal; narrow screens become vertical.
 ### Loop
 
 ```mdx
-<Loop label="检索、生成、评估和回流组成的反馈闭环" center="评估闭环">
-  <LoopNode title="检索" note="召回候选" />
-  <LoopNode title="生成" note="组织回答" />
-  <LoopNode title="评估" note="失败样本" tone="mint" />
-  <LoopNode title="回流" note="修检索 / 修上下文" tone="amber" />
+<Loop label="Closed loop of retrieval, generation, evaluation, and feedback" center="Evaluation loop">
+  <LoopNode title="Retrieval" note="Recall candidates" />
+  <LoopNode title="Generation" note="Assemble the response" />
+  <LoopNode title="Evaluation" note="Failure samples" tone="mint" />
+  <LoopNode title="Feedback" note="Fix retrieval / fix context" tone="amber" />
 </Loop>
 ```
 
@@ -94,11 +97,11 @@ and play/pause controls. Keep SVG labels short; notes live in the HTML legend.
 ### Layers
 
 ```mdx
-<Layers label="从界面到基础设施的四层结构">
-  <Layer title="Interface" note="对话 / 表单 / 结果页" tone="mint" />
-  <Layer title="Orchestration" note="路由 / 工具 / 状态" />
-  <Layer title="Model" note="生成 / 推理 / 检索" />
-  <Layer title="Infrastructure" note="GPU / 存储 / 观测" />
+<Layers label="Four-layer structure from interface to infrastructure">
+  <Layer title="Interface" note="Chat / forms / result pages" tone="mint" />
+  <Layer title="Orchestration" note="Routing / tools / state" />
+  <Layer title="Model" note="Generation / reasoning / retrieval" />
+  <Layer title="Infrastructure" note="GPU / storage / observability" />
 </Layers>
 ```
 
@@ -108,14 +111,14 @@ hairlines, never shadows.
 ### Tree
 
 ```mdx
-<Tree root="适合直接上大模型吗？" label="按错误代价分流的决策树">
-  <TreeNode title="错误代价低" tone="mint">
-    <TreeNode title="先做 POC" note="小流量验证" />
-    <TreeNode title="测真实失败率" note="不只看平均分" />
+<Tree root="Should we go straight to a large model?" label="Decision tree that branches by cost of error">
+  <TreeNode title="Low cost of error" tone="mint">
+    <TreeNode title="Build a POC first" note="Validate on a small share of traffic" />
+    <TreeNode title="Measure the real failure rate" note="Look beyond the average score" />
   </TreeNode>
-  <TreeNode title="错误代价高" tone="amber">
-    <TreeNode title="先设计人工兜底" note="谁接管 / 如何回流" />
-    <TreeNode title="缩小任务范围" note="只做可验证的一段" />
+  <TreeNode title="High cost of error" tone="amber">
+    <TreeNode title="Design the human fallback first" note="Who takes over / how work flows back" />
+    <TreeNode title="Narrow the task scope" note="Limit it to a verifiable slice" />
   </TreeNode>
 </Tree>
 ```
@@ -127,11 +130,11 @@ interactive ARIA tree.
 ### Matrix
 
 ```mdx
-<Matrix label="四个 AI 场景在确定性和价值上的位置" xLabel="确定性 →" yLabel="价值 ↑">
-  <MatrixItem x={0.82} y={0.86} title="评测" note="价值高，确定性也高" tone="mint" />
-  <MatrixItem x={0.3} y={0.78} title="研究" note="价值高，确定性低" />
-  <MatrixItem x={0.76} y={0.26} title="客服" note="确定但价值有限" tone="amber" />
-  <MatrixItem x={0.24} y={0.2} title="实验" note="先别投入太多" />
+<Matrix label="Position of four AI scenarios on certainty and value" xLabel="Certainty →" yLabel="Value ↑">
+  <MatrixItem x={0.82} y={0.86} title="Evaluation" note="High value, high certainty" tone="mint" />
+  <MatrixItem x={0.3} y={0.78} title="Research" note="High value, low certainty" />
+  <MatrixItem x={0.76} y={0.26} title="Customer support" note="Certain, but limited value" tone="amber" />
+  <MatrixItem x={0.24} y={0.2} title="Experiments" note="Don't overinvest yet" />
 </Matrix>
 ```
 
@@ -141,12 +144,12 @@ in an accessible legend below the plot; the plot itself is `aria-hidden`.
 ### Orbit
 
 ```mdx
-<Orbit label="Agent 由模型、工具、记忆、评估和护栏组成" center="Agent">
-  <OrbitItem title="Model" note="推理与生成" />
-  <OrbitItem title="Tools" note="外部动作" tone="mint" />
-  <OrbitItem title="Memory" note="上下文与状态" />
-  <OrbitItem title="Eval" note="回归与失败样本" tone="amber" />
-  <OrbitItem title="Guard" note="权限与审计" />
+<Orbit label="An agent composed of a model, tools, memory, evaluation, and guardrails" center="Agent">
+  <OrbitItem title="Model" note="Reasoning and generation" />
+  <OrbitItem title="Tools" note="External actions" tone="mint" />
+  <OrbitItem title="Memory" note="Context and state" />
+  <OrbitItem title="Eval" note="Regressions and failure samples" tone="amber" />
+  <OrbitItem title="Guard" note="Permissions and auditing" />
 </Orbit>
 ```
 
@@ -156,18 +159,18 @@ for composition; use `Loop` when the edges have a direction or feedback.
 ### BeforeAfter
 
 ```mdx
-<BeforeAfter label="引入评测前后的发布流程对比" beforeLabel="Before" afterLabel="After">
+<BeforeAfter label="Release process before and after introducing evaluation" beforeLabel="Before" afterLabel="After">
   <Before>
 
-- 凭感觉判断
-- 上线后收集抱怨
+- Go by gut feeling
+- Collect complaints after launch
 
       </Before>
 
   <After>
 
-- 固定评测集
-- 失败样本回流
+- Fixed evaluation set
+- Failure samples flow back
 
       </After>
 
@@ -182,7 +185,11 @@ keys; reset button in the header). No mode autoplays.
 ### Bars
 
 ```mdx
-<Bars label="三家模型的上下文窗口对比" caption="数字来自公开文档，单位为千 token。" max={200}>
+<Bars
+  label="Context window comparison for three models"
+  caption="Figures come from public documentation; values are in thousands of tokens."
+  max={200}
+>
   <Bar label="Model A" value={128} unit="k" />
   <Bar label="Model B" value={200} unit="k" tone="mint" />
   <Bar label="Model C" value={32} unit="k" tone="amber" />
@@ -196,11 +203,11 @@ screen readers.
 ### Sequence
 
 ```mdx
-<Sequence label="从研究到规模化上线的四个阶段" defaultActive={0}>
-  <SequenceItem date="2024" title="研究" note="定义任务和失败标准" />
-  <SequenceItem date="2025" title="试点" note="小流量验证" tone="mint" />
-  <SequenceItem date="2025" title="人工兜底" note="设计接管和回流路径" tone="amber" />
-  <SequenceItem date="2026" title="规模化" note="成本、延迟和稳定性" />
+<Sequence label="Four stages from research to production scale" defaultActive={0}>
+  <SequenceItem date="2024" title="Research" note="Define the task and failure criteria" />
+  <SequenceItem date="2025" title="Pilot" note="Validate on a small share of traffic" tone="mint" />
+  <SequenceItem date="2025" title="Human fallback" note="Design takeover and feedback paths" tone="amber" />
+  <SequenceItem date="2026" title="Scaling" note="Cost, latency, and reliability" />
 </Sequence>
 ```
 
@@ -211,11 +218,11 @@ The active stage uses `aria-current="step"`; the note panel is `aria-live`.
 ### Curve
 
 ```mdx
-<Curve label="规模增加时损失下降，但边际收益递减" xLabel="投入规模 →" yLabel="损失 ↓">
-  <CurvePoint x={0.08} y={0.86} label="早期" />
+<Curve label="Loss falls as scale increases, but marginal returns diminish" xLabel="Investment scale →" yLabel="Loss ↓">
+  <CurvePoint x={0.08} y={0.86} label="Early" />
   <CurvePoint x={0.42} y={0.48} />
   <CurvePoint x={0.76} y={0.3} />
-  <CurvePoint x={1} y={0.24} label="后期" tone="amber" />
+  <CurvePoint x={1} y={0.24} label="Late" tone="amber" />
 </Curve>
 ```
 

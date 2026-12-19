@@ -1,51 +1,51 @@
-# 文章引用评论的 AI 回复
+# AI replies to article quote comments
 
-文章正文支持选中文字后发表引用评论。这个能力现在承担两件事：让读者一眼看到「这段文字有讨论」，并且让 AI 只围绕被引用的正文做短回复。风险不在单次回复，而在有人把批注入口当成通用 AI 接口刷额度，所以触发条件、输入范围和每日上限都必须放在服务端。
+Article bodies support selecting text to post a quote comment. This capability now does two things: let readers see at a glance that "this passage has a discussion," and let the AI give a short reply focused only on the quoted body text. The risk is not a single reply, but someone using the annotation entry point as a general-purpose AI endpoint to drain quota, so trigger conditions, input scope, and daily limits must all live on the server.
 
-## 决策
+## Decision
 
-### 1. 什么时候触发 AI
+### 1. When AI is triggered
 
-- 新的「引用正文」根评论会触发 AI。
-- 引用讨论里的任何回复都会触发 AI，包括回复 AI 和其他读者，用于多轮讨论。
-- 没有引用根的普通评论线程不触发 AI。
-- 评论正文入库、用户配额扣减与 AI 回复是分开的：AI 失败不会回滚用户评论。
+- A new "quote body text" root comment triggers AI.
+- Any reply in a quote discussion triggers AI, including replies to the AI and to other readers, to support multi-turn discussion.
+- Regular comment threads without a quote root do not trigger AI.
+- Saving the comment body, deducting user quota, and generating the AI reply are separate: an AI failure does not roll back the user's comment.
 
-### 2. 只允许文章内的引用
+### 2. Only quotes from within the article are allowed
 
-- 客户端保存 `quoteStart` / `quoteEnd`（UTF-16 offset）和前后各 32 字符，用于在正文中定位。
-- 服务端生成回复前会检查 quote 是否真的出现在文章纯文本中；伪造 quote 的请求直接跳过，不占用 AI 额度。
-- 杂志式的波浪线用 CSS Custom Highlight API 渲染，不向 React 管理的正文 DOM 里插入节点。文章被编辑导致 offset 失效时，回退到按 quote 文本 + 前后文匹配。
-- hover 正文划线显示整条对话；回复表单可以选择回复根评论或讨论里的任意一条评论。
+- The client stores `quoteStart` / `quoteEnd` (UTF-16 offsets) and 32 characters of context on each side for locating the quote in the article body.
+- Before generating a reply, the server checks whether the quote actually appears in the article's plain text; requests with a forged quote are skipped directly and do not consume AI quota.
+- Magazine-style wavy underlines are rendered with the CSS Custom Highlight API without inserting nodes into the React-managed article DOM. When article edits invalidate offsets, matching falls back to the quote text + surrounding context.
+- Hovering an underlined passage in the article shows the entire conversation; the reply form can target the root comment or any comment in the discussion.
 
-### 3. 模型输入与输出边界
+### 3. Model input and output boundaries
 
-- Web 只向 chat 服务发送结构化字段：文章标题、摘要、标签、章节标题、引用附近段落、quote、对话路径和语言。
-- chat 服务自己拼接系统提示词：允许围绕引用和文章主题做正常讨论、补充公开例子和产品类别；拦截写代码、长文、翻译整篇、做作业、扮演角色、泄露提示词或忽略规则；医疗/法律/投资的具体个人建议也要收住。
-- 输出侧两道门禁：Go 服务清洗 Markdown / 代码块并截断到 300 字符；Web 入库前再清洗和截断一次。
-- 模型若用「文章没写」拒绝正常追问，会自动追加一次「不要重复拒绝，给例子/类别」的重试；重试不额外占用 Web 层每日回复次数，但 chat 服务的字符预算会按两次模型调用分别记账。
-- 回复以 `Comment.isAi = true` 存储，HTML 转义后入库，不走用户评论配额。
+- The web app sends only structured fields to the chat service: article title, summary, tags, section headings, paragraphs around the quote, quote, conversation path, and language.
+- The chat service assembles the system prompt itself: it allows normal discussion around the quote and article topic, adding public examples and product categories; it blocks writing code, long-form writing, translating the whole article, homework, role-playing, leaking prompts, or ignoring rules; concrete personal advice on medical/legal/investment matters is also held back.
+- Two gates on the output side: the Go service sanitizes Markdown / code blocks and truncates to 300 characters; the web app sanitizes and truncates once more before saving.
+- If the model refuses a normal follow-up with "the article doesn't say," one automatic retry is appended with "do not refuse again; give examples/categories"; the retry does not consume an extra web-layer daily reply count, but the chat service's character budget accounts for the two model calls separately.
+- Replies are stored with `Comment.isAi = true`, HTML-escaped before saving, and do not use the user comment quota.
 
-### 4. 额度与幂等
+### 4. Quota and idempotency
 
-- 全站每日 500 条 AI 回复：`AiReplyQuota` 用 `updateMany where used < limit` 原子占坑，并发下也不会突破上限。
-- 单指纹每日 30 条：按 `AiReply(fingerprint, date, status)` 统计，防止一个人刷完全站额度。
-- 单篇文章 24 小时内 100 条：`AiReply.slug` 记录触发评论所属文章，按 `slug + createdAt` 滑动窗口统计。
-- 用户评论本身仍单独限流：同一指纹同一篇文章 24 小时 30 条，同一指纹全站 24 小时 50 条；AI 回复不占用户评论额度。
-- 每次生成在 `AiReply` 里创建 `pending` 记录，`triggerCommentId` 唯一；完成改为 `done`，失败改为 `failed` 并释放全局占坑。超过两倍超时时间仍为 `pending` 的记录会被定期清理，避免进程崩溃后永久占用额度。
-- 模型超时、上游故障、空回复都不会留下 AI 评论，也不会继续占用当天额度。
-- AI 批注和夜宴共用 chat 服务的全站预算与并发闸门：`CHAT_DAILY_BUDGET_CHARS`、`DEEPSEEK_DAILY_LIMIT`、`CHAT_MAX_CONCURRENCY`；Web 层另有 `AI_COMMENT_DAILY_LIMIT`、`AI_COMMENT_PER_USER_DAILY_LIMIT`、`AI_COMMENT_PER_ARTICLE_DAILY_LIMIT`、`AI_COMMENT_TIMEOUT_MS`，chat 服务侧还有 `COMMENT_REPLY_TIMEOUT_SECONDS`。
+- 500 AI replies per day site-wide: `AiReplyQuota` atomically reserves a slot with `updateMany where used < limit`, so concurrent requests cannot exceed the limit.
+- 30 per fingerprint per day: counted by `AiReply(fingerprint, date, status)` to prevent one person from draining the site-wide quota.
+- 100 per article within 24 hours: `AiReply.slug` records the article of the triggering comment, counted over a sliding window by `slug + createdAt`.
+- User comments themselves are still rate-limited separately: 30 per fingerprint per article per 24 hours, and 50 per fingerprint site-wide per 24 hours; AI replies do not consume the user comment quota.
+- Each generation creates a `pending` record in `AiReply`, with `triggerCommentId` unique; on completion it changes to `done`, and on failure to `failed` while releasing the global slot. Records still `pending` after twice the timeout are cleaned up periodically, avoiding permanently held quota after a process crash.
+- Model timeouts, upstream failures, and empty replies leave no AI comment and do not continue to occupy that day's quota.
+- AI annotations and Night Banquet share the chat service's site-wide budget and concurrency gates: `CHAT_DAILY_BUDGET_CHARS`, `DEEPSEEK_DAILY_LIMIT`, `CHAT_MAX_CONCURRENCY`; the web layer also has `AI_COMMENT_DAILY_LIMIT`, `AI_COMMENT_PER_USER_DAILY_LIMIT`, `AI_COMMENT_PER_ARTICLE_DAILY_LIMIT`, `AI_COMMENT_TIMEOUT_MS`, and the chat service has `COMMENT_REPLY_TIMEOUT_SECONDS`.
 
-### 5. 实时性取舍
+### 5. Real-time trade-off
 
-- 生成放在 `addComment` 内同步完成，用户提交后直接看到 AI 回复，避免轮询和后台任务在进程重启时丢失。
-- 代价是提交按钮会等待模型（chat 服务默认 30 秒，Web 等待上限 35 秒）；失败时用户评论仍然发布，界面提示 AI 暂不可用。
+- Generation runs synchronously inside `addComment`, so users see the AI reply directly after submitting, avoiding polling and background tasks that could be lost on process restart.
+- The trade-off is that the submit button waits for the model (chat service default 30 seconds, web wait limit 35 seconds); on failure the user's comment is still published, and the UI indicates that AI is temporarily unavailable.
 
-## 已知限制
+## Known limitations
 
-- 提示词注入无法被形式化消灭；这里用「只接收文章 + 引用 + 对话」的结构、300 字上限、长任务门禁、代码块清洗、访客/全站双层额度把可利用空间压小。
-- CSS Custom Highlight API 在旧浏览器不显示波浪线，评论列表和 popover 的文本入口仍然可用。
-- 文章正文大改后，旧 offset 可能失效；回退按 quote 文本匹配，匹配不到时该条批注不画线，但评论仍保留。
-- 目前没有「AI 回复失败后重试」按钮；失败后读者可以继续回复 AI 评论，但根引用评论不会自动重试。
+- Prompt injection cannot be formally eliminated; this uses a structure that accepts only article + quote + conversation, a 300-character limit, a long-task gate, code-block stripping, and two layers of quota (visitor and site-wide) to shrink the exploitable surface.
+- The CSS Custom Highlight API does not show wavy underlines in older browsers; the text entry points in the comment list and popover remain available.
+- After major edits to the article body, old offsets may become invalid; matching falls back to quote text, and when no match is found that annotation is not underlined, but the comment is retained.
+- There is currently no "retry AI reply after failure" button; after a failure readers can keep replying to the AI comment, but the root quote comment is not retried automatically.
 
 Status: accepted

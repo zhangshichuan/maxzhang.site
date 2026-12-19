@@ -1,7 +1,7 @@
-# 自建轻量国际化层替代 next-intl
+# Self-Hosted Lightweight i18n Layer Replacing next-intl
 
 Status: accepted
 
-next-intl 的 middleware、server API 与导航工具深度绑定 Next.js，而 TanStack Start 没有官方适配器。我们决定保留 URL 约定与 `messages/{locale}.json` 文件，自建一个薄 i18n 层：en 默认无前缀布局 + zh 带 `/zh` 前缀布局路由注入 locale + 轻量 locale 判断 + 客户端 `useTranslations`。
+next-intl's middleware, server API, and navigation utilities are tightly coupled to Next.js, and TanStack Start has no official adapter. We decided to keep the URL convention and the `messages/{locale}.json` files and build our own thin i18n layer: an unprefixed layout for en as the default + a layout route under the `/zh` prefix that injects the zh locale + lightweight locale detection + a client-side `useTranslations`.
 
-语言完全由 URL 决定：无前缀路径固定为英文（默认语言），`/zh` 路径固定为中文；语言切换只改 URL，不写本地偏好，也不按浏览器语言自动跳转。这样默认入口、分享链接和搜索引擎抓取都稳定落在英文版。不引入 i18next 或第三方 TanStack 集成，因为站点文案简单且全站静态，重库只会增加适配成本。
+Language is determined entirely by the URL: unprefixed paths are always English (the default language), and `/zh` paths are always Chinese; switching languages only changes the URL, does not write any local preference, and does not auto-redirect based on browser language. In this way, the default entry point, shared links, and search engine crawling all reliably land on the English version. We do not introduce i18next or a third-party TanStack integration, because the site's copy is simple and the whole site is static; a heavy library would only add integration cost.

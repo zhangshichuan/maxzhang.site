@@ -1,17 +1,17 @@
-# 摄影展示副本：画质优先，原图不入云
+# Photography display copies: quality first, originals stay out of the cloud
 
-摄影作品的展示副本采用视觉无损策略：大图 WebP 质量 95、长边 3000px，缩略图 WebP 质量 85、长边 800px，均剥离 EXIF；原图（含 RAW）只保存在站主本地，作为唯一真源。拍摄时间、地点（GPS）与拍摄参数在上传加工时提取到 SQLite，仅以文字展示。
+Display copies of photographic works follow a visually lossless strategy: large WebP images at quality 95 with a 3000px long edge, thumbnails as WebP at quality 85 with an 800px long edge, all stripped of EXIF; originals (including RAW) are stored only locally with the site owner as the single source of truth. Capture time, location (GPS), and shooting parameters are extracted into SQLite during upload processing and displayed as text only.
 
 Status: proposed
 
 ## Considered Options
 
-- **原样 JPEG 直传**：零重编码，但体积大一个量级，且 EXIF（含 GPS）会随文件公开。
-- **云端厂商图片处理**：省流量但绑定厂商私有能力，与 Provider 解耦目标冲突。
-- **AVIF 变体**：压缩率更高，但编码兼容成本高；后续可作为增量变体加入。
+- **Direct upload of untouched JPEGs**: zero re-encoding, but roughly an order of magnitude larger, and EXIF (including GPS) is exposed with the file.
+- **Cloud-vendor image processing**: saves bandwidth but binds the site to vendor-specific capabilities, conflicting with the provider-decoupling goal.
+- **AVIF variants**: higher compression, but high encoding and compatibility costs; can be added later as an incremental variant.
 
 ## Consequences
 
-- 3000px 长边覆盖 4K 显示上限，网页上无可见画质损失，单张体积可控。
-- 云端文件不携带拍摄者隐私（位置、相机序列号等），参数仍可在详情页展示。
-- 厂商数据丢失时，从本地原图重新上传即可恢复。
+- A 3000px long edge covers the 4K display ceiling, with no visible quality loss on the web and manageable size per image.
+- Cloud files carry no photographer privacy data (location, camera serial number, etc.), while shooting parameters can still be displayed on the detail page.
+- If vendor data is lost, it can be restored by re-uploading from local originals.

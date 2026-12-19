@@ -44,19 +44,19 @@ same `AnimatedFigure` frame as the animated figures, but without entry motion.
 
 ```mdx
 <TokenBudget
-  label="上下文窗口的预算分配与溢出淘汰"
-  caption="示意窗口。拖动保留轮次和前 K 个片段，观察哪些内容被优先淘汰。"
+  label="Context window budget allocation and eviction on overflow"
+  caption="Illustrative window. Drag to adjust the retained turns and top-K chunks and see what gets evicted first."
   limit={30000}
   system={1200}
   tools={800}
   outputReserve={4000}
   history={[
-    { label: '第 1 轮', tokens: 900 },
-    { label: '第 2 轮', tokens: 1200 },
+    { label: 'Turn 1', tokens: 900 },
+    { label: 'Turn 2', tokens: 1200 },
   ]}
   retrieval={[
-    { label: '退款政策 v3 / 4.2', tokens: 3200, score: 0.94 },
-    { label: '旧版政策 v2', tokens: 1500, score: 0.42 },
+    { label: 'Refund policy v3 / 4.2', tokens: 3200, score: 0.94 },
+    { label: 'Legacy policy v2', tokens: 1500, score: 0.42 },
   ]}
 />
 ```
@@ -70,11 +70,11 @@ shows an over-window state and a hidden table with every segment.
 
 ```mdx
 <Sampling
-  label="退款处理场景下，下一个动作的概率分布"
+  label="Probability distribution of the next action in a refund-handling scenario"
   candidates={[
-    { token: '通知用户', logit: 3.2 },
-    { token: '联系仓库', logit: 2.1 },
-    { token: '关闭工单', logit: 1.4 },
+    { token: 'Notify the user', logit: 3.2 },
+    { token: 'Contact the warehouse', logit: 2.1 },
+    { token: 'Close the ticket', logit: 1.4 },
   ]}
   defaultTemperature={0.8}
   defaultTopP={0.92}
@@ -90,12 +90,12 @@ carries the per-token probability and the kept flag.
 
 ```mdx
 <EvalScorecard
-  label="一个平均 86 分、但包含高严重度失败的评测结果"
+  label="An evaluation result with an average score of 86 that includes high-severity failures"
   average={86}
   threshold={80}
   cases={[
-    { category: '检索', severity: 'high', count: 4, example: '引用了过期政策。' },
-    { category: '格式', severity: 'low', count: 12 },
+    { category: 'Retrieval', severity: 'high', count: 4, example: 'Cited an outdated policy.' },
+    { category: 'Formatting', severity: 'low', count: 12 },
   ]}
 />
 ```
@@ -109,12 +109,12 @@ each cell opens its example. The hidden table carries the raw counts.
 
 ```mdx
 <AgentTrace
-  label="一次客服 Agent 任务的逐步轨迹"
+  label="Step-by-step trace of a customer-support agent task"
   steps={[
-    { type: '计划', title: '拆解退款请求', duration: '320ms', tokens: 480 },
-    { type: '工具', title: 'lookup_order', tokens: 120 },
-    { type: '工具', title: 'check_refund_policy', status: 'retry', tokens: 90 },
-    { type: '回答', title: '提供退款并引用政策', tokens: 320 },
+    { type: 'Plan', title: 'Break down the refund request', duration: '320ms', tokens: 480 },
+    { type: 'Tool', title: 'lookup_order', tokens: 120 },
+    { type: 'Tool', title: 'check_refund_policy', status: 'retry', tokens: 90 },
+    { type: 'Answer', title: 'Offer the refund and cite the policy', tokens: 320 },
   ]}
 />
 ```
@@ -128,14 +128,14 @@ pipeline is a `Flow`.
 
 ```mdx
 <CostLatency
-  label="小模型和大模型处理同一次请求的成本与延迟"
+  label="Cost and latency for a small model and a large model handling the same request"
   scenarios={[
     {
-      name: '小模型',
+      name: 'Small model',
       p95: 1.62,
       segments: [
-        { label: '网络', cost: 0.00002, latency: 0.08 },
-        { label: '解码', cost: 0.00018, latency: 0.9, tone: 'amber' },
+        { label: 'Network', cost: 0.00002, latency: 0.08 },
+        { label: 'Decoding', cost: 0.00018, latency: 0.9, tone: 'amber' },
       ],
     },
   ]}
@@ -150,10 +150,10 @@ values from a load test or invoice, not invented prices.
 
 ```mdx
 <PromptDiff
-  label="两版客服 Prompt 的词级差异"
-  caption="词级 diff；token 数是估算。"
-  before="你是一个乐于助人的助手。……"
-  after="你是一个客服助手。只能依据退款政策回答。……"
+  label="Word-level differences between two versions of a customer-support prompt"
+  caption="Word-level diff; token counts are estimates."
+  before="You are a helpful assistant..."
+  after="You are a customer-support assistant. Answer only based on the refund policy..."
   beforeTokens={38}
   afterTokens={48}
 />
@@ -168,11 +168,19 @@ are not supplied, the component labels them as estimates.
 
 ```mdx
 <ClaimAudit
-  label="一段关于大模型的回答的 claim 审计"
+  label="Claim audit of a response about large language models"
   claims={[
-    { text: 'Transformer 论文发表于 2017 年。', status: 'supported', evidence: '论文 / 2017' },
-    { text: 'GPT-4 的训练数据统一截止到 2024 年。', status: 'unsupported', evidence: '公开资料没有统一口径。' },
-    { text: 'RLHF 一定比 DPO 更安全。', status: 'contradicted', evidence: '安全性取决于数据、评测和护栏。' },
+    { text: 'The Transformer paper was published in 2017.', status: 'supported', evidence: 'Paper / 2017' },
+    {
+      text: 'GPT-4 training data has a single cutoff in 2024.',
+      status: 'unsupported',
+      evidence: 'Public sources do not give a consistent cutoff.',
+    },
+    {
+      text: 'RLHF is always safer than DPO.',
+      status: 'contradicted',
+      evidence: 'Safety depends on data, evaluation, and guardrails.',
+    },
   ]}
 />
 ```
@@ -186,7 +194,7 @@ label, not from the model's own confidence.
 
 ```mdx
 <ModelFrontier
-  label="六个候选模型在质量和成本上的分布"
+  label="Distribution of six candidate models across quality and cost"
   defaultThreshold={80}
   models={[
     { name: 'Small', quality: 72, cost: 0.15 },
@@ -205,20 +213,34 @@ the legend and hidden table carry the values.
 
 ```mdx
 <RAGInspector
-  label="同一个退款问题在三种检索结果下的回答"
+  label="Answers to the same refund question with three retrieval results"
   scenarios={[
     {
-      name: '良好检索',
-      query: '数字礼品卡可以退款吗？',
-      chunks: [{ label: '退款政策 v3 / 4.4', score: 0.94, used: true, text: '数字礼品卡在未使用的情况下不可退款。' }],
-      answer: '不可以。……',
+      name: 'Good retrieval',
+      query: 'Can a digital gift card be refunded?',
+      chunks: [
+        {
+          label: 'Refund policy v3 / 4.4',
+          score: 0.94,
+          used: true,
+          text: 'Digital gift cards are non-refundable when unused.',
+        },
+      ],
+      answer: 'No, it cannot...',
     },
     {
-      name: '错误检索',
-      query: '数字礼品卡可以退款吗？',
-      chunks: [{ label: '旧版政策 v2', score: 0.68, used: true, text: '交付后 14 天内可以申请退款。' }],
-      answer: '可以，14 天内申请退款即可。',
-      note: '旧版政策 + 无关片段。',
+      name: 'Incorrect retrieval',
+      query: 'Can a digital gift card be refunded?',
+      chunks: [
+        {
+          label: 'Legacy policy v2',
+          score: 0.68,
+          used: true,
+          text: 'A refund can be requested within 14 days of delivery.',
+        },
+      ],
+      answer: 'Yes, simply request a refund within 14 days.',
+      note: 'Legacy policy + irrelevant chunk.',
     },
   ]}
 />
@@ -232,9 +254,9 @@ generation.
 
 ```mdx
 <Predict
-  label="先猜规模扩大后的损失曲线"
-  xLabel="规模 →"
-  yLabel="损失 ↓"
+  label="Guess the loss curve as scale increases"
+  xLabel="Scale →"
+  yLabel="Loss ↓"
   points={[
     { x: 0.1, y: 0.85, label: '10M' },
     { x: 0.35, y: 0.55 },
@@ -253,11 +275,15 @@ reveal. The hidden table with actual values is only rendered after the reveal.
 
 ```mdx
 <Check
-  label="平均准确率自检"
-  question="一个团队报告 92% 平均准确率。上线前最应该先问什么？"
+  label="Average accuracy self-check"
+  question="A team reports 92% average accuracy. What is the most important question to ask before launch?"
   options={[
-    { text: '测试集有多大？' },
-    { text: '8% 的失败长什么样，有没有高严重度错误？', correct: true, explanation: '平均分掩盖失败分布。' },
+    { text: 'How large is the test set?' },
+    {
+      text: 'What do the 8% failures look like, and are there high-severity errors?',
+      correct: true,
+      explanation: 'An average score hides the failure distribution.',
+    },
   ]}
 />
 ```
@@ -269,7 +295,9 @@ quiz game.
 ### Term
 
 ```mdx
-<Term note="模型一次请求里能引用的全部文本，包括系统提示、工具定义、历史和输出预留。">上下文窗口</Term>
+<Term note="All the text a model can reference in one request, including the system prompt, tool definitions, history, and output reserve.">
+  context window
+</Term>
 ```
 
 Pure CSS: the note is always available to screen readers; hover/focus reveals

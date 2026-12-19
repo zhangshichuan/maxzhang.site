@@ -1,7 +1,7 @@
-# packages/ — 跨服务共享包
+# packages/ — Shared Packages Across Services
 
-## 约定
+## Conventions
 
-- pnpm workspace 管理的 JS/TS 共享库
-- 如 `shared-types`、`eslint-config`
-- 未来按需添加
+- JS/TS shared libraries managed by pnpm workspace
+- Examples: `shared-types`, `eslint-config`
+- Added as needed in the future

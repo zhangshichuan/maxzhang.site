@@ -1,26 +1,26 @@
-# apps/services/ — 微服务目录
+# apps/services/ — Microservices Directory
 
-## 当前服务
+## Current Services
 
-- `tts/` — 流式语音合成服务（FastAPI + edge-tts，依赖用 uv 管理）
-- `chat/` — 夜宴聊天服务（Go 标准库，转发 DeepSeek，端口 9000；人物提示词在 `chat/personas/`）
-- `storage/` — 摄影图片加工与对象存储服务（NestJS + sharp，端口 9001）
-- `news/` — AI 资讯抓取服务（Go 标准库，每天定时抓取公开 RSS/Atom 源并用 DeepSeek 翻译标题与摘要，端口 9002）
+- `tts/` — Streaming text-to-speech service (FastAPI + edge-tts, dependencies managed with uv)
+- `chat/` — Night Banquet chat service (Go standard library, forwards to DeepSeek, port 9000; persona prompts are in `chat/personas/`)
+- `storage/` — Photography image processing and object storage service (NestJS + sharp, port 9001)
+- `news/` — AI news crawling service (Go standard library, fetches public RSS/Atom feeds on a daily schedule and uses DeepSeek to translate titles and summaries, port 9002)
 
-## 约定
+## Conventions
 
-- 每个服务一个子目录，如 `tts/`、`chat/`
-- 每个服务自带 `Dockerfile`，不共享构建逻辑
-- 服务之间通过 HTTP/gRPC 通信，不共享数据库
-- 根级 `docker-compose.yml` 统一编排
-- Python 服务用 uv 管理依赖（pyproject.toml + uv.lock）；Go 服务只用标准库（go.mod，无第三方依赖）
+- One subdirectory per service, e.g. `tts/`, `chat/`
+- Each service ships its own `Dockerfile` and does not share build logic with others
+- Services communicate over HTTP/gRPC and do not share a database
+- The root-level `docker-compose.yml` orchestrates all services
+- Python services manage dependencies with uv (pyproject.toml + uv.lock); Go services use only the standard library (go.mod, no third-party dependencies)
 
-## 服务模板
+## Service Template
 
 ```text
 apps/services/<name>/
 ├── Dockerfile
-├── pyproject.toml   # Python 服务用 uv 管理依赖
+├── pyproject.toml   # Python services manage dependencies with uv
 ├── uv.lock
 └── app/
 ```

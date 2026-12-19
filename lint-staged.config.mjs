@@ -27,6 +27,6 @@ export default {
 
   'apps/web/prisma/schema.prisma': () => 'pnpm --filter web exec prisma format',
 
-  '{AGENTS.md,DESIGN.md,README.md,CONTEXT.md,docs/**/*.md,scripts/**/*.mjs,lint-staged.config.mjs,package.json,pnpm-workspace.yaml}':
+  '{AGENTS.md,DESIGN.md,README.md,docs/**/*.md,scripts/**/*.mjs,lint-staged.config.mjs,package.json,pnpm-workspace.yaml}':
     ['pnpm --filter web exec prettier --write --ignore-path ../../.prettierignore'],
 }
