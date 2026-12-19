@@ -26,9 +26,11 @@ function formatTimestamp(value: string, locale: 'en' | 'zh'): string {
 
 export interface NewsFeedProps {
   feed: NewsFeedData
+  /** 覆盖默认的区块编号（如首页精选笔记之后顺延为 03）。 */
+  index?: string
 }
 
-export function NewsFeed({ feed }: NewsFeedProps) {
+export function NewsFeed({ feed, index }: NewsFeedProps) {
   const t = useTranslations('NewsFeed')
   const locale = useLocale()
   const [active, setActive] = useState<FilterCategory>('all')
@@ -54,7 +56,7 @@ export function NewsFeed({ feed }: NewsFeedProps) {
   return (
     <section className="ni-section ni-news" id="news" aria-labelledby="ni-news-title">
       <header className="ni-section-head">
-        <span className="ni-index ni-mono">{t('index')}</span>
+        <span className="ni-index ni-mono">{index ?? t('index')}</span>
         <h2 id="ni-news-title">{t('title')}</h2>
         <span className="ni-news-status ni-mono">
           {updatedLabel ? t('updated', { date: updatedLabel }) : t('cadence')}
@@ -87,7 +89,7 @@ export function NewsFeed({ feed }: NewsFeedProps) {
                 <span className="ni-news-source">{item.source}</span>
                 <time dateTime={item.publishedAt}>{formatTimestamp(item.publishedAt, locale)}</time>
               </div>
-              <a className="ni-news-title" href={item.url} target="_blank" rel="noopener noreferrer">
+              <a className="ni-news-title" href={item.url} target="_blank" rel="nofollow noopener noreferrer">
                 <span>{item.title}</span>
                 <span className="ni-news-go" aria-hidden="true">
                   ↗

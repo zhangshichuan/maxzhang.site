@@ -1,9 +1,9 @@
-import type { PostSummaryWithViews } from '@/src/features/posts/model'
+import type { PostSummary } from '@/src/features/posts/model'
 import { Link, useTranslations } from '@/src/i18n/client'
 import { BookOpen, Eye, MessageCircle } from 'lucide-react'
 
 interface PostItemProps {
-  post: PostSummaryWithViews
+  post: PostSummary & { views?: number; comments?: number }
   idx?: number
 }
 

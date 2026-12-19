@@ -5,7 +5,7 @@ import { renderFeed } from '@/src/features/posts/services/feed.server'
 export const Route = createFileRoute('/zh/rss.xml')({
   server: {
     handlers: {
-      GET: () => renderFeed('zh'),
+      GET: ({ request }) => renderFeed('zh', request),
     },
   },
 })

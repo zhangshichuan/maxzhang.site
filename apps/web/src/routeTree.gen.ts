@@ -10,6 +10,7 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as EnRouteRouteImport } from './routes/_en/route'
+import { Route as LlmsDottxtRouteImport } from './routes/llms[.]txt'
 import { Route as RssDotxmlRouteImport } from './routes/rss[.]xml'
 import { Route as SitemapDotxmlRouteImport } from './routes/sitemap[.]xml'
 import { Route as ZhRouteRouteImport } from './routes/zh/route'
@@ -36,6 +37,7 @@ import { Route as ZhPhotosRouteRouteImport } from './routes/zh/photos/route'
 import { Route as ZhPostsRouteRouteImport } from './routes/zh/posts/route'
 import { Route as ZhRssDotxmlRouteImport } from './routes/zh/rss[.]xml'
 import { Route as ZhSearchRouteImport } from './routes/zh/search'
+import { Route as EnCategoriesCategoryRouteImport } from './routes/_en/categories/$category'
 import { Route as EnPhotosIndexRouteImport } from './routes/_en/photos/index'
 import { Route as EnPhotosSlugRouteImport } from './routes/_en/photos/$slug'
 import { Route as EnPostsIndexRouteImport } from './routes/_en/posts/index'
@@ -45,6 +47,7 @@ import { Route as ApiPhotosLoginRouteImport } from './routes/api/photos/login'
 import { Route as ApiPhotosLogoutRouteImport } from './routes/api/photos/logout'
 import { Route as ApiPhotosStatusRouteImport } from './routes/api/photos/status'
 import { Route as ApiPhotosUploadRouteImport } from './routes/api/photos/upload'
+import { Route as ZhCategoriesCategoryRouteImport } from './routes/zh/categories/$category'
 import { Route as ZhPhotosIndexRouteImport } from './routes/zh/photos/index'
 import { Route as ZhPhotosSlugRouteImport } from './routes/zh/photos/$slug'
 import { Route as ZhPostsIndexRouteImport } from './routes/zh/posts/index'
@@ -53,6 +56,11 @@ import { Route as ApiTtsLocaleSlugRouteImport } from './routes/api/tts/$locale/$
 
 const EnRouteRoute = EnRouteRouteImport.update({
   id: '/_en',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LlmsDottxtRoute = LlmsDottxtRouteImport.update({
+  id: '/llms.txt',
+  path: '/llms.txt',
   getParentRoute: () => rootRouteImport,
 } as any)
 const RssDotxmlRoute = RssDotxmlRouteImport.update({
@@ -185,6 +193,11 @@ const ZhSearchRoute = ZhSearchRouteImport.update({
   path: '/search',
   getParentRoute: () => ZhRouteRoute,
 } as any)
+const EnCategoriesCategoryRoute = EnCategoriesCategoryRouteImport.update({
+  id: '/categories/$category',
+  path: '/categories/$category',
+  getParentRoute: () => EnRouteRoute,
+} as any)
 const EnPhotosIndexRoute = EnPhotosIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -230,6 +243,11 @@ const ApiPhotosUploadRoute = ApiPhotosUploadRouteImport.update({
   path: '/api/photos/upload',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ZhCategoriesCategoryRoute = ZhCategoriesCategoryRouteImport.update({
+  id: '/categories/$category',
+  path: '/categories/$category',
+  getParentRoute: () => ZhRouteRoute,
+} as any)
 const ZhPhotosIndexRoute = ZhPhotosIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -259,6 +277,7 @@ const ApiTtsLocaleSlugRoute = ApiTtsLocaleSlugRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof EnIndexRoute
   '/zh': typeof ZhRouteRouteWithChildren
+  '/llms.txt': typeof LlmsDottxtRoute
   '/rss.xml': typeof RssDotxmlRoute
   '/sitemap.xml': typeof SitemapDotxmlRoute
   '/photos': typeof EnPhotosRouteRouteWithChildren
@@ -283,6 +302,7 @@ export interface FileRoutesByFullPath {
   '/zh/rss.xml': typeof ZhRssDotxmlRoute
   '/zh/search': typeof ZhSearchRoute
   '/zh/': typeof ZhIndexRoute
+  '/categories/$category': typeof EnCategoriesCategoryRoute
   '/photos/$slug': typeof EnPhotosSlugRoute
   '/posts/$slug': typeof EnPostsSlugRoute
   '/api/photos/delete': typeof ApiPhotosDeleteRoute
@@ -290,6 +310,7 @@ export interface FileRoutesByFullPath {
   '/api/photos/logout': typeof ApiPhotosLogoutRoute
   '/api/photos/status': typeof ApiPhotosStatusRoute
   '/api/photos/upload': typeof ApiPhotosUploadRoute
+  '/zh/categories/$category': typeof ZhCategoriesCategoryRoute
   '/zh/photos/$slug': typeof ZhPhotosSlugRoute
   '/zh/posts/$slug': typeof ZhPostsSlugRoute
   '/photos/': typeof EnPhotosIndexRoute
@@ -299,6 +320,7 @@ export interface FileRoutesByFullPath {
   '/api/tts/$locale/$slug': typeof ApiTtsLocaleSlugRoute
 }
 export interface FileRoutesByTo {
+  '/llms.txt': typeof LlmsDottxtRoute
   '/rss.xml': typeof RssDotxmlRoute
   '/sitemap.xml': typeof SitemapDotxmlRoute
   '/about': typeof EnAboutRoute
@@ -320,6 +342,7 @@ export interface FileRoutesByTo {
   '/zh/search': typeof ZhSearchRoute
   '/': typeof EnIndexRoute
   '/zh': typeof ZhIndexRoute
+  '/categories/$category': typeof EnCategoriesCategoryRoute
   '/photos/$slug': typeof EnPhotosSlugRoute
   '/posts/$slug': typeof EnPostsSlugRoute
   '/api/photos/delete': typeof ApiPhotosDeleteRoute
@@ -327,6 +350,7 @@ export interface FileRoutesByTo {
   '/api/photos/logout': typeof ApiPhotosLogoutRoute
   '/api/photos/status': typeof ApiPhotosStatusRoute
   '/api/photos/upload': typeof ApiPhotosUploadRoute
+  '/zh/categories/$category': typeof ZhCategoriesCategoryRoute
   '/zh/photos/$slug': typeof ZhPhotosSlugRoute
   '/zh/posts/$slug': typeof ZhPostsSlugRoute
   '/photos': typeof EnPhotosIndexRoute
@@ -339,6 +363,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/_en': typeof EnRouteRouteWithChildren
   '/zh': typeof ZhRouteRouteWithChildren
+  '/llms.txt': typeof LlmsDottxtRoute
   '/rss.xml': typeof RssDotxmlRoute
   '/sitemap.xml': typeof SitemapDotxmlRoute
   '/_en/photos': typeof EnPhotosRouteRouteWithChildren
@@ -364,6 +389,7 @@ export interface FileRoutesById {
   '/zh/search': typeof ZhSearchRoute
   '/_en/': typeof EnIndexRoute
   '/zh/': typeof ZhIndexRoute
+  '/_en/categories/$category': typeof EnCategoriesCategoryRoute
   '/_en/photos/$slug': typeof EnPhotosSlugRoute
   '/_en/posts/$slug': typeof EnPostsSlugRoute
   '/api/photos/delete': typeof ApiPhotosDeleteRoute
@@ -371,6 +397,7 @@ export interface FileRoutesById {
   '/api/photos/logout': typeof ApiPhotosLogoutRoute
   '/api/photos/status': typeof ApiPhotosStatusRoute
   '/api/photos/upload': typeof ApiPhotosUploadRoute
+  '/zh/categories/$category': typeof ZhCategoriesCategoryRoute
   '/zh/photos/$slug': typeof ZhPhotosSlugRoute
   '/zh/posts/$slug': typeof ZhPostsSlugRoute
   '/_en/photos/': typeof EnPhotosIndexRoute
@@ -384,6 +411,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/zh'
+    | '/llms.txt'
     | '/rss.xml'
     | '/sitemap.xml'
     | '/photos'
@@ -408,6 +436,7 @@ export interface FileRouteTypes {
     | '/zh/rss.xml'
     | '/zh/search'
     | '/zh/'
+    | '/categories/$category'
     | '/photos/$slug'
     | '/posts/$slug'
     | '/api/photos/delete'
@@ -415,6 +444,7 @@ export interface FileRouteTypes {
     | '/api/photos/logout'
     | '/api/photos/status'
     | '/api/photos/upload'
+    | '/zh/categories/$category'
     | '/zh/photos/$slug'
     | '/zh/posts/$slug'
     | '/photos/'
@@ -424,6 +454,7 @@ export interface FileRouteTypes {
     | '/api/tts/$locale/$slug'
   fileRoutesByTo: FileRoutesByTo
   to:
+    | '/llms.txt'
     | '/rss.xml'
     | '/sitemap.xml'
     | '/about'
@@ -445,6 +476,7 @@ export interface FileRouteTypes {
     | '/zh/search'
     | '/'
     | '/zh'
+    | '/categories/$category'
     | '/photos/$slug'
     | '/posts/$slug'
     | '/api/photos/delete'
@@ -452,6 +484,7 @@ export interface FileRouteTypes {
     | '/api/photos/logout'
     | '/api/photos/status'
     | '/api/photos/upload'
+    | '/zh/categories/$category'
     | '/zh/photos/$slug'
     | '/zh/posts/$slug'
     | '/photos'
@@ -463,6 +496,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/_en'
     | '/zh'
+    | '/llms.txt'
     | '/rss.xml'
     | '/sitemap.xml'
     | '/_en/photos'
@@ -488,6 +522,7 @@ export interface FileRouteTypes {
     | '/zh/search'
     | '/_en/'
     | '/zh/'
+    | '/_en/categories/$category'
     | '/_en/photos/$slug'
     | '/_en/posts/$slug'
     | '/api/photos/delete'
@@ -495,6 +530,7 @@ export interface FileRouteTypes {
     | '/api/photos/logout'
     | '/api/photos/status'
     | '/api/photos/upload'
+    | '/zh/categories/$category'
     | '/zh/photos/$slug'
     | '/zh/posts/$slug'
     | '/_en/photos/'
@@ -507,6 +543,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   EnRouteRoute: typeof EnRouteRouteWithChildren
   ZhRouteRoute: typeof ZhRouteRouteWithChildren
+  LlmsDottxtRoute: typeof LlmsDottxtRoute
   RssDotxmlRoute: typeof RssDotxmlRoute
   SitemapDotxmlRoute: typeof SitemapDotxmlRoute
   ApiPhotosDeleteRoute: typeof ApiPhotosDeleteRoute
@@ -524,6 +561,13 @@ declare module '@tanstack/react-router' {
       path: ''
       fullPath: '/'
       preLoaderRoute: typeof EnRouteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/llms.txt': {
+      id: '/llms.txt'
+      path: '/llms.txt'
+      fullPath: '/llms.txt'
+      preLoaderRoute: typeof LlmsDottxtRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/rss.xml': {
@@ -708,6 +752,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ZhSearchRouteImport
       parentRoute: typeof ZhRouteRoute
     }
+    '/_en/categories/$category': {
+      id: '/_en/categories/$category'
+      path: '/categories/$category'
+      fullPath: '/categories/$category'
+      preLoaderRoute: typeof EnCategoriesCategoryRouteImport
+      parentRoute: typeof EnRouteRoute
+    }
     '/_en/photos/': {
       id: '/_en/photos/'
       path: '/'
@@ -770,6 +821,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/api/photos/upload'
       preLoaderRoute: typeof ApiPhotosUploadRouteImport
       parentRoute: typeof rootRouteImport
+    }
+    '/zh/categories/$category': {
+      id: '/zh/categories/$category'
+      path: '/categories/$category'
+      fullPath: '/zh/categories/$category'
+      preLoaderRoute: typeof ZhCategoriesCategoryRouteImport
+      parentRoute: typeof ZhRouteRoute
     }
     '/zh/photos/': {
       id: '/zh/photos/'
@@ -849,6 +907,7 @@ interface EnRouteRouteChildren {
   EnMdxInstrumentsRoute: typeof EnMdxInstrumentsRoute
   EnSearchRoute: typeof EnSearchRoute
   EnIndexRoute: typeof EnIndexRoute
+  EnCategoriesCategoryRoute: typeof EnCategoriesCategoryRoute
 }
 
 const EnRouteRouteChildren: EnRouteRouteChildren = {
@@ -863,6 +922,7 @@ const EnRouteRouteChildren: EnRouteRouteChildren = {
   EnMdxInstrumentsRoute: EnMdxInstrumentsRoute,
   EnSearchRoute: EnSearchRoute,
   EnIndexRoute: EnIndexRoute,
+  EnCategoriesCategoryRoute: EnCategoriesCategoryRoute,
 }
 
 const EnRouteRouteWithChildren =
@@ -909,6 +969,7 @@ interface ZhRouteRouteChildren {
   ZhRssDotxmlRoute: typeof ZhRssDotxmlRoute
   ZhSearchRoute: typeof ZhSearchRoute
   ZhIndexRoute: typeof ZhIndexRoute
+  ZhCategoriesCategoryRoute: typeof ZhCategoriesCategoryRoute
 }
 
 const ZhRouteRouteChildren: ZhRouteRouteChildren = {
@@ -924,6 +985,7 @@ const ZhRouteRouteChildren: ZhRouteRouteChildren = {
   ZhRssDotxmlRoute: ZhRssDotxmlRoute,
   ZhSearchRoute: ZhSearchRoute,
   ZhIndexRoute: ZhIndexRoute,
+  ZhCategoriesCategoryRoute: ZhCategoriesCategoryRoute,
 }
 
 const ZhRouteRouteWithChildren =
@@ -932,6 +994,7 @@ const ZhRouteRouteWithChildren =
 const rootRouteChildren: RootRouteChildren = {
   EnRouteRoute: EnRouteRouteWithChildren,
   ZhRouteRoute: ZhRouteRouteWithChildren,
+  LlmsDottxtRoute: LlmsDottxtRoute,
   RssDotxmlRoute: RssDotxmlRoute,
   SitemapDotxmlRoute: SitemapDotxmlRoute,
   ApiPhotosDeleteRoute: ApiPhotosDeleteRoute,

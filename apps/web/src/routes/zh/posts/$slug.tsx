@@ -44,7 +44,7 @@ export const Route = createFileRoute('/zh/posts/$slug')({
 })
 
 function PostComponent() {
-  const { post, commentCount } = Route.useLoaderData()
+  const { post, commentCount, related } = Route.useLoaderData()
   const { locale } = Route.useRouteContext()
-  return <PostPage post={post} commentCount={commentCount} locale={locale} />
+  return <PostPage post={post} commentCount={commentCount} related={related} locale={locale} />
 }

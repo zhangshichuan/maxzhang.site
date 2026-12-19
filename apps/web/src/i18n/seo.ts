@@ -14,6 +14,19 @@ export const SITE_URL = 'https://maxzhang.site'
 export const SITE_NAME = 'Max Zhang'
 export const AUTHOR_GITHUB = 'https://github.com/zhangshichuan'
 export const AUTHOR_EMAIL = 'zsc.guru@qq.com'
+/** Public profiles that identify the same person (extend when more profiles exist). */
+export const AUTHOR_SAME_AS = [AUTHOR_GITHUB]
+/** Topics the author writes about; helps search engines and LLMs disambiguate the Person entity. */
+export const PERSON_KNOWS_ABOUT = [
+  'AI product management',
+  'Large language model evaluation',
+  'Multi-agent systems',
+  'Retrieval-augmented generation (RAG)',
+  'Model Context Protocol (MCP)',
+  'Agent2Agent (A2A) protocol',
+  'Prompt engineering',
+  'Context engineering',
+]
 
 /** BCP-47 语言标记：用于 html lang、hreflang 与 JSON-LD inLanguage。 */
 export const HTML_LANG: Record<Locale, string> = { en: 'en', zh: 'zh-CN' }
@@ -241,7 +254,7 @@ function personNode(locale: Locale): JsonLdObject {
     name: SITE_NAME,
     url: absoluteUrl(locale, '/about'),
     jobTitle: getMessage(locale, 'Common.rail.subRole') ?? 'AI Product Manager',
-    sameAs: [AUTHOR_GITHUB],
+    sameAs: [...AUTHOR_SAME_AS],
   }
 }
 
@@ -257,6 +270,8 @@ export function personJsonLd(locale: Locale): JsonLdObject {
       addressCountry: 'CN',
     },
     knowsLanguage: ['zh-CN', 'en'],
+    knowsAbout: [...PERSON_KNOWS_ABOUT],
+    email: 'mailto:' + AUTHOR_EMAIL,
   }
 }
 
@@ -343,6 +358,27 @@ export function breadcrumbJsonLd(locale: Locale, items: BreadcrumbItem[]): JsonL
   }
 }
 
+export interface ItemListEntry {
+  name: string
+  path: string
+}
+
+/** Ordered list of items (e.g. notes inside a category hub) as schema.org ItemList. */
+export function itemListJsonLd(locale: Locale, items: ItemListEntry[], name?: string): JsonLdObject {
+  return {
+    '@context': SCHEMA_CONTEXT,
+    '@type': 'ItemList',
+    ...(name ? { name } : {}),
+    numberOfItems: items.length,
+    itemListElement: items.map((item, index) => ({
+      '@type': 'ListItem',
+      position: index + 1,
+      name: item.name,
+      url: absoluteUrl(locale, item.path),
+    })),
+  }
+}
+
 export interface BlogPostingInput {
   slug: string
   title: string
@@ -368,7 +404,12 @@ export function blogPostingJsonLd(locale: Locale, post: BlogPostingInput): JsonL
     dateModified: post.updated ?? post.date,
     url,
     mainEntityOfPage: { '@type': 'WebPage', '@id': url },
-    author: { '@type': 'Person', name: post.author, url: absoluteUrl(locale, '/about') },
+    author: {
+      '@type': 'Person',
+      name: post.author,
+      url: absoluteUrl(locale, '/about'),
+      sameAs: [...AUTHOR_SAME_AS],
+    },
     publisher: personNode(locale),
     isPartOf: {
       '@type': 'Blog',

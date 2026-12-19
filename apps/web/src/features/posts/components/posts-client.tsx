@@ -1,6 +1,8 @@
 import { PostItem } from '@/src/features/posts/components'
 import type { PostSummaryWithViews } from '@/src/features/posts/model'
+import { CATEGORIES } from '@/src/features/posts/model/categories'
 import { useTranslations } from '@/src/i18n/client'
+import { CategoryNav } from './category-nav'
 import Fuse from 'fuse.js'
 import { Search, X } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
@@ -18,6 +20,15 @@ export function PostsClient({ posts, initialSearch }: PostsClientProps) {
   const t = useTranslations('PostsPage')
   const latest = posts[0]?.date ?? '—'
   const [query, setQuery] = useState(initialSearch?.q ?? '')
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<string, number> = {}
+    for (const category of CATEGORIES) counts[category.name] = 0
+    for (const post of posts) {
+      if (post.category in counts) counts[post.category] += 1
+    }
+    return counts
+  }, [posts])
 
   const fuse = useMemo(
     () =>
@@ -59,6 +70,7 @@ export function PostsClient({ posts, initialSearch }: PostsClientProps) {
             <p className="ni-page-note">{t('note')}</p>
           </div>
         </div>
+        <CategoryNav counts={categoryCounts} />
       </header>
 
       <section className="ni-metrics ni-metrics--pair" aria-label={t('metrics.entries')}>

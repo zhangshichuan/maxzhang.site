@@ -1,39 +1,62 @@
-import type { Locale } from '@/i18n/routing'
 import { ORDERED_LOCALES } from '@/src/i18n/seo'
+import type { Locale } from '@/i18n/routing'
+import type { PostSummary } from '@/src/features/posts/model'
 import type { SitemapChangeFreq, SitemapEntry } from '@/src/i18n/sitemap'
-import { getPostBySlug, getPostSlugs } from './posts.server'
+import { CATEGORIES } from '../model/categories'
+import { getAllPostSummaries } from './posts.server'
 
-const STATIC_PAGES: Array<{ path: string; changefreq: SitemapChangeFreq; priority: number }> = [
-  { path: '/', changefreq: 'daily', priority: 1 },
-  { path: '/posts', changefreq: 'daily', priority: 0.9 },
-  { path: '/photos', changefreq: 'weekly', priority: 0.7 },
+/**
+ * 只有真正有独立内容的页面才进 sitemap。
+ * /photos（暂无照片）与 /chat（纯客户端应用壳）在内容就绪前不提交，避免空页/薄页稀释整站质量。
+ */
+const STATIC_PAGES: Array<{ path: string; changefreq: SitemapChangeFreq; priority: number; withLastmod?: boolean }> = [
+  { path: '/', changefreq: 'daily', priority: 1, withLastmod: true },
+  { path: '/posts', changefreq: 'daily', priority: 0.9, withLastmod: true },
   { path: '/about', changefreq: 'monthly', priority: 0.7 },
-  { path: '/chat', changefreq: 'monthly', priority: 0.5 },
 ]
 
-function slugsFor(locale: Locale): Set<string> {
-  return new Set(getPostSlugs(locale).map((file) => file.replace(/\.mdx?$/, '')))
+function latestDate(posts: PostSummary[]): string | undefined {
+  let latest: string | undefined
+  for (const post of posts) {
+    const candidate = post.updated ?? post.date
+    if (candidate && (!latest || candidate > latest)) latest = candidate
+  }
+  return latest
 }
 
-/** Collect every public URL, grouped into locale-neutral entries with alternates. */
+/** Collect every public, indexable URL, grouped into locale-neutral entries with alternates. */
 export function collectSitemapEntries(): SitemapEntry[] {
-  const slugs: Record<Locale, Set<string>> = { en: slugsFor('en'), zh: slugsFor('zh') }
-  const entries: SitemapEntry[] = STATIC_PAGES.map((page) => ({ ...page, locales: [...ORDERED_LOCALES] }))
-  const allSlugs = [...new Set([...slugs.en, ...slugs.zh])].sort()
+  const byLocale: Record<Locale, PostSummary[]> = {
+    en: getAllPostSummaries('en'),
+    zh: getAllPostSummaries('zh'),
+  }
+  const allPosts = [...byLocale.en, ...byLocale.zh]
+  const siteLatest = latestDate(allPosts)
+
+  const entries: SitemapEntry[] = STATIC_PAGES.map((page) => ({
+    path: page.path,
+    locales: [...ORDERED_LOCALES],
+    ...(page.withLastmod && siteLatest ? { lastmod: siteLatest } : {}),
+    changefreq: page.changefreq,
+    priority: page.priority,
+  }))
+
+  const slugsByLocale: Record<Locale, Map<string, PostSummary>> = {
+    en: new Map(byLocale.en.map((post) => [post.slug, post])),
+    zh: new Map(byLocale.zh.map((post) => [post.slug, post])),
+  }
+  const allSlugs = [...new Set([...slugsByLocale.en.keys(), ...slugsByLocale.zh.keys()])].sort()
 
   for (const slug of allSlugs) {
-    const locales = ORDERED_LOCALES.filter((locale) => slugs[locale].has(slug))
-    let lastmod: string | undefined
-
-    for (const locale of locales) {
-      try {
-        const post = getPostBySlug(slug, locale, false)
-        const candidate = post.updated ?? post.date
-        if (candidate && (!lastmod || candidate > lastmod)) lastmod = candidate
-      } catch (error) {
-        console.warn('[sitemap] failed to read ' + locale + '/' + slug, error)
-      }
-    }
+    const locales = ORDERED_LOCALES.filter((locale) => slugsByLocale[locale].has(slug))
+    const dates = locales
+      .map((locale) => {
+        const post = slugsByLocale[locale].get(slug)
+        return post ? (post.updated ?? post.date) : undefined
+      })
+      .filter((value): value is string => Boolean(value))
+      .sort()
+    const lastmod = dates.at(-1)
 
     entries.push({
       path: '/posts/' + slug,
@@ -41,6 +64,17 @@ export function collectSitemapEntries(): SitemapEntry[] {
       ...(lastmod ? { lastmod } : {}),
       changefreq: 'monthly',
       priority: 0.8,
+    })
+  }
+
+  for (const category of CATEGORIES) {
+    const lastmod = latestDate(allPosts.filter((post) => post.category === category.name))
+    entries.push({
+      path: '/categories/' + category.slug,
+      locales: [...ORDERED_LOCALES],
+      ...(lastmod ? { lastmod } : {}),
+      changefreq: 'weekly',
+      priority: 0.6,
     })
   }
 

@@ -1,1 +1,1 @@
-export { getAllPostsWithViewsFn, loadPostPageFn, loadPostsIndexFn } from './posts'
+export { getAllPostsWithViewsFn, loadCategoryPageFn, loadPostPageFn, loadPostsIndexFn } from './posts'

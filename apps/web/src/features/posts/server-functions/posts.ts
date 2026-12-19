@@ -1,6 +1,7 @@
 import { createServerFn } from '@tanstack/react-start'
 import { getAllPostsWithViews } from '@/src/features/posts/queries/posts.server'
 import { loadPostPage } from '@/src/features/posts/queries/post-page.server'
+import { loadCategoryPage } from '@/src/features/posts/queries/category.server'
 
 /**
  * 文章数据 Server Functions
@@ -15,6 +16,10 @@ export const getAllPostsWithViewsFn = createServerFn({ method: 'GET' })
 export const loadPostPageFn = createServerFn({ method: 'GET' })
   .validator((data: { slug: string; locale: string }) => data)
   .handler(async ({ data }) => loadPostPage(data.slug, data.locale))
+
+export const loadCategoryPageFn = createServerFn({ method: 'GET' })
+  .validator((data: { category: string; locale: string }) => data)
+  .handler(async ({ data }) => loadCategoryPage(data.category, data.locale))
 
 export const loadPostsIndexFn = createServerFn({ method: 'GET' })
   .validator((data: { locale: string }) => data)

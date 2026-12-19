@@ -112,14 +112,22 @@ export function getPostBySlug(
   return postBase as PostSummary
 }
 
-/**
- * 获取文章列表并批量附加阅读量、评论数。
- * 这里先读取本地文章，再并行查询数据库中的互动数据。
- */
-export async function getAllPostsWithViews(locale: string = routing.defaultLocale): Promise<PostSummaryWithViews[]> {
-  const slugs = getPostSlugs(locale)
+const SUMMARY_TTL_MS = 5 * 60 * 1000
+const WITH_VIEWS_TTL_MS = 60 * 1000
 
-  const posts = slugs
+const summaryCache = new Map<string, { at: number; posts: PostSummary[] }>()
+const withViewsCache = new Map<string, { at: number; promise: Promise<PostSummaryWithViews[]> }>()
+
+/**
+ * 获取指定语言的全部文章摘要（按发布日期倒序，同日按 slug 排序），带进程内 TTL 缓存。
+ * sitemap / RSS / 分类页 / 相关推荐共用，避免每次请求重复解析 63 个 MDX。
+ */
+export function getAllPostSummaries(locale: string = routing.defaultLocale): PostSummary[] {
+  const now = Date.now()
+  const cached = summaryCache.get(locale)
+  if (cached && now - cached.at < SUMMARY_TTL_MS) return cached.posts
+
+  const posts = getPostSlugs(locale)
     .map((slug) => {
       try {
         return getPostBySlug(slug, locale, false)
@@ -129,21 +137,43 @@ export async function getAllPostsWithViews(locale: string = routing.defaultLocal
       }
     })
     .filter((post): post is PostSummary => post !== null)
+    .sort((post1, post2) =>
+      post1.date === post2.date ? post1.slug.localeCompare(post2.slug) : post1.date > post2.date ? -1 : 1,
+    )
 
-  const slugsForQuery = slugs.map((slug) => slug.replace(/\.mdx?$/, ''))
+  summaryCache.set(locale, { at: now, posts })
+  return posts
+}
 
-  // 预渲染/构建期可能没有数据库（SQLite 文件不入库），
-  // 指标查询失败时降级为 0，保证内容页仍可静态生成。
-  let viewCounts: Record<string, number> = {}
-  let commentCounts: Record<string, number> = {}
-  try {
-    ;[viewCounts, commentCounts] = await Promise.all([
-      getViewCounts(slugsForQuery, locale),
-      getCommentCounts(slugsForQuery),
-    ])
-  } catch (error) {
-    console.warn('Failed to load interaction metrics, fallback to zero:', error)
-  }
+/**
+ * 获取文章列表并批量附加阅读量、评论数。
+ * 摘要与互动指标都做短 TTL 缓存（60 秒），避免列表页 SSR 每次请求都重复读盘和查库；
+ * 构建期/预渲染时可能没有数据库（SQLite 文件不入库），指标查询失败时降级为 0。
+ */
+export async function getAllPostsWithViews(locale: string = routing.defaultLocale): Promise<PostSummaryWithViews[]> {
+  const now = Date.now()
+  const cached = withViewsCache.get(locale)
+  if (cached && now - cached.at < WITH_VIEWS_TTL_MS) return cached.promise
 
-  return composePostsWithMetrics(posts, viewCounts, commentCounts)
+  const promise = (async () => {
+    const posts = getAllPostSummaries(locale)
+    const slugsForQuery = posts.map((post) => post.slug)
+
+    let viewCounts: Record<string, number> = {}
+    let commentCounts: Record<string, number> = {}
+    try {
+      ;[viewCounts, commentCounts] = await Promise.all([
+        getViewCounts(slugsForQuery, locale),
+        getCommentCounts(slugsForQuery),
+      ])
+    } catch (error) {
+      console.warn('Failed to load interaction metrics, fallback to zero:', error)
+    }
+
+    return composePostsWithMetrics(posts, viewCounts, commentCounts)
+  })()
+
+  withViewsCache.set(locale, { at: now, promise })
+  promise.catch(() => withViewsCache.delete(locale))
+  return promise
 }

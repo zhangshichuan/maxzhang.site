@@ -1,4 +1,7 @@
+export { CategoryNav } from './category-nav'
+export { CategoryPage } from './category-page'
 export { PostItem } from './post-item'
 export { PostMdx } from './post-mdx'
 export { PostPage } from './post-page'
 export { PostsClient } from './posts-client'
+export { RelatedPosts } from './related-posts'
