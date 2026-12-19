@@ -16,7 +16,18 @@ import '@/src/styles/mdx-instruments.css'
 import '@/src/styles/seo-hubs.css'
 
 const GA_MEASUREMENT_ID = 'G-9N7CP87XXG'
-const GA_INIT_SCRIPT = `window.dataLayer = window.dataLayer || []; function gtag() { window.dataLayer.push(arguments); } gtag('js', new Date()); gtag('config', '${GA_MEASUREMENT_ID}');`
+const GA_INIT_SCRIPT = `(function () {
+  if (window.location.hostname !== 'maxzhang.site' && window.location.hostname !== 'www.maxzhang.site') return;
+  window.dataLayer = window.dataLayer || [];
+  function gtag() { window.dataLayer.push(arguments); }
+  window.gtag = gtag;
+  gtag('js', new Date());
+  gtag('config', '${GA_MEASUREMENT_ID}');
+  var s = document.createElement('script');
+  s.async = true;
+  s.src = 'https://www.googletagmanager.com/gtag/js?id=' + GA_MEASUREMENT_ID;
+  document.head.appendChild(s);
+})();`
 
 /**
  * 根路由
@@ -83,7 +94,6 @@ function RootDocument({ children }: { children: React.ReactNode }) {
         {/* Preferences are resolved before first paint: stored choice, then device. */}
         <script dangerouslySetInnerHTML={{ __html: THEME_BOOT_SCRIPT }} />
         <script dangerouslySetInnerHTML={{ __html: LOCALE_BOOT_SCRIPT }} />
-        <script async src={`https://www.googletagmanager.com/gtag/js?id=${GA_MEASUREMENT_ID}`} />
         <script dangerouslySetInnerHTML={{ __html: GA_INIT_SCRIPT }} />
       </head>
       <body className="ni-body">
