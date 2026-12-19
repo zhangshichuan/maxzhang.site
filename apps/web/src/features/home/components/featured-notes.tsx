@@ -7,18 +7,17 @@ const COPY = {
     index: '02',
     title: 'Selected notes',
     all: 'All notes',
-    description:
-      'Long-form field notes on AI products, AI product management, agents and engineering. Start with these.',
+    description: 'Long-form field notes on AI products, agents and engineering. Start with these.',
   },
   zh: {
     index: '02',
     title: '精选笔记',
     all: '全部笔记',
-    description: '关于 AI 产品、AI 产品经理、Agent 与工程的长期笔记，从这里开始读。',
+    description: '关于 AI 产品、Agent 与工程的长期笔记，从这里开始读。',
   },
 } as const
 
-/** 首页「精选笔记」：首页 Hero 之后直接承接站内文章，把权重导向笔记页与文章。 */
+/** 首页「精选笔记」：Hero 之后的代表作入口，帮助访客快速判断内容深度，同时为站内文章提供内链。 */
 export function FeaturedNotes({ posts }: { posts: PostSummary[] }) {
   const locale = useLocale()
   const copy = COPY[locale]

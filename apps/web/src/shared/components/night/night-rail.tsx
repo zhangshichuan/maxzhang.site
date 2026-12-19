@@ -33,7 +33,6 @@ function activeKey(internalPath: string): string {
 export function NightRail({ onNavigate, onClose }: { onNavigate?: () => void; onClose?: () => void } = {}) {
   const locale = useLocale()
   const tn = useTranslations('Common.nav')
-  const t = useTranslations('Common.rail')
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const internalPath = stripLocale(pathname)
   const active = activeKey(internalPath)
@@ -88,11 +87,6 @@ export function NightRail({ onNavigate, onClose }: { onNavigate?: () => void; on
           <X size={17} aria-hidden="true" />
         </button>
       </div>
-      <p className="ni-rail-sub ni-mono">
-        {t('subRole')}
-        <br />
-        {t('subPortfolio')}
-      </p>
       <nav id="ni-rail-nav" className={cn('ni-rail-nav', menuOpen && 'is-open')} aria-label={tn('primary')}>
         {NAV_ITEMS.map((item) => {
           const isActive = active === item.key
@@ -113,16 +107,6 @@ export function NightRail({ onNavigate, onClose }: { onNavigate?: () => void; on
           )
         })}
       </nav>
-      <div className="ni-rail-status">
-        <span className="ni-live">{t('status')}</span>
-        <p className="ni-mono">
-          <b>{t('location')}</b>
-          <br />
-          {t('scope')}
-          <br />
-          {t('updated')}
-        </p>
-      </div>
       <div className="ni-rail-end">
         <div className="ni-rail-prefs">
           <Link

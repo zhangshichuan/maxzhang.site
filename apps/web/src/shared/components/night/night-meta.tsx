@@ -46,9 +46,6 @@ export function NightMeta() {
         <b aria-hidden="true">●</b>
         {t(`labels.${section}`)}
       </span>
-      <div className="ni-meta-actions">
-        <span className="ni-system">{t('status')}</span>
-      </div>
     </div>
   )
 }

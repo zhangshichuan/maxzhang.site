@@ -1,13 +1,10 @@
-import { Link, useTranslations } from '@/src/i18n/client'
+import { useTranslations } from '@/src/i18n/client'
 import Avatar from '@/src/features/about/avatar.jpg'
 
 interface HeroCopy {
-  kicker: string
   titleLead: string
   titleAccent: string
   cnLine: string
-  lede: string
-  workCta: string
   contactCta: string
 }
 
@@ -21,7 +18,7 @@ interface PersonnelCopy {
 }
 
 /**
- * 首页只保留 Hero 与人员卡片；下方承接精选笔记，AI 资讯已迁至独立 /news 页面。
+ * 首页 Hero 与人员卡片：口号、一行定位和联系入口；下方承接精选笔记。
  * 版面文字仍由消息目录维护，组件只负责结构与跳转。
  */
 export function NightHome() {
@@ -32,18 +29,13 @@ export function NightHome() {
   return (
     <section className="ni-hero ni-hero--solo" aria-labelledby="ni-hero-title">
       <div>
-        <p className="ni-kicker ni-mono">{hero.kicker}</p>
         <h1 id="ni-hero-title" lang="en">
           {hero.titleLead}
           <span className="ni-mint-text">{hero.titleAccent}</span>
         </h1>
         <p className="ni-cn-line">{hero.cnLine}</p>
-        <p className="ni-lede">{hero.lede}</p>
         <div className="ni-actions">
-          <Link className="ni-btn" href="/news">
-            {hero.workCta} <span aria-hidden="true">↗</span>
-          </Link>
-          <a className="ni-btn ni-btn--ghost" href="mailto:zsc.guru@qq.com">
+          <a className="ni-btn" href="mailto:zsc.guru@qq.com">
             {hero.contactCta}
           </a>
         </div>

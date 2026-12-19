@@ -6,16 +6,10 @@
 export const FEATURED_POST_SLUGS = [
   'ai-product-manager-role-guide',
   'ai-large-model-fundamentals-guide',
-  'ai-pm-career-interview-guide',
   'ai-product-design-principles',
-  'ai-product-docs-and-prd',
-  'ai-market-segmentation-guide',
   'ai-product-evaluation',
-  'prompt-frameworks',
+  'ai-product-docs-and-prd',
   'rag-knowledge-base-guide',
-  'agent-memory-and-planning',
-  'function-call-and-mcp',
-  'a2a-engineering-agent-card-tasks',
 ] as const
 
-export const FEATURED_LIMIT = 12
+export const FEATURED_LIMIT = 6
