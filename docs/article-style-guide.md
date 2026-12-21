@@ -1,6 +1,14 @@
-# AI-Style Sentence Pattern Rules for Chinese Articles
+# Article Style Guide: Sentence Patterns and Figures
 
-This guide defines the sentence-pattern rules for Chinese articles under `apps/web/articles/zh/*.mdx`. It applies to Chinese articles only; English articles under `apps/web/articles/en/` are unchanged. A one-time cleanup on 2026-12-20 brought all 63 Chinese articles to zero hits; body text added or rewritten afterward must not reintroduce the patterns listed below.
+This guide defines the rules for articles under `apps/web/articles/{zh,en}/*.mdx`.
+Sections 1–6 are the sentence-pattern rules for Chinese articles under
+`apps/web/articles/zh/*.mdx`. They apply to Chinese articles only; English
+articles under `apps/web/articles/en/` are unchanged by those rules. A one-time
+cleanup on 2026-12-20 brought all 63 Chinese articles to zero hits; body text
+added or rewritten afterward must not reintroduce the patterns listed below.
+
+Section 7 is the figure rule set and applies to every article in both
+languages.
 
 ## 1. Scope
 
@@ -88,5 +96,113 @@ node scripts/check-ai-style.mjs ai-validation-debt why-vue-doesnt-need-react-fib
 After editing an article, run the following in order:
 
 1. `node scripts/check-ai-style.mjs` (the primary check for these rules; must report 0 hits)
-2. `pnpm --filter web exec prettier --write apps/web/articles/zh/<slug>.mdx` (format the edited article)
-3. `pnpm lint` (run lint)
+2. `node scripts/check-article-figures.mjs <slug>` (figure structure, numbering, bilingual pairing; see Section 7)
+3. `pnpm --filter web exec prettier --write apps/web/articles/zh/<slug>.mdx` (format the edited article)
+4. `pnpm lint` (run lint)
+
+## 7. Article Figures
+
+Figures are part of the article, not a decoration layer. Each article's
+figures follow that article's own subject and argument, the same way
+`attention-is-all-you-need` has twelve figures built for its own content.
+Implementation details and examples live in
+[`article-figures.md`](./article-figures.md).
+
+### 7.1 The figure is written for this article first
+
+- **Every article carries at least one bespoke figure**, normally two to four
+  for a long essay. A flagship explainer can carry more when its sections each
+  need one (the Transformer article has twelve). No article ships with zero
+  figures, and no article is padded with figures that repeat each other.
+- **First priority: author a React/MDX component from this article's content.**
+  The figure uses the article's own objects, numbers, names, stages, failure
+  modes, counterexamples, and worked examples. Its geometry comes from the
+  idea (a token-budget bar, a refresh-token timeline, a retention chain, a
+  cost curve, a protocol exchange), not from a house diagram template.
+- **Reuse comes second, and only when it fits exactly.** A figure component
+  written for another article may be reused only if it already depicts the new
+  article's content accurately without relabelling or bending the argument.
+  Never pick a component first and then look for a place to put it. Never
+  reshape a section so a reusable diagram has something to show. If in doubt,
+  write a new figure.
+- **No generic figure kit.** Do not maintain or reintroduce stock
+  flow / layers / matrix / tree / loop / curve / timeline diagram templates to
+  fill figure slots. A new component that copies one of those layouts with
+  different labels is still a stock template.
+- **A figure must add what prose cannot show as efficiently**: structure,
+  scale, state change, spatial or causal relationship, comparison, ordering
+  constraints, or a worked calculation. A figure that merely restates a list
+  or a paragraph, or exists only to decorate the page, is deleted.
+- **Every figure is referenced from the prose at least once by number**,
+  with a sentence saying what to look at. Orphan figures and dangling figure
+  references both fail review.
+
+### 7.2 Numbering, language and truthfulness
+
+- Figure numbers follow the nearest preceding `## N.` heading: the first
+  figure in section 4 is `FIG. 4.1`, the second `FIG. 4.2`; an unnumbered
+  intro uses `FIG. 0.1`. The label generates the anchor (`#fig-4-1`).
+- Prose refers to figures as `图 4.1` in Chinese and `Figure 4.1` in English.
+  Both language versions carry the same figures in the same order, and every
+  figure is referenced in both.
+- Numbers, units, names, ordering and claims in a figure come from the article
+  and its cited sources. Illustrative values must be labelled as illustrative.
+  Do not invent statistics or give a figure more precision than the text has.
+- Every figure component takes `lang: 'zh' | 'en'` and localizes the title,
+  labels, caption, and accessible description. No hard-coded Chinese in the
+  English article, and no leftover English-only diagram labels in Chinese.
+- A figure is static and readable without JavaScript. If it contains motion,
+  it must be minimal, non-essential, and disabled under
+  `prefers-reduced-motion`.
+
+### 7.3 Implementation rules
+
+- Put the component in
+  `apps/web/src/shared/components/mdx/article-figures/<slug>.tsx`, built on
+  the shared `FigureFrame` and helpers from `./frame`. Export it from
+  `article-figures/index.ts`; `mdxComponents` injects the barrel into every
+  MDX module.
+- Use the article's own module and a unique `<Prefix><Subject>Figure` name
+  (prefixes are assigned per article; the Transformer article keeps `Attn`).
+- Draw with inline SVG on a `900 × height` viewBox, using only Night
+  Instrument tokens (`--ni-ink`, `--ni-muted`, `--ni-line`, `--ni-panel`,
+  `--ni-mint`, `--ni-amber`, `--ni-red`, and their `-dim` variants). No raw
+  hex or rgb colors. Tinted fills use the opacity values listed in
+  `article-figures.md` so the light-theme contrast overrides apply.
+- Keep text legible: 9.5px recommended floor (never below 9px) in viewBox units, no overlapping text boxes,
+  no label crossing a line or spilling out of its box, no element outside the
+  viewBox. The wide canvas scrolls horizontally inside the frame on narrow
+  screens; the page itself must never overflow.
+- Both themes are designed: check light (pure white) and dark (pure black)
+  rendering. Light mode strengthens figure tokens inside
+  `html[data-theme='light'] .ni-prose .art-fig`; do not add separate
+  light-only markup.
+
+### 7.4 Retired components
+
+The old generic figures (`Flow`, `Layers`, `Loop`, `Matrix`, `Orbit`,
+`Sequence`, `Curve`, `Bars`, `Tree`, `BeforeAfter`, `Sketch`), the interactive
+instruments (`TokenBudget`, `Sampling`, `EvalScorecard`, `AgentTrace`,
+`CostLatency`, `PromptDiff`, `ClaimAudit`, `ModelFrontier`,
+`RAGInspector`, `Predict`, `Check`), the animated scenes, and Mermaid blocks
+were removed on 2026-12-21. Do not use or reintroduce them, or equivalents
+under new names.
+
+### 7.5 Figure review
+
+`node scripts/check-article-figures.mjs` enforces the mechanical parts:
+paired articles, at least one figure per article, identical figure sets in
+both languages, registered components, retired component names,
+`FIG. <section>.<index>` numbering, unique anchors, and prose references that
+exist. Review still has to check what a script cannot:
+
+- whether the figure suits the article's theme and content at all;
+- whether the geometry makes the argument easier to see, rather than
+  restating a list;
+- whether a reused figure bends the new article's meaning;
+- whether labels collide, clip, or turn unreadable in either theme.
+
+```bash
+node scripts/check-article-figures.mjs            # all articles
+node scripts/check-article-figures.mjs <slug> ... # selected articles
+```

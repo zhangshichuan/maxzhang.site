@@ -77,17 +77,11 @@ Chapter 1 divided logs into three categories—access, application, and audit—
 
 JSON Lines requires each line to be a complete JSON object, with lines separated by newline characters. Records can contain nested objects and arrays, but each record must fit on a single line and cannot span lines. Tools such as jq, Fluent Bit, Vector, and Loki can read and parse this format line by line without a custom delimiter; common fields go at the top level of the object to make filtering, indexing, and field extraction easier, while deep nesting increases query-writing cost and parsing overhead.
 
-<Layers
-  label="The four layers a log entry passes through from process to query"
-  caption="Fields determine what can be queried, format determines who can parse it, transport determines whether it gets lost, and storage and indexing determine how fast queries run and how expensive retention is."
->
-  <Layer title="Fields" note="Event name, context, errors, business parameters" tone="mint" />
-  <Layer title="Format" note="JSON Lines, unified time and types" />
-  <Layer title="Transport" note="stdout, collectors, buffering and dropping" />
-  <Layer title="Storage" note="Label streams, inverted indexes, retention periods" tone="amber" />
-</Layers>
+Figure 2.1 opens up the byte make-up of one 800-byte record and contrasts the line boundary of single-line JSON Lines with indented multi-line JSON.
 
-Of these four layers, the field layer is controlled directly by application code and determines which dimensions can later be filtered and aggregated on; the format layer lets collectors split records without understanding the business logic; the transport layer delivers records to the backend, and its buffer limits, retry, and drop policies determine whether logs are lost during failures; the storage layer narrows the query scope through label streams or inverted indexes and controls long-term cost with retention policies. Once an earlier layer is set incorrectly, there is limited room to fix it later: if the fields contain no request_id, no amount of extra storage can stitch together the logs of a single request; if the format is written as multi-line text, the collector will lose fields when reading line by line.
+<NodeLoggingJsonLinesFigure lang="en" />
+
+Read the 800-byte bar at the top first: 10 field names plus quotes and colons take about 150 bytes, so key-name overhead is 18.8% and grows with longer names; the remaining 650 B of the record holds values, punctuation, and the escaped stack trace. The lower left shows why single-line records let collectors split them without understanding the business logic, with newlines inside the stack trace escaped in the string so the record still occupies one line; the indented format on the right spans several lines, leaving a line reader only fragments. Fields and format are controlled directly by application code, and once an earlier layer is set incorrectly there is limited room to fix it later: if the fields contain no request_id, no amount of extra storage can stitch together the logs of a single request; if the format is written as multi-line text, the collector will lose fields when reading line by line.
 
 Multi-line stack traces are escaped into newline characters inside a string in JSON, so the whole record still occupies one line. This solves a common problem: traditional text logs split an exception stack trace across dozens of lines, and a line-by-line collector only gets the first line, with subsequent lines treated as separate events or dropped outright. After structuring, the stack trace is part of the error field and does not break line boundaries; parsing that field at query time restores it.
 
@@ -282,18 +276,11 @@ Chapter 4 addressed how logs carry context inside the process; only after logs l
 
 ### 5.1 stdout and Files
 
-<Flow
-  label="The path logs travel from process to query"
-  caption="The application writes JSON Lines to stdout; the runtime and collector handle persistence, parsing, tagging, and buffering, while the storage and query layers bear the cost of indexing and scanning."
->
-  <FlowStep title="Process" note="pino writes to stdout" />
-  <FlowStep title="Runtime" note="container log file" />
-  <FlowStep title="Collector" note="parse / tag / buffer" tone="mint" />
-  <FlowStep title="Storage" note="Loki / Elasticsearch" />
-  <FlowStep title="Query" note="LogQL / query statements" tone="amber" />
-</Flow>
+Figure 5.1 follows the five hops a log takes after leaving the process, marking the artifact each hop leaves and its own failure points, with the SIGTERM exit order for an async output target at the bottom.
 
-The five stages in the diagram correspond to five classes of failure points. The process stage can suffer serialization exceptions, misconfigured levels, or unflushed buffers at exit; the runtime stage persists stdout to files and performs rotation, and a full disk directly affects containers and nodes; the collector stage parses JSON, attaches labels, and buffers in memory or on disk, and parsing failures and backpressure occur here; the storage stage may reject data due to write rate limiting, mapping conflicts, or disk watermarks; the query stage is affected by time range, label selection, and filter conditions. When troubleshooting missing logs, checking each segment along this path is more effective than suspecting storage first.
+<NodeLoggingTransportPathFigure lang="en" />
+
+The artifacts in the upper row line up with the failure points below: the process stage can suffer serialization errors, misconfigured levels, or an unflushed buffer at exit; the runtime stage persists stdout to files and rotates at 10MB × 3, and a full disk directly affects containers and nodes; the collector stage parses JSON, attaches labels, and buffers, so parsing failures and backpressure occur here, where the assumed gap of 100 MB/s in against 20 MB/s out for 30 seconds needs about 2.4 GB of buffer; the storage stage may reject data due to write rate limiting, mapping conflicts, or disk watermarks; the query stage is affected by time range, label selection, and filter conditions. When troubleshooting missing logs, checking each segment along this path is more effective than suspecting storage first; the four-step exit order at the bottom places flush before exit and caps each step with a timeout.
 
 The convention for container deployments is that applications write to stdout and stderr, and the container runtime collects and writes them to node files, so the application does not need to care about the final path or rotation. In Node.js, pino's default JSON output is sufficient; production processes should not attach formatters like pino-pretty: formatting turns one record into multi-line text, breaks line-by-line parsing, and adds in-process CPU consumption. Traditional deployments without a container runtime can write files directly, but must configure rotation by size or time and limit the number of retained files; having the application and logrotate rotate the same file at the same time easily causes conflicts, resulting in truncated files, duplicated logs, or lost segments.
 
@@ -538,6 +525,12 @@ Storage volume = daily raw log volume × retention days ÷ compression ratio × 
 Using the parameters from Chapters 3 and 7: 41.472 GB of raw logs per day (that is, 41,472,000,000 bytes), 30 days of retention, a compression ratio of 8, 2 replicas, and 20% index and metadata overhead; the following examples all substitute the exact daily raw volume:
 
 41.472 × 30 ÷ 8 × 2 × 1.2 = 373.248 ≈ 373.2 GB
+
+Figure 9.1 compares four cases on the same 500 GB budget line: the 30-day baseline, 7-day retention, compression ratio 5, and doubled peak volume.
+
+<NodeLoggingStorageBudgetFigure lang="en" />
+
+Read each bar end against the 500 GB dashed line first: the first two stay inside the budget, while compression ratio 5 and doubled peak volume cross it; reserving 30% for safety leaves only 350 GB usable, which the same parameters stretch to 28.1 days.
 
 When retention drops from 30 days to 7 days, usage is 41.472 × 7 ÷ 8 × 2 × 1.2 = 87.0912 ≈ 87.1 GB, which is 7 ÷ 30 ≈ 23.3% of the 30-day plan. The compression ratio has an equally clear effect on the result: if the measured compression ratio is only 5 rather than 8, 30-day usage becomes 41.472 × 30 ÷ 5 × 2 × 1.2 = 597.1968 ≈ 597.2 GB, exceeding the 500 GB budget; if daily write volume doubles during peak periods to 82.944 GB, 30-day usage at 8x compression is 82.944 × 30 ÷ 8 × 2 × 1.2 = 746.496 ≈ 746.5 GB. Both the compression ratio and the peak factor need to be measured from real logs; when using planning assumptions, run a sensitivity analysis to confirm whether the budget still holds.
 

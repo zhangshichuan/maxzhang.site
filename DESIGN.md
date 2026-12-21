@@ -2,7 +2,7 @@
 
 > **Source of truth:** this document plus the Night Instrument implementation in
 > `apps/web/src/styles/instrument.css`, `instrument-pages.css`, `mdx.css`,
-> `mdx-motion.css`, `mdx-instruments.css`, and the components named in
+> `article-figures.css`, and the components named in
 > [§11 Implementation Map](#11-implementation-map). When code and this document
 > disagree, update this document first, then bring the code in line.
 >
@@ -235,18 +235,18 @@ html[data-theme='light'] {
 
 ### Meta row copy
 
-| Page          | Left label                                               |
-| ------------- | -------------------------------------------------------- |
-| Home          | `Chengdu / 2026`                                         |
-| Notes         | `Notes / 2026 / Index`                                   |
-| News          | `News / 2026 / Index`                                    |
-| Article       | `Notes / 2026 / Article`                                 |
-| About         | `Profile / 2026 / About`                                 |
-| Photography   | `Archive / 2026 / Photography`                           |
-| Long Table    | `Channel / 2026 / Long Table`                            |
-| Admin         | `Private / 2026 / Admin`                                 |
-| Login         | `Private / 2026 / Access`                                |
-| MDX galleries | `Lab / 2026 / MDX components` (and Motion / Instruments) |
+| Page        | Left label                     |
+| ----------- | ------------------------------ |
+| Home        | `Chengdu / 2026`               |
+| Notes       | `Notes / 2026 / Index`         |
+| News        | `News / 2026 / Index`          |
+| Article     | `Notes / 2026 / Article`       |
+| About       | `Profile / 2026 / About`       |
+| Photography | `Archive / 2026 / Photography` |
+| Long Table  | `Channel / 2026 / Long Table`  |
+| Admin       | `Private / 2026 / Admin`       |
+| Login       | `Private / 2026 / Access`      |
+| MDX gallery | `Lab / 2026 / MDX components`  |
 
 Chinese pages mirror these labels through `Common.meta.labels` in
 `apps/web/messages/zh.json`. The path label starts with a mint dot; no right-side
@@ -342,8 +342,8 @@ Eleven content components are injected into every article: `Callout`,
 `Takeaways`, `Steps`, `Tabs`, `Figure`, `Compare`, `Timeline`, `Stats`,
 `Details`, `Term`, and `LinkCard`. They live inside the shared prose measure
 (1120px Chinese / 1040px English) and keep the same visual grammar as the rest
-of the site. Every MDX figure uses `width: 100%`, so text, tables, code, and
-instruments align on both edges.
+of the site. Every MDX block uses `width: 100%`, so text, tables, code, and
+figures align on both edges.
 
 | Component | Visual treatment                                                        |
 | --------- | ----------------------------------------------------------------------- |
@@ -367,80 +367,49 @@ Rules:
   reserved for danger callouts.
 - All interactive controls are at least 44px on mobile. Focus uses the global
   2px mint outline.
-- At 700px and below, `Matrix` shows numbered markers only and the legend
-  carries the titles; `Term` notes become a fixed bottom sheet so they cannot
-  overflow the viewport.
+- At 700px and below, `Term` notes become a fixed bottom sheet so they
+  cannot overflow the viewport.
 - `Details` is a true disclosure: the closed body is hidden, and only the
   summary row is visible.
 - No component adds a radius, shadow, gradient, or hover lift.
 
 Authoring reference: `docs/mdx-components.md`.
 
-### Animated MDX figures
+### Article figures
 
-Ten animated figures extend the same visual grammar. They explain relationships
-rather than decorate the page: sequence, feedback, hierarchy, branching,
-trade-offs, composition, before/after, magnitude, time, and trend.
-
-| Component     | Motion                                                     |
-| ------------- | ---------------------------------------------------------- |
-| `Flow`        | Connector draws, nodes settle, one pulse crosses           |
-| `Loop`        | Ring draws, nodes settle, one point orbits                 |
-| `Layers`      | Layers settle, one signal travels down the rail            |
-| `Tree`        | Branches settle in reading order                           |
-| `Matrix`      | Axes draw, items fade into position                        |
-| `Orbit`       | Spokes draw, satellites settle, one point crosses the ring |
-| `BeforeAfter` | Switch sides or wipe a divider; no autoplay                |
-| `Bars`        | Bars grow to their values                                  |
-| `Sequence`    | Rail settles, active stage moves on click / arrow keys     |
-| `Curve`       | Axes draw, the line draws, points settle                   |
+Every article carries its own bespoke figures, written as React/MDX components
+from that article's content; the twelve Transformer figures in
+`attention-is-all-you-need` are the reference. There is no shared catalogue of
+flow, layer, matrix, tree, or Mermaid templates. Reuse across articles is
+allowed only when an existing figure already fits the new article exactly.
 
 Rules:
 
-- One shot by default; continuous motion is opt-in (`Loop` / `Orbit`
-  `autoLoop`) and pauses offscreen.
-- SSR renders the final state. Figures already visible at mount stay static so
-  content never disappears and replays after hydration.
-- No ambient sweep, particles, parallax, scroll-jacking, or looping background
-  motion. No `drop-shadow` glow; use `--ni-mint-dim` halos.
-- 2px accent rules are reserved for the three static components above, active
-  tab/sequence indicators, and chart strokes. Component boundaries stay 1px.
-- Text-heavy figures use HTML/CSS; geometric figures use inline SVG. Both use
-  only `--ni-*` tokens.
-- All controls are 44px on mobile and keyboard reachable. Charts expose an
-  equivalent hidden table; plots and SVG nodes have visible HTML legends.
-- `prefers-reduced-motion: reduce` shows the final state immediately; content
-  and interactions remain available.
+- **Frame:** `FigureFrame` (`article-figures/frame.tsx`) renders a 1px panel
+  with a mono header (`FIG. 2.1 / kicker`, title on the right), a horizontally
+  scrollable SVG canvas (`viewBox="0 0 900 H"`), a mobile swipe hint, and a
+  12.5px caption. The `fig` label generates the anchor (`#fig-2-1`).
+- **Canvas:** inline SVG with square corners; no radius, shadow, or gradient.
+  Type: 13–15px headings, 11–12.5px body, 9.5–11px mono annotations, never
+  below 9px in viewBox units. 16px side margins on the 900-unit canvas.
+- **Color:** only Night Instrument tokens. `--ni-mint` marks the main path or a
+  positive state, `--ni-amber` cost or caution, `--ni-red` failure only;
+  `--ni-ink`, `--ni-muted`, `--ni-line`, `--ni-panel`, `--ni-panel-2` carry
+  structure. Tinted fills use the opacity set defined in
+  `article-figures.css`.
+- **Light mode:** the frame scopes stronger tokens and opacity overrides to
+  `html[data-theme='light'] .ni-prose .art-fig`; the page background stays
+  pure white `#ffffff`.
+- **Responsive:** figures fill the prose measure. Below 800px container width
+  the canvas scrolls horizontally inside the frame (min-width 760px, 720px on
+  phones) instead of squeezing the diagram; the page never scrolls sideways.
+- **Motion:** figures are static by default and readable without JavaScript.
+  Any transition is optional and disabled under `prefers-reduced-motion`.
+- **Accessibility:** the scroll region is a focusable `role="group"` with an
+  `aria-label`; the SVG is `aria-hidden`; the caption carries the explanation.
+  Every figure is referenced by number in both language versions.
 
-Authoring reference: `docs/mdx-animations.md`.
-
-### Interactive instruments
-
-Eleven block instruments sit above the animated figures, plus an inline `Term`
-and a sandboxed `Sketch` escape hatch. They are question-shaped, not
-shape-shaped: a context budget, a sampling distribution, an eval failure grid,
-an agent trace, a cost/latency split, a prompt diff, a claim audit, a model
-frontier, a retrieval inspector, a predict-before-reveal chart, and a
-low-stakes check.
-
-Rules:
-
-- The frame is the same `AnimatedFigure` shell: 1px border, panel background,
-  mono kicker, no shadow, no radius, no glow.
-- Controls are a separate layer: range, segmented, toggle, step, action. They
-  use the same 1px border and `--ni-*` tokens. Controls are 44px on mobile.
-- No entry animation. State changes are CSS transitions; reduce-motion disables
-  them. No autoplay.
-- Charts expose a hidden table or a visible legend. The interactive plot is
-  `aria-hidden`; the values are always available in text.
-- Data provenance is part of the caption: real, illustrative, or user-provided.
-  Never present invented numbers as model output.
-- `Sketch` is the only escape hatch for a one-off interactive; it is a
-  sandboxed iframe with `allow-scripts` and without `allow-same-origin`.
-- Every instrument must be used in at least one article before another is
-  added; delete it if it is unused after three articles.
-
-Authoring reference: `docs/mdx-instruments.md`.
+Authoring reference: `docs/article-figures.md`.
 
 ---
 
@@ -596,17 +565,11 @@ separate visual systems.
   visible immediately.
 - Focus states are always visible: 2px mint outline, 2px offset, square corners.
 
-### Animated figure timing
+### Figure motion
 
-- Easing: `cubic-bezier(0.22, 1, 0.36, 1)`.
-- Node reveal: 360ms, staggered 70ms.
-- Rule / connector draw: 500–650ms.
-- Chart path draw: 900ms.
-- Bar growth: 650ms, staggered 60ms.
-- Orbit revolution: 5s; one revolution by default.
-- Max travel is 8px; no scale above 1.02. Never animate layout properties.
-- Controls use the same 44px mobile target and focus ring as the rest of the
-  site.
+- Article figures are static; they do not draw, replay, or animate on scroll.
+- If a figure ever needs a state transition, keep it to 160–240ms ease-out and
+  remove it under `prefers-reduced-motion: reduce`.
 
 ---
 
@@ -638,27 +601,28 @@ separate visual systems.
 
 ## 11. Implementation Map
 
-| Concern                 | File                                                                    |
-| ----------------------- | ----------------------------------------------------------------------- |
-| Tokens, shell, homepage | `apps/web/src/styles/instrument.css`                                    |
-| Inner-page primitives   | `apps/web/src/styles/instrument-pages.css`                              |
-| Theme boot + toggle     | `apps/web/src/shared/components/night/theme.ts`                         |
-| Language boot + choice  | `apps/web/src/shared/components/night/locale.ts`                        |
-| Rail                    | `apps/web/src/shared/components/night/night-rail.tsx`                   |
-| Meta row                | `apps/web/src/shared/components/night/night-meta.tsx`                   |
-| Shell + footer          | `apps/web/src/shared/components/night/night-shell.tsx`                  |
-| Homepage hero           | `apps/web/src/features/home/components/night-home.tsx`                  |
-| Homepage selected notes | `apps/web/src/features/home/components/featured-notes.tsx`              |
-| Notes index             | `apps/web/src/features/posts/components/posts-client.tsx`               |
-| Article                 | `apps/web/src/features/posts/components/post-page.tsx`                  |
-| AI news                 | `apps/web/src/features/news/components/news-feed.tsx` + `news-page.tsx` |
-| MDX article components  | `apps/web/src/shared/components/mdx/` + `src/styles/mdx.css`            |
-| About                   | `apps/web/src/features/about/components/about-page.tsx`                 |
-| Photography             | `apps/web/src/features/photos/components/photos-index.tsx`              |
-| Long Table              | `apps/web/src/features/chat/components/chat-interface.tsx`              |
-| Admin                   | `apps/web/src/features/photos/components/admin-console.tsx`             |
-| Login                   | `apps/web/src/features/photos/components/admin-login-page.tsx`          |
-| 404                     | `apps/web/src/shared/components/not-found.tsx`                          |
+| Concern                 | File                                                                          |
+| ----------------------- | ----------------------------------------------------------------------------- |
+| Tokens, shell, homepage | `apps/web/src/styles/instrument.css`                                          |
+| Inner-page primitives   | `apps/web/src/styles/instrument-pages.css`                                    |
+| Theme boot + toggle     | `apps/web/src/shared/components/night/theme.ts`                               |
+| Language boot + choice  | `apps/web/src/shared/components/night/locale.ts`                              |
+| Rail                    | `apps/web/src/shared/components/night/night-rail.tsx`                         |
+| Meta row                | `apps/web/src/shared/components/night/night-meta.tsx`                         |
+| Shell + footer          | `apps/web/src/shared/components/night/night-shell.tsx`                        |
+| Homepage hero           | `apps/web/src/features/home/components/night-home.tsx`                        |
+| Homepage selected notes | `apps/web/src/features/home/components/featured-notes.tsx`                    |
+| Notes index             | `apps/web/src/features/posts/components/posts-client.tsx`                     |
+| Article                 | `apps/web/src/features/posts/components/post-page.tsx`                        |
+| AI news                 | `apps/web/src/features/news/components/news-feed.tsx` + `news-page.tsx`       |
+| MDX article components  | `apps/web/src/shared/components/mdx/` + `src/styles/mdx.css`                  |
+| Article figures         | `apps/web/src/shared/components/mdx/article-figures/` + `article-figures.css` |
+| About                   | `apps/web/src/features/about/components/about-page.tsx`                       |
+| Photography             | `apps/web/src/features/photos/components/photos-index.tsx`                    |
+| Long Table              | `apps/web/src/features/chat/components/chat-interface.tsx`                    |
+| Admin                   | `apps/web/src/features/photos/components/admin-console.tsx`                   |
+| Login                   | `apps/web/src/features/photos/components/admin-login-page.tsx`                |
+| 404                     | `apps/web/src/shared/components/not-found.tsx`                                |
 
 ### Rules for changes
 

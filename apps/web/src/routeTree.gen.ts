@@ -19,9 +19,7 @@ import { Route as EnAboutRouteImport } from './routes/_en/about'
 import { Route as EnAdminRouteImport } from './routes/_en/admin'
 import { Route as EnChatRouteImport } from './routes/_en/chat'
 import { Route as EnLoginRouteImport } from './routes/_en/login'
-import { Route as EnMdxAnimationsRouteImport } from './routes/_en/mdx-animations'
 import { Route as EnMdxDemoRouteImport } from './routes/_en/mdx-demo'
-import { Route as EnMdxInstrumentsRouteImport } from './routes/_en/mdx-instruments'
 import { Route as EnNewsRouteImport } from './routes/_en/news'
 import { Route as EnPhotosRouteRouteImport } from './routes/_en/photos/route'
 import { Route as EnPostsRouteRouteImport } from './routes/_en/posts/route'
@@ -31,9 +29,7 @@ import { Route as ZhAboutRouteImport } from './routes/zh/about'
 import { Route as ZhAdminRouteImport } from './routes/zh/admin'
 import { Route as ZhChatRouteImport } from './routes/zh/chat'
 import { Route as ZhLoginRouteImport } from './routes/zh/login'
-import { Route as ZhMdxAnimationsRouteImport } from './routes/zh/mdx-animations'
 import { Route as ZhMdxDemoRouteImport } from './routes/zh/mdx-demo'
-import { Route as ZhMdxInstrumentsRouteImport } from './routes/zh/mdx-instruments'
 import { Route as ZhNewsRouteImport } from './routes/zh/news'
 import { Route as ZhPhotosRouteRouteImport } from './routes/zh/photos/route'
 import { Route as ZhPostsRouteRouteImport } from './routes/zh/posts/route'
@@ -105,19 +101,9 @@ const EnLoginRoute = EnLoginRouteImport.update({
   path: '/login',
   getParentRoute: () => EnRouteRoute,
 } as any)
-const EnMdxAnimationsRoute = EnMdxAnimationsRouteImport.update({
-  id: '/mdx-animations',
-  path: '/mdx-animations',
-  getParentRoute: () => EnRouteRoute,
-} as any)
 const EnMdxDemoRoute = EnMdxDemoRouteImport.update({
   id: '/mdx-demo',
   path: '/mdx-demo',
-  getParentRoute: () => EnRouteRoute,
-} as any)
-const EnMdxInstrumentsRoute = EnMdxInstrumentsRouteImport.update({
-  id: '/mdx-instruments',
-  path: '/mdx-instruments',
   getParentRoute: () => EnRouteRoute,
 } as any)
 const EnNewsRoute = EnNewsRouteImport.update({
@@ -165,19 +151,9 @@ const ZhLoginRoute = ZhLoginRouteImport.update({
   path: '/login',
   getParentRoute: () => ZhRouteRoute,
 } as any)
-const ZhMdxAnimationsRoute = ZhMdxAnimationsRouteImport.update({
-  id: '/mdx-animations',
-  path: '/mdx-animations',
-  getParentRoute: () => ZhRouteRoute,
-} as any)
 const ZhMdxDemoRoute = ZhMdxDemoRouteImport.update({
   id: '/mdx-demo',
   path: '/mdx-demo',
-  getParentRoute: () => ZhRouteRoute,
-} as any)
-const ZhMdxInstrumentsRoute = ZhMdxInstrumentsRouteImport.update({
-  id: '/mdx-instruments',
-  path: '/mdx-instruments',
   getParentRoute: () => ZhRouteRoute,
 } as any)
 const ZhNewsRoute = ZhNewsRouteImport.update({
@@ -300,18 +276,14 @@ export interface FileRoutesByFullPath {
   '/admin': typeof EnAdminRoute
   '/chat': typeof EnChatRoute
   '/login': typeof EnLoginRoute
-  '/mdx-animations': typeof EnMdxAnimationsRoute
   '/mdx-demo': typeof EnMdxDemoRoute
-  '/mdx-instruments': typeof EnMdxInstrumentsRoute
   '/news': typeof EnNewsRoute
   '/search': typeof EnSearchRoute
   '/zh/about': typeof ZhAboutRoute
   '/zh/admin': typeof ZhAdminRoute
   '/zh/chat': typeof ZhChatRoute
   '/zh/login': typeof ZhLoginRoute
-  '/zh/mdx-animations': typeof ZhMdxAnimationsRoute
   '/zh/mdx-demo': typeof ZhMdxDemoRoute
-  '/zh/mdx-instruments': typeof ZhMdxInstrumentsRoute
   '/zh/news': typeof ZhNewsRoute
   '/zh/rss.xml': typeof ZhRssDotxmlRoute
   '/zh/search': typeof ZhSearchRoute
@@ -341,18 +313,14 @@ export interface FileRoutesByTo {
   '/admin': typeof EnAdminRoute
   '/chat': typeof EnChatRoute
   '/login': typeof EnLoginRoute
-  '/mdx-animations': typeof EnMdxAnimationsRoute
   '/mdx-demo': typeof EnMdxDemoRoute
-  '/mdx-instruments': typeof EnMdxInstrumentsRoute
   '/news': typeof EnNewsRoute
   '/search': typeof EnSearchRoute
   '/zh/about': typeof ZhAboutRoute
   '/zh/admin': typeof ZhAdminRoute
   '/zh/chat': typeof ZhChatRoute
   '/zh/login': typeof ZhLoginRoute
-  '/zh/mdx-animations': typeof ZhMdxAnimationsRoute
   '/zh/mdx-demo': typeof ZhMdxDemoRoute
-  '/zh/mdx-instruments': typeof ZhMdxInstrumentsRoute
   '/zh/news': typeof ZhNewsRoute
   '/zh/rss.xml': typeof ZhRssDotxmlRoute
   '/zh/search': typeof ZhSearchRoute
@@ -390,18 +358,14 @@ export interface FileRoutesById {
   '/_en/admin': typeof EnAdminRoute
   '/_en/chat': typeof EnChatRoute
   '/_en/login': typeof EnLoginRoute
-  '/_en/mdx-animations': typeof EnMdxAnimationsRoute
   '/_en/mdx-demo': typeof EnMdxDemoRoute
-  '/_en/mdx-instruments': typeof EnMdxInstrumentsRoute
   '/_en/news': typeof EnNewsRoute
   '/_en/search': typeof EnSearchRoute
   '/zh/about': typeof ZhAboutRoute
   '/zh/admin': typeof ZhAdminRoute
   '/zh/chat': typeof ZhChatRoute
   '/zh/login': typeof ZhLoginRoute
-  '/zh/mdx-animations': typeof ZhMdxAnimationsRoute
   '/zh/mdx-demo': typeof ZhMdxDemoRoute
-  '/zh/mdx-instruments': typeof ZhMdxInstrumentsRoute
   '/zh/news': typeof ZhNewsRoute
   '/zh/rss.xml': typeof ZhRssDotxmlRoute
   '/zh/search': typeof ZhSearchRoute
@@ -440,18 +404,14 @@ export interface FileRouteTypes {
     | '/admin'
     | '/chat'
     | '/login'
-    | '/mdx-animations'
     | '/mdx-demo'
-    | '/mdx-instruments'
     | '/news'
     | '/search'
     | '/zh/about'
     | '/zh/admin'
     | '/zh/chat'
     | '/zh/login'
-    | '/zh/mdx-animations'
     | '/zh/mdx-demo'
-    | '/zh/mdx-instruments'
     | '/zh/news'
     | '/zh/rss.xml'
     | '/zh/search'
@@ -481,18 +441,14 @@ export interface FileRouteTypes {
     | '/admin'
     | '/chat'
     | '/login'
-    | '/mdx-animations'
     | '/mdx-demo'
-    | '/mdx-instruments'
     | '/news'
     | '/search'
     | '/zh/about'
     | '/zh/admin'
     | '/zh/chat'
     | '/zh/login'
-    | '/zh/mdx-animations'
     | '/zh/mdx-demo'
-    | '/zh/mdx-instruments'
     | '/zh/news'
     | '/zh/rss.xml'
     | '/zh/search'
@@ -529,18 +485,14 @@ export interface FileRouteTypes {
     | '/_en/admin'
     | '/_en/chat'
     | '/_en/login'
-    | '/_en/mdx-animations'
     | '/_en/mdx-demo'
-    | '/_en/mdx-instruments'
     | '/_en/news'
     | '/_en/search'
     | '/zh/about'
     | '/zh/admin'
     | '/zh/chat'
     | '/zh/login'
-    | '/zh/mdx-animations'
     | '/zh/mdx-demo'
-    | '/zh/mdx-instruments'
     | '/zh/news'
     | '/zh/rss.xml'
     | '/zh/search'
@@ -650,25 +602,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof EnLoginRouteImport
       parentRoute: typeof EnRouteRoute
     }
-    '/_en/mdx-animations': {
-      id: '/_en/mdx-animations'
-      path: '/mdx-animations'
-      fullPath: '/mdx-animations'
-      preLoaderRoute: typeof EnMdxAnimationsRouteImport
-      parentRoute: typeof EnRouteRoute
-    }
     '/_en/mdx-demo': {
       id: '/_en/mdx-demo'
       path: '/mdx-demo'
       fullPath: '/mdx-demo'
       preLoaderRoute: typeof EnMdxDemoRouteImport
-      parentRoute: typeof EnRouteRoute
-    }
-    '/_en/mdx-instruments': {
-      id: '/_en/mdx-instruments'
-      path: '/mdx-instruments'
-      fullPath: '/mdx-instruments'
-      preLoaderRoute: typeof EnMdxInstrumentsRouteImport
       parentRoute: typeof EnRouteRoute
     }
     '/_en/news': {
@@ -734,25 +672,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ZhLoginRouteImport
       parentRoute: typeof ZhRouteRoute
     }
-    '/zh/mdx-animations': {
-      id: '/zh/mdx-animations'
-      path: '/mdx-animations'
-      fullPath: '/zh/mdx-animations'
-      preLoaderRoute: typeof ZhMdxAnimationsRouteImport
-      parentRoute: typeof ZhRouteRoute
-    }
     '/zh/mdx-demo': {
       id: '/zh/mdx-demo'
       path: '/mdx-demo'
       fullPath: '/zh/mdx-demo'
       preLoaderRoute: typeof ZhMdxDemoRouteImport
-      parentRoute: typeof ZhRouteRoute
-    }
-    '/zh/mdx-instruments': {
-      id: '/zh/mdx-instruments'
-      path: '/mdx-instruments'
-      fullPath: '/zh/mdx-instruments'
-      preLoaderRoute: typeof ZhMdxInstrumentsRouteImport
       parentRoute: typeof ZhRouteRoute
     }
     '/zh/news': {
@@ -940,9 +864,7 @@ interface EnRouteRouteChildren {
   EnAdminRoute: typeof EnAdminRoute
   EnChatRoute: typeof EnChatRoute
   EnLoginRoute: typeof EnLoginRoute
-  EnMdxAnimationsRoute: typeof EnMdxAnimationsRoute
   EnMdxDemoRoute: typeof EnMdxDemoRoute
-  EnMdxInstrumentsRoute: typeof EnMdxInstrumentsRoute
   EnNewsRoute: typeof EnNewsRoute
   EnSearchRoute: typeof EnSearchRoute
   EnIndexRoute: typeof EnIndexRoute
@@ -956,9 +878,7 @@ const EnRouteRouteChildren: EnRouteRouteChildren = {
   EnAdminRoute: EnAdminRoute,
   EnChatRoute: EnChatRoute,
   EnLoginRoute: EnLoginRoute,
-  EnMdxAnimationsRoute: EnMdxAnimationsRoute,
   EnMdxDemoRoute: EnMdxDemoRoute,
-  EnMdxInstrumentsRoute: EnMdxInstrumentsRoute,
   EnNewsRoute: EnNewsRoute,
   EnSearchRoute: EnSearchRoute,
   EnIndexRoute: EnIndexRoute,
@@ -1003,9 +923,7 @@ interface ZhRouteRouteChildren {
   ZhAdminRoute: typeof ZhAdminRoute
   ZhChatRoute: typeof ZhChatRoute
   ZhLoginRoute: typeof ZhLoginRoute
-  ZhMdxAnimationsRoute: typeof ZhMdxAnimationsRoute
   ZhMdxDemoRoute: typeof ZhMdxDemoRoute
-  ZhMdxInstrumentsRoute: typeof ZhMdxInstrumentsRoute
   ZhNewsRoute: typeof ZhNewsRoute
   ZhRssDotxmlRoute: typeof ZhRssDotxmlRoute
   ZhSearchRoute: typeof ZhSearchRoute
@@ -1020,9 +938,7 @@ const ZhRouteRouteChildren: ZhRouteRouteChildren = {
   ZhAdminRoute: ZhAdminRoute,
   ZhChatRoute: ZhChatRoute,
   ZhLoginRoute: ZhLoginRoute,
-  ZhMdxAnimationsRoute: ZhMdxAnimationsRoute,
   ZhMdxDemoRoute: ZhMdxDemoRoute,
-  ZhMdxInstrumentsRoute: ZhMdxInstrumentsRoute,
   ZhNewsRoute: ZhNewsRoute,
   ZhRssDotxmlRoute: ZhRssDotxmlRoute,
   ZhSearchRoute: ZhSearchRoute,

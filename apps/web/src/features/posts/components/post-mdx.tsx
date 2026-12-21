@@ -8,11 +8,9 @@ interface PostMdxProps {
 }
 
 /**
- * 渲染构建期编译好的 MDX 组件。
- *
- * ```mermaid 代码块交给 Mermaid 客户端组件渲染；其余代码块由 CodeBlock
- * 提供复制按钮；H2 由 HeadingAnchor 提供本节链接。组件映射是模块级常量，
- * 避免每次渲染重建组件身份导致整棵 MDX 子树重挂载。
+ * 渲染构建期编译好的 MDX 组件。代码块由 CodeBlock 提供复制按钮，H2 由
+ * HeadingAnchor 提供本节链接；文章专用图例由 article-figures 注册表注入。
+ * 组件映射是模块级常量，避免每次渲染重建组件身份导致整棵 MDX 子树重挂载。
  */
 export function PostMdx({ locale, slug }: PostMdxProps) {
   const mdxPromise = getMdxModule(locale, slug)

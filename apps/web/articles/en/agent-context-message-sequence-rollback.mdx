@@ -89,17 +89,11 @@ ReAct memory is organized by turn, where each turn contains one assistant messag
 
 The window of recent turns needs an upper bound. You can set a threshold by turn count or tokens and process the oldest turns first when exceeded; without an upper bound, a single tool output can crowd out the plan and constraints. A suggested starting point is to keep the last 6 to 10 turns verbatim for interactive tasks and 2 to 4 turns for batch processing, then generate summaries for earlier content; this range is the author's suggested configuration starting point, not an empirically measured statistical conclusion, and should be adjusted according to average tokens per turn and the actual window. The Lost in the Middle study found that models generally use information in the middle of a long context less well than information at the beginning and end[7]; this yields a layout principle: put stable constraints and summaries near the front, keep the last several turns verbatim at the end, and avoid relying on key numbers buried deep in the middle.
 
-<Layers
-  label="Four Sources of Context"
-  caption="System rules, plans, tool observations, and attachments serve different roles; set retention rules by layer during compression so constraints, evidence, and references are not deleted together."
->
-  <Layer title="System Rules" note="identity / tools / output format" />
-  <Layer title="Plan" note="goals / steps / open questions" tone="mint" />
-  <Layer title="Tool Observations" note="calls / results / errors" />
-  <Layer title="Attachments" note="file id / hash / summary" tone="amber" />
-</Layers>
+Figure 2.1 places these four sources along one message sequence: stable constraints and the plan summary sit near the front, the latest 6–10 raw tool observations stay at the end, and the middle of a long context is left to the region where information use is weaker; the lower half lists how each source is kept and how long it lives.
 
-The four sources in the diagram correspond to different lifecycles. System rules stay stable throughout the task and must be kept verbatim in every request; the plan updates its version as steps advance and can be compressed into conclusions and open questions; tool observations are evicted or truncated by turn, with the most recent turns kept verbatim and earlier parts moved into summaries or cold storage; attachments are usually represented in messages by file id, hash, and metadata, with the body kept in object storage. When compression strategy is designed by layer, system constraints and tool evidence are not trimmed at the same ratio.
+<CtxSeqWindowRetentionFigure lang="en" />
+
+Designing retention by source keeps compression from trimming system constraints and tool evidence at the same ratio: system rules stay verbatim every request; the plan keeps only conclusions and open questions within about 2,000 tokens; tool observations are evicted by turn and error messages stay verbatim; attachments store only file id, hash, and metadata in messages while the body stays in object storage.
 
 ### 2.3 Synchronization of the Two Memories
 
@@ -199,19 +193,11 @@ The rollback unit is a whole round of tool calls, not split by individual messag
 
 Rollback must distinguish messages from side effects. Files already written, APIs already called, notifications already sent—these actions cannot be undone by deleting messages and require compensating operations or human confirmation; compensation records are maintained separately from message rollback, and replay uses compensation status to decide which steps can be redone. Rollback must also write an event recording the rollback reason, target seq, discarded message ids, and compensation actions, so that later you can explain why a result disappeared. The rollback interface should be idempotent: repeated calls to the same target seq return the same result and must not truncate another segment each time; concurrent rollbacks need a session lock or entry into the same single-writer queue.
 
-<Flow
-  label="Rollback path after user insertion"
-  caption="Insertions queue first and wait for the current round to land; locate the boundary, truncate by round, fill in pairing and validate, then generate a new plan and replay; side effects are handled separately by the compensation table."
->
-  <FlowStep title="Receive insertion" note="original text / priority / client id" />
-  <FlowStep title="Wait for round" note="in-flight tools land or time out" tone="mint" />
-  <FlowStep title="Locate boundary" note="seq / turn id / round id" />
-  <FlowStep title="Truncate" note="discard the unfinished round" />
-  <FlowStep title="Fill in pairing" note="placeholder results / validation passes" tone="amber" />
-  <FlowStep title="Replay" note="new plan / new call ids" />
-</Flow>
+Chapter 8 provides a sequence that can be recomputed. Figure 4.1 follows one whole-round rollback across seq 1–8: the user inserts “last 12 months only” after step 2; once round r3 of step 3 lands, seq 7 and 8 are discarded, seq 1–6 are kept, and the queued user message is appended as seq 9 before replay starts.
 
-The order in the diagram has real constraints. On receiving an insertion, enqueue it first rather than immediately rewriting history, to avoid the insertion landing in the middle of a call; waiting for the round is because an in-flight result that arrives after truncation becomes an orphan result with no call; locating the boundary relies on seq, turn id, and round id, not on guessing array indices; truncation is in whole-round units; filling in pairing and validation are gates before replay, especially when historical damage already exists near the truncation point, where placeholder results must be filled in first; replay generates new calls only after the boundary, and side effects are handled by the compensation table and cannot be automatically undone by message rollback. If the insertion intent is cancellation, the flow can stop after truncation and validation, record a cancellation event, and not enter replay.
+<CtxSeqRollbackRoundFigure lang="en" />
+
+Figure 4.1 has real ordering constraints: enqueue the insertion first so it does not land in the middle of a call; wait for the round because an in-flight result arriving after truncation becomes an orphan result with no call; truncate by whole round, since deleting only a tool result or only the assistant call breaks pairing; replay generates new calls only after the boundary, and side effects go to the compensation table and cannot be undone by message rollback. When historical damage already exists near the truncation point, fill in placeholder results and validate before replay; if the insertion intent is cancellation, stop after truncation and validation, record the cancellation event, and skip replay.
 
 ### 4.4 Replay After Rollback
 
@@ -252,6 +238,12 @@ Objects to delete include duplicate tool output, intermediate reasoning of compl
 Tool output can be summarized, but key fields, numbers, units, and truncation flags must be retained. Compressing a 10 KB log into a single sentence "execution succeeded" loses the error codes and context needed to locate the failure; compressing "the last 12 months, 38,000 rows in total" into "recent data" leaves subsequent answers without a verifiable basis. Error messages are usually short but are key to retries and postmortems; keeping the original error text lets the model judge whether to change parameters or change tools. How many recent rounds of raw text to keep can reference the starting parameters in Section 2.2, then be adjusted by task type and per-round tokens; the summary covers the earlier portion and, following the findings of Lost in the Middle, is placed near the front, with recent raw text left at the end[7].
 
 The compression gain can be expressed with a recomputable parameter example. Suppose a task has S = 50 steps, each step has m = 4 messages, each message averages t = 500 tokens; tool output accounts for r = 0.60 of the total, c = 0.60 of old tool output is compressed away, and the summary itself is s = 2,000 tokens. The total before compression is T = S × m × t = 50 × 4 × 500 = 100,000 tokens; tool output is T × r = 60,000 tokens; the compressed-away portion is T × r × c = 60,000 × 0.60 = 36,000 tokens; the total after compression is T − T × r × c + s = 100,000 − 36,000 + 2,000 = 66,000 tokens. The net saving is 100,000 − 66,000 = 34,000 tokens, a 34% reduction relative to the original total; if the window is 128,000 tokens, the nominal capacity remaining after compression is 128,000 − 66,000 = 62,000 tokens, from which the fixed reservations must still be deducted per Section 5.1. This example assumes that average tokens per message are similar, the tool output share and compression ratio are stable, and the summary size is controllable; when any assumption changes, substitute back into the same formula, for example when the tool output share drops to 40%, the net saving falls to 100,000 × 0.40 × 0.60 − 2,000 = 22,000 tokens.
+
+Trigger thresholds and compression gain can be recomputed on one chart. The upper half of Figure 5.1 gives the 128K window's available message budget and the 70%, 85%, and 95% trigger tiers, marking 89,600 as the wrong result of taking 70% of the nominal window; the lower half recomputes the example above and sets the post-compression token composition beside the formula.
+
+<CtxSeqCompactionMathFigure lang="en" />
+
+Read the 70% trigger first: it is 67,200 when computed from the 96,000 message budget, while 70% of the nominal 128,000 gives 89,600, already 93% of the available budget; the 100,000 → 66,000 example below shows that when the tool output share r drops from 0.60 to 0.40, the net saving drops from 34,000 to 22,000 tokens.
 
 ### 5.3 Implementation of Compression
 

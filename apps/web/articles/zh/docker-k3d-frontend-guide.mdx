@@ -149,19 +149,11 @@ Alpine 体积较小，但 musl libc 与部分原生依赖的预编译二进制�
 
 判断体积是否合理，应以实际构建结果为准，避免套用固定数字。用 `docker image ls` 记录运行镜像大小，用 `docker history` 找出体积异常层，再结合业务需要的字体、图片和预渲染页面评估是否值得继续压缩。
 
-<Layers
-  label="从构建阶段到运行镜像的逻辑层"
-  caption="图示按职责划分构建与运行边界，帮助定位缓存和体积问题；实际镜像层数由基础镜像与 Dockerfile 指令共同决定。"
->
-  <Layer title="构建基础镜像" note="Node 运行时与包管理器，仅在构建期存在" tone="mint" />
-  <Layer title="依赖清单与安装" note="lockfile 不变时可复用依赖层与下载缓存" />
-  <Layer title="源码与打包" note="复制源码并生成 dist/，日常改动主要触发这一层" tone="amber" />
-  <Layer title="运行基础镜像" note="Nginx 与运行配置，提供前台进程和健康端点" tone="mint" />
-  <Layer title="产物层" note="仅复制 dist/，不携带源码、npm 与 node_modules" />
-  <Layer title="集群运行层" note="Deployment、Service、Ingress 与探针按同一契约接入" tone="amber" />
-</Layers>
+基础镜像与端口契约的改动会沿同一条链传递。图 2.1 把构建阶段的三类镜像选择、运行阶段的 Nginx 变体与 8080 端口契约放在一起，标出改动 8080 时需要同步核对的四处消费方。
 
-图从上到下展示了构建环境、依赖与产物、运行环境以及集群接入的关系。前两层和源码层位于构建阶段，即使体积较大也不会进入最终镜像；运行基础镜像与产物层组成交付给集群的镜像；最底层表示部署时附加的运行约束，不属于镜像本身。把这张图与第 2.2 节的缓存表对照，可以判断一次改动会影响哪一段：改业务代码通常只重跑源码与打包，改 lockfile 会触发依赖安装，改基础镜像则会让后续相关层重新计算。
+<DockerK3dRuntimeContractFigure lang="zh" />
+
+图 2.1 左侧的 node、Debian slim 与 Alpine 只影响构建环境，后者的 musl libc 与部分预编译原生依赖不兼容；运行阶段只接收 Nginx 配置与 `dist/`，改用非 root 变体后，监听 8080、容器端口、Service 端口与 `/healthz` 探针要一起修改。镜像体积仍以 `docker image ls` 与 `docker history` 的实际结果为准，基础镜像升级作为独立变更提交。
 
 ---
 
@@ -294,19 +286,11 @@ Pod 的 IP 在重建后会变化，Service 提供稳定的虚拟 IP 与 DNS 名�
 
 资源 requests 与 limits 在本地也值得填写。requests 为调度器提供 Pod 的资源需求，limits 限制容器可使用的上限；内存超限可能触发 OOM 终止，CPU 超限会带来节流。示例中的数值是起始参数，需要按实际容器监控或压测结果调整。把站点对象放进独立 namespace，例如 `site`，可以通过 `kubectl get all -n site` 查看相关对象，删除集群前也更容易清理。
 
-<Flow
-  label="从本地构建到集群访问的发布路径"
-  caption="镜像经仓库或导入进入节点后，由 Deployment 拉起 Pod，Service 维护稳定后端，Ingress 按 Host 与路径转发；采用 image import 时，Push 与 Pull 两步由本机导入替代。"
->
-  <FlowStep title="Build" note="多阶段构建，产出 dist 与运行镜像" />
-  <FlowStep title="Push" note="推送到本地 registry" tone="mint" />
-  <FlowStep title="Pull" note="各节点按镜像层拉取" />
-  <FlowStep title="Deploy" note="Deployment 两副本，探针与资源限制" tone="amber" />
-  <FlowStep title="Service" note="稳定 ClusterIP 与 EndpointSlice" />
-  <FlowStep title="Ingress" note="serverlb 进入，按 Host 与路径路由" tone="amber" />
-</Flow>
+镜像如何进入节点、请求如何到达 Pod，在 k3d 里是两条分开的路径。图 4.1 把宿主机 Docker 引擎、本地 registry、k3d 集群与 `namespace site` 中的 Ingress、Service、EndpointSlice 和两个 Pod 画在同一张拓扑上，并在底部列出三条常见断点。
 
-流程图把镜像交付与集群内访问分成两段。前半段解决“镜像如何到达节点”，后半段解决“请求如何到达 Pod”；在第 4.3 节改用 `k3d image import` 时，Push 与 Pull 两步由本机导入替代，后续的 Deployment、Service 和 Ingress 关系保持不变。任何一段断开都会表现为访问失败，但位置不同：镜像未进入节点时 Pod 拉取失败，Service 后端为空时返回 502 或 503，Ingress Host 不匹配时返回 404 或落到默认后端。
+<DockerK3dClusterTopologyFigure lang="zh" />
+
+图 4.1 中，镜像可以从宿主机 `localhost:5000` 推送后由节点按 `k3d-registry.localhost:5000` 拉取，也可以用 `k3d image import` 直接导入；serverlb 把宿主机 8080 转到集群 80，Ingress 按 `Host: app.localhost` 转发给 Service，Service 靠选择器 `app=site-web` 维护 EndpointSlice。三条断点落在不同对象上：镜像未进入节点时 Pod 拉取失败，选择器或端口不匹配时 EndpointSlice 为空并返回 502 或 503，Ingress Host 不匹配时返回 404 或落到默认后端。
 
 ---
 
@@ -837,6 +821,12 @@ CI 的时间账采用同样的差额。假设每天 40 次 CI 构建，每次从
 | 多阶段、依赖层缓存、本地 registry | 是         | 35 s                 | 25 MB        | 0.12 GB（变化层 2 MB） | 需要维护 registry 与清理层缓存 |
 
 这张表把两类优化分开了：依赖层缓存作用于构建耗时，registry 层复用作用于集群分发，两者叠加才能同时得到较短构建与较小每日传输。image import 与 registry 的每日传输都按第 7.1 节的节点数、发布次数和变化层参数估算；如果项目每天只发布一次、节点很少，registry 的维护成本可能高于节省的传输，按自己的测量值替换参数再判断更稳妥。
+
+图 9.1 把四种方案放在同一张账上：依赖层缓存把单次构建从 125 秒降到 35 秒，registry 层复用把每日集群传输从 1.5 GB 降到 0.12 GB。
+
+<DockerK3dCostLedgerFigure lang="zh" />
+
+按图 9.1 的两列读数，依赖层命中每次节省 90 秒，每天 40 次构建合计 1 小时；registry 复用后每日传输只剩完整拉取的 8%，改用 `k3d image import` 时仍按完整镜像计算。
 
 ### 9.3 边界
 

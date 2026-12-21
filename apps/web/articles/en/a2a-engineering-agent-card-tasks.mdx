@@ -44,19 +44,11 @@ The v1.0 A2A JSON-RPC binding defines a set of member methods: `SendMessage`, `S
 
 Beyond shape, there is another easily overlooked overlap. The MCP 2026-07-28 specification provides optional extensions beyond the core protocol, among them a Tasks extension that supports long-running operations, polling, mid-task input, and persistent handles [7]. So you cannot simply say "MCP only handles short calls and only A2A supports long tasks." The more practical difference is where task state lives: A2A makes Task a core object, with the server generating a `taskId`, maintaining the lifecycle in `status`, storing results in `artifacts`, and supporting ongoing querying, subscription, and cancellation [1]; MCP's core calls revolve around tools, long-task capability comes from extensions, and the caller decides whether to enable it based on the extensions the server declares [7].
 
-Sharing one HTTP client, connection pool, log fields, and trace context is reasonable; sharing one state machine and error handling is where things go wrong. The two kinds of call differ in timeout layers, idempotency keys, cancellation semantics, and audit fields, and once mixed, troubleshooting cannot tell whether a tool is slow, a remote task is hanging, or the gateway truncated the response. The diagram below divides the work surface of A2A integration into four layers; it expresses a troubleshooting perspective, not a protocol stack defined by the specification:
+Sharing one HTTP client, connection pool, log fields, and trace context is reasonable; sharing one state machine and error handling is where things go wrong. The two kinds of call differ in timeout layers, idempotency keys, cancellation semantics, and audit fields, and once mixed, troubleshooting cannot tell whether a tool is slow, a remote task is hanging, or the gateway truncated the response. Figure 1.1 places the JSON-RPC envelope shared by both protocols beside their difference in task ownership, and lists the typical symptom and first check for each of four work surfaces in the lower half:
 
-<Layers
-  label="The Four Engineering Layers of A2A"
-  caption="Discovery determines whether a remote agent can be found and trusted, transport determines how messages are delivered, tasks determine whether work can be tracked and recovered, and auditing determines whether identity and responsibility can be reconstructed; troubleshoot layer by layer to avoid mistaking network problems for model problems."
->
-  <Layer title="Discovery" note="Card / cache / signing" />
-  <Layer title="Transport" note="HTTP / JSON-RPC / version header" tone="mint" />
-  <Layer title="Tasks" note="state / artifacts / cancellation" />
-  <Layer title="Auditing" note="identity / quota / responsibility" tone="amber" />
-</Layers>
+<A2aShapeBoundaryFigure lang="en" />
 
-The four layers fail in different ways. Discovery failures show up as a Card fetch failure, a field validation failure, or an untrusted signature; transport failures show up as connection timeouts, gateway errors, version mismatches, or streaming connections buffered by a proxy; task failures show up as a task stuck in one state for a long time, a rejected cancellation, missing artifacts, or duplicate task creation; auditing failures show up as 401/403, audience mismatch, a missing principal in the logs, or reconciliation fields that do not line up. Layer-by-layer troubleshooting starts by checking whether the Card is valid to judge the entry point, then inspects the HTTP and JSON-RPC messages, then checks task state and artifacts, and finally verifies identity and audit records.
+The four surfaces are a troubleshooting perspective, not a protocol stack defined by the specification, and they fail in different ways. Discovery failures show up as a Card fetch failure, a field validation failure, or an untrusted signature; transport failures show up as connection timeouts, gateway errors, version mismatches, or streaming connections buffered by a proxy; task failures show up as a task stuck in one state for a long time, a rejected cancellation, missing artifacts, or duplicate task creation; auditing failures show up as 401/403, audience mismatch, a missing principal in the logs, or reconciliation fields that do not line up. Troubleshooting in order starts by checking whether the Card is valid to judge the entry point, then inspects the HTTP and JSON-RPC messages, then checks task state and artifacts, and finally verifies identity and audit records.
 
 ### 1.3 When A2A Is Needed
 
@@ -207,7 +199,7 @@ Card changes must also leave a trail. Adding skills, adjusting authentication, m
 
 ## 3. Task Invocation
 
-The Agent Card answers whether a call is possible and where to send it; the actual work starts with sending a message. Chapter 3 follows the lifecycle of a single remote task: first the message structure and the responsibilities of each ID, then the state machine and its interrupted states, then querying, canceling, subscribing, and artifact transfer, and finally the whole path compressed into a flowchart for troubleshooting.
+The Agent Card answers whether a call is possible and where to send it; the actual work starts with sending a message. Chapter 3 follows the lifecycle of a single remote task: first the message structure and the responsibilities of each ID, then the state machine and its interrupted states, then querying, canceling, and subscribing, and finally artifact transfer and cross-service context correlation.
 
 ### 3.1 Sending Messages
 
@@ -263,6 +255,12 @@ State transitions are the server's responsibility; the client only reads them an
 
 This table maps states to client actions, and two points need attention when using it. Follow-up requests from an interrupted state must reuse the original `taskId` and the same `contextId`, otherwise the server may treat them as a new session; `GetTask` after a terminal state can safely be called repeatedly, while creating and canceling tasks need to follow the idempotency rules in Chapter 6. The state table describes only protocol semantics; retry, alerting, and compensation strategies are decided by the platform based on business consequences.
 
+The server owns transitions; the client only reads the current state and picks its action. Figure 3.1 places the nine states back on a transition map: four terminal states accept no new messages, two interrupted states wait for the client to supply input or authorization, and UNSPECIFIED means the state is unknown.
+
+<A2aTaskStateFigure lang="en" />
+
+In Figure 3.1 a task can be rejected at creation, and WORKING can move directly to FAILED or either interrupted state; CancelTask is only a request and returns TaskNotCancelableError when the task is terminal or cannot be canceled.
+
 ### 3.3 Querying, Canceling, and Subscribing
 
 The v1.0 query method is `GetTask`, with parameters for the task `id`, optional `historyLength`, and `tenant`; the cancel method is `CancelTask`, with parameters for the task `id` and optional `metadata` and `tenant`; the subscribe method is `SubscribeToTask`, used to establish a streaming connection for an existing task; `ListTasks` is also provided to list tasks in pages by condition[1]. The corresponding methods in 0.3.0 are `tasks/get`, `tasks/list`, `tasks/cancel`, and `tasks/resubscribe`[2]. The table below summarizes the names and HTTP+JSON endpoints of common operations, to make adaptation in mixed-version environments easier:
@@ -294,21 +292,11 @@ The `Task` object consists of `id`, `contextId`, `status`, `artifacts`, `history
 
 Artifacts need to be transferred as soon as possible. A `url` Part returned remotely may carry a time-limited signature and cannot be downloaded again after it expires; when the task completes or an artifact update event arrives, the platform should download the file to its own object storage, record `mediaType`, `filename`, size, and checksum, and then write the stable reference back to the task record. Saving the remote URL directly as the long-term result makes subsequent reconciliation, replay, and auditing depend on the other party's retention policy.
 
-The flowchart below compresses a single remote task into six steps. Discovery is separated from invocation, the task is driven by the status interface after creation, and auditing runs through every step:
+The example in Chapter 8 separates discovery from invocation and shows how artifacts and context cross two remote Agents. Figure 3.2 follows one complete run: the platform links two separate remote contextIds with a runId, passes research output to chart as a data Part, and transfers the PNG to object storage before the url expires.
 
-<Flow
-  label="Invocation path of a single remote task"
-  caption="Fetching and validating the Card determines whether the entry point is trustworthy; sending the message carries messageId and trace fields; after a non-blocking return of the task, advance through polling, subscription, or push; after a terminal state, read and transfer artifacts, and write the audit record only after confirming the terminal state."
->
-  <FlowStep title="Fetch and validate the Card" note="path / schema / version" />
-  <FlowStep title="Send message" note="messageId / identity / version header" tone="mint" />
-  <FlowStep title="Obtain task identifier" note="taskId or direct message" />
-  <FlowStep title="Poll or subscribe" note="state / backoff / interrupted states" />
-  <FlowStep title="Read and transfer artifacts" note="artifact / object storage" />
-  <FlowStep title="Confirm terminal state and audit" note="result code / responsibility fields" tone="amber" />
-</Flow>
+<A2aArtifactContextFigure lang="en" />
 
-Each of these six steps has its own failure points. If the first step fails, the request has not been sent yet, and the client can fall back through the interface list; a timeout in the second step means the result is unknown, and before resending, deduplication via `messageId` or platform reconciliation is needed; if the server returns a Message directly in the third step, the flow can end here as a synchronous result; the fourth step must distinguish task failure, connection interruption, and waiting in an interrupted state; if the fifth step fails, the artifact is still remote, so keep the task ID and retry the download rather than rerunning the whole task; the sixth step determines whether the audit record captures the terminal result, the error cause, and both parties' task IDs. The identity, timeout, retry, and multi-service management topics in later chapters all fill in engineering constraints around these six steps.
+Read the two local records at the top first: each remote Agent returns its own taskId and contextId, and the platform does not pass research's contextId to chart; then follow the handoff in the middle and failure recovery at the bottom. When the server returns a Message directly without a Task, the flow ends as soon as the response arrives; if either task fails, cancel sibling tasks under the same runId and log any cancellation failure; if an artifact download fails, the artifact is still remote, so keep the task ID and retry the download rather than rerunning the whole task. Later chapters fill in engineering constraints around identity, timeouts, retries, and multi-service management along this path.
 
 ---
 
@@ -694,7 +682,7 @@ These ten checks cover the main commitments of the preceding chapters, but not e
 
 ### 9.2 Failure Mode Table
 
-The table below lists common symptoms, possible causes, inspection methods, and remediation directions across the layers of discovery, transport, tasks, identity, management, and tools. When using it, start from the symptom, first confirm which step of the flowchart in Section 3.4 the current call is at, and then collect evidence using the inspection methods in the table; the remediation directions are common treatments, and the specific actions still need to be decided based on business consequences and the agreement between both parties.
+The table below lists common symptoms, possible causes, inspection methods, and remediation directions across the layers of discovery, transport, tasks, identity, management, and tools. When using it, start from the symptom, first confirm which part of the path in Figure 3.2 of Section 3.4 the current call is at, and then collect evidence using the inspection methods in the table; the remediation directions are common treatments, and the specific actions still need to be decided based on business consequences and the agreement between both parties.
 
 | Symptom                                      | Possible Cause                                                                        | Inspection Method                                                               | Remediation Direction                                                        |
 | -------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |

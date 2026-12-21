@@ -84,19 +84,11 @@ The point of classification is that data with different lifespans and consistenc
 
 The context window cannot replace these stores. In its discussion of context engineering, Anthropic treats context as a finite resource and points out that as context grows, the model exhibits diminishing marginal returns and distracted attention [2]. Even if the model supports a very long context, stuffing months of event details and state into it is expensive and unstable; reading only the state fragments relevant to the current task on each run is how context is meant to be used.
 
-<Loop
-  label="One run loop of a Living Agent"
-  center="Run loop"
-  caption="Trigger, read state, execute, write back, and evaluate make up one run; the next run continues from the written-back state without starting over."
->
-  <LoopNode title="Trigger" note="Schedule / event" />
-  <LoopNode title="Read state" note="Cursor / dedup / budget" />
-  <LoopNode title="Execute" note="Tools / budget" tone="mint" />
-  <LoopNode title="Write back" note="Result / checkpoint" tone="amber" />
-  <LoopNode title="Evaluate" note="Success / retry / escalate" />
-</Loop>
+The four state classes differ in how long they must live, what consistency they require, and where they are stored; Figure 2.1 places them on one lifespan track for comparison.
 
-The loop in the figure summarizes the relationship between a run and state: the trigger wakes the agent, the agent reads the cursor and deduplication records, calls tools within budget, writes results and checkpoints back to external storage, and an evaluation step then decides success, retry, or escalation. The arrow back to the trigger indicates that the next run continues from the written-back state. If any step in the loop fails to write back state, the next run can only rely on the model context or rescan, and both efficiency and correctness decline.
+<LivingAgentStateLifespanFigure lang="en" />
+
+Read each bar by the span it covers: task state lasts at least across one run and is written atomically with the checkpoint; event state must cover the replay and postmortem cycle and relies on a unique index as the last line of defense against duplicate writes; semantic state may stay valid for a long time and needs provenance and an expiry time; runtime state covers exactly one run lifecycle and carries holder information. If any class is not written back to external storage, the next run can only rely on the model context or rescan, and both efficiency and correctness decline.
 
 ### 2.2 Persistence Carriers
 
@@ -176,17 +168,11 @@ The scheduling layer exposes three metrics—"next scheduled time," "last start 
 
 Chapter 3 resolved when to wake up and how to avoid duplicate runs; the capability boundary after wake-up is jointly defined by tools, credentials, and approvals. Tool descriptions define what actions the agent can initiate, credentials determine which resources those actions can affect, and approvals and auditing limit consequences and leave a traceable basis. This chapter unfolds across these four layers, discussing the tool allowlist, credential tiers, approval points, and auditing in turn.
 
-<Layers
-  label="Four-layer structure of a long-running agent"
-  caption="Scheduling handles wake-up, state handles continuity, tools handle actions, and auditing handles traceability; if any layer is missing, the run cannot close the loop."
->
-  <Layer title="Schedule" note="cron / events / locks" tone="mint" />
-  <Layer title="State" note="cursor / dedup / budget" />
-  <Layer title="Tools" note="allowlist / credentials" />
-  <Layer title="Audit" note="intent / result / approval" tone="amber" />
-</Layers>
+Scheduling and state decide when a run wakes up and how it continues. What the agent may call once awake, under which identity, and which actions must pause for a human decision are bounded by the tool allowlist, credential tiers, approval points, and audit. Figure 4.1 lines five action classes up on one delegation rail by cost of error, with their approval requirement, credential scope, and audit record.
 
-The four layers correspond from top to bottom to wake-up, continuity, action, and traceability: the scheduling layer starts runs at the right time and maintains the single-flight lock; the state layer stores the cursor, deduplication records, and budget so each run continues from the last; the tool layer limits the scope of actions through an allowlist and per-tool credentials; the audit layer records intent, parameters, results, and approvers so actions can be replayed. If any layer is missing, the loop breaks: without scheduling there is no run, without state there is no continuity, without tools there is no output, and without auditing there is no way to explain what happened after an incident. The following subsections proceed from tools to auditing; scheduling and state were covered in the previous two chapters.
+<LivingAgentToolApprovalFigure lang="en" />
+
+Reading from left to right, human involvement deepens: read-only actions run autonomously, creating an external issue needs one confirmation, and sending an external message needs per-item confirmation; modifying config or permissions, deleting resources, and merging code are executed by humans, with the agent only advising and without a matching credential. Audit is append-only and cannot be edited by the agent, chaining run ID, input digest, tool and arguments, result, approval decision, and state write into a replayable record. The following subsections proceed from tools to auditing; scheduling and state were covered in the previous two chapters.
 
 ### 4.1 Tool Allowlist
 
@@ -256,6 +242,12 @@ LangGraph's checkpointer saves the thread's graph state and supports continuing 
 Retries must be constrained by three limits simultaneously: count, wall-clock time, and Token consumption. Suppose an agent is configured to retry at most 3 times per run, with total elapsed time not exceeding 10 minutes and model calls not exceeding 60,000 Tokens; when any condition triggers, it stops and saves progress. Limiting only the count lets slow requests drag three retries past an hour; limiting only the time still lets high-frequency small requests exhaust the Token budget. All three limits are configurable policy parameters that need to be set according to task duration and downstream rate limiting policy.
 
 Backoff uses exponential growth plus random jitter. Fixed-interval retries cause multiple instances to retry at the same moment when the downstream recovers; exponential backoff pushes pressure later, and jitter breaks up synchronized retry moments. In analyzing client retries, the AWS Architecture Blog points out that exponential backoff only slightly relieves contention, and only adding random jitter significantly spreads retries and reduces contention[9]. An easy-to-implement parameter example is to take the wait time for the nth retry as a random value between 0 and 2^n × 1 second: n = 1, 2, 3 correspond to the 1st, 2nd, and 3rd retries, and the initial request plus 3 retries makes 4 attempts, with a single request timeout of 30 seconds. The wait upper bounds are 2 seconds, 4 seconds, and 8 seconds, totaling 14 seconds; the timeout upper bound for 4 attempts is 4 × 30 = 120 seconds, and the worst case totals 14 + 120 = 134 seconds, still within the 10-minute budget.
+
+Figure 5.1 replays this worst case on a timeline at the wait upper bounds and sets the three caps (count, wall-clock time and Token) side by side.
+
+<LivingAgentRetryBudgetFigure lang="en" />
+
+All three caps must hold at the same time: limiting only the count lets slow requests drag three retries past an hour, while limiting only the time still lets high-frequency small requests exhaust the Token budget. The 134-second worst case in the figure adds wait upper bounds and timeout caps; real waits drawn at random are usually shorter, but budget checks must still verify remaining Tokens and the deadline before every model call.
 
 Consecutive failures must trigger circuit breaking. When the same tool fails consecutively up to a threshold, for example 3 times, it is temporarily removed from the available set, or the run is degraded to read-only mode; continuing to retry spreads a local failure to more runs. The budget accumulates per run, not per single call; multiple model calls within one run share the same Token limit; when the budget is exhausted, new calls stop and the current progress and reason for incompletion are written back.
 

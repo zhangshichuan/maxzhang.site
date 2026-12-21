@@ -28,19 +28,11 @@ The generational design rests on an empirical rule: most objects become unreacha
 
 Whether an object can be reclaimed depends on reachability, not on where it was created. V8 uses "reachable from the roots" as an approximation of liveness[7]. The garbage collection root set (GC Roots) includes global objects, local variables on the current call stack, contexts referenced by active closures, and some native handles. If a request object is placed into a module-level array or Map after the request ends, then even though the function that created it returned long ago, it is still reachable from the module object, and so it turns from a short-lived object into a long-lived old space resident. The constructor and the creation stack are unchanged; what changed is the reference relationship.
 
-<Flow
-  label="Object lifecycle from allocation to reclamation"
-  caption="The first two steps happen frequently in new space, and reclamation cost depends on the number of surviving objects; after promotion the object enters old space, and reclamation cost shifts to marking and compacting the entire old space. The typical shape of a leak is an object that should have become unreachable before release but stays at the fifth step, 'resident'."
->
-  <FlowStep title="Allocation" note="Enters the new space nursery" />
-  <FlowStep title="Scavenge" note="Copies still-live objects" />
-  <FlowStep title="Promotion" note="Survives twice, enters old space" tone="mint" />
-  <FlowStep title="Mark and compact" note="Full Mark-Compact scans old space" />
-  <FlowStep title="Resident" note="Still referenced, so cannot be reclaimed" tone="amber" />
-  <FlowStep title="Release" note="Reclaimed once unreachable" />
-</Flow>
+Figure 1.1 places the movement of objects between new space and old space, and why a request object stays in old space, on the same canvas.
 
-This flowchart can be read in two parts. The first three steps describe the normal promotion path of objects and determine the reclamation cost of most short-lived objects; the last three describe what stays and what goes in old space, which determines memory pressure and pauses. When troubleshooting a leak, focus on accumulation at the fifth step: objects keep increasing at the "resident" position, the number of objects that marking and compaction must traverse grows accordingly, and pauses and frequency in the GC logs change first, before resident set size (RSS) or OOM alerts follow.
+<NodeMemoryGenerationFigure lang="en" />
+
+Read the two cost models in the upper half first: objects start in the nursery, and only those still alive after two Scavenges are promoted to old space, with copy cost tied to the number of survivors; in old space, marking, sweeping, and compaction traverse a larger object graph, so more survivors mean longer pauses. The lower half is where a leak lives: an unreachable request object is reclaimed, while one stored in a module-level array or Map is still reachable from the module root and stays in the resident old space. When troubleshooting a leak, watch the accumulation of resident objects: marking and compaction have more objects to traverse, so pauses and frequency in GC logs move first, before RSS or OOM alerts.
 
 ### 1.2 New Space and Old Space
 
@@ -117,30 +109,11 @@ Database connections, sockets, file descriptors, and worker threads are native r
 
 `process._getActiveHandles()` and `process._getActiveRequests()` list the currently active handles and requests; they are internal interfaces, suitable for temporary confirmation during troubleshooting, and production code should not depend on them. The fix is to guarantee connection return with `try/finally`, set a timeout for borrowing, and monitor the pool's active connection count, wait queue length, and the process's file descriptor count. For worker threads, ensure `terminate()` is called after the task completes, or reclaim them uniformly when the main thread shuts down.
 
-Organizing the five patterns above into a decision tree by observability metric lets you quickly choose the first set of objects to snapshot once you have the monitoring curves:
+Once the five patterns above are split by observability metric, the monitoring curves tell you whether a heap snapshot is needed first; Figure 2.1 puts that split beside the connection-pool mechanism from this section.
 
-<Tree
-  root="Memory keeps growing: triage by the four metrics first"
-  label="Decision tree for troubleshooting common leaks"
-  caption="First use rss, heapUsed, external, and arrayBuffers to determine which layer the growth occurs in, then use snapshots to confirm object types. The tree gives a triage order and cannot replace snapshots and minimal reproduction; a rise in the same metric may correspond to multiple causes."
->
-  <TreeNode title="heapUsed rising" note="More live objects in the V8 heap" tone="mint">
-    <TreeNode title="Map or array entries increasing" note="Unbounded cache, queue backlog" />
-    <TreeNode title="Context or closures increasing" note="Callbacks capturing requests or large objects" />
-    <TreeNode title="Listener arrays growing" note="Repeated registration without deregistration" />
-    <TreeNode title="Pending Promises or timers" note="Missing cancellation and cleanup paths" />
-  </TreeNode>
-  <TreeNode title="heapUsed flat, RSS or external rising" note="Off-heap memory or process overhead" tone="amber">
-    <TreeNode title="external and arrayBuffers rising" note="Buffers, streams, decoders, native bindings" />
-    <TreeNode
-      title="File descriptors or active handles rising"
-      note="Connections not returned to the pool, socket leaks"
-    />
-    <TreeNode title="heapUsed drops but RSS does not" note="Allocator fragmentation or pages not returned to the OS" />
-  </TreeNode>
-</Tree>
+<NodeMemoryNativeHandlesFigure lang="en" />
 
-The two main branches in the diagram correspond to two different evidence paths: the heapUsed-rising branch goes back to heap snapshots, while the RSS- or external-rising branch turns to external memory metrics, connection pools, and system tools. When reading the diagram, first confirm whether RSS and heapUsed move in the same direction; this step determines whether heap snapshots are needed next. Then narrow down to specific entries by constructor or handle type. After classification, you still need metrics to confirm whether the growth is truly sustained and how fast it is, which is the subject of Chapter 3.
+Read the figure by checking whether RSS and heapUsed move together first: when both rise, go back to heap snapshots grouped by constructor; when heapUsed stays flat while RSS, external, or fds rise, turn to external memory metrics, connection pools, and OS tools, where `process._getActiveHandles()` gives a temporary confirmation. The pool example shows why wrapper objects and underlying sockets need separate lifecycle management: collecting a wrapper does not close its socket, so when an exceptional path skips return, both pile up together. After classification, you still need metrics to confirm whether the growth is sustained and how fast it is, which is the subject of Chapter 3.
 
 ## 3. Observability Metrics
 
@@ -434,6 +407,12 @@ Export the keys and group them by prefix. Given the single-endpoint setup in 7.1
 The fix is to replace the unbounded `Map` with the bounded LRU from Section 6.2: a capacity limit of 50,000 entries, a TTL of 10 minutes with ±60 seconds of jitter, a cleanup interval `sweepIntervalMs` of 60 seconds (that is, `prune` runs once every 60 seconds, while `get` still performs lazy expiration checks), and skipping cache writes for response bodies over 200 KiB to prevent a few large responses from consuming a large share of the budget. The capacity budget is 50,000 × 1.9 KiB = 95,000 KiB ≈ 92.77 MiB, which is 12.08% of the 768 MiB heap limit, leaving headroom for other in-heap objects.
 
 With an active cleanup implementation, TTL provides another upper bound for the unique-key load test. A single record expires at the latest 660 seconds after being written (600 seconds TTL plus 60 seconds jitter), and an expired entry waits at most one more cleanup cycle of 60 seconds to be deleted by `prune`, so the longest an entry stays in memory is 660 + 60 = 720 seconds. For unique-key traffic at a constant arrival rate r (entries/second), the number of entries present in the `Map` at the same time does not exceed r × 720: at 20 rps, at most 20 × 720 = 14,400 entries, occupying 14,400 × 1.9 ÷ 1024 ≈ 26.72 MiB, so under the model the heap should stabilize at about 300 + 26.72 ≈ 326.7 MiB during the load test, lower than the pre-fix value of about 389 MiB; at peak 30 rps with all keys distinct, the upper bound is 30 × 720 = 21,600 entries, about 40.08 MiB, still below the 50,000-entry capacity budget (the upper bound ignores capacity eviction; the LRU capacity limit provides a hard fallback when hot keys and repeated accesses are mixed).
+
+Figure 7.1 puts the pre-fix linear growth and the post-fix plateau on the same heap-use curve.
+
+<NodeMemoryLeakTrajectoryFigure lang="en" />
+
+Read the two curves against the 768 MiB limit: before the fix the heap reaches 720 MiB on day 14 with only 48 MiB left, about 1.6 days from the cap; after the fix it holds near 326.7 MiB at 20 rps unique keys, and after traffic stops entries are pruned within 720 seconds and the heap returns near 300 MiB. The values in the figure are the model expectations from Chapter 7 to be replaced with measurements in practice.
 
 Regression is run under the same conditions: 20 rps with unique `userId` values for 40 minutes, observing whether the heap curve stabilizes near 326.7 MiB; after traffic stops, the last written entries expire after at most 660 seconds and are deleted by `prune` within the next cleanup cycle (no more than 60 seconds), so after waiting no more than 720 seconds you should see the heap fall back to near the 300 MiB baseline, while also verifying that the `Map` entry count approaches 0 (if `prune` has not yet triggered, you can call `prune` manually once to verify whether the expiration check itself works). These fallback numbers hold only under this active cleanup implementation; if the implementation only checks expiration on `get`, unaccessed entries remain until capacity eviction. Over the long term, retained bytes per request should return to within measurement noise; if the measured heap still rises linearly, first verify whether the average cache entry size was underestimated, whether there is a second cache or listener leak, and whether TTL and the cleanup interval are working as designed. The hit rate needs to be verified with a production replay set containing repeated keys, because the hit rate of unique-key stress data is naturally close to zero; if the hit rate on the replay set drops by more than 10 percentage points, the capacity and TTL parameters need to be re-evaluated. All values in the table below are model expectations or criteria, not measured results.
 

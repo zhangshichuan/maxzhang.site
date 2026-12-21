@@ -38,18 +38,11 @@ A search passes through several stages before writing to the DOM: input event, s
 
 Framework differences change the default timing of each stage. React generates a new element tree in the render phase and applies DOM updates in the commit phase; Vue collects dependencies when reading reactive data and triggers updates in batches in a microtask. Both put derived computation on the main thread, and both provide means for deferred updates or scheduling. The shape of the pipeline is basically the same; what changes is when each segment triggers and whether it is batched. Measurement should cover the entire pipeline: insert `performance.mark()` before and after input, derivation, slicing, and commit, and read the intervals with `performance.measure()`; the Performance panel in Chrome DevTools can record a CPU profile of the page while it runs, helping locate time-consuming tasks and call stacks [8]. Only after timing each segment does the optimization target have a basis.
 
-<Flow
-  label="The five-stage pipeline of a search from input to DOM commit"
-  caption="The five stages are ordered by how a single event is processed; time may concentrate in any stage, so time each segment before optimizing."
->
-  <FlowStep title="Input" note="Value retrieval / debounce" />
-  <FlowStep title="State" note="Trigger update" tone="mint" />
-  <FlowStep title="Derivation" note="Filter / sort" />
-  <FlowStep title="Slicing" note="Visible range" tone="amber" />
-  <FlowStep title="Commit" note="Write to DOM" />
-</Flow>
+Figure 1.1 puts the five stages, the timing-mark positions and the model cost at three data scales on the same chain.
 
-The five stages in the diagram are a logical division, not five parallel threads; synchronous computation within the same event blocks subsequent stages, while asynchronous scheduling defers derivation or commit to later tasks. The purpose of drawing the pipeline is elimination: input lag may come from derived data or from DOM commit, and only by timing each segment first can the location of the change be determined.
+<FeDsaSearchStageSpansFigure lang="en" />
+
+These five stages are a logical division, not five parallel threads; synchronous computation within the same event blocks later stages, while asynchronous scheduling defers derivation or commit to later tasks. Input lag may come from derived data or from DOM commit, and only by timing each segment first can the location of the change be determined. The three cost rows below come from the parameter model in 1.3: 1,000 rows take 8.6ms, inside the 60Hz frame budget; 10,000 rows take 86ms, past the 50ms long-task threshold; 100,000 rows take an 810ms render model, beyond the 100ms tick.
 
 ### 1.3 Boundaries of Data Scale
 
@@ -63,19 +56,11 @@ To compare different scales, first fix a set of parameter assumptions: each tabl
 
 In the table, 1,000 rows take 8.6 milliseconds for rendering and filtering combined, falling within the 60Hz frame budget; 10,000 rows need about 81 milliseconds for rendering alone, exceeding the 50-millisecond long task threshold [4], and 86 milliseconds after adding the 5 milliseconds of filtering, so the user feels a noticeable stall during input; 100,000 rows have a render model of 810 milliseconds and node memory of about 360MB by the model. If the page also layers on sorting or grouping, the cost continues to rise; Section 2.1 will calculate that sorting 100,000 rows takes about 33.2 milliseconds. The table is a parameter model rather than a benchmark: CSS complexity, layout type, text length, and device all change the per-node cost, and node memory also varies with text and attributes.
 
-Putting scale and structural investment into a matrix, with the horizontal axis representing data scale and the vertical axis representing the required structural complexity, the four positions correspond to direct array rendering, debouncing with simple filtering, pagination or on-demand indexing, and indexing plus a virtual list. The matrix expresses a decision tendency, not hard thresholds; in an actual project, the current page should be plotted on the chart according to measured cost before deciding on investment.
+Plotting the parameter model above as time against row count, with the four structure investments listed along the bottom, gives Figure 1.2.
 
-<Matrix
-  label="Correspondence between data scale and structural investment"
-  xLabel="Data scale"
-  yLabel="Structural complexity"
-  caption="Each order of magnitude in scale grows render and lookup cost proportionally; structural investment should increase with measured cost, avoiding stacking in advance."
->
-  <MatrixItem x={0.12} y={0.12} title="Hundreds of rows" note="Direct array rendering, keep it readable" tone="mint" />
-  <MatrixItem x={0.36} y={0.32} title="1 thousand rows" note="Debounce, simple filtering" />
-  <MatrixItem x={0.64} y={0.58} title="10 thousand rows" note="Pagination or on-demand indexing" tone="amber" />
-  <MatrixItem x={0.88} y={0.88} title="100 thousand rows" note="Indexing plus virtual list" tone="amber" />
-</Matrix>
+<FeDsaScaleBoundaryFigure lang="en" />
+
+Both straight lines come directly from the assumptions above: rendering crosses the 16.67ms frame budget at about 2,058 rows and the 50ms long-task threshold at about 6,173 rows, while filtering reaches 50ms only at 100,000 rows. The four investment bands along the bottom express decision tendencies, not hard thresholds; in an actual project, plot the current page by measured cost before deciding where to invest, so structure is not stacked ahead of need.
 
 ### 1.4 The Order of Optimization
 
@@ -156,6 +141,12 @@ To determine whether the bottleneck is DOM scale, record a scroll or first-scree
 With fixed row heights, a virtual list needs only the scroll position `scrollTop`, the viewport height `viewport`, the row height `rowHeight`, the total row count `count`, and the buffer row count `overscan`. Let `visible = ceil(viewport / rowHeight)` be the number of visible rows and `first = floor(scrollTop / rowHeight)` be the row at the top of the viewport; the start index is `start = max(0, first − overscan)` and the end index is `end = min(count, start + visible + 2 × overscan)`; the rendered slice is `rows.slice(start, end)`, the inner offset is `offset = start × rowHeight`, and the outer container height is `total = count × rowHeight`. Keeping overscan rows above and below reduces blank areas during fast scrolling.
 
 Substituting a 720-pixel viewport, a 36-pixel row height, 4 overscan rows, and 100,000 rows of data: the number of visible rows is 720 ÷ 36 = 20, and with 4 rows above and below, at most 28 rows are rendered at the top and in the middle; at 9 element nodes per row, the DOM holds at most 28 × 9 = 252 nodes (24 rows and 216 nodes when clamped at the bottom of the scroll), about 1/3,571 (roughly three orders of magnitude) of the 900,000 nodes of full rendering. The outer total height is 100,000 × 36 = 3,600,000 pixels, and the inner layer is positioned with `transform: translateY(offset)`; during scrolling, what mainly changes is start, end, and offset, while the node count stays within 252.
+
+Figure 3.1 draws the top slice and the clamped bottom window side by side so the two sets of numbers can be compared directly.
+
+<FeDsaVirtualWindowFigure lang="en" />
+
+At the top and middle, 4 overscan rows above, 20 visible rows and 4 overscan rows below render 28 rows and 252 nodes; scrolled to the bottom, start = 99,976 and offset = 3,599,136, the bottom overscan is clipped by 4 rows, and 24 rows and 216 nodes remain. Rows outside the window never mount in the DOM; scrolling changes start, end and offset.
 
 Scroll events may fire several times within one frame, and updating state directly in the event handler causes multiple renders in the same frame. A common approach is to write the latest `scrollTop` into a variable and use `requestAnimationFrame` to coalesce it into the next frame for a single slice computation; mark the scroll listener `passive` so the listener does not block the browser's composited scrolling. Keep a single scroll container for the whole list: the outer layer handles scrolling and stretches to the total height, and the inner layer applies the offset; setting `overflow` on both layers scatters the scroll position and distorts the scrollbar length. Recompute the visible row count when the container size changes; `ResizeObserver` can observe element size changes and report the content box or border box dimensions [5], which handles sidebar expansion, window resizing, and similar cases more closely to the list region than listening to the global resize event.
 

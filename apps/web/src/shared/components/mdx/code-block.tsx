@@ -11,7 +11,7 @@ type CopyState = 'idle' | 'copied' | 'failed'
  *
  * `rehype-pretty-code` supplies the highlighted spans; this component only
  * adds the button and keeps the original text available to the clipboard.
- * Mermaid blocks are intercepted before this component by `MdxPre`.
+ * Every fenced block in an article renders through this component.
  */
 export function CodeBlock({ children, ...props }: React.ComponentPropsWithoutRef<'pre'>) {
   const t = useTranslations('Mdx')

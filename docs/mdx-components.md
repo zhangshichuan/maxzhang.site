@@ -24,11 +24,11 @@ A live gallery renders every component in both themes and both locales:
 The gallery is marked `noindex` and is not linked from the site navigation. Use
 `?theme=light` or `?theme=dark` to pin a theme while reviewing it.
 
-The animated figures have their own gallery at `/zh/mdx-animations` and
-`/mdx-animations`. See `docs/mdx-animations.md` for their API and motion rules.
-
-The interactive instruments have their own gallery at `/zh/mdx-instruments` and
-`/mdx-instruments`. See `docs/mdx-instruments.md` for their API and data rules.
+Diagrams and other article-specific visuals are not a shared component
+catalogue. Each article owns its figures as React/MDX components under
+`apps/web/src/shared/components/mdx/article-figures/`; see
+[`docs/article-figures.md`](./article-figures.md) and Section 7 of
+[`docs/article-style-guide.md`](./article-style-guide.md).
 
 ## Why these components
 
@@ -53,9 +53,10 @@ procedures, and numeric examples.
 | Explain a term without breaking the sentence | `Term`      | A parenthetical or footnote interrupts the sentence                                       |
 
 Docs-only components such as file trees, badges, and icon sets were deliberately
-left out. If an article needs a causal process diagram, use `Flow` / `Layers` /
-`Loop` or a Mermaid block. For an AI-specific question, use an instrument from
-`docs/mdx-instruments.md` rather than adding another diagram type.
+left out. If an article needs a diagram, chart, state machine, or other figure,
+write a bespoke component for that article's content following
+`docs/article-figures.md`. Do not reintroduce generic flow, layer, matrix,
+tree, or Mermaid templates.
 
 ## Authoring rules
 
@@ -96,10 +97,9 @@ author markup:
   every H2 at build time. `HeadingAnchor` adds a hover/focus `#` link to that
   id, so a section can be linked from the address bar or copied without JS.
 - **Code copy.** Fenced code blocks keep `rehype-pretty-code` highlighting and
-  gain a copy button (`CodeBlock`). Mermaid blocks still render through
-  `Mermaid`; the copy button is not shown for diagrams. File names and line
-  emphasis stay in the fence meta, for example `title="src/app.ts"` and
-  `{2,5-6}` after the language.
+  gain a copy button (`CodeBlock`). File names and line emphasis stay in the
+  fence meta, for example `title="src/app.ts"` and `{2,5-6}` after the
+  language.
 
 Both are registered in the module-level `mdxComponents` map in
 `apps/web/src/features/posts/components/mdx-components.tsx`. Keep that map
@@ -369,24 +369,21 @@ If the explanation needs more than two sentences, use `Details` or a `Callout`.
 
 ## Selection cheat sheet
 
-| Situation                       | Use                                                       |
-| ------------------------------- | --------------------------------------------------------- |
-| One caveat or judgment          | `Callout`                                                 |
-| Three conclusions               | `Takeaways`                                               |
-| A procedure                     | `Steps`                                                   |
-| Package-manager commands        | `Tabs`                                                    |
-| Before/after or A/B             | `Compare`                                                 |
-| A prompt edit                   | `PromptDiff` (see `docs/mdx-instruments.md`)              |
-| A chronology                    | `Timeline`                                                |
-| Two to six key numbers          | `Stats`                                                   |
-| A failure distribution          | `EvalScorecard` (see `docs/mdx-instruments.md`)           |
-| An image with context           | `Figure`                                                  |
-| Optional calculation or FAQ     | `Details`                                                 |
-| A term or acronym               | `Term`                                                    |
-| Follow-up reading               | `LinkCard`                                                |
-| Four or more comparable rows    | Markdown table                                            |
-| A causal process                | `Flow` / `Layers` / `Loop` / Mermaid                      |
-| A cost, token or trace question | `TokenBudget` / `Sampling` / `CostLatency` / `AgentTrace` |
+| Situation                     | Use                                                           |
+| ----------------------------- | ------------------------------------------------------------- |
+| One caveat or judgment        | `Callout`                                                     |
+| Three conclusions             | `Takeaways`                                                   |
+| A procedure                   | `Steps`                                                       |
+| Package-manager commands      | `Tabs`                                                        |
+| Before/after or A/B           | `Compare`                                                     |
+| A chronology                  | `Timeline`                                                    |
+| Two to six key numbers        | `Stats`                                                       |
+| An image with context         | `Figure`                                                      |
+| Optional calculation or FAQ   | `Details`                                                     |
+| A term or acronym             | `Term`                                                        |
+| Follow-up reading             | `LinkCard`                                                    |
+| Four or more comparable rows  | Markdown table                                                |
+| A diagram, mechanism or chart | A bespoke figure for this article (`docs/article-figures.md`) |
 
 ## Research notes
 
@@ -400,8 +397,8 @@ systems, then removed components that only make sense for API docs:
 
 File trees, badges, icon sets, and link buttons were left out because this is an
 essay site, not a product manual. The essay-specific additions are `Takeaways`,
-`Compare`, `Timeline`, `Stats`, `Figure`, `LinkCard`, and `Term`. The
-AI-specific instruments are in `docs/mdx-instruments.md`.
+`Compare`, `Timeline`, `Stats`, `Figure`, `LinkCard`, and `Term`. Diagrams are
+not part of this shared set; each article's figures are its own components.
 
 The final component set reflects that survey; one-off research notes are not
 kept in the repository.
@@ -414,14 +411,16 @@ kept in the repository.
 | Public exports            | `apps/web/src/shared/components/mdx/index.ts`               |
 | Injection into MDX        | `apps/web/src/features/posts/components/mdx-components.tsx` |
 | Styles                    | `apps/web/src/styles/mdx.css`                               |
-| Instruments               | `docs/mdx-instruments.md`                                   |
-| Instrument styles         | `apps/web/src/styles/mdx-instruments.css`                   |
+| Article figures           | `docs/article-figures.md`                                   |
+| Figure frame + modules    | `apps/web/src/shared/components/mdx/article-figures/`       |
+| Figure styles             | `apps/web/src/styles/article-figures.css`                   |
+| Figure checker            | `scripts/check-article-figures.mjs`                         |
 | UI labels                 | `apps/web/messages/{en,zh}.json` → `Mdx`                    |
 | Design rules              | `DESIGN.md` → MDX article components                        |
 
-When adding a component, update all five places plus this document. Components
-must remain usable in both locales, pass the keyboard/alt-text checks above,
-and respect `prefers-reduced-motion`. Before adding an instrument, apply the
-admission policy in `docs/mdx-instruments.md`: name the article section, the
-question, the fallback, and the data provenance, and use it in at least one
-article before adding another.
+When adding a content component, update all five places plus this document.
+Components must remain usable in both locales, pass the keyboard/alt-text
+checks above, and respect `prefers-reduced-motion`. Article figures are added
+per article as described in `docs/article-figures.md`, exported from
+`article-figures/index.ts`, and verified with
+`scripts/check-article-figures.mjs`.

@@ -66,21 +66,11 @@ Events can also be capped separately by "count" and by "task type." Short tasks 
 
 Each row of the table corresponds to an independent failure domain. The handling for a failed request is retry, and the safety of retry is guaranteed by the idempotency key; the handling for a failed task is recovery, which depends on state persistence, leases, and snapshots; the handling for an interrupted event read is replay, which depends on sequence numbers and the retention range. Mixing the three together produces two common incidents: a gateway timeout cuts the streaming response, the server mistakes the closed connection for a cancellation signal, and the task is wrongly cancelled; the event buffer lives only in process memory, the worker restarts and the timeline breaks, and the client cannot know what was missed in between. The criterion for dividing the three layers is whether the recovery action after a failure can be completed independently for each; whether they physically share one Redis or one process is an implementation detail.
 
-The flow diagram below splits a background task into six segments and marks the ownership of each. Submission and query belong to the request lifecycle, queuing and execution belong to the task lifecycle, writing events simultaneously updates the task sequence number and appends to the event log, and pushing and frontend merging belong to the event-reading side; a disconnect can only cut the "push" segment, while the preceding execution and writes continue, and the client resumes from the cursor when it returns.
+Figure 1.1 places the three lifecycles in three swimlanes and marks which segment a disconnect cuts. Submission and query belong to the request lifecycle, queuing and execution belong to the task lifecycle, writing events simultaneously updates the task sequence number and appends to the event log, and pushing and frontend merging belong to the event-reading side; a disconnect can only cut the "push" segment, while the preceding execution and writes continue, and the client resumes from the cursor when it returns.
 
-<Flow
-  label="The six-segment chain of a background task"
-  caption="The request handles submission and query; the worker acquires a lease, executes, and writes events; SSE delivers events to the browser by cursor; the frontend merges them into a timeline by sequence number. A disconnect happens only in the push segment and does not affect submission, queuing, execution, or event writes."
->
-  <FlowStep title="Submit" note="Authenticate, idempotency key, create task" />
-  <FlowStep title="Queue" note="Task table records state" tone="mint" />
-  <FlowStep title="Execute" note="Worker acquires lease and renews it" />
-  <FlowStep title="Write events" note="Single writer increments seq and appends to log" />
-  <FlowStep title="Push" note="SSE, heartbeat, and cursor" tone="amber" />
-  <FlowStep title="Merge" note="Frontend sorts, deduplicates, reconciles" />
-</Flow>
+<BgTaskLifecycleLanesFigure lang="en" />
 
-In the diagram, "write events" and "execute" are advanced by the same worker holding the lease, ensuring that the sequence number within the task is assigned by a single writer; "push" is handled by API instances, which only read the event log and do not change task state. Separating push from the worker means that API instance scaling, restarts, or proxy timeouts do not interrupt execution; when a worker crashes, the task record and event log remain intact, and the takeover can continue from the most recent snapshot and sequence number. Once the boundaries of the three lifecycles are fixed, a common anchor is still needed: the task ID returned by the request, the record acquired by the worker, and the object queried by the client on reconnect are all the same Task. The fields, state machine, idempotency key, and lease together define how this Task is created, acquired, and recovered.
+In Figure 1.1, "write events" and "execute" are advanced by the same worker holding the lease, ensuring that the sequence number within the task is assigned by a single writer; "push" is handled by API instances, which only read the event log and do not change task state. Separating push from the worker means that API instance scaling, restarts, or proxy timeouts do not interrupt execution; when a worker crashes, the task record and event log remain intact, and the takeover can continue from the most recent snapshot and sequence number. Once the boundaries of the three lifecycles are fixed, a common anchor is still needed: the task ID returned by the request, the record acquired by the worker, and the object queried by the client on reconnect are all the same Task. The fields, state machine, idempotency key, and lease together define how this Task is created, acquired, and recovered.
 
 ---
 
@@ -265,16 +255,11 @@ The protocol version supports rolling releases and compatibility with old pages.
 
 The event system can be divided into a state layer, an event layer, and a transport layer, each with independent storage and failure handling. The state layer stores the task table, snapshots, and leases; the event layer stores enveloped events, sequence numbers, and retention policies; the transport layer handles SSE connections, heartbeats, and cursors. When a client reconnects, it first fetches a snapshot from the state layer, then backfills events from the event layer, and then the transport layer sends them; if any layer fails, the handling action stays within that layer and does not directly propagate the error to another layer.
 
-<Layers
-  label="Three-layer structure of the event system"
-  caption="The state layer stores current values, snapshots, and leases; the event layer stores ordered envelopes, payloads, and retention; the transport layer handles SSE push, heartbeats, and cursors. Each layer has independent storage and failure handling, and a transport interruption does not write back to the state layer."
->
-  <Layer title="State layer" note="Task table / snapshots / leases" tone="mint" />
-  <Layer title="Event layer" note="Envelope / sequence / payload / retention" />
-  <Layer title="Transport layer" note="SSE / heartbeat / cursor" tone="amber" />
-</Layers>
+Figure 4.1 unpacks the seven envelope fields of one event in its upper half, and maps the three layers' storage and three read paths in its lower half.
 
-The layers in the diagram correspond to three different read paths: to determine the current state, read the state layer directly; to display the timeline, read the event layer and send it through the transport layer; when the cursor is invalid, go back to the state layer for a snapshot and then overlay the event layer. When the transport layer disconnects, it only cleans up the subscription and does not modify the state layer; when an event write fails, the executor can retry or stop the task but does not alter events already written; when a state-layer transition fails, the conditional update makes the executor re-read the facts. Writing these responsibilities into the structure avoids a common cascading failure: a proxy drops the SSE connection, the service layer marks the task as failed in order to "clean up," and then the worker's writes conflict with the terminal state.
+<BgTaskEnvelopeReadFigure lang="en" />
+
+The three read paths in Figure 4.1 correspond to three different ways of reading: to determine the current state, read the state layer directly; to display the timeline, read the event layer and send it through the transport layer; when the cursor is invalid, go back to the state layer for a snapshot and then overlay the event layer. When the transport layer disconnects, it only cleans up the subscription and does not modify the state layer; when an event write fails, the executor can retry or stop the task but does not alter events already written; when a state-layer transition fails, the conditional update makes the executor re-read the facts. Writing these responsibilities into the structure avoids a common cascading failure: a proxy drops the SSE connection, the service layer marks the task as failed in order to "clean up," and then the worker's writes conflict with the terminal state.
 
 ### 4.2 Event Types
 

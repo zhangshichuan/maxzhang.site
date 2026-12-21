@@ -26,18 +26,11 @@ Take a tool call as an example. The model gives a tool name and parameters in it
 
 Take a refund as an example. The user makes a refund request, and the model outputs a `refund_order` call with an order number, amount, and reason code. The runtime validates the parameter format, order status, amount limit, and operator identity, calls the order system with a service identity credential, and writes the refund number back into the context. The model never touches the payment gateway, nor does it decide whether the money can be refunded. Four kinds of execution entities appear in the chain: the model, the runtime, downstream services, and audit storage; the protocol layer handles connection and message conventions between the runtime and external capabilities.
 
-<Layers
-  label="The five planes of agent capability"
-  caption="The model generates intent, the runtime validates and decides whether to execute, the protocol layer connects external capabilities, the execution layer produces side effects, and the audit layer leaves replayable records; permissions and credentials sit outside the model."
->
-  <Layer title="Model" note="Generates call intent, selects tools and parameters" tone="mint" />
-  <Layer title="Runtime" note="Validates parameters, authenticates, evaluates policy, executes or rejects" />
-  <Layer title="Protocol" note="MCP tools and resources / A2A task collaboration" />
-  <Layer title="Execution" note="Downstream systems, data, and side effects" tone="amber" />
-  <Layer title="Audit" note="Records calls, policy basis, confirmations, and results" />
-</Layers>
+Figure 1.1 strings the five planes together through one `refund_order` call: the model only emits arguments, the runtime validates and holds the service identity credential, the protocol layer appears only in front of external capabilities, and the audit store records policy denials and confirmations along with the call.
 
-The top-to-bottom order in the diagram represents the flow of information and control: the model outputs intent, the runtime decides whether to accept it, the protocol layer sends the request to external capabilities, the execution layer produces side effects, and the audit layer records the whole process. The protocol plane does not appear on every call: an in-process function call can be executed directly by the runtime; the protocol plane becomes necessary only when the capability comes from an independent MCP server or when a task is delegated to an agent deployed separately. Auditing also does not happen only after execution: policy rejections, confirmation requests, confirmation results, and downstream returns should all leave records, otherwise it is impossible afterward to distinguish "did not execute" from "executed but not recorded."
+<CapLayersRefundRequestFigure lang="en" />
+
+The request in Figure 1.1 runs left to right: the model outputs intent, the runtime decides whether to accept it, the protocol layer sends the request to external capabilities, the execution layer produces side effects, and the audit layer records the whole process. The protocol plane does not appear on every call: an in-process function call can be executed directly by the runtime; the protocol plane becomes necessary only when the capability comes from an independent MCP server or when a task is delegated to an agent deployed separately. Auditing also does not happen only after execution: policy rejections, confirmation requests, confirmation results, and downstream returns should all leave records, otherwise it is impossible afterward to distinguish "did not execute" from "executed but not recorded."
 
 ### 1.2 Three Classes of Problems That Layering Solves
 
@@ -304,6 +297,12 @@ The cost is information loss. The summary a subagent returns may omit details th
 
 Context savings can be measured with a parameter example. Suppose the main conversation already has 20,000 tokens of history (denoted H), and the task needs to read 40 files of 3,000 tokens each, for a total of F = 120,000 tokens; after reading the material, 6 more model calls are needed (denoted R = 6), each resending the full context; count only input tokens, ignoring output, tool-result wrapping, and caching. When reading directly in the main conversation, the call that initiates the read carries 20,000 tokens, and each subsequent round carries H + F = 140,000 tokens, for a total input of 20,000 + 6 × 140,000 = 860,000 tokens. With a subagent, the main agent's delegation call carries 20,000 tokens; suppose the subagent reads the 120,000 tokens of material in one model call and returns a 2,000-token summary (denoted S), and each subsequent round of the main agent carries H + S = 22,000 tokens, 132,000 tokens over 6 rounds, for a total input of 20,000 + 120,000 + 132,000 = 272,000 tokens. The difference is 588,000 tokens, and the direct approach is about 3.16 times the subagent approach; at an assumed unit price of 1 CNY per million input tokens, the costs are 0.860 CNY and 0.272 CNY respectively, saving 0.588 CNY per task.
 
+Figure 6.1 plots the two options as two lines: the horizontal axis is the subagent's own model-call count k_s, the vertical axis is total input tokens; direct reading stays at 860,000, while the subagent starts at 272,000 and adds 120,000 per extra call.
+
+<CapLayersContextCrossoverFigure lang="en" />
+
+The two lines cross at k_s = 5.9: left of the crossover the subagent path costs less, and right of it the path climbs above the direct 860,000 tokens.
+
 This result depends on the assumption that "the subagent reads the material in one call." If the subagent itself also needs multiple model calls, each resending F = 120,000 tokens, and the number of subagent calls is k_s, then the subagent approach's total input becomes 20,000 + k_s × 120,000 + 132,000. At k_s = 2 the total input is 392,000 tokens, about 1/2.19 of the direct approach; at k_s = 3 it is 512,000 tokens; at k_s = 6 it is 872,000 tokens, already exceeding the direct approach's 860,000 tokens. Whether a subagent saves context depends on whether the material can be read in one call, whether its loop count is controlled, and whether the summary is short enough; a subagent with no budget cap may turn the saved main context into its own repeated reads. Actual calculations also need to include output tokens, tool-result formatting, and the vendor's caching policy; the numbers here only compare structures.
 
 ### 6.2 Permission Isolation
@@ -320,32 +319,11 @@ The first group of conditions for splitting is context volume and verifiability.
 
 The second group of conditions is permission or parallelism needs. Tasks that need a narrower tool set, need to explore multiple independent directions at once, or need to confine failures locally are all suitable for splitting out a subagent [8]. The third group of conditions is coupling: when a task has only a few steps, needs frequent back-and-forth confirmation, and the next step depends on intermediate results, the communication rounds and context passing exceed the isolation benefit, and keeping it in the main agent is cheaper. Before splitting, you can also refer to the benefit judgment in Chapter 1: whether permissions are narrowed, whether context drops, and whether the result is verifiable—consider the added scheduling and transfer cost only when at least one of the three clearly improves; splitting just to look more multi-agent on the architecture diagram is usually not worthwhile [9].
 
-<Tree
-  root="Should this task be split into a subagent?"
-  label="Decide whether to split out a subagent based on context, verifiability, and permission coupling"
-  caption="Consider splitting when the context and permission conditions hold and the output is verifiable; keep strongly coupled tasks or tasks needing frequent confirmation in the main agent, since communication cost usually exceeds the isolation benefit."
->
-  <TreeNode title="Context and verifiability" note="Lots of material, conclusion independently verifiable" tone="mint">
-    <TreeNode title="Large context volume" note="Lots of material used only in the current task" />
-    <TreeNode title="Conclusion independently verifiable" note="Tests, rules, citations, or manual comparison" />
-  </TreeNode>
-  <TreeNode
-    title="Permission and parallelism needs"
-    note="Needs narrower permissions or parallel exploration"
-    tone="amber"
-  >
-    <TreeNode title="Tool set can be narrowed" note="Read-only, single database, single environment" />
-    <TreeNode title="Failures can be isolated locally" note="Does not affect the main task or other subtasks" />
-  </TreeNode>
-  <TreeNode title="Strong coupling or frequent confirmation" note="Keep in the main agent">
-    <TreeNode
-      title="Intermediate results determine the next step"
-      note="Frequent back-and-forth confirmation, high communication cost"
-    />
-  </TreeNode>
-</Tree>
+Figure 6.2 turns the three condition groups into AND, OR, and VETO tests, with the three checks, the latency cost, and the write-conflict warning on the right.
 
-Follow the path in the diagram: first look at the first group of conditions—only when the material is large and the conclusion is independently verifiable can isolation bring a net benefit; then look at the second group—if there is a need to narrow permissions or explore in parallel, the case for splitting is stronger; if you land on the third group's "strong coupling or frequent confirmation" branch, even with a large context volume you should first consider compacting the material or having the main agent read it in steps, because after splitting, every intermediate judgment requires a round trip across agents. Even after deciding to split, watch for write conflicts: if multiple subagents modify the same batch of files at the same time, the later write overwrites the earlier one; you can make subagents read-only and concentrate writes in the main agent, or divide the directories and data each is responsible for by read/write scope.
+<CapLayersSplitGateFigure lang="en" />
+
+When reading Figure 6.2, start with group ③, the veto: strong coupling or frequent confirmation keeps the task in the main agent, and even with a large context volume you should first consider compacting the material or having the main agent read it in steps, because after splitting, every intermediate judgment requires a round trip across agents. Group ① requires both items at once: only when the material is large and the conclusion is independently verifiable can isolation bring a net benefit. Either item in group ② strengthens the case: narrower permissions, locally isolated failures, or parallel exploration. The three checks on the right ask for at least one clear gain in permissions, context, or verifiability before paying the new scheduling and transfer cost. Even after deciding to split, watch for write conflicts: if multiple subagents modify the same batch of files at the same time, the later write overwrites the earlier one; you can make subagents read-only and concentrate writes in the main agent, or divide the directories and data each is responsible for by read/write scope.
 
 ### 6.4 Failure Propagation and Aggregation
 

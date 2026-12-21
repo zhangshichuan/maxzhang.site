@@ -30,16 +30,11 @@ NestJS uses the `@Module()` decorator to describe a module; the `providers`, `co
 
 This rule looks like mere syntax, but its effect is on the dependency graph. Without `exports`, other modules cannot reach the implementation and must interact through public services or tokens; exporting a provider puts it into the external contract, so later replacing the implementation or adjusting constructor parameters affects consumers. A module is also not a deployment unit: a single Node process can load a dozen modules sharing one database connection pool, one in-memory cache, and one event loop. Treating the number of modules as the number of services derails the splitting discussion at the very first step.
 
-<Layers
-  label="Three layers within a single NestJS process"
-  caption="Modules are registration and visibility boundaries; the application layer handles use-case orchestration and transaction boundaries; the infrastructure layer provides databases, messaging, and external gateways. The three layers can live in one process or be split apart as deployment requires."
->
-  <Layer title="Modules" note="Registration, visibility, dependency direction" tone="mint" />
-  <Layer title="Application" note="Controllers, use cases, transaction boundaries" />
-  <Layer title="Infrastructure" note="Databases, messaging, external gateways" />
-</Layers>
+Figure 1.1 draws the visibility relationships among several modules in one process: export declarations decide which providers can cross a module boundary, and the process boundary keeps modules separate from deployment units.
 
-The three layers in the diagram describe responsibilities and dependency direction, not a mandatory directory layout. The module layer decides who can see whom, the application layer orchestrates a business action into a use case and fixes the transaction scope, and the infrastructure layer implements adapters for databases, message queues, and third-party gateways. When the three layers sit in one process, module boundaries isolate change; when split across processes, the layers need contracts, timeouts, and failure handling between them, and that cost must be recalculated when discussing microservices.
+<NestjsModuleVisibilityFigure lang="en" />
+
+Read the two cross-module paths first: OrdersModule can inject only `PAYMENT_PORT`, which PaymentsModule explicitly exports, while the unexported `StripePaymentAdapter` stays behind the boundary; the global `ConfigModule` removes layer-by-layer `imports`, and its dependency edges disappear from the module graph. The shared resources at the bottom show why the number of modules is not the number of services: one Node process can load a dozen modules that share one database connection pool, one in-memory cache, and one event loop. Only when layers are split across processes do they need contracts, timeouts, and failure handling, a cost to recalculate when discussing microservices.
 
 | Criterion                         | Suitable as an independent module                                | Cost and constraints                                    |
 | --------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------- |
@@ -277,20 +272,13 @@ Once modules are deployed across processes, network calls, duplicate delivery, a
 
 A module worth making independent usually shows four kinds of signals: change frequency and release cadence differ noticeably; scaling needs or resource profiles differ greatly; failure domains need isolation; team boundaries and on-call responsibilities have already formed. At least two of the four should be hit for the independent deployment and independent scaling that splitting brings to plausibly cover the network calls and operational complexity; if you split only because the code looks messy, tidying module boundaries first is more worthwhile.
 
-<Flow
-  label="Decision path from monolith to microservices"
-  caption="First confirm module boundaries are stable and dependencies are one-way, then check change frequency, scaling differences, failure isolation, and team boundaries in order; only when at least two are hit does splitting yield lasting benefit."
->
-  <FlowStep title="Module boundaries" note="Are dependencies one-way" tone="mint" />
-  <FlowStep title="Change frequency" note="Are they always released together" />
-  <FlowStep title="Scaling differences" note="Are resource profiles different" />
-  <FlowStep title="Failure isolation" note="Do failures need separating" tone="amber" />
-  <FlowStep title="Team boundaries" note="Is there independent on-call" />
-</Flow>
+Figure 5.1 frames the split decision as one prerequisite plus four kinds of signals: first confirm that module boundaries are stable and dependencies are one-way, then count how many signals are hit.
 
-The order in the diagram has practical meaning: the first step checks whether module boundaries are already stable, because when boundaries are shaky, modules split out will still frequently change interfaces across services; the next four steps correspond to the four kinds of signals above, and as more items are hit, the benefit of independent deployment and independent scaling becomes clearer. The diagram only gives the decision path; thresholds and weights need to be set by the team according to business risk.
+<NestjsSplitSignalsFigure lang="en" />
 
-A counterexample is splitting by table. Starting one service each for the order table, order line table, and payment table means placing an order crosses three services and two network calls, turning consistency that a local transaction could guarantee into distributed coordination, with latency and failure rates rising together. Tables are storage units; service boundaries should be drawn around business capabilities and data ownership.
+Pass the prerequisite at the top first: if boundaries are still shaky, modules split out will keep changing interfaces across services, so tidy the module boundaries first. Once you reach the four signals, read the count on the right: zero or one hit stays in the monolith, and two to four hits justify independent deployment and scaling; thresholds and weights still need to be set by the team according to business risk.
+
+A counterexample is splitting by table, and the bottom of Figure 5.1 shows its cost: starting one service each for the order table, order line table, and payment table means placing an order crosses three services and two network calls, turning consistency that a local transaction could guarantee into distributed coordination, with latency and failure rates rising together. Tables are storage units; service boundaries should be drawn around business capabilities and data ownership.
 
 The cost of splitting should be listed in advance: network calls and serialization, retries and idempotency, distributed tracing, integration test environments, version compatibility, and independent on-call, each of which requires ongoing investment. For small teams with limited headcount, maintaining infrastructure after splitting into multiple services may crowd out business development capacity; this is a risk judgment to be evaluated against the number of services and platform maturity rather than a statistic, and Section 9.2 accordingly lists teams lacking on-call and observability capabilities as an inapplicable scenario.
 
@@ -532,6 +520,12 @@ The endpoint output is not just the response body; it also includes the combinat
 The status codes in the table distinguish success, idempotent replay, asynchronous acceptance, and business conflict. When retrying, the caller decides the next step based on the status code and `code` without parsing free text; 202 means the request has been accepted but the result is undetermined, and the compensation task may still close the order, so the client needs to query or subscribe to subsequent state. Using 201 and 200 for successful creation and idempotent replay respectively lets the caller tell whether a new order was created.
 
 The latency budget is calculated using the mean assumptions from Section 7.1: the sum of stage means is `Σ = 5 + 3 + 12 + 23 + 120 + 7 = 170ms`. To estimate the tail during planning, assume the tail of each stage and the overall tail scale by the same factor; taking a scaling factor of 1.4 gives an estimated end-to-end P95 of `1.4 × 170 = 238ms`, leaving `300 − 238 = 62ms` of headroom against the 300ms target. The 1.4 factor is a planning assumption, not a statistical guarantee; stage latencies may be correlated (for example, the database and payment are both affected by network jitter), so before launch you should measure the end-to-end P95 with load testing and replace this estimate with the measured value.
+
+Figure 7.1 puts the stage means, the 1.4× tail estimate, payment-mean sensitivity, and the 200ms timeout cap on the same millisecond axis.
+
+<NestjsLatencyBudgetFigure lang="en" />
+
+Read the upper part first: the six stage means add up to 170ms, the 1.4× multiplier brings the estimate to 238ms, and 62ms remains before the 300ms target. The three rows below trace the payment mean from 120ms to the 164.3ms ceiling and on to the 200ms overrun, while the bottom strip gives the worst path and the 202 branch at a 200ms timeout.
 
 Using the same model to look at sensitivity: the sum of stages other than payment is `5 + 3 + 12 + 23 + 7 = 50ms`; setting the estimate equal to 300ms gives an upper bound on the payment stage mean of `300 ÷ 1.4 − 50 ≈ 214.3 − 50 = 164.3ms`, leaving only about 44.3ms of room relative to the assumed 120ms. If the payment stage mean rises to 200ms, the stage sum becomes `50 + 200 = 250ms`, and the estimated P95 is `1.4 × 250 = 350ms`, exceeding the target by 50ms. At that point, adding more machines to the application will not shorten the payment wait on the serial chain; the available measures include turning payment into an asynchronous flow, returning 202 and a pending-payment state first, setting a shorter timeout for payment and preparing degradation, or renegotiating the P95 target agreed with the business side.
 

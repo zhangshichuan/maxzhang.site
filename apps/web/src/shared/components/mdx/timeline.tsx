@@ -19,7 +19,7 @@ interface TimelineItemProps {
  * A chronological sequence where the order itself carries meaning.
  *
  * For a procedure the reader should follow, use `Steps`; for a causal
- * chain, use `ArticleFlow` or a Mermaid diagram.
+ * chain, write a bespoke article figure (see `docs/article-figures.md`).
  */
 export function Timeline({ children, caption }: TimelineProps) {
   return (

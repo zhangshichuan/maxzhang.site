@@ -130,27 +130,19 @@ describe('MDX content components', () => {
     expect(internal).not.toContain('target="_blank"')
   })
 
-  it('renders the attention article figures in both languages without invalid numbers', async () => {
-    const figures = await import('@/src/shared/components/mdx/attention-figures')
-    const names = [
-      'AttnSequenceFigure',
-      'AttnArchitectureFigure',
-      'AttnQkvFigure',
-      'AttnMultiHeadFigure',
-      'AttnPositionFigure',
-      'AttnBlockFigure',
-      'AttnMaskFigure',
-      'AttnTrainInferFigure',
-      'AttnComplexityFigure',
-      'AttnRoutesFigure',
-      'AttnTimelineFigure',
-      'AttnFlywheelFigure',
-    ] as const
+  it('renders every article figure in both languages without invalid numbers', async () => {
+    const figures = (await import('@/src/shared/components/mdx/article-figures')) as unknown as Record<
+      string,
+      (props: { lang: 'zh' | 'en' }) => ReactNode
+    >
+    const names = Object.keys(figures).filter((name) => name.endsWith('Figure'))
+    expect(names.length).toBeGreaterThanOrEqual(12)
 
     for (const name of names) {
       for (const lang of ['zh', 'en'] as const) {
         const html = render(h(figures[name], { lang }))
-        expect(html, `${name}/${lang}`).toContain('class="attn-fig"')
+        expect(html, `${name}/${lang}`).toContain('class="art-fig"')
+        expect(html, `${name}/${lang}`).toContain('id="fig-')
         expect(html, `${name}/${lang}`).toContain('<figcaption')
         expect(html, `${name}/${lang}`).not.toContain('NaN')
         expect(html, `${name}/${lang}`).not.toContain('undefined')

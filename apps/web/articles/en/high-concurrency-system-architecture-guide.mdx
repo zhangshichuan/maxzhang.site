@@ -88,20 +88,11 @@ Capacity boundaries only tell you how much the system can theoretically handle; 
 
 A request can be broken into five segments: entry point, gateway, application, cache, and database. Record P50, P95, P99, and saturation for each segment. Latencies along a serial path add up, while parallel paths take the maximum; however, percentiles from different layers cannot be added directly. The sum of each layer's P99 does not equal the end-to-end P99. You need to compute it along the critical path of the trace for the same request, or collect statistics per endpoint. Clock skew, asynchronous callbacks, and retries distort timestamp subtraction in logs, so cross-service latency should be based on parent-child spans in the tracing system.
 
-Suppose a read request that misses the cache has these segment latencies: entry point and gateway 5 ms, application orchestration 20 ms, Redis 3 ms, database query 40 ms. The serial total is about 68 ms, and the database accounts for 40 ÷ 68 ≈ 58.8%, making it the top optimization priority on this path. On a cache hit, the request returns early after Redis, taking about 28 ms and excluding the database segment. If hit traffic is the majority, slow database queries get masked in the average; you only expose them by switching to the miss path or looking at tail percentiles. The diagram below expands the miss path; on a hit, the request ends at the cache layer:
+Suppose a read request that misses the cache has these segment latencies: entry point and gateway 5 ms, application orchestration 20 ms, Redis 3 ms, database query 40 ms. The serial total is about 68 ms, and the database accounts for 40 ÷ 68 ≈ 58.8%, making it the top optimization priority on this path. On a cache hit, the request returns early after Redis, taking about 28 ms and excluding the database segment. If hit traffic is the majority, slow database queries get masked in the average; you only expose them by switching to the miss path or looking at tail percentiles. Figure 2.1 draws the miss and hit paths on the same millisecond axis, so you can compare 28 ms with 68 ms and see the database share of the miss path:
 
-<Flow
-  label="Layered path of a read request"
-  caption="The diagram expands the cache-miss path: entry point, gateway, application, cache, and database are chained in order, and a cache hit returns early at the cache layer. Total latency is the sum of serial latency along the actual path, and the goal of localization is to find the layer that saturates first and stays saturated."
->
-  <FlowStep title="Entry point" note="Load balancing / rate limiting" />
-  <FlowStep title="Gateway" note="Authentication / routing" />
-  <FlowStep title="Application" note="Orchestration / computation" tone="mint" />
-  <FlowStep title="Cache" note="Hit returns early; miss continues" />
-  <FlowStep title="Database" note="Origin query" tone="amber" />
-</Flow>
+<HighConcLatencyPathFigure lang="en" />
 
-The diagram is not drawn as two independent branches: hit requests and miss requests share the entry point, gateway, and application layers. If those three layers saturate first, a faster cache layer cannot reduce overall latency. Collect latency, queue, and utilization for each segment along the actual path, find the segment that rises first and stays elevated, and then determine how much of the downstream wait is passive. Adding up layer averages gives only a rough reference; for tail latency, look at the trace paths of the same batch of requests and the latency distribution of each segment. If every layer's percentile is within target but end-to-end latency still exceeds it, first check the number of serial segments and the call chain length, and evaluate whether calls can be merged or made parallel.
+Figure 2.1 shows that hit requests and miss requests share the entry point, gateway, and application layers; they are not drawn as two independent branches. If those three layers saturate first, a faster cache layer cannot reduce overall latency. Collect latency, queue, and utilization for each segment along the actual path, find the segment that rises first and stays elevated, and then determine how much of the downstream wait is passive. Adding up layer averages gives only a rough reference; for tail latency, look at the trace paths of the same batch of requests and the latency distribution of each segment. If every layer's percentile is within target but end-to-end latency still exceeds it, first check the number of serial segments and the call chain length, and evaluate whether calls can be merged or made parallel.
 
 ### 2.2 Utilization and Queuing
 
@@ -228,34 +219,11 @@ Deleting the cache before updating the database has a window too: after the dele
 | Eventual consistency    | Delete the cache after updating the database with retries, delayed double deletion, change log subscription | Seconds, depending on retries and propagation delay            | Products, comments                        |
 | Weak consistency        | Fixed TTL, logical expiration, background refresh                                                           | Minutes, with the upper bound tied to TTL or refresh period    | Leaderboards, recommendations, statistics |
 
-The windows in the table are order-of-magnitude references; real values must be verified by injecting latency or through observation, and must not be written directly into external commitments. The higher the consistency requirement, the less room caching has to reduce origin traffic; when choosing an approach, first confirm how long a staleness window the business can accept, then choose the strategy and TTL. Doing it in the reverse order easily trades complex mechanisms for a metric the business does not actually need.
+The windows in the table are order-of-magnitude references; real values must be verified by injecting latency or through observation, and must not be written directly into external commitments. The higher the consistency requirement, the less room caching has to reduce origin traffic; when choosing an approach, first confirm how long a staleness window the business can accept, then choose the strategy and TTL. Doing it in the reverse order easily trades complex mechanisms for a metric the business does not actually need. Figure 3.1 lines up the four consistency tiers with their staleness windows, strategies and scenarios, and places several candidate data types on the same screening chart:
 
-<Matrix
-  label="Where different data sits in terms of consistency requirements and cache benefit"
-  xLabel="Consistency requirement low → high"
-  yLabel="Cache benefit low → high"
-  caption="The horizontal axis shows business consistency requirements from low to high, and the vertical axis shows the benefit of caching in reducing origin traffic from low to high. The upper-left region is best suited to caching; the upper-right region demands both high benefit and high consistency, requiring short TTLs, version numbers, or a database fallback; the bottom region offers limited benefit, where investing in multi-tier caching is often not worthwhile."
->
-  <MatrixItem
-    x={0.18}
-    y={0.82}
-    title="Product details"
-    note="Read-heavy, write-light; seconds of staleness acceptable"
-    tone="mint"
-  />
-  <MatrixItem
-    x={0.86}
-    y={0.78}
-    title="Inventory"
-    note="Strong consistency; short TTL or read the database directly"
-    tone="amber"
-  />
-  <MatrixItem x={0.7} y={0.55} title="Order status" note="Read-your-writes; pin by user" />
-  <MatrixItem x={0.3} y={0.35} title="Configuration" note="Rarely changes; a local cache suffices" />
-  <MatrixItem x={0.55} y={0.2} title="Log queries" note="Large data volume; low cache benefit" />
-</Matrix>
+<HighConcConsistencyWindowFigure lang="en" />
 
-The matrix is for initial screening, putting candidate data on the same chart for discussion; it does not replace quantitative calculation. Product details in the upper-left suit multi-tier caching with a shorter local TTL; inventory in the upper-right, despite its high cache benefit, is constrained by strong consistency and must still follow the approaches in the table, using short TTLs, version checks, or direct database reads, rather than trading a longer TTL for hit rate; log queries at the bottom, even where cache benefit exists, must weigh changing query conditions and data volume to avoid maintaining a complex cache for low-frequency benefit. When entry traffic itself exceeds system capacity, the pressure must be kept outside the system by rate limiting and queuing.
+The five cards at the bottom of Figure 3.1 are for initial screening, putting candidate data on the same chart for discussion; they do not replace quantitative calculation. Product details are read-heavy and fit multi-tier caching with a shorter local TTL; inventory, despite its high cache benefit, is constrained by strong consistency and must still follow the approaches in the table, using short TTLs, version checks, or direct database reads rather than trading a longer TTL for hit rate; log queries, even where cache benefit exists, must weigh changing query conditions and data volume to avoid maintaining a complex cache for low-frequency benefit. When entry traffic itself exceeds system capacity, the pressure must be kept outside the system by rate limiting and queuing.
 
 ## 4. Rate Limiting and Queuing
 

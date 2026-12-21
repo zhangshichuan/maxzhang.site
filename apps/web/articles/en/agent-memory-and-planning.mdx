@@ -28,26 +28,11 @@ Before discussing memory, we need to see clearly how the available space in a si
 
 The context of a model request usually consists of five parts: the system prompt specifies role, boundaries, and output requirements; tool definitions describe available capabilities and parameter schemas; conversation history holds recent turns and the current input; retrieved content contains fragments pulled back from the memory store or knowledge base; and the output reservation leaves room for the answer or tool calls. All five share a fixed window, so the relationship is zero-sum. The system prompt and output reservation are usually close to hard constraints, tool definitions are relatively stable, and history and retrieval are the two blocks that fluctuate most with the task.
 
-<Layers
-  label="The five spending blocks of the context budget"
-  caption="Five blocks share the same window: the system prompt, tool definitions, and output reservation are relatively fixed, while conversation history and retrieval fluctuate with the task; any block that overspends compresses the rest."
->
-  <Layer title="System prompt" note="Role, boundaries, and output rules; relatively fixed" />
-  <Layer
-    title="Tool definitions"
-    note="Tool descriptions and parameter schemas; can be trimmed by scenario"
-    tone="mint"
-  />
-  <Layer title="Conversation history" note="Recent turns and current input; grows with the conversation" />
-  <Layer title="Retrieval and memory" note="Retrieved facts, preferences, and state; fluctuates on demand" />
-  <Layer
-    title="Output reservation"
-    note="Space for answers and tool calls; insufficient space causes truncation"
-    tone="amber"
-  />
-</Layers>
+Figure 1.1 first splits the 32,000-token window into five blocks using the Section 1.2 example, then shows what happens when history grows from 10,000 to 14,000 and pushes retrieval down by 4,000 tokens, with budget lock order and prompt assembly order compared at the bottom:
 
-The diagram lists the five spending blocks from top to bottom: system prompt, tool definitions, conversation history, retrieval and memory, and output reservation. It represents the budget composition, not the physical ordering of the prompt. When a request is assembled, the system prompt and tool definitions come first, recent turns in the conversation history and the retrieved memory block serve as background, and the current user message sits last; the order in which the budget is locked is unrelated to the diagram's top-to-bottom order: lock the output reservation first, then arrange the system prompt and tool definitions, and split the remaining space between conversation history and retrieval. The "conversation history" line in the budget table is a composite block that includes the current user input; in actual assembly, recent turns and retrieved memory are placed before the current user message, and retrieved memory carries source and time labels (4.5). This division avoids leaving the current input out of the budget while keeping the prompt assembly order clear. If the output reservation is squeezed too far, the model truncates mid-field, and the frontend sees broken JSON or half a sentence; when computing the history quota, the current turn must also be counted, otherwise when a long input arrives the system starts truncating from the oldest history and may delete exactly the constraint the user just confirmed.
+<AgentMemBudgetSqueezeFigure lang="en" />
+
+All five blocks share one window, so any overspend compresses the rest. When a request is assembled, the system prompt and tool definitions come first, recent turns and the retrieved memory block serve as background, and the current user message sits last; budget lock order is unrelated to position along the window: lock the output reservation first, then arrange the system prompt and tool definitions, and split the remaining space between conversation history and retrieval. The "conversation history" line in the budget table is a composite block that includes the current user input; in actual assembly, recent turns and retrieved memory are placed before the current user message, and retrieved memory carries source and time labels (4.5). This division avoids leaving the current input out of the budget; if the output reservation is squeezed too far, the model truncates mid-field, and the frontend sees broken JSON or half a sentence; when computing the history quota, the current turn must also be counted, otherwise when a long input arrives the system starts truncating from the oldest history and may delete exactly the constraint the user just confirmed.
 
 ### 1.2 32K Budget Example
 
@@ -101,6 +86,12 @@ Each row of Table 1-2 corresponds to a direction of budget tilt. Mixed tasks can
 Tool definitions are often filed under "system configuration" and rarely enter budget discussions, yet they are resent on every request. Based on common schemas, a tool with a name, purpose description, parameter schema, and examples may consume 150 to 400 tokens; actual usage should be measured with the tokenizer for your own toolset. Thirty tools at an average of 300 tokens each come to 9,000 tokens, already close to a medium-length conversation history. More tools also make selection harder: tools with similar functions compete, and the model may pick wrong, miss calls, or repeatedly retry deprecated parameters. The budget problem and the quality problem share the same source here.
 
 Toolsets can be loaded by scenario, keeping resident tools down to the few the current task needs. Continuing the example, 30 tools occupy 9,000 tokens; a customer service scenario loads only 8 tools such as order lookup, refund, logistics, and account, which at 300 tokens each is 2,400 tokens, saving 6,600 tokens—enough for about 5.5 passages (5 to 6 passages) of 1,200-token retrieval material—and shrinking the candidate set from 30 to 8. Two other compression methods are merging tools with overlapping functions and removing deprecated parameters and verbose examples. A review line can be set for tool definitions, for example scheduling a check when they reach 10%–15% of the window, and putting tools not called in 90 days into a deprecation review; these thresholds are operational rules that need adjusting by business. Against a 32K window, the 9,000 tokens in the example above are 28.1%, already past this review line, which shows that keeping 30 tools resident inherently needs trimming.
+
+Figure 1.2 isolates the tool-definition budget: 30 resident tools at 300 tokens each take 9,000 tokens, 28.1% of a 32K window and past the 10%–15% review line; a customer-service scenario that loads only 8 tools drops to 2,400 tokens and saves 6,600 tokens, about 5.5 chunks of 1,200-token retrieval.
+
+<AgentMemToolBudgetFigure lang="en" />
+
+Compare 9,000 with the 3,200–4,800 review line: 30 resident tools are already past it, and the 6,600 tokens saved by loading by scenario can go back to history and retrieval.
 
 A tool list that only grows is a common path to loss of control. Old versions of tool descriptions stay in the context, and the model calls old parameters, gets errors, and retries, consuming budget and lengthening latency. Treat tool definitions as code assets: versioned, owned, with a deprecation process, so that budget and selection quality can be controlled at the same time.
 
@@ -240,25 +231,11 @@ Controls include: a data-type allowlist, sensitive-field filtering before writin
 
 ## 4. Retrieval Strategy
 
-Writing determines what is in the memory store; retrieval determines which of that content the current request actually uses. The goal of retrieval is to fetch, at the right time and within the right scope, information that is small enough in quantity but accurate enough; increasing the number of retrieved items raises both token cost and the probability of interference. Figure 4-1 draws writing, storage, retrieval, and forgetting as a closed loop, so that the following sections can be placed back into the overall flow.
+Writing determines what is in the memory store; retrieval determines which of that content the current request actually uses. The goal of retrieval is to fetch, at the right time and within the right scope, information that is small enough in quantity but accurate enough; increasing the number of retrieved items raises both token cost and the probability of interference. Figure 4.1 splits that trade-off into four parts: trigger cost, storage-layer hard filters, item count, and weighted score.
 
-<Flow
-  label="The write, retrieval, and forgetting loop for memory"
-  caption="Six steps connect end to end: if any step is missing or distorted, it will eventually show up in the answer as a 'memory problem.'"
->
-  <FlowStep title="Candidate generation" note="Conversations, tasks, and external sync produce candidates" />
-  <FlowStep
-    title="Write confirmation"
-    note="Criteria, structure, confirmation, and sensitive-field filtering"
-    tone="mint"
-  />
-  <FlowStep title="Storage and indexing" note="Canonical records and rebuildable derived summaries" />
-  <FlowStep title="Trigger recall" note="Filter by user, task, and time range" />
-  <FlowStep title="Rank and present" note="Weighted by relevance, source, time, and confidence" />
-  <FlowStep title="Expire and delete" note="Expiration, revocation, conflicts, and deletion propagation" tone="amber" />
-</Flow>
+<AgentMemRetrievalTradeoffFigure lang="en" />
 
-In the figure, retrieval sits in the middle: it depends on the canonical records left behind by writing and storage, and it depends on ranking and presentation to hand memory to the model, while expiration and deletion move invalid content out of the loop. MemGPT uses virtual context management to move information between fast and slow storage tiers, which is also a way of organizing retrieval, writing, and eviction into a layered set of operations[2]. When troubleshooting memory problems, following this figure to find the earliest step that became distorted is usually more effective than directly adjusting top-k; the following sections discuss triggering, scope, count, ranking, presentation, and the division of labor between memory retrieval and knowledge base retrieval.
+Read the trigger cost in the top left first: across 120,000 daily read opportunities, raising the trigger rate from 40% to 80% doubles retrieval calls to 96,000 and raises cost from 72 to 144 CNY per day; the hard filters in the top right decide which candidates never enter ranking; the bottom panels give the item-count and score examples. MemGPT uses virtual context management to move information between fast and slow storage tiers, which is also a way of organizing retrieval, writing, and eviction into a layered set of operations[2]. When troubleshooting memory problems, first decide whether the failure lies in triggering, scope, count, or ranking, which is usually more effective than directly adjusting top-k; the following sections discuss triggering, scope, count, ranking, presentation, and the division of labor between memory retrieval and knowledge base retrieval.
 
 ### 4.1 Retrieval Triggers
 
@@ -316,39 +293,11 @@ The division in the table can be translated directly into engineering boundaries
 
 ## 5. Conflicts, Expiration, and Forgetting
 
-Expiration and deletion sit at the end of the retrieval loop; whether the loop truly closes depends on whether the system dares to delete and whether it deletes cleanly. Writing makes memory grow, retrieval puts memory to use, and forgetting determines how memory exits. A system that only writes and never forgets will eventually be dragged down by its own history; only a system with expiration, conflict adjudication, and deletion capabilities can run over the long term. Figure 5-1 first marks the positions of different memory types along two dimensions, sensitivity and persistence; the sections that follow discuss the specific rules for adjudication, expiration, and deletion.
+Expiration and deletion sit at the end of the retrieval loop; whether the loop truly closes depends on whether the system dares to delete and whether it deletes cleanly. Writing makes memory grow, retrieval puts memory to use, and forgetting determines how memory exits. A system that only writes and never forgets will eventually be dragged down by its own history; only a system with expiration, conflict adjudication, and deletion capabilities can run over the long term. Figure 5.1 first marks the positions of different memory types along sensitivity and persistence, then gives the matching write, access, and expiry controls, the conflict adjudication order, and a deletion propagation checklist for “allergy history”.
 
-<Matrix
-  label="Persistence and sensitivity of memory types"
-  caption="The further toward the upper right, the longer the memory is retained and the higher its sensitivity; write confirmation, access control, and proof of deletion must be upgraded accordingly."
-  xLabel="Sensitivity from low to high"
-  yLabel="Persistence from short to long"
->
-  <MatrixItem
-    x={0.2}
-    y={0.2}
-    title="Session memory"
-    note="Short-lived within a session, low sensitivity, cleared at the end"
-    tone="mint"
-  />
-  <MatrixItem x={0.45} y={0.5} title="Task checkpoint" note="Saved for the duration of a task, medium sensitivity" />
-  <MatrixItem
-    x={0.7}
-    y={0.8}
-    title="Long-term preference"
-    note="Reused across sessions, writes require confirmation"
-    tone="amber"
-  />
-  <MatrixItem
-    x={0.9}
-    y={0.9}
-    title="Identity and health"
-    note="High sensitivity, strong protection and full auditing"
-    tone="danger"
-  />
-</Matrix>
+<AgentMemForgettingLifecycleFigure lang="en" />
 
-In the figure, the horizontal axis represents the consequences of information leakage or misuse, and the vertical axis represents the expected retention time. Session memory in the lower left has a short retention time and low sensitivity, so clearing it automatically when the session ends is enough; identity and health information in the upper right is retained for a long time and its consequences are irreversible, so writes require explicit confirmation, the access scope must be narrowed, and retention periods and proof of deletion must be designed separately. This figure is a design reference table, not a natural law; the same piece of information sits in different positions in different products. For example, an address has lower sensitivity in e-commerce orders but may need stronger protection in a medical setting.
+In the top-left map, the horizontal axis represents the consequences of information leakage or misuse, and the vertical axis represents the expected retention time: session memory in the lower left has a short retention time and low sensitivity, so clearing it automatically when the session ends is enough; identity and health information in the upper right is retained for a long time and its consequences are irreversible, so writes require explicit confirmation, the access scope must be narrowed, and retention periods and proof of deletion must be designed separately. This figure is a design reference, not a natural law; the same piece of information sits in different positions in different products, for example an address has lower sensitivity in e-commerce orders but may need stronger protection in a medical setting. The following sections cover conflict types, adjudication order, expiration rules, forgetting granularity, deletion propagation, and proof of deletion.
 
 ### 5.1 Four Types of Conflicts
 

@@ -32,18 +32,11 @@ Subsequent requests carry the access token into protected endpoints or server-re
 
 Five components on the chain can fail independently: the database stores users, hashes, and session families; the hashing algorithm determines the cost of each password verification; the signing key determines token authenticity and rotation boundaries; the Cookie policy determines which requests the browser attaches credentials to; the system clock determines whether `exp`, `nbf`, and cache expiration are judged correctly. When troubleshooting, verifying these five components separately gives more direction than repeatedly checking the password logic. When clock skew between hosts exceeds the allowed leeway, a freshly issued access token may be judged as not yet valid or already expired; after a container is rebuilt without time synchronization, such problems appear intermittently.
 
-<Flow
-  label="Login, access, refresh, and revocation chain for a session"
-  caption="Access tokens are short-lived and self-contained; refresh tokens are stateful and rotate on every refresh. Any inconsistency in one segment shows up on the user side as an 'abnormal login state'."
->
-  <FlowStep title="Login" note="Rate limiting / slow-hash verification" />
-  <FlowStep title="Issue" note="Access JWT + refresh token hash stored in DB" tone="mint" />
-  <FlowStep title="Access" note="Signature verification / claim and version checks" />
-  <FlowStep title="Refresh" note="Rotation / reuse detection / grace window" tone="amber" />
-  <FlowStep title="Revoke" note="Revoke session family / increment version number" />
-</Flow>
+Figure 1.1 splits a session into four exchanges and marks the state and token lifetimes each exchange reads or writes: login and issue, access, refresh and rotation, revoke and logout.
 
-The five segments in the diagram cover the full lifecycle of a session, and each corresponds to an independent failure boundary: a failure in the Login segment shows up as a login error or abnormal latency; a failure in the Issue segment commonly comes from the Cookie not being written or attributes not matching; a failure in the Access segment comes from signature verification, audience, or clock judgment; a failure in the Refresh segment concentrates on concurrent refresh conflicts or false positives in reuse detection; a failure in the Revoke segment shows up as old tokens still being accepted after logout, password change, or ban. The following chapters unfold along these five positions.
+<JwtSessionSequenceFigure lang="en" />
+
+Each exchange has its own failure boundary: login and issue failures show up as login errors, abnormal latency, or a Cookie that was not written or has mismatched attributes; access failures come from signature verification, audience, or clock judgment; refresh failures center on concurrent refresh conflicts or false positives in reuse detection; revoke failures show up as old tokens still accepted after logout, password change, or a ban. The following chapters unfold along these four positions.
 
 ### 1.2 Threat List and Trust Boundaries
 
@@ -241,6 +234,10 @@ The rules for refresh token rotation can be written in three sentences: every re
 
 The capabilities and boundaries of reuse detection need to be stated clearly. If an attacker uses a stolen refresh token before the legitimate client does, they obtain a new token pair and the original token is immediately invalidated; when the legitimate client next refreshes and submits the old token, the server detects reuse and revokes the currently valid token, so the attacker's new token becomes invalid as well, at the cost of the legitimate user having to log in again. Conversely, if the legitimate client refreshes first and the attacker then uses the old token, the server immediately detects reuse and revokes the current family. The server cannot distinguish which party is the attacker, so the revocation action affects both sides[3]; this cost is the price of interrupting the attack and cannot be avoided by "keeping the current token valid," because then detection would lose its meaning.
 
+Figure 4.1 puts normal rotation, replay within the grace window, and reuse beyond the window on one timeline, marking the old token’s used_at, the cached new token returned inside the window, and the point where family revocation happens.
+
+<JwtRotationReuseFigure lang="en" />
+
 Table 4-1 organizes several refresh request inputs and their handling results into a state table, for reference during implementation and testing.
 
 | Input state                | Condition                                                                                                                       | Handling result                                                                                |
@@ -274,28 +271,11 @@ Refresh tokens should not be placed in `localStorage` or `sessionStorage`. Any X
 
 Cross-site frontends and backends need separate handling. When the frontend page and the API are not on the same site, the authentication Cookie needs `SameSite=None` and `Secure` for the browser to carry it on cross-site requests; at that point CSRF protection must be layered on, for example a server-issued and verified CSRF token (synchronizer token or signed double-submit Cookie), along with `Origin` header validation[6]. OWASP also emphasizes that SameSite is defense in depth and in most deployments cannot replace a CSRF token[6].
 
-<Tree
-  root="Where to store the refresh token"
-  label="Choose the refresh token storage location by client type, deployment relationship, and threat model"
-  caption="Same-site frontend and backend prefer httpOnly + Lax + narrow Path; only cross-site uses SameSite=None plus CSRF; mobile uses system secure storage."
->
-  <TreeNode title="Browser" tone="mint">
-    <TreeNode
-      title="Same-site frontend and backend"
-      note="httpOnly + Secure + SameSite=Lax; choose either narrow Path or __Host-"
-    />
-    <TreeNode
-      title="Cross-site frontend and backend"
-      note="SameSite=None + Secure + CSRF validation + Origin validation"
-    />
-  </TreeNode>
-  <TreeNode title="Mobile" tone="amber">
-    <TreeNode title="Native app" note="Keychain / Keystore" />
-    <TreeNode title="WebView" note="Follow the host Cookie policy and test round-trip delivery" />
-  </TreeNode>
-</Tree>
+Figure 4.2 puts the two mutually exclusive browser options next to storage choices for four client and deployment cases: same-site and cross-site, native apps and WebView each map to different Cookie attributes or system storage.
 
-The decision tree in the figure first splits by client type into browser and mobile, then splits the browser branch by deployment relationship into same-site and cross-site. The same-site branch lists "choose either narrow Path or `__Host-`" because the two cannot be satisfied at the same time: a narrow Path reduces the chance of the token appearing at unrelated endpoints, while `__Host-` requires `Path=/` in exchange for browser-enforced subdomain isolation. The extra CSRF validation and Origin validation in the cross-site branch come from the premise that browsers automatically carry cross-site Cookies[6]. The mobile branch shares the same token lifecycle as the browser; the difference is that credentials are managed by system secure storage, and WebView support for Cookie attributes needs to be tested in practice.
+<JwtCookieStorageFigure lang="en" />
+
+The two browser options cannot both be satisfied: a narrow Path reduces the chance of the token appearing at unrelated endpoints, while `__Host-` requires `Path=/` in exchange for browser-enforced subdomain isolation. If a compromised subdomain overriding the Cookie is the bigger worry, choose `__Host-`, widen the path to `/`, and make sure servers and gateways redact the Cookie header on every request; if keeping the refresh token at auth endpoints matters more, keep the narrow path and accept that the prefix cannot be used. The extra CSRF and Origin validation in the cross-site case comes from the premise that browsers automatically carry cross-site Cookies[6]. The mobile branches share the same token lifecycle as the browser; the difference is that credentials are held in system secure storage, and WebView support for Cookie attributes needs to be tested in practice.
 
 ---
 

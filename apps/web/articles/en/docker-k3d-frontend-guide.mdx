@@ -150,34 +150,11 @@ Alpine is smaller, but musl libc is incompatible with precompiled binaries of so
 
 Whether the size is reasonable should be judged from actual build results rather than fixed numbers. Use `docker image ls` to record the runtime image size, `docker history` to find abnormally large layers, and then evaluate, together with the fonts, images, and prerendered pages the business needs, whether further compression is worthwhile.
 
-<Layers
-  label="Logical layers from build stage to runtime image"
-  caption="The diagram divides the build and runtime boundary by responsibility to help locate cache and size issues; the actual number of image layers is determined jointly by the base image and the Dockerfile instructions."
->
-  <Layer title="Build base image" note="Node runtime and package manager, present only during the build" tone="mint" />
-  <Layer
-    title="Dependency manifest and installation"
-    note="Dependency layer and download cache can be reused while the lockfile is unchanged"
-  />
-  <Layer
-    title="Source and bundling"
-    note="Copies source and generates dist/; everyday changes mainly trigger this layer"
-    tone="amber"
-  />
-  <Layer
-    title="Runtime base image"
-    note="Nginx and runtime configuration, providing the foreground process and health endpoint"
-    tone="mint"
-  />
-  <Layer title="Artifact layer" note="Copies only dist/, carrying no source, npm, or node_modules" />
-  <Layer
-    title="Cluster runtime layer"
-    note="Deployment, Service, Ingress, and probes connect under the same contract"
-    tone="amber"
-  />
-</Layers>
+Changes to base images and the port contract travel along the same chain. Figure 2.1 puts the three build-stage image choices, the runtime Nginx variant and the port-8080 contract side by side, marking the four consumers to check when 8080 changes.
 
-The diagram shows, from top to bottom, the relationships among the build environment, dependencies and artifacts, the runtime environment, and cluster integration. The first two layers and the source layer sit in the build stage and do not enter the final image even if they are large; the runtime base image and the artifact layer make up the image delivered to the cluster; the bottom layer represents runtime constraints attached at deployment time and is not part of the image itself. Comparing this diagram with the cache table in Section 2.2 lets you determine which segment a change will affect: changing business code usually reruns only source and bundling, changing the lockfile triggers dependency installation, and changing the base image causes subsequent related layers to be recomputed.
+<DockerK3dRuntimeContractFigure lang="en" />
+
+On the left of Figure 2.1, node, Debian slim and Alpine only affect the build environment, and Alpine's musl libc clashes with some precompiled native dependencies; the runtime stage receives only Nginx configuration and `dist/`, and switching to the non-root variant means updating listen port 8080, container port, Service port and the `/healthz` probe together. Judge image size from `docker image ls` and `docker history`, and ship base image upgrades as separate changes.
 
 ---
 
@@ -310,19 +287,11 @@ Probes come in three types: readiness, liveness, and startup. When the readiness
 
 Resource requests and limits are worth filling in locally as well. Requests tell the scheduler the Pod's resource needs, and limits cap what the container may use; exceeding the memory limit may trigger OOM termination, and exceeding the CPU limit causes throttling. The values in the example are starting parameters and need to be adjusted based on actual container monitoring or load test results. Placing the site objects in a dedicated namespace, such as `site`, lets you view related objects with `kubectl get all -n site` and makes cleanup easier before deleting the cluster.
 
-<Flow
-  label="Release path from local build to cluster access"
-  caption="After images enter the nodes via a registry or import, the Deployment brings up Pods, the Service maintains stable backends, and Ingress forwards by Host and path; when using image import, the Push and Pull steps are replaced by a local import."
->
-  <FlowStep title="Build" note="Multi-stage build, producing dist and the runtime image" />
-  <FlowStep title="Push" note="Push to the local registry" tone="mint" />
-  <FlowStep title="Pull" note="Each node pulls image layers" />
-  <FlowStep title="Deploy" note="Deployment with two replicas, probes, and resource limits" tone="amber" />
-  <FlowStep title="Service" note="Stable ClusterIP and EndpointSlice" />
-  <FlowStep title="Ingress" note="Enters via serverlb, routed by Host and path" tone="amber" />
-</Flow>
+How images reach nodes and how requests reach Pods are two separate paths in k3d. Figure 4.1 draws the host Docker engine, the local registry, the k3d cluster and the Ingress, Service, EndpointSlice and two Pods in `namespace site` on one topology, with three common break points listed at the bottom.
 
-The diagram splits image delivery and in-cluster access into two segments. The first half addresses "how the image reaches the nodes," and the second half addresses "how requests reach the Pod"; when switching to `k3d image import` in Section 4.3, the Push and Pull steps are replaced by a local import, while the subsequent Deployment, Service, and Ingress relationships remain unchanged. A break in either segment shows up as an access failure, but at different points: if the image has not entered the nodes, the Pod fails to pull; if the Service has no backends, it returns 502 or 503; if the Ingress Host does not match, it returns 404 or falls through to the default backend.
+<DockerK3dClusterTopologyFigure lang="en" />
+
+In Figure 4.1, an image can be pushed to `localhost:5000` on the host and pulled by nodes from `k3d-registry.localhost:5000`, or imported directly with `k3d image import`; serverlb forwards host port 8080 to cluster port 80, Ingress matches `Host: app.localhost` and forwards to Service, and Service maintains EndpointSlice through the selector `app=site-web`. The three break points land on different objects: an image that never reaches the nodes fails the Pod pull, a selector or port mismatch leaves EndpointSlice empty and returns 502 or 503, and an Ingress Host mismatch returns 404 or the default backend.
 
 ---
 
@@ -853,6 +822,12 @@ The CI time account uses the same difference. Assuming 40 CI builds per day, eac
 | Multi-stage, dependency layer cache, local registry | Yes                  | 35 s                         | 25 MB                 | 0.12 GB (changed layer 2 MB)   | Requires maintaining the registry and cleaning layer cache |
 
 This table separates two kinds of optimization: dependency layer caching acts on build time, and registry layer reuse acts on cluster distribution; only when both are combined do you get both shorter builds and smaller daily transfer. The daily transfer for both image import and registry is estimated using the node count, release count, and changed-layer parameters from Section 7.1; if a project releases only once a day and has few nodes, the maintenance cost of a registry may exceed the transfer it saves, so it is safer to replace the parameters with your own measurements before judging.
+
+Figure 9.1 puts the four approaches on one ledger: dependency layer caching drops a single build from 125 to 35 seconds, and registry layer reuse cuts daily cluster transfer from 1.5 GB to 0.12 GB.
+
+<DockerK3dCostLedgerFigure lang="en" />
+
+Reading the two columns of Figure 9.1, a dependency-layer hit saves 90 seconds per build, or 1 hour across 40 builds a day; with registry reuse, daily transfer falls to 8% of the full pull, while `k3d image import` still transfers the full image.
 
 ### 9.3 Boundaries
 

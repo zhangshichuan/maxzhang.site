@@ -65,23 +65,11 @@ Messages use a parts structure containing at least four fragment types: `text`, 
 
 Message order is determined by the server sequence number. When the client sends, it first creates a temporary entry with `clientMessageId` and replaces it with the official `messageId` after server acknowledgment; temporary ids use a separate prefix to avoid colliding with server ids. During replacement, the scroll anchor is bound to a stable logical key, and scroll compensation is applied when entry height changes; otherwise the user sees the list jump. Attachment signed URLs have an expiry; the page does not expose object storage paths directly to users, and after expiry it calls a refresh endpoint to re-sign.
 
-<Layers
-  label="Four-layer structure of task page state"
-  caption="Sessions, tasks, steps, and underlying content are linked by id; upper layers do not copy lower-layer fields, and event updates land in the owning layer and then notify components subscribed to the corresponding id."
->
-  <Layer title="Session list" note="Title / unread / last activity" />
-  <Layer title="Task and snapshot" note="Status / plan version / snapshotSeq / cursor" tone="mint" />
-  <Layer title="Plan and steps" note="planVersion / index / status / duration" />
-  <Layer
-    title="Tools, messages, and attachments"
-    note="Parameter summary / parts / attachments and signed URLs"
-    tone="amber"
-  />
-</Layers>
+Figure 1.1 sets a message's parts next to the attachment upload states and the 20 MB preview threshold, and marks the temporary-entry swap on send.
 
----
+<AgentUiMessagePartsFigure lang="en" />
 
-The four-layer structure explains why the session list does not need to handle token-level updates: it reads only the aggregate fields of the session slice, while changes to tasks and steps stay within their own layers. The underlying data is the largest, so it relies more on summaries and on-demand details; replanning affects the plan and step layer, snapshot replacement updates the task and all layers below it in one go, and the session list remains independent.
+On the right of Figure 1.1, upload state is kept apart from message state, and a message references an attachment only after it is ready; attachments and tool results enter a message only as references, and because the underlying data is the largest, on-demand details and signed-URL refreshes stay out of the event stream. The session list reads only the aggregate fields of the session slice, so it does not need to handle token-level updates; replanning lands in the plan and step layer, snapshot replacement updates the task and every layer below it in one go, and the session list remains independent.
 
 ## 2. Event Normalization
 
@@ -95,18 +83,11 @@ WebSocket takes a different path: the client initiates an HTTP/1.1 request carry
 
 The envelope contains at least six fields: `id`, `seq`, `type`, `taskId`, `ts`, and `payload`. `id` is a globally unique string used for deduplication; `seq` is a monotonically increasing positive integer within a task, used for ordering, cursors, and gap detection; `type` is the domain event name; `taskId` determines routing and isolation; `ts` is the server-side millisecond timestamp, used for display; and `payload` holds the fields specific to that type. The server can put the type in the SSE `event` line or in the JSON `type` field; the client unifies it into the envelope before dispatching, and subsequent code no longer distinguishes the transport source.
 
-<Flow
-  label="Data path from transport frames to timeline components"
-  caption="The transport layer handles framing and connection state; normalization produces a unified envelope; the deduplication layer filters duplicates; the merge layer maintains entries by stable key; components subscribe to slices by id."
->
-  <FlowStep title="Transport framing" note="Raw SSE / WebSocket frames" />
-  <FlowStep title="Normalization" note="Validation / defaults / time units" tone="mint" />
-  <FlowStep title="Deduplication" note="event id / seq / cursor" />
-  <FlowStep title="Merging" note="Reduce entries by key" />
-  <FlowStep title="Component subscription" note="Fetch slices by id" tone="amber" />
-</Flow>
+Figure 2.1 draws the SSE, WebSocket, and polling ingresses entering one normalization layer and marks the six-field envelope, the bad-event branch, and the boundaries of deduplication, merging, and component subscription.
 
-Every arrow in the diagram is a testable contract. The transport layer parses strings or message frames into candidate objects, and parse failures go into a bad-event record; the normalization layer outputs only valid envelopes; the deduplication layer decides whether to drop, hold, or continue; the merge layer outputs stable entries; and the component layer never sees raw messages, so it cannot depend on temporary fields from any particular transport. The parser can be tested with the same set of raw samples across the SSE, WebSocket, and polling paths; when any channel changes its protocol, the change stops at the normalization boundary.
+<AgentUiEnvelopeNormalizeFigure lang="en" />
+
+Every arrow in Figure 2.1 is a testable contract: the transport layer parses strings or message frames into candidate objects, and parse failures go into a bad-event record; the normalization layer outputs only valid envelopes; the deduplication layer decides whether to drop, hold, or continue; the merge layer outputs stable entries; and the component layer never sees raw messages, so it cannot depend on temporary fields from any particular transport. The parser can be tested with the same set of raw samples across the SSE, WebSocket, and polling paths; when any channel changes its protocol, the change stops at the normalization boundary.
 
 ### 2.2 Event Types
 
@@ -424,6 +405,12 @@ Backoff parameters use a starting point of 1 second, multiply by 2 each time, a 
 | reconnecting | Transient connection failure                          | Reconnect after backoff                    | Connection succeeds or enters terminal state |
 | gap          | Cursor earlier than retention window or sequence jump | Buffer events, fetch snapshot              | Resume after snapshot lands                  |
 | closed       | Task terminal state, active close, or permanent error | Clean up connection, timers, and listeners | None (user must re-enter)                    |
+
+Figure 7.1 draws the five states, the backoff parameters, and every exit path in one state machine, so the states the UI reads can be checked against the controller's transitions in the table above.
+
+<AgentUiReconnectStateFigure lang="en" />
+
+In Figure 7.1, gap is the only state that must fetch a snapshot before returning to open, and closed has no outgoing edge; the UI only reads the current state and never decides inside components whether to reconnect.
 
 The parser that reads SSE frames must follow the standard event-stream ABNF: ignore a leading BOM, split lines on CRLF, LF, or a lone CR, handle colon comments, multi-line `data`, an optional single leading space, an `id` containing no U+0000, and a `retry` field consisting only of ASCII digits[3]. The implementation below parses the byte stream into raw frames and passes frames and valid reconnection hints to the upper layer via callbacks; it is not responsible for the state machine—cursor updates and reconnection are handled by the upper-layer controller.
 
