@@ -11,6 +11,7 @@ import '@/src/styles/design-system.css'
 import '@/src/styles/instrument.css'
 import '@/src/styles/instrument-pages.css'
 import '@/src/styles/mdx.css'
+import '@/src/styles/attention-figures.css'
 import '@/src/styles/mdx-motion.css'
 import '@/src/styles/mdx-instruments.css'
 import '@/src/styles/seo-hubs.css'
@@ -46,7 +47,7 @@ export const Route = createRootRoute({
         name: 'viewport',
         content: 'width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content',
       },
-      { name: 'theme-color', content: '#0a0e11' },
+      { name: 'theme-color', content: '#000000' },
       { name: 'color-scheme', content: 'dark light' },
       { name: 'robots', content: 'noindex, nofollow' },
     ],
@@ -84,7 +85,7 @@ function RootDocument({ children }: { children: React.ReactNode }) {
     const meta = document.querySelector('meta[name="theme-color"]')
     if (!meta) return
     const theme = document.documentElement.dataset.theme
-    meta.setAttribute('content', theme === 'light' ? '#ffffff' : '#0a0e11')
+    meta.setAttribute('content', theme === 'light' ? '#ffffff' : '#000000')
   }, [locale])
 
   return (

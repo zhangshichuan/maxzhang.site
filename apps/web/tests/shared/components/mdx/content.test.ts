@@ -129,4 +129,32 @@ describe('MDX content components', () => {
     const internal = render(h(LinkCard, { href: '/zh/posts/next', title: 'Next' }))
     expect(internal).not.toContain('target="_blank"')
   })
+
+  it('renders the attention article figures in both languages without invalid numbers', async () => {
+    const figures = await import('@/src/shared/components/mdx/attention-figures')
+    const names = [
+      'AttnSequenceFigure',
+      'AttnArchitectureFigure',
+      'AttnQkvFigure',
+      'AttnMultiHeadFigure',
+      'AttnPositionFigure',
+      'AttnBlockFigure',
+      'AttnMaskFigure',
+      'AttnTrainInferFigure',
+      'AttnComplexityFigure',
+      'AttnRoutesFigure',
+      'AttnTimelineFigure',
+      'AttnFlywheelFigure',
+    ] as const
+
+    for (const name of names) {
+      for (const lang of ['zh', 'en'] as const) {
+        const html = render(h(figures[name], { lang }))
+        expect(html, `${name}/${lang}`).toContain('class="attn-fig"')
+        expect(html, `${name}/${lang}`).toContain('<figcaption')
+        expect(html, `${name}/${lang}`).not.toContain('NaN')
+        expect(html, `${name}/${lang}`).not.toContain('undefined')
+      }
+    }
+  })
 })

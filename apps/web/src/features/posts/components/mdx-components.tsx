@@ -6,6 +6,20 @@ import {
   SignalFusionAnimation,
 } from '@/src/shared/components/mdx/article-animations'
 import {
+  AttnArchitectureFigure,
+  AttnBlockFigure,
+  AttnComplexityFigure,
+  AttnFlywheelFigure,
+  AttnMaskFigure,
+  AttnMultiHeadFigure,
+  AttnPositionFigure,
+  AttnQkvFigure,
+  AttnRoutesFigure,
+  AttnSequenceFigure,
+  AttnTimelineFigure,
+  AttnTrainInferFigure,
+} from '@/src/shared/components/mdx/attention-figures'
+import {
   After,
   AgentTrace,
   Bar,
@@ -129,6 +143,18 @@ function ScrollTable(props: React.ComponentPropsWithoutRef<'table'>) {
  */
 export const mdxComponents = {
   ArticleFlow,
+  AttnArchitectureFigure,
+  AttnBlockFigure,
+  AttnComplexityFigure,
+  AttnFlywheelFigure,
+  AttnMaskFigure,
+  AttnMultiHeadFigure,
+  AttnPositionFigure,
+  AttnQkvFigure,
+  AttnRoutesFigure,
+  AttnSequenceFigure,
+  AttnTimelineFigure,
+  AttnTrainInferFigure,
   ArticleLayers,
   ArticleLoop,
   After,

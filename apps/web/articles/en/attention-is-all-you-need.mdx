@@ -1,0 +1,859 @@
+---
+title: 'Attention Is All You Need: The Transformer’s Mechanism, Evolution, and Industrial Lineage'
+summary: 'Starting from how a machine reads a sentence, this article first fills in the prerequisites—tokens, vectors, matrix multiplication, softmax, gradients, and autoregressive generation—then takes apart the formulas, tensor shapes, and training process of the 2017 paper Attention Is All You Need, explaining why self-attention could replace recurrence and convolution; it follows the nine-year story of how the Transformer branched into BERT, GPT, and T5, reshaped Google, OpenAI, Anthropic, Meta, Microsoft, Amazon, xAI, Mistral, and China’s DeepSeek, Qwen, Kimi, GLM, MiniMax, ByteDance, Baidu, Tencent, and Huawei, and created the compute, energy, and application economy of 2026, with a candid look at scaling laws, long context, hybrid architectures, copyright disputes, and what “the greatest paper of the century” can and cannot mean.'
+category: 'AI'
+tags: ['Transformer', 'Attention Mechanism', 'Large Language Models', 'AI Industry', 'Technology History']
+author: 'Max Zhang'
+date: '2026-12-21'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+On June 12, 2017, eight researchers whose names the paper declares to be in “random order” posted an eight-page manuscript to arXiv with a title of five words: _Attention Is All You Need_. The paper proposed a sequence-transduction architecture called the Transformer, removed recurrent and convolutional networks entirely, and kept only attention and feed-forward layers. On the WMT 2014 English-to-German and English-to-French translation tasks it set new records: 28.4 BLEU on English-to-German, more than two points above the previous best results including ensembles, at a training cost of twelve hours to three and a half days on eight NVIDIA P100 GPUs[1][2].
+
+The part of the paper that gets cited most is its architecture diagram: it turned sequence modeling from computing one word after another into computing the whole sequence in parallel, reduced the path between any two positions to a constant number of steps, and relied only on matrix multiplication. Over the following nine years the same structure was scaled with more data and compute. Language models such as GPT and BERT, vision systems, speech recognizers, protein-structure predictors, and recommendation systems all use variants of attention plus feed-forward layers. Calling it “the greatest paper of this century” is a value judgment. The sections below first describe what the paper does and does not contain, then examine which later results can reasonably be attributed to it.
+
+<Takeaways>
+
+- The Transformer’s main trade-off was to remove recurrence and convolution, keeping attention, feed-forward layers, residual connections, and positional encoding; attention itself predates the paper, and the contribution is the combination and its training recipe.
+- The same backbone later split into three routes: encoder-only models such as BERT for understanding and embeddings, decoder-only models such as GPT as the backbone of general-purpose generation, and encoder-decoder models such as T5 for translation and structured transformation.
+- By 2026, competition had shifted toward practical delivery on coding and long-horizon agent tasks. OpenAI, Anthropic, and Google lead on closed models, while DeepSeek, Qwen, Kimi, GLM, MiniMax, and other Chinese teams have brought open-weight models close to the frontier.
+- “Greatest” is a retrospective judgment. Attention, word embeddings, and GPU computing all predate the paper; the Transformer’s contribution is a combination that can be scaled with data and compute.
+
+</Takeaways>
+
+The article has three parts: a close reading of the paper’s mechanism and results, a review of nine years of architectural evolution, and an account of the industry around models, compute, energy, and applications. Each part tries to separate what the original paper supports, what later work added, and what remains a judgment.
+
+Chapters 1 to 3 cover the problems before 2017, the paper itself, and what it left out. Chapters 4 and 5 explain why the Transformer became dominant and how the BERT, GPT, and T5 routes diverged. Chapters 6 to 10 move through American companies, Chinese companies, multimodal and scientific applications, compute and energy, and business models at the application layer. Chapters 11 and 12 discuss limits, alternative architectures, and conclusions.
+
+Reading this article does not assume a prior machine-learning course. Chapter 1 opens with plain-language explanations of the five concepts that recur throughout—tokens, vectors and matrix multiplication, softmax, gradients, and autoregressive generation—and other terms receive a short definition the first time they appear. Each section of Chapter 2 states what problem it addresses before giving formulas and numbers; the collapsible “hand calculation” blocks are optional checks that can be skipped without losing the thread. From Chapter 6 onward the article turns to companies, compute, and applications and reads like ordinary industry analysis, with no need to return to the formulas.
+
+---
+
+## 1. Before the Transformer: Three Bottlenecks of Sequence Modeling
+
+Before the Transformer, sequence modeling relied mainly on recurrent networks and convolutional networks. Language, speech, code, and time series have order, dependencies of varying length, and sometimes long-range relationships; both families of models had clear limits when handling such data.
+
+Before turning to RNNs and convolutions, it helps to fix the terms that recur throughout. Text is split into tokens before it enters a model, and each token corresponds to a list of numbers called a vector or an embedding. Most computation inside the model arranges vectors into matrices and multiplies matrices; training compares predictions with the right answers and works out how to distribute the error across parameters. The five basic concepts are collected here once, and they will be explained again where they are used.
+
+<Details title="Before we begin: five basic concepts in plain language">
+
+**Tokens and token vectors.** The unit a model reads and writes is a token, which may be a single character, a common word, or part of a word. Each token has an index in the vocabulary, and the model looks up that index to retrieve a vector—for example, an ordered list of 512 decimal numbers. No single dimension has a human-readable meaning, but the closer two vectors point in the same direction, the closer their usage tends to be.
+
+**Vectors, matrices, and dot products.** A dot product multiplies the corresponding entries of two equal-length vectors and adds the products, producing a single number; it tends to be large when the two vectors point in similar directions. A matrix can be viewed as a row of vectors. An n×512 matrix multiplied by a 512×64 matrix yields an n×64 matrix whose rows are the original rows transformed by the same linear map. GPUs are built for exactly this kind of mass of independent multiply-add operations.
+
+**Softmax.** Given a row of scores of any size, take the exponential of each score and divide by the sum of all the exponentials; the result is a set of weights between 0 and 1 that sum to 1. The wider the gap between scores, the more weight the largest entry receives; when all scores are equal, the weights are spread evenly.
+
+**Loss, gradients, and backpropagation.** During training the model produces a set of probabilities for “which token comes next.” The lower the probability assigned to the correct token, the larger the loss. A gradient says how much changing each parameter in a given direction would reduce the loss; backpropagation is the algorithm that computes these gradients layer by layer from the output backward; the learning rate sets the step size of each parameter update.
+
+**Autoregressive generation.** Generate one token, append it to the end of the existing text, then generate the next, until the model emits a stop token. The original paper’s decoder and every later GPT-style model generate text this way.
+
+</Details>
+
+### 1.1 Recurrent Networks: Time Written into the Computation Graph
+
+An RNN works like reading while writing a running summary: after the first word it records an initial summary, and when the next word arrives it combines the previous summary with the current word into an updated one, continuing to the end. This continuously updated summary is the hidden state, written `h_t`; by the last word it holds what has been read so far and can be used to predict the next word or generate a translation.
+
+A recurrent neural network (RNN) reads a sequence from left to right, one token at a time, updating its internal state after every token. In symbols, the hidden state `h_t` at step `t` is determined jointly by the previous state `h_{t-1}` and the current input `x_t`. The long short-term memory network (LSTM), introduced in 1997, added gating so that information could travel more reliably along a cell-state path, and for nearly two decades it was the standard component in machine translation and speech recognition[3]. Gates can be thought of as a few switches that decide which parts of the old summary to keep and which new information to write in, letting important information pass along a more stable channel.
+
+Unrolling time into the computation graph has a structural consequence: step t cannot begin until step t-1 has finished. A fifty-word sentence imposes a chain of at least fifty sequential operations during training; longer sequences mean longer chains. A GPU has thousands of cores designed to perform many independent matrix multiplications at once, yet an RNN can only parallelize within each time step. Its arithmetic units sit idle across the time dimension.
+
+Long-range dependencies are the second problem. For information to travel from token 1 to token 50, it must pass through forty-nine state transformations, and during training the error signal must travel back along the same chain. Backpropagation starts from the error at the output and works backward through the computation to find each parameter’s effect on the error; the longer the chain, the more each step multiplies the signal by another set of numbers, and repeated multiplication can make the gradient extremely small (vanishing gradients) or extremely large (exploding gradients). LSTM gates mitigate vanishing gradients but do not remove the path length itself; this does not mean an LSTM simply cannot remember distant words, only that learning and transmitting information over long distances becomes more costly with distance. Language is full of long-distance constraints: a subject separated from its verb by a relative clause, a pronoun referring to a name dozens of tokens earlier, matching brackets and quotation marks. The longer the path, the harder those constraints are to learn.
+
+### 1.2 The Convolutional Route and the Prehistory of Attention
+
+A convolution can be understood as sliding a small window of fixed width from left to right over a sentence: at each position, the neighboring positions inside the window are multiplied by a set of weights and summed into a new representation. Stack enough layers and later layers see progressively wider ranges. Local collocations such as “eat / meal” or “data / base” are handled efficiently by such windows, but two positions at opposite ends of a sentence need enough layers for information to relay from one to the other.
+
+A second route processed sequences with convolutional neural networks. Around 2017, ByteNet and ConvS2S stacked one-dimensional convolutions into encoders and decoders, computing every position in parallel and achieving far better hardware utilization than RNNs[4]. The price was a limited receptive field: for two distant positions to exchange information, many convolutional layers are needed, or dilated convolutions to expand the field exponentially. In ConvS2S the path length between any two positions grows linearly with distance, and in ByteNet logarithmically. Parallelism was solved; constant-length long-range paths were not.
+
+Attention itself predates the Transformer. In 2014, Bahdanau, Cho, and Bengio introduced attention to neural machine translation: instead of compressing the entire source sentence into one fixed-length vector, the decoder scores every source position when generating each target word and takes a weighted sum as context[5]. This eased the information bottleneck of the encoder-decoder design: when translating a particular word, the decoder can look back at each position in the source, decide from its current need which words to focus on, and mix what it sees into its current state in proportion to the weights. In those systems attention was an added module on an RNN encoder-decoder; the recurrent structure was still the backbone.
+
+The paper’s own footnote records how the work began: Jakob Uszkoreit proposed replacing RNNs with self-attention and started the effort to evaluate the idea; Noam Shazeer proposed scaled dot-product attention, multi-head attention, and the parameter-free positional representation; Ashish Vaswani and Illia Polosukhin designed and implemented the first Transformer models. The author order was randomized; the project depended on Google’s engineering environment, with the goal of escaping the recurrence bottleneck and an internal framework (Tensor2Tensor) that could test the idea at scale.
+
+### 1.3 The Machine Translation Race and the Compute Inflection
+
+From 2014 to 2017, neural machine translation boomed. WMT held annual shared translation tasks judged by BLEU, and in 2016 Google’s GNMT combined RNN encoder-decoders, attention, and reinforcement learning to take a large lead on English-German and English-French; ConvS2S soon caught up with pure convolutions. The race seemed to be only about how much attention to add to an RNN or how many convolutional layers to stack.
+
+At the same time, GPUs and deep learning frameworks were maturing. After AlexNet in 2012, GPUs became general-purpose matrix-multiplication accelerators; as models and datasets grew, whether a computation graph could be parallelized directly determined how much compute turned into better results. The Transformer fit that condition: token order came from positional encodings, interactions between positions came from attention matrices, and every operation could be written as a large matrix multiplication. The abstract’s phrase “dispensing with recurrence and convolutions entirely” addressed the training-efficiency bottleneck of the time rather than only an architectural preference.
+
+Putting the three structures side by side (Figure 1.1): an RNN hands information along a chain, a CNN widens its view layer by layer, and self-attention connects any two positions directly. The differences come down to parallelism, path length, and the n² cost of attention.
+
+<AttnSequenceFigure lang="en" />
+
+---
+
+## 2. Reading the Paper: Every Part of Attention Is All You Need
+
+Now back to the paper itself. Its eight pages of main text, plus appendices, are unusually clear: define the encoder-decoder stack, define scaled dot-product and multi-head attention, add positional encodings for order, then explain why self-attention beats recurrence and convolution for sequence modeling. This chapter follows the paper’s own order, takes each part apart, and adds small examples you can calculate by hand.
+
+### 2.1 The Overall Architecture: Encoder, Decoder, and Autoregressive Generation
+
+Before reading this chapter, it helps to hold one overall picture in mind: the original Transformer is like two machines joined together. The encoder reads the whole input sentence once and produces a context-bearing representation for each word—think of these as the “notes” taken after reading. The decoder holds those notes, glances at the part it has already written, and writes the translation one word at a time. The attention, multi-head, positional-encoding, feed-forward, and residual parts discussed below all exist to make this reading and writing more accurate and easier to train.
+
+The Transformer keeps the then-standard encoder-decoder skeleton. The encoder maps an input sequence x₁…xₙ into a sequence of continuous representations z₁…zₙ; the decoder, given z and the already generated prefix `y_{i-1}`, predicts the next symbol yᵢ one step at a time. This autoregressive generation scheme survives in every GPT-style model today: predict one token, append it to the input, predict the next. Take translation as an example: given an English input, the decoder first outputs the first French word, appends it to the end of the generated sequence, then predicts the second word from it, and continues until it outputs a period or an end token.
+
+<Flow label="The Transformer data flow from tokens to the next token" caption="The encoder reads the whole input at once; at each step the decoder sees only the prefix it has already generated and reads the encoder output through cross-attention.">
+
+<FlowStep
+  title="Embedding + positional encoding"
+  note="Each token becomes a 512-dimensional vector plus order information"
+/>
+<FlowStep
+  title="Encoder × 6"
+  note="Self-attention + feed-forward; every position sees the whole sentence"
+  tone="mint"
+/>
+<FlowStep title="Decoder × 6" note="Masked self-attention + cross-attention + feed-forward" tone="amber" />
+<FlowStep title="Linear + Softmax" note="Map the 512-dimensional output to a distribution over the vocabulary" />
+<FlowStep title="Next token" note="Pick a candidate and append it to the output prefix" />
+
+</Flow>
+
+The flow chart above unfolds into a complete translation pass. The input sentence is split into tokens; each token is looked up to obtain a 512-dimensional vector (its embedding), and a positional encoding is added to record its position. This sequence of vectors enters six encoder layers; each layer first runs self-attention so that every word can consult other words in the input, then processes each position through a feed-forward network, and the top layer’s output is the encoder representation z. The decoder starts from a beginning-of-sequence token. At each step it first uses masked self-attention (looking only at what has been written so far, as Section 2.7 explains the mask) to inspect its own output, then uses cross-attention (the decoder consulting the encoder’s notes) to read the encoder output, passes the result through a feed-forward network and a linear layer (which turns the 512-dimensional vector into scores over the vocabulary) to compute a probability for every word in the vocabulary, and picks the next word to append. The loop holds in both training and inference; the difference is that during training the correct answer is known and all positions can be computed in parallel, while inference can only generate word by word.
+
+Encoder and decoder each stack N=6 identical layers, with model width d_model=512. Each encoder layer has two sub-layers: multi-head self-attention and a position-wise feed-forward network. Every sub-layer is wrapped in a residual connection followed by layer normalization, written LayerNorm(x + Sublayer(x)). So that residual additions have matching dimensions, every sub-layer and the embedding layers output 512-dimensional vectors. Residual connections and layer normalization are the two auxiliary structures that keep deep networks trainable; Section 2.6 details how they work.
+
+The decoder adds a third sub-layer between masked self-attention and the feed-forward network: encoder-decoder attention, also called cross-attention. Its queries come from the previous decoder layer, while its keys and values come from the encoder output. This is the direct descendant of Bahdanau’s 2014 attention inside the Transformer.
+
+Figure 2.1 expands both halves into a complete architecture diagram, labeling every sub-layer, the residual paths, and the tensor shapes.
+
+<AttnArchitectureFigure lang="en" />
+
+### 2.2 Starting from Q, K, V: One Attention Calculation You Can Do by Hand
+
+The paper defines attention in one sentence: map a query and a set of key-value pairs to an output, where the output is a weighted sum of the values and the weight assigned to each value is a compatibility function of the query with the corresponding key[1]. The most useful everyday analogy for queries, keys, and values is a dictionary or a library catalog:
+
+- **Query**: what you are looking for, for example “what does this animal like to eat.”
+- **Key**: the label on each catalog card, for example “feline,” “diet,” or “habitat.”
+- **Value**: the actual content behind that card.
+
+The query is compared with every key to produce a relevance score; all scores are normalized into weights; the values are mixed according to those weights to produce the result of this query. Crucially, queries, keys, and values are not hand-defined. They are projections of the same input through three trainable matrices: multiply the input matrix X by W^Q to get Q, by W^K to get K, and by W^V to get V. The model learns what each token should ask with, what it should be retrieved by, and what content it should offer when selected.
+
+“Similarity” here means whether the information on the two sides matches, not whether two words are synonyms. In “kitten chased mouse,” for instance, when the model processes “chased” it needs to know who performed the action and who received it, so the keys of “kitten” and “mouse” get higher scores from the query of “chased”; when it processes “kitten,” it cares more about which animal this is and what it is doing, and the weights shift to another set. None of these weights is hand-written; the three projection matrices are adjusted during training until each position produces the queries, keys, and values it needs.
+
+The scoring function the paper chose is the dot product, divided by the square root of d_k, followed by a row-wise softmax:
+
+```text
+Attention(Q, K, V) = softmax(Q Kᵀ / √d_k) V
+```
+
+Here d_k is the key dimension of each head and d_v is the value dimension; in the base model both are 64, so the scores are divided by √64.
+
+Consider the shapes. A sentence has n tokens, each represented as a 512-dimensional vector, so X is n×512. W^Q, W^K, and W^V project 512 dimensions down to 64 dimensions per head, giving Q, K, and V of shape n×64. Kᵀ is the transpose of K, turning its rows into columns, so that row i of Q and row j of K can be dotted: row i of Q times column j of Kᵀ is exactly the dot product of the two rows. Q Kᵀ is therefore an n×n score matrix; entry (i, j) says how much position i should attend to position j. After dividing by √64 and applying row-wise softmax, we have an n×n matrix of attention weights, which multiplies the n×64 matrix V to produce an n×64 output. Every output position is a weighted average of all value vectors.
+
+Here is an illustrative example. Suppose the sequence contains only three tokens—“kitten / chased / mouse”—and the model is processing the position “chased.” Its attention weights might be 0.55 for kitten, 0.15 for chased, and 0.30 for mouse. The new representation of “chased” is then a mixture of the three value vectors in those proportions, and the weights always sum to one. Change the sentence to “it / chased / mouse” or “kitten / ate / fish” and the distribution shifts with context. A word’s representation no longer contains only itself; it carries whatever the rest of the sentence makes relevant.
+
+<Details title="A hand calculation: attention over three tokens in two dimensions">
+
+A real head has 64 dimensions; here the dimension is reduced to 2 so the arithmetic can be checked on a calculator. Suppose that while processing “chased,” its query vector is q = (2, 1); the keys of the three words are kitten k₁ = (2, 0), chased k₂ = (1, 1), and mouse k₃ = (0, 1); and the corresponding values are kitten v₁ = (1, 0), chased v₂ = (0, 1), and mouse v₃ = (1, 1).
+
+1. Dot-product scores: q·k₁ = 2×2 + 1×0 = 4, q·k₂ = 2×1 + 1×1 = 3, q·k₃ = 2×0 + 1×1 = 1.
+2. Divide by √d_k = √2 ≈ 1.41: the three scores become 2.83, 2.12, 0.71.
+3. Exponentiate and normalize: e^2.83 ≈ 16.9, e^2.12 ≈ 8.3, e^0.71 ≈ 2.03, with a sum of about 27.27; the softmax weights are 0.62, 0.31, 0.07.
+4. Mix the value vectors by weight: 0.62×(1, 0) + 0.31×(0, 1) + 0.07×(1, 1) = (0.69, 0.38).
+
+This is the new representation of “chased” at this layer: its first dimension comes mainly from “kitten,” and its second from a mixture of “chased” and “mouse.” Change q, k, and v and the weights and output change with them; a real model does not specify these vectors directly—it learns the three projection matrices so that each position’s queries, keys, and values become useful over training.
+
+</Details>
+
+The hand calculation above is drawn as a pipeline in Figure 2.2: scoring, scaling plus softmax, and the weighted sum from left to right.
+
+<AttnQkvFigure lang="en" />
+
+### 2.3 Why Divide by √d_k: Variance, Softmax, and Gradients
+
+To understand the scaling, start with what softmax does. It turns a row of scores into a row of proportions: take the exponential of each score, then divide by the sum of all exponentials. When the scores are close together, the resulting proportions are fairly even; when the scores spread apart, the proportions concentrate on the largest one. For example, with three scores [1.25, 0, 0], softmax gives roughly [0.64, 0.18, 0.18]; change the first score to 10 and the weights become [0.9999, 0.00005, 0.00005], with almost all information coming from a single position.
+
+Dot-product scores tend to fall into the second case. The paper gives a probabilistic estimate: if each component of the query q and the key k is an independent random variable with mean 0 and variance 1, then the dot product q·k = Σ qᵢkᵢ has mean 0 and variance d_k. At d_k=64 the standard deviation of the dot product is about 8, so scores easily reach ±20 or more; fed into softmax, the largest entry takes nearly all the weight and the output approaches selecting a single position.
+
+This saturation slows learning. Where the absolute values of the scores are large, the softmax curve is flat: a small change in the input barely changes the output, and as backpropagation passes through this region the gradient also approaches zero, so the model struggles to adjust the queries and keys of different positions in response to the error. Dividing by √d_k brings the variance of the dot products back near 1, so most scores fall in the range where softmax changes sensitively and the weights can still keep adjustable differences.
+
+<Details title="Derivation: why the dot-product variance is d_k">
+
+Suppose each pair of components q_i and k_i is independent, with mean 0 and variance 1. The product q_i k_i has mean 0 and variance E[q_i² k_i²] − 0 = E[q_i²]E[k_i²] = 1. The dot product q·k is the sum of d_k such products, and the variance of a sum of independent random variables is the sum of their variances, so the dot product has variance d_k and standard deviation √d_k. Dividing by √d_k scales the standard deviation back to 1. The components of a real model do not strictly satisfy the independent-and-identically-distributed assumption; the derivation is an order-of-magnitude argument.
+
+</Details>
+
+The paper also compares additive attention with dot-product attention: for small d_k the two perform similarly; when d_k grows without scaling, dot-product attention does worse than additive attention, and the paper suspects the reason is exactly that large dot products push softmax into regions where gradients are tiny. Scaled dot-product attention remains faster and more memory-efficient because it can be written directly as highly optimized matrix multiplication[1].
+
+### 2.4 Multi-Head Attention: Looking in Several Representation Subspaces at Once
+
+Multi-head attention addresses the problem that one set of weights is not enough. In the example above, when processing “chased,” the position needs to know who performed the action, who received it, and whether it is the predicate of the sentence; a position may also need to resolve a pronoun, check subject–verb agreement, or attach a modifier. A single weight distribution compresses all these relations into one proportion, letting them interfere. Multi-head attention addresses this directly: project the 512-dimensional queries, keys, and values with h=8 different learned projection matrices into 64 dimensions each, run scaled dot-product attention independently in every head, obtain eight 64-dimensional outputs, concatenate them back to 512 dimensions, and multiply by an output projection W^O:
+
+```text
+head_i = Attention(Q W_i^Q, K W_i^K, V W_i^V)
+MultiHead(Q, K, V) = Concat(head_1, ..., head_h) W^O
+```
+
+Spelled out in shapes: the 512-dimensional input is multiplied by eight 512×64 projection matrices to give eight sets of 64-dimensional queries, keys, and values; each head runs attention independently and produces a 64-dimensional output; the eight outputs are concatenated back to 512 dimensions and mixed by a 512×512 matrix W^O. This barely adds computation: each head is only one eighth of the full width, so the 512×512 projections become eight 512×64 projections while the parameter count stays 4×512², and eight heads in parallel cost about as much as one full 512-dimensional head. What the model gains is eight independent attention distributions that can focus on different relations.
+
+Figure 2.3 traces this path from the 512-dimensional input into eight heads and back to a 512-dimensional output.
+
+<AttnMultiHeadFigure lang="en" />
+
+The paper’s appendix visualizes different heads learning different behaviors: some attend mostly to adjacent words, some track syntactic structure, and some link a verb to its object or a distant subject.
+
+<Callout type="note" title="Attention weights are clues, not explanations">
+  Drawing attention weights as a heatmap is intuitive, but inferring “why the model answered this way” from a weight map
+  requires care. Weights only describe how information is mixed; the same output often comes from several heads,
+  residual branches, and feed-forward layers combined. A single heatmap can therefore oversimplify model behavior.
+</Callout>
+
+### 2.5 Positional Encoding: How an Order-Blind Network Knows What Comes First
+
+Self-attention has a property that is easy to miss: by itself it does not care about word order. Shuffle the input words and, as long as the output is shuffled the same way, the weights each word computes and the mixtures it receives do not change. A quick check: “dog bites man” and “man bites dog” contain exactly the same three words, so the set of attention outputs is the same, yet the two sentences mean entirely different things. This permutation equivariance is an advantage when only the set of words matters, but for language it leaves out essential information.
+
+The Transformer’s fix is to add positional encodings at the input. A positional encoding has the same 512 dimensions as a token embedding, so the two can be summed elementwise: the token embedding says what the token is, the positional encoding adds where it sits in the sequence, and the sum is fed into the network. The paper chooses fixed sine and cosine functions at different frequencies:
+
+```text
+PE(pos, 2i)   = sin(pos / 10000^(2i / d_model))
+PE(pos, 2i+1) = cos(pos / 10000^(2i / d_model))
+```
+
+Here pos is the position and i is the dimension index. Think of it as giving each position a card encoded by several waveforms: dimension 0 uses a fast-changing wave, later dimensions use progressively slower ones, and different positions sample different combinations of values from these waves. Wavelengths form a geometric progression from 2π to 10000·2π: low dimensions oscillate quickly and distinguish nearby positions, while high dimensions change slowly and encode coarser distances. Each position’s encoding is a sample of sinusoids at many frequencies, with high-frequency phases advancing further for later positions. By the sum-of-angles identities, shifting a position by a fixed offset k can be written as a linear transformation of the original encoding, which makes relative positions easier to learn. Because the functions are fixed, they could in principle extrapolate beyond the lengths seen in training. The authors also tried learned positional embeddings and found nearly identical results; the sinusoidal version was kept for its potential to extrapolate.
+
+Figure 2.4 plots the formula directly as a heatmap, making the different speeds across dimensions visible at a glance.
+
+<AttnPositionFigure lang="en" />
+
+<Details title="A hand calculation: position encodings for 0, 1, 2 with four dimensions">
+
+Shrink d_model to 4, so i takes the values 0 and 1. For i=0 the denominator is 10000⁰=1 and the waves are sin(pos) and cos(pos); for i=1 the denominator is 10000^(2/4)=100, and the waves become sin(pos/100) and cos(pos/100), which change much more slowly. Substituting the first three positions gives:
+
+| Position pos | Dim 0: sin(pos) | Dim 1: cos(pos) | Dim 2: sin(pos/100) | Dim 3: cos(pos/100) |
+| ------------ | --------------- | --------------- | ------------------- | ------------------- |
+| 0            | 0.00            | 1.00            | 0.00                | 1.00                |
+| 1            | 0.84            | 0.54            | 0.01                | 1.00                |
+| 2            | 0.91            | -0.42           | 0.02                | 1.00                |
+
+Each position receives a different set of numbers. The real model has d_model=512, which gives 256 such sine-cosine pairs with frequencies spread from fast to slow, enough to distinguish long sequences. The numbers in the table can be checked with a calculator.
+
+</Details>
+
+Learned absolute positions, relative position biases, and rotary position embeddings (RoPE) followed later; improvements to positional representations became part of long-context work, which Chapter 4 discusses.
+
+### 2.6 Residuals, LayerNorm, and FFN
+
+Attention moves information between positions; the feed-forward network (FFN) transforms each position on its own. The FFN applies the same two linear transformations with a ReLU in between to every position independently:
+
+```text
+FFN(x) = max(0, x W₁ + b₁) W₂ + b₂
+```
+
+In the formula, W₁ and W₂ are the two weight matrices and b₁ and b₂ are bias terms; max(0, ·) is ReLU: it outputs 0 when its input is negative and passes the input through unchanged when it is positive. This simple bend gives the network nonlinearity; without it, stacking several matrix multiplications would still be equivalent to a single matrix multiplication, and the network could hardly express complex relations.
+
+In the base model, input and output are 512-dimensional and the hidden layer is 2048-dimensional: an expand–activate–contract transformation. The intermediate layer is widened to leave more room for combined features at each position—a 512×2048 matrix first expands the vector to 2048 dimensions, ReLU is applied, and a 2048×512 matrix contracts it back to 512. The paper describes it as two convolutions with kernel size one. Later work often pictures the FFN as a key-value memory: attention routes and mixes information, while the FFN supplies non-linear memory and transformation at each position. Both are indispensable. A common misconception is that “the Transformer is just attention”; in parameter count, the FFN dominates, and every token passes fully through it in every layer. The same FFN parameters are shared across all positions, like one uniform processing step applied to every word.
+
+Residual connections and layer normalization make deep stacks trainable. A residual connection adds each sub-layer’s input unchanged to the sub-layer’s output: x + Sublayer(x). Even if a sub-layer is poorly learned and its output is close to zero, the original information still travels forward along this identity shortcut, and during backpropagation gradients can bypass the sub-layer and flow straight back, which makes stacks of dozens of layers easier to optimize.
+
+Layer normalization standardizes each token’s own 512-dimensional vector: it subtracts the mean of those 512 numbers, divides by their standard deviation, and then multiplies by a learned scale and adds a learned shift. It stabilizes the numerical range at each position and is independent of batch size. The original paper uses the post-LN order—compute sub-layer, add residual, then normalize. Later models such as GPT-2 switched to pre-LN—normalize first, then enter the sub-layer—which trains more stably at scale and became standard.
+
+Figure 2.5 brings together the two transformations inside one encoder layer, the two residual paths, and the FFN dimension change.
+
+<AttnBlockFigure lang="en" />
+
+### 2.7 Masks, Cross-Attention, and the Training Recipe
+
+Decoder self-attention must be causal: predicting token i may use only token i and earlier positions, never the future answer. This is implemented by filling the upper triangle of the Q Kᵀ score matrix with negative infinity; softmax then assigns those positions zero weight. Together with shifting the output embedding right by one position, the mask guarantees that each prediction depends only on earlier outputs. The encoder has no such restriction and sees the entire input; cross-attention lets every decoder position read the full encoder output.
+
+More concretely: during training the decoder input is the correct translation shifted right by one position, so position 3 already holds the first two correct words. The mask sets to negative infinity the cells in the score matrix that would let position 3 see positions 4 and 5, and after softmax those weights become 0. All positions can therefore be computed at the same time during training without seeing the answers in advance; the mask and the shift work as a pair so that each position’s prediction depends only on earlier outputs. In cross-attention, the queries come from the decoder’s current state and the keys and values come from the encoder output: each time the decoder writes a word, it takes what it is trying to write and looks up every position of the source.
+
+Figure 2.6 draws this mask as a lower-triangular matrix for five tokens.
+
+<AttnMaskFigure lang="en" />
+
+The training recipe later became a common set of defaults for large models. On a first reading the specific numbers below can be skipped; it is enough to know what each setting controls, and to come back when reproducing the paper or writing code. The paper uses about 4.5 million sentence pairs from WMT 2014 English-German with a shared BPE vocabulary of about 37,000 tokens, and 36 million sentence pairs from English-French with 32,000 word-pieces. BPE and word-piece are both common ways of splitting text into subword tokens, so an unseen word can be broken into smaller pieces. Each batch contains roughly 25,000 source tokens and 25,000 target tokens. The optimizer is Adam with β₁=0.9, β₂=0.98, ε=10⁻⁹; the learning rate warms up linearly for 4,000 steps and then decays with the inverse square root of the step count. Regularization includes dropout on sub-layer outputs and embedding sums (0.1 for the base model, 0.3 for the big model) and label smoothing (0.1). Decoding uses beam search with beam size 4 and length penalty α=0.6. The base model trains for 100,000 steps, about 0.4 seconds per step, roughly 12 hours on eight P100s; the big model trains for 300,000 steps at about 1 second per step, 3.5 days[1].
+
+These terms can be read by what they do. The data determines how many sentences the model has seen. The optimizer and learning rate determine how the parameters are adjusted at each step: warmup lets the step size grow gradually at the start of training, and the later decay makes convergence steadier. Dropout randomly sets some intermediate values to zero during training so the model does not simply memorize the training set. Label smoothing replaces the target “probability 1 for the correct answer” with a target slightly below 1, reducing overconfidence. Beam search keeps several candidate paths at once during generation, reducing the shortsightedness of following only the current top score.
+
+Figure 2.7 contrasts the two paths: training computes every position in parallel on the left, while inference appends one generated token at a time on the right.
+
+<AttnTrainInferFigure lang="en" />
+
+<Details title="A full walkthrough: what happens to one translation pair in training and inference">
+
+Here is a walkthrough using “我 爱 猫” translated into “I love cats”; the vocabulary and specific numbers are simplified, and the point is the flow of information.
+
+1. **Encoding.** The source sentence is split into tokens; each token is looked up to obtain a 512-dimensional vector, a positional encoding is added, and the sequence enters six encoder layers. The top layer outputs one 512-dimensional vector per source position; this set of vectors is the “notes” for the whole sentence.
+2. **Decoding during training.** The target sentence is prefixed with a beginning-of-sequence token, giving `<BOS> I love cats`, and shifted right by one position into the decoder. Position 1 sees `<BOS>` and must predict `I`; position 2 sees `<BOS> I` and must predict `love`; both positions are computed at once under the mask without peeking at each other.
+3. **Computing the error.** Each position outputs a score vector whose length equals the vocabulary size (about 37,000 in the paper), turned into probabilities by softmax. The lower the probability of the correct word, the larger the loss at that position; averaging the losses over all positions in the sentence gives the training loss for this example.
+4. **Updating parameters.** Backpropagation starts from the loss and computes the gradient of every weight; the Adam optimizer adjusts the weights along the gradients. The process repeats with another batch, and training usually runs hundreds of thousands to millions of steps.
+5. **Inference.** With no correct translation to look at, the decoder starts from `<BOS>` and at each step selects or samples the next word from the current probabilities, appends it to the generated sequence, and predicts the next, until it outputs a stop token. Beam search keeps several candidate paths and finally picks the one with the higher overall score.
+
+The biggest difference between training and inference is where the context comes from: training feeds the correct context directly, so all positions can be computed in parallel; inference can only build the context one word at a time from the model’s own output, so the longer the generation, the more time it takes.
+
+</Details>
+
+<Details title="Where do 65M and 213M parameters come from?">
+  Ignore biases and layer normalization and count only the main weight matrices. The token embedding matrix is about 37,000×512 ≈ 18.94M, and the input embedding, output embedding, and pre-softmax linear projection share the same weights.
+
+Each encoder layer: self-attention has four 512×512 matrices for Q, K, V, and O, totaling 4×512² ≈ 1.049M; the FFN has 512×2048 and 2048×512 matrices, totaling 2×512×2048 ≈ 2.097M; the layer sums to about 3.146M. Six layers give about 18.87M.
+
+Each decoder layer: masked self-attention 1.049M, cross-attention 1.049M, FFN 2.097M, totaling about 4.194M; six layers give about 25.17M. Adding the 18.94M embeddings gives roughly 62.98M; with biases and layer-normalization parameters this matches the paper’s Table 3 figure of about 65M.
+
+The big model doubles width to 1024, uses FFN inner dimension 4096 and 16 heads, still with 6 layers. Each encoder layer is about 12×1024² ≈ 12.58M; each decoder layer about 16×1024² ≈ 16.78M; six of each total about 176.2M. Adding embeddings of about 37,000×1024 ≈ 37.9M yields roughly 214M, matching the paper’s 213M.
+
+</Details>
+
+### 2.8 Putting the Paper Back in Its Time
+
+Most components in this chapter had precedents in 2017: attention came from Bahdanau and colleagues, and residual connections, layer normalization, and positional encoding had each appeared before. The Transformer’s new contribution was to remove recurrence and convolution from sequence transduction and build a complete model from attention, feed-forward layers, and positional encoding, together with a configuration that trained stably.
+
+The paper’s main text never mentions “large language models,” “scaling laws,” “prompts,” or “reinforcement learning from human feedback.” Its goal was specific: better WMT translation scores at lower training cost. Later chapters examine why an architecture designed for translation was applied to other tasks and, at larger scale, showed capabilities the paper did not anticipate.
+
+---
+
+## 3. What the Paper Showed—and What It Left Unsaid
+
+Chapter 2 explained how the Transformer computes; this chapter looks at how much it won, where it won, and which questions that later proved decisive never appear in the 2017 paper. Separating “what the paper proved” from “what later generations built on it” is essential to judging its historical place.
+
+### 3.1 Translation Results, Training Cost, and Ablations
+
+Two metrics recur here. BLEU measures how much a machine translation overlaps the reference: it counts the proportions of 1-word, 2-word, 3-word, and 4-word segments in the output that also appear in the reference, combines the four proportions into one score, and applies a penalty for length (a very short translation could score well on a few fragments, so it is discounted); a higher score means the translation is closer to the reference. BLEU scores from different test sets are not directly comparable; on the same test set, a gain of one point usually has practical meaning. FLOPs are floating-point operations, used to estimate the total computation of a training run; a difference of two orders of magnitude means a difference of about 100×.
+
+Start with the hard results. On WMT 2014 English-to-German, the big Transformer reached 28.4 BLEU, more than 2 BLEU above the best prior results including ensembles; on English-to-French it reached 41.8 BLEU, a new single-model best. Even the base model outperformed all previously published single models while using an estimated 3.3×10¹⁸ FLOPs for training; the big model used 2.3×10¹⁹ FLOPs, compared with 1.2×10²¹ FLOPs for the ConvS2S ensemble on English-French, two orders of magnitude more[1].
+
+<Stats caption="Figures from the paper’s Tables 2 and 3 and Section 6; BLEU is measured on WMT 2014 newstest2014.">
+
+<Stat
+  value="28.4"
+  unit="BLEU"
+  label="English-to-German, Transformer big"
+  note="More than 2 points above the prior best including ensembles"
+/>
+<Stat value="41.8" unit="BLEU" label="English-to-French, Transformer big" note="Best single model" tone="amber" />
+<Stat value="3.5" unit="days" label="Big model training time" note="8 NVIDIA P100 GPUs, 300K steps" />
+<Stat value="12" unit="hours" label="Base model training time" note="Same 8 P100 GPUs, 100K steps" />
+
+</Stats>
+
+Of the four numbers, the first two measure translation quality and the last two measure training cost. The base model trained in about 12 hours and the big model in about 3.5 days—roughly seven times the training time for 28.4 BLEU on English-to-German; compared with the ensembles then required, a single model used about two orders of magnitude less training compute.
+
+Table 3 reports several ablation comparisons. An ablation fixes every other condition and changes one setting at a time to see how the score moves, revealing which part is doing the work. The first group holds total computation constant while varying the number of heads and the per-head dimension: single-head attention is 0.9 BLEU worse than the best eight-head setting, but 16 or 32 heads also degrade quality, with around eight heads optimal. The second group shrinks the key dimension d_k and loses quality, leading the authors to suggest that compatibility between queries and keys is not trivial and might benefit from more sophisticated functions than a dot product. The third group scales the model up: going from 2 to 6 layers and from 512 to 1024 width helps, and width matters more than depth. The fourth removes dropout and overfits immediately (it performs well on the training set but degrades on new sentences). The fifth replaces sinusoidal positional encodings with learned embeddings and gets nearly identical results. The paper also transfers the model to English constituency parsing: a four-layer Transformer trained only on WSJ achieves 91.3 F1, and a semi-supervised version reaches 92.7 F1, showing that the architecture is not specific to translation[1].
+
+```text
+Base configuration from Table 3:
+layers N = 6, width d_model = 512, FFN inner size d_ff = 2048
+attention heads h = 8, per-head dimension d_k = d_v = 64
+dropout = 0.1, label smoothing = 0.1, 100K training steps, about 65M parameters
+Big configuration: d_model = 1024, d_ff = 4096, h = 16, dropout = 0.3, 300K steps, about 213M parameters
+```
+
+### 3.2 The Complexity Table: The Cost of O(n²) and the O(1) Path
+
+Big-O notation describes only the growth trend as the input gets larger, setting aside constant factors and lower-order terms; `O(n²·d)`, for example, means the computation is roughly proportional to the square of the sequence length times the dimension. Section 4 of the paper compares self-attention, recurrent layers, convolutional layers, and restricted self-attention in one table, which also lists the main cost that long context would later face[1].
+
+| Layer type                | Complexity per layer | Minimum sequential operations | Maximum path length between any two positions |
+| ------------------------- | -------------------- | ----------------------------- | --------------------------------------------- |
+| Self-attention            | O(n²·d)              | O(1)                          | O(1)                                          |
+| Recurrent                 | O(n·d²)              | O(n)                          | O(n)                                          |
+| Convolutional             | O(k·n·d²)            | O(1)                          | O(log_k n)                                    |
+| Restricted self-attention | O(r·n·d)             | O(1)                          | O(n/r)                                        |
+
+Here n is sequence length, d the representation dimension, k the convolution kernel width, and r the neighborhood size of restricted self-attention. Self-attention needs a constant number of sequential operations, which explains its fit with GPUs; a recurrent layer needs n sequential steps and suffers more as sequences lengthen. Between any two positions, self-attention passes through at most one weighted average, so the path length is 1; an RNN needs n steps and a CNN needs logarithmically many layers. The cost sits in n²: every pair of positions receives a score, so doubling sequence length quadruples computation. The paper observes that for most sentences n is smaller than d, so per-layer cost is lower than recurrence; it did not anticipate that nine years later models would read a whole book or an entire code repository at once, with n reaching hundreds of thousands to millions, turning n² from acceptable into a problem that has to be solved.
+
+<Callout type="warning" title="Long context is not free">
+  Going from 4K to 1M tokens stretches each side of the attention score matrix by 256 times and its area by roughly
+  65,000 times. Most products claiming a million-token context today make engineering trade-offs in attention
+  computation, KV-cache management, or routing through sparsity, linearization, or hybrids; the capability ceiling is
+  not always the same as full attention.
+</Callout>
+
+### 3.3 Questions the Paper Left Open That Became Major Research Directions
+
+The paper leaves many questions open; several later became independent research directions:
+
+- **Only machine translation and parsing were tested**: no language-model pretraining, dialogue, code, or images. Turning the architecture into a general next-token predictor at scale was the work of OpenAI’s GPT route.
+- **Only up to 213 million parameters**: the largest model was 213M. What happens at billions or trillions of parameters was not discussed; scaling laws had to wait until 2020.
+- **Only encoder-decoder**: the paper used both halves. GPT later showed that keeping only a causally masked decoder is simpler and more scalable for generation, while BERT showed that an encoder-only model is extremely cost-effective for understanding.
+- **No alignment or safety**: the objective was maximum translation likelihood, with no human preferences, instruction following, refusal, or commercial safety.
+- **No inference or memory engineering**: no KV cache, paged attention, quantization, or speculative decoding—the techniques that later made Transformers deployable in real products.
+- **No mixture of experts**: small dense models were the norm; sparse activation became deeply fused with Transformers only after 2017.
+
+The paper did not solve any of the problems above, but it supplied a set of regular, simple modules: attention, feed-forward layers, residuals, and positional encoding. Later models kept these modules and changed mainly scale, training objectives, data, and inference methods.
+
+---
+
+## 4. Conditions That Made the Transformer Mainstream
+
+In 2017 the Transformer had rivals: RNNs still dominated industrial systems, and convolutional networks also trained in parallel. Nine years later, most frontier models use the same combination of attention and feed-forward layers. The main reasons are changes in inductive bias, the discovery of scaling laws, and the co-evolution of hardware and software.
+
+### 4.1 Trading Inductive Bias for Parallelism and Data
+
+Machine learning models embed assumptions about data structure, called inductive bias—preferences the model carries before it sees the data, which decide what kinds of patterns it treats as easy to learn. Convolutional networks assume locality and translation invariance, so they need fewer samples to learn edges and textures; recurrent networks assume sequential time, so they handle short sequences naturally. The Transformer removes both structural assumptions and keeps two weak conditions: positions with similar content can influence each other (learned through query-key dot products), and positions can be distinguished after adding positional encodings. Which information matters, and how far apart positions count as related, are left to data and gradients.
+
+The cost of this weak bias is that on small datasets the Transformer need not beat a carefully designed RNN or CNN; the benefit is that it imposes no structural limit on data scale. Given enough data and compute, parts of speech, syntax, coreference, world knowledge, and reasoning patterns can be learned from training. Rich Sutton’s “bitter lesson” states that general methods that scale with compute eventually beat clever methods that encode human domain knowledge. The Transformer is a frequently cited example of that claim.
+
+Parallelism is another condition. Recurrent networks serialize computation across time steps, limiting hardware utilization; most Transformer computation consists of large matrix multiplications—multi-head projections, QKᵀ, softmax, weighted sums, and the two FFN layers—all of which can call high-performance matrix-multiplication libraries such as cuBLAS or XLA. Longer sequences, wider dimensions, and larger batches keep GPUs busier. For later trillion-parameter models, whether a computation can run in parallel matters more than whether it saves parameters on small data.
+
+### 4.2 Scaling Laws: A Map of Compute
+
+Once the Transformer proved scalable, the first systematic question was: if we keep adding parameters, data, and compute, how does loss fall? Loss measures how wrong the model is when predicting the next word: the lower the probability assigned to the correct word, the larger the loss—roughly, the model’s “surprise” at the text. In 2020, Kaplan and colleagues at OpenAI gave a power-law answer: over a wide range, language-model test loss falls smoothly as a power law in parameter count N, dataset size D, and compute C, with predictable trade-offs among the three[6]. A power-law decrease can be read this way: plot both resources and loss on multiplicative scales and the result is a downward-sloping straight line, so each fixed multiple of resources lowers the loss by roughly a fixed proportion. Researchers could now budget compute before training, estimating how much loss a given expenditure should buy.
+
+In 2022, DeepMind’s Chinchilla paper fixed the key ratio: for a fixed training compute budget, parameters and training tokens should grow together, at roughly 20 tokens per parameter; their 70-billion-parameter Chinchilla, trained on 1.4 trillion tokens, outperformed the 280-billion-parameter Gopher[7]. Earlier large models were badly undertrained—too many parameters, too few tokens. After Chinchilla, the industry entered the “scale the data too” era: Llama 3 trained a 405-billion-parameter model on about 15 trillion tokens; as high-quality public text approached exhaustion, synthetic data, multilingual data, code, multimodal data, and data-cleaning recipes became core advantages in themselves.
+
+<Details title="Estimating a pretraining run with the Chinchilla rule">
+  At roughly 20 tokens per parameter, a 70-billion-parameter model needs 70 billion × 20 = 1.4 trillion tokens, matching Chinchilla’s actual configuration.
+
+Training compute for a dense Transformer is approximately C ≈ 6ND: forward prop costs about 2 FLOPs per parameter per token, and backward prop roughly twice the forward. With N = 7×10¹⁰ and D = 1.4×10¹², C ≈ 6 × 7×10¹⁰ × 1.4×10¹² ≈ 5.9×10²³ FLOPs.
+
+This estimates one training run only. It excludes failed experiments, data pipelines, post-training, inference serving, and personnel; it is useful for comparing orders of magnitude across recipes, not for predicting a company’s actual bill.
+
+</Details>
+
+Scaling laws made compute spending estimable in advance: while the loss curve has not saturated, adding data, parameters, and compute yields predictable reductions in loss. Part of the tens-of-billions-of-dollars compute investment after 2020 rested on this expectation, and whether the curve had saturated became a central debate.
+
+### 4.3 Co-Evolution with Hardware: GPUs, TPUs, and Matrix Multiplication
+
+The Transformer’s computation matches the direction of GPU and TPU development. NVIDIA’s Volta architecture in 2017 introduced Tensor Cores specialized for matrix multiply-accumulate; Ampere, Hopper, and Blackwell raised low-precision matrix throughput in each generation—representing numbers with fewer bits, trading a little numerical precision for multiples of matrix-multiplication speed. Transformer operations are almost entirely regular matrix multiplications with little complex control flow or recursion, which suits data and pipeline parallelism across large numbers of accelerators.
+
+Google took the tensor processing unit (TPU) route: TPU v1 was deployed for inference in 2015, v2 added training in 2017, and by 2025 the seventh-generation Ironwood served Gemini training with systolic arrays and high-bandwidth memory. Amazon built Trainium, Huawei built Ascend, and Microsoft and Meta designed their own accelerators. Software matters just as much: CUDA’s operator ecosystem, distributed training frameworks such as PyTorch and JAX, fused kernels such as FlashAttention, and inference engines such as vLLM and SGLang support Transformer throughput in large-scale training and inference.
+
+Because the compute pattern is regular, the Transformer benefits from each round of improvement in chip process, packaging, memory bandwidth, interconnect, and data-center power. As long as hardware continues to evolve around matrix multiplication, a new architecture with a fundamentally different compute pattern is unlikely to match its hardware efficiency in the short term; Chapter 11 returns to this point when discussing post-Transformer candidates.
+
+### 4.4 A Short Engineering History of Long Context: From RoPE to Sparse Attention
+
+The original Transformer used fixed sinusoidal position encodings, with the maximum length usually set during training. Later improvements to positional encoding mostly concerned representing longer distances and supporting longer inputs. Learned absolute position embeddings quickly became common, followed by relative position biases that let attention scores encode “how far apart are these two tokens.” In 2021, Jianlin Su and colleagues proposed rotary position embeddings (RoPE), writing position information into the rotation angles of query and key vectors so that attention scores depend on relative distance; intuitively, when two positions take a dot product, the difference in their rotation angles sets the score, so the score directly reflects how far apart the two words are. Simple to implement and reasonably extrapolable beyond the training length, it is used by Llama, Qwen, DeepSeek, Mistral, Kimi, and most modern LLMs[8]. Another line, ALiBi, subtracts a linearly growing penalty from long-distance attention scores and also supports some length extrapolation.
+
+Positional encoding is not the only limit; long context faces three constraints. At step t of autoregressive generation, the keys and values of every earlier token have already been computed in previous steps and will not change again; storing them in GPU memory—the key-value (KV) cache—means the next step only has to compute the query of the new token and compare it with the cached keys. This saves recomputing the whole prefix, at the cost of memory that grows linearly with sequence length. The n² computation and n² storage of the attention matrix are the main bottleneck for long sequences. Training corpora also usually lack sufficiently long documents, so a model that can process a million tokens does not automatically learn to retrieve information across a million tokens.
+
+<Details title="How much memory does the KV cache actually take?">
+  For a standard multi-head attention layer, every token caches one key vector and one value vector, each of size heads
+  × per-head dimension. The memory can be estimated as: `KV bytes ≈ 2 × layers × KV heads × head dim × sequence length ×
+  batch × bytes per element`. Take 32 layers, 32 KV heads, 128 dimensions per head, sequence length 128K, batch 1, and
+  FP16 (2 bytes): 2 × 32 × 32 × 128 × 131072 × 2 ≈ 68.7 GB. A single request’s KV cache already comes close to filling
+  an 80GB GPU (about 86% of it). Switching to grouped-query attention (GQA) and reducing KV heads from 32 to 8 cuts the
+  cache to about 17.2 GB, saving three quarters with limited quality loss. This is why GQA and multi-query attention
+  (MQA) became standard after 2023.
+</Details>
+
+Figure 4.1 puts the n² cost from §3.2 and the KV cache from this section on one page, showing the two pressures of long context together.
+
+<AttnComplexityFigure lang="en" />
+
+Engineers have taken four directions. Multi-query attention and grouped-query attention reduce the number of KV heads in the architecture, shrinking the KV cache several-fold. FlashAttention tiles attention in on-chip SRAM to avoid repeatedly writing the n×n matrix to high-bandwidth memory (HBM) and computes the same result as standard attention[9]; PagedAttention manages KV cache in pages like virtual memory, reducing fragmentation during inference. Sliding-window and sparse attention let each token attend only to a subset of positions; DeepSeek’s sparse attention (DSA) and MiniMax’s MSA turn coarse selection followed by exact computation into trainable modules, reducing per-token compute by more than an order of magnitude at million-token contexts[11][12]. Mamba, linear attention, and hybrid architectures replace the backbone itself, as Chapter 11 discusses.
+
+### 4.5 Mixture of Experts and Reasoning Models: Two Major Changes
+
+In nine years, two important changes to the Transformer were mixture of experts and reasoning models; both kept the attention-plus-feed-forward backbone.
+
+The first is mixture of experts (MoE). In a dense model every token passes through all parameters. MoE splits the FFN into many expert sub-networks and trains a router to activate only a few experts per token. Per-token compute then scales with activated parameters while total capacity can be enormous, decoupling capacity from computation. Shazeer attached sparsely gated expert layers to recurrent networks back in 2017[13]; after 2020, Switch Transformer and GShard fused them with Transformers, and Mistral’s Mixtral 8x7B in 2023 brought MoE to the open-source mainstream on a large scale[59]. Sparsity then became the default for frontier models: DeepSeek-V4-Pro has 1.6 trillion total parameters with 49 billion active per token; Zhipu’s GLM-5 has 744 billion total and 40 billion active; Meta’s Muse Spark Open has 816 billion total and about 42 billion active; Tencent’s Hy4 has 770 billion total and 49 billion active[10][14][15][16]. For inference services, MoE mainly raises questions of capacity and cost: total parameters determine memory use and deployment cost, active parameters affect latency and throughput, and sharding trillions of parameters efficiently while keeping routing balanced during training becomes a systems problem.
+
+The second is reasoning models. In 2022, Wei and colleagues found that giving a few examples with intermediate steps in the prompt improves arithmetic and symbolic reasoning—chain-of-thought prompting[17]. InstructGPT in 2022 used reinforcement learning from human feedback (RLHF) to turn pretrained models into assistants that follow instructions and refuse requests[18]. OpenAI’s o1 in 2024 and DeepSeek-R1 in 2025 then turned reasoning from a prompting trick into a training objective: reinforcement learning with verifiable rewards teaches models to write long reasoning chains, self-check, backtrack, and compare alternative paths[19]. The DeepSeek-R1 paper made the cover of Nature in 2025 and released weights and methods, spreading reasoning capability across the industry. By 2026 most mainstream models offer a thinking-depth or reasoning-effort switch: Anthropic’s Claude Opus 5 lets customers tune effort levels; Google’s Gemini 4 Neon offers thinking levels; OpenAI’s GPT-6 merges reasoning and tool use into one system. Parameter scale and test-time compute (spending more computation at inference to think, check, or try multiple solutions) are currently two main directions for improving model capability.
+
+---
+
+## 5. Three Technical Routes: Encoder-only, Decoder-only, and Encoder-Decoder
+
+The three routes can be distinguished roughly as follows: an encoder-only model is like reading comprehension—it can see both sides of a passage at once and suits classification, extraction, and retrieval; a decoder-only model is like continuation—given the preceding text it writes forward, which suits generation and dialogue; a model with both encoder and decoder is like translation—it reads the input fully before generating the output.
+
+Within two years of the paper, researchers found that the same Transformer structure, with different choices of masking and layers, could form three kinds of models: encoder-only BERT, decoder-only GPT, and full encoder-decoder T5. They serve different tasks and did not replace one another.
+
+Figure 5.1 places the three routes side by side with their visibility patterns and pretraining objectives; the sections below take them one at a time.
+
+<AttnRoutesFigure lang="en" />
+
+### 5.1 Encoder-only: BERT and Understanding Models
+
+In 2018, Devlin and colleagues at Google released BERT, keeping only the Transformer encoder and adding two pretraining tasks: masked language modeling hides 15% of tokens at random and asks the model to recover them from both sides, while next-sentence prediction asks whether two sentences belong together[20]. For example, if “chased” is masked in “the kitten chased the mouse,” the model must use both the left context “the kitten” and the right context “the mouse” to recover it. Without a causal mask, every position sees both left and right context, so BERT’s representations excel at understanding tasks: classification, extraction, question answering, semantic similarity, and ranking. It topped eleven natural language processing benchmarks at release and established “pretrain then fine-tune” as the standard recipe: train a base model on massive unlabeled text, then adapt it to downstream tasks with small labeled datasets.
+
+RoBERTa, ALBERT, ELECTRA, DeBERTa, and other successors adjusted training techniques, parameter efficiency, and attention structure. The route remains widely used in 2026 mainly because of embeddings and retrieval: search engines, recommender systems, enterprise knowledge bases, and RAG (retrieval-augmented generation) pipelines all need to turn text into vectors and measure similarity. BERT-style bi-encoders trained with contrastive learning became the workhorse of vector embeddings; modern retrieval usually combines bi-encoder dense recall with cross-encoder reranking, and the latter also descends from encoder pretraining. Generative models still need low-cost, high-throughput, fixed-dimensional text representations for recall and reranking, which gives encoder-only models a role in retrieval and embedding applications.
+
+### 5.2 Decoder-only: GPT and the Generative Mainstream
+
+OpenAI took the other route: keep the Transformer decoder, apply a causal mask so each position sees only itself and its left context, and train on the objective of predicting the next token. GPT-1 in 2018 demonstrated generative pretraining plus fine-tuning at 117 million parameters; in 2019 GPT-2 scaled to 1.5 billion and displayed zero-shot transfer, solving tasks from prompts without updating weights, so much so that OpenAI initially withheld the full weights over misuse concerns[21]. In 2020 GPT-3 reached 175 billion parameters and systematically demonstrated in-context learning: a handful of examples in the prompt teach classification, translation, or simple reasoning without any gradient updates[22].
+
+GPT-3 proved that scale itself brings new abilities, but it was not yet a product. In 2022, InstructGPT used RLHF to turn a continuation engine into an assistant that follows instructions and produces less harmful output[18]. On November 30, 2022, ChatGPT launched, reaching a million users in five days and over a hundred million in two months—one of the fastest-spreading consumer products in AI history. GPT-4 in March 2023 accepted image inputs and placed around the top 10% on a simulated bar exam; its technical report openly noted that parameters and training details were withheld for competition and safety reasons[24]. Releases then accelerated: the natively multimodal GPT-4o and the reasoning model o1 in 2024; GPT-4.5 and GPT-5 in 2025; GPT-6.2 in November 2026 and GPT-6.3 Astra on December 12, 2026[26][27].
+
+By the GPT-6 generation, vendor announcements emphasized long-horizon task execution and tool use. According to OpenAI’s public description, GPT-6 Astra scores 98% on FrontierMath Tier 4, 99.9% on ARC-AGI-3, and 100% on ExploitBench, reaching the Critical threshold in cybersecurity under its Preparedness Framework; it also directly processes audio and video, and a Persistent mode in Codex and the Responses API lets a single request run for hours or longer[25][27]. These numbers and capability claims are vendor self-assessments and should be read as directional signals rather than independent findings; the direction indicated by these materials is that decoder-only Transformers combined with reinforcement learning and tool use are being used for agents that operate software and sustain long tasks.
+
+### 5.3 Encoder-Decoder: T5 and Structured Transformation
+
+Google’s T5 chose the third path: keep the full encoder and decoder, but rewrite every task as text-to-text. Translation, classification, summarization, question answering, and regression scoring all become “given some text, generate other text”; pretraining becomes span corruption, randomly replacing contiguous spans with sentinel tokens for the model to reconstruct[23]. T5 ran a large, fair comparison of pretraining methods and confirmed the relative importance of data scale, model scale, and objectives; the 11-billion-parameter T5 topped multiple leaderboards. mT5, Flan-T5, and UL2 continued the line.
+
+In the 2026 industry, pure encoder-decoder general models are no longer mainstream, but the structure survives in specialized systems: machine translation, speech recognition and synthesis, document understanding, code translation, and tasks requiring a strict input-output mapping. An encoder that processes the input followed by a decoder that generates the output in steps suits tasks with long inputs and relatively fixed output structure. T5 also showed that tasks can be unified as text-to-text, an approach later instruction tuning and general chat models followed.
+
+<Compare label="Division of labor among the three Transformer routes" caption="Different trims of the same backbone; no absolute winner, only task fit." >
+  <CompareItem label="Encoder-only" title="Understanding and representation" tone="mint">
+
+    - Representatives: BERT, RoBERTa, DeBERTa, modern embedding models.
+    - Strengths: bidirectional context, suited to classification, extraction, vector retrieval, reranking.
+    - Limits: weak at open-ended long-form generation.
+
+  </CompareItem>
+  <CompareItem label="Decoder-only" title="Generation and general assistants" tone="amber">
+
+    - Representatives: GPT series, Claude, Gemini, Llama, DeepSeek, Qwen, Kimi, GLM, MiniMax.
+    - Strengths: simple objective, scales easily, natural for token-by-token generation, in-context learning, multi-turn dialogue.
+    - Limits: sees only left context; must cache past keys and values during inference.
+
+  </CompareItem>
+  <CompareItem label="Encoder-Decoder" title="Input-to-output transformation">
+
+    - Representatives: T5, mT5, Flan-T5, UL2, translation, speech, and document systems.
+    - Strengths: the encoder understands the whole input, the decoder generates controllably.
+    - Limits: more complex; the general LLM ecosystem and tooling are thinner than for decoder-only.
+
+  </CompareItem>
+</Compare>
+
+### 5.4 Why General-Purpose LLMs Converged on Decoder-only
+
+Among the three routes, decoder-only became the backbone of general-purpose models for several reasons. Next-token prediction needs no engineered tasks; text, code, dialogue, and web pages can serve directly as training data. Each decoder layer has only self-attention and feed-forward networks, without the extra structure and communication of cross-attention, which makes pipeline parallelism easier at large scale. Autoregressive generation fits multi-turn dialogue, chain-of-thought, and tool calls, and every generated token can be used as the next input. Classification, extraction, coding, and tool use can all be expressed as text generation, without task-specific output heads.
+
+The three routes did not replace one another. Encoder models remain a first choice when low-cost, high-throughput, fixed-dimensional vectors are needed, and encoder-decoder architectures remain common in speech and translation. They divide tasks by fit and keep their own use cases.
+
+Putting the key milestones on one timeline (Figure 5.2) shows how the technical routes and the companies around them pushed each other forward.
+
+<AttnTimelineFigure lang="en" />
+
+---
+
+## 6. American Companies: From a Paper to a Trillion-Dollar Industry
+
+The Transformer came from Google, but OpenAI was the first to turn it into a consumer product; Anthropic was founded by former OpenAI employees and focuses on enterprise and coding agents; Meta relies mainly on open weights; Microsoft, Amazon, and Apple enter through office-software distribution, cloud services, and device gateways; xAI and Mistral draw on their own resources and regional markets. This chapter reviews each company’s model route, representative products, business model, and position in 2026.
+
+### 6.1 Google: The Inventor, TPUs, and Gemini
+
+Google owns the oldest and most complete Transformer lineage. The 2017 paper came from Google Brain and Google Research[1][2]; BERT in 2018 made pretrained models the default in NLP[20]; then came the dialogue models Meena and LaMDA, the 540-billion-parameter PaLM in 2022, and Chinchilla, briefly ahead in the route debate. At the end of 2023, after merging DeepMind, Google launched Gemini 1.0 as a natively multimodal model from day one, with Ultra, Pro, and Nano tiers spanning cloud and devices[29]. Gemini 1.5 brought mixture of experts and a million-token context in 2024; Gemini 2.5 strengthened reasoning in 2025; Gemini 3 at the end of the year pushed “thinking multimodal” into consumer products.
+
+On November 23, 2026, Google introduced Gemini 4 Neon, aimed at end-to-end completion of complex software engineering, knowledge work, and scientific workflows, with a 1 million-token context, priced at $3 per million input tokens and $15 per million output tokens, with cached input at $0.15; it ranked third with a score of 61 on the Artificial Analysis Intelligence Index, second on the Vals Index, and second on the Agent Arena steerability index[28]. Google’s advantage comes mainly from vertical integration: in-house TPUs for compute, DeepMind for models, Search, Workspace, Android, Chrome, and YouTube for billion-scale distribution, and Google Cloud and collaboration tools for monetization. The Gemini app surpassed 1 billion monthly users in 2026, becoming one of the fastest-growing products in Google’s history[30].
+
+Google is also often asked why it produced the Transformer and BERT first but let ChatGPT establish the consumer chat entry point. The reasons are partly organizational—competition between Brain and DeepMind and concern about search advertising being disrupted—and partly product-related—a later start in chat and a conservative release cadence. By 2026 Google had merged its research teams, but the market is no longer dominated by one company.
+
+### 6.2 OpenAI: From GPT to GPT-6, Defining Consumer AI
+
+OpenAI is the company that scaled and productized the decoder-only route most thoroughly. GPT-1 and GPT-2 validated generative pretraining and zero-shot transfer[21]; GPT-3 demonstrated in-context learning with scale[22]; InstructGPT and ChatGPT used reinforcement learning from human feedback to turn the model into an instruction-following assistant[18]. GPT-4 brought multimodality and professional-exam performance into conversation[24]; o1 made reinforcement-learned reasoning a new scaling axis; and GPT-5 in 2025 merged reasoning and non-reasoning models into one automatically routed system.
+
+By 2026, OpenAI’s business is large. It released GPT-6.2 on November 17 and GPT-6.3 Astra on December 12, adding native audio-video understanding and a Persistent mode that lets Codex and the API work for hours on a single request[26][27]. Revenue comes mainly from four areas: ChatGPT subscriptions, pay-as-you-go API, enterprise deals, and advertising; its deep ties with Microsoft supply Azure compute and channels while evolving since 2025 into a relationship of cooperation and competition; and data-center programs such as Stargate push annual capital expenditure into the tens of billions of dollars. Its risks include high training and inference costs, users diverted by Gemini, Claude, and open models, and persistent safety and governance controversies.
+
+### 6.3 Anthropic: Safety, Coding Agents, and the Largest IPO Ever
+
+Anthropic was founded in 2021 by Dario and Daniela Amodei and a group of former OpenAI employees, with the narrative of an AI safety and research company. Its Constitutional AI approach guides alignment with an explicit set of written principles, reducing reliance on human labeling. In products, the Claude family built a reputation for long context, steady prose, and coding: Claude 3.5 Sonnet in 2024 introduced Artifacts and Computer Use; Claude 4, Sonnet 4.5, and Opus 4.5 in 2025 shifted the center of gravity toward enterprise and coding[33].
+
+In 2026 Anthropic’s revenue grew quickly. On June 9 it released Claude Fable 5, positioned as a flagship that sustains days-long asynchronous tasks[32]; on July 24 it launched Claude Opus 5, which the company says sets a new state of the art on coding and knowledge-work evaluations such as Frontier-Bench and GDPval-AA, approaching Fable 5 at roughly half the price and becoming the new default on Claude Max[31]. Growth came mainly from Claude Code: originally an internal coding-agent prototype, it became an important revenue source and extended pricing from per-token billing to completing enterprise software-engineering tasks. On November 19, 2026, Anthropic listed on Nasdaq under “ANT” at $83 per share, raising about $81.3 billion in the public offering and roughly $107.3 billion including concurrent private placements—the largest IPO on record at the time. Its prospectus showed revenue of $4.585 billion in 2025 and $33.2 billion in the first three quarters of 2026, with annualized revenue around $81 billion by the end of October (the recent revenue level scaled to a full year); about 79% came from developer and enterprise API usage, and Claude Code meaningfully raised enterprise spending[34]. Anthropic’s challenges include customer concentration, training costs, and pressure to stay at the frontier. Judging from its revenue mix, coding agents are among the Transformer applications with the strongest willingness to pay.
+
+### 6.4 Meta: Open Weights, Llama, and Muse Spark
+
+Meta is one of the main promoters of open-weight models. In February 2023 Llama 1 was released under a research license and quickly leaked, spawning Alpaca, Vicuna, and countless fine-tunes; Llama 2 in July allowed commercial use; Llama 3 in April 2024 and Llama 3.1 in July pushed the strongest open models to 405 billion parameters, with the Llama 3 paper documenting pretraining corpora, architecture, and post-training in unusual detail[35]. Llama 4 turned to multimodality and mixture of experts in 2025. Open weights expanded Meta’s developer influence and recruiting reach, and also let competitors use its frontier models directly, which placed organizational demands on Meta Superintelligence Labs.
+
+In 2026 Meta changed tactics while keeping its open tradition: the Superintelligence Labs first launched the closed Muse Spark, a natively multimodal reasoning model[36]; on October 15 Meta released its open-weight counterpart Muse Spark Open, an 816-billion-parameter sparse mixture-of-experts model activating about 42 billion parameters per token, accepting text, image, video, and audio input, with a 1 million-token context, under its own Muse Model License, deployable on SGLang, vLLM, llama.cpp, and other runtimes[15]. From Llama to Muse Spark, Meta has used open weights to sustain its developer ecosystem while keeping closed consumer models. Its assets include billion-scale social distribution—Facebook, Instagram, WhatsApp, Ray-Ban smart glasses—and the use of Transformers to improve advertising recommendation and content ranking; it has no cloud business, so returns on model investment come mainly through ads and product experience.
+
+### 6.5 Microsoft, Amazon, and Apple: Distributors, Cloud, and Gateways
+
+Microsoft’s relationship with OpenAI began with an investment in 2019 and grew through Azure OpenAI Service, GitHub Copilot, and Microsoft 365 Copilot into an embedding of GPT capabilities across the enterprise software stack. Copilot made Microsoft the most successful distributor of AI in office work: billions of users across Office, Windows, Teams, and GitHub turn model capability directly into subscription revenue. At its Build conference in June 2026, Microsoft’s AI Superintelligence team released seven in-house MAI models spanning reasoning, code, image, speech, and transcription, including the 5-billion-parameter MAI-Code-1-Flash; Microsoft strengthened in-house models alongside its OpenAI partnership, forming a dual strategy[39]. Its problem is that as OpenAI’s models become more capable, Microsoft’s bargaining power in the partnership weakens; its own models have yet to prove they can stand independently at the frontier.
+
+Amazon’s strategy centers on cloud services, in-house chips, and external investment. AWS Bedrock offers a unified gateway to Anthropic, Meta, Mistral, Cohere, and in-house Nova models; in October 2026 Amazon launched the speech-to-speech model Nova 2.5 Sonic, strengthening real-time voice agents with better reasoning, tool calling, and a 256K-token context[37]. Its Trainium chips give Bedrock an inference cost advantage, and its multi-billion-dollar investment in Anthropic yields both financial returns and secured model supply. Amazon’s consumer offerings (Alexa+, Rufus) are less well known than rivals, but its position in enterprise AI infrastructure is relatively stable.
+
+Apple’s approach to models is cautious. It owns over two billion active devices and the strongest privacy narrative, yet never trained a trillion-parameter general model on a massive cluster. At WWDC in June 2026, Apple announced a partnership with Google to co-develop a new Apple Foundation Model based on Gemini technology and rebuild Siri under a new “Siri AI” brand with cross-app task execution and multi-turn dialogue, shipping with iOS 27 in the fall[38]. Apple treats models as components and concentrates on devices, the operating system, and privacy promises. The risk is dependence on Google’s models: if core experiences rely on another company’s model, it is unclear whether Apple can maintain the same integrated experience.
+
+### 6.6 xAI, Mistral, and Specialist Companies
+
+xAI was founded by Elon Musk in 2023 and expanded data centers quickly. It built the Colossus supercomputer cluster in Memphis, scaling from a hundred thousand to hundreds of thousands of GPUs in months. Grok grew from a standalone app into integration with X, then Grok 4 in 2025 and Grok 5 on November 24, 2026; Grok 5 claims a 1 million-token context and native multimodality, priced at $3 per million input tokens and $15 per million output tokens—the same band as Gemini 4 Neon[62]. xAI’s resources include X’s real-time data, synergies with Musk’s other companies (Tesla, SpaceX, Starlink), and large self-built compute; its weaknesses are product stability and safety controversies.
+
+Europe’s Mistral AI best represents “sovereign AI”: headquartered in Paris, emphasizing open weights, data compliance, and European deployment, with strategic investment from ASML and others. Its Mistral 7B and Mixtral 8x7B were open-source staples; in 2026 the Mistral 5 Nano and Flash were built with NVIDIA for ultra-efficient small open models with strong cyber-defense and refusal behavior[47]. Other companies focused on specific segments include Cohere for enterprise retrieval and Command models; AI21, whose Jamba explores hybrid Transformer–state-space architectures; Perplexity, which turned search with citations into a new information gateway; and Cursor and Cognition, which package foundation models into coding agents. These companies vary in size and cover positions from foundation models to applications.
+
+---
+
+## 7. Chinese Companies: Open Source, Price Wars, and Efficiency Engineering
+
+American companies established closed subscription and API-pricing models relatively early; Chinese companies have relied more on price competition, open weights, and applications aimed at large numbers of users. Affected by restrictions on advanced chip imports, Chinese teams have invested more in sparse attention, low-precision training, and inference efficiency. By 2026, several Chinese open models ranked near the top in downloads and third-party evaluations[45].
+
+### 7.1 DeepSeek: An Efficiency-First Model Route
+
+DeepSeek was founded in 2023 by Liang Wenfeng, who previously ran the quantitative fund High-Flyer. DeepSeek lacked a big-tech distribution gateway and early ten-thousand-GPU compute, so it focused on architecture and engineering efficiency. DeepSeek-V2 in May 2024 introduced multi-head latent attention (MLA), compressing the KV cache to a fraction of conventional methods; DeepSeek-V3 in December 2024 reached 671 billion total and 37 billion active parameters per token, using fine-grained mixture of experts, FP8 mixed precision, and multi-token prediction, and completed its formal training run in 2.788 million H800 GPU hours. At an assumed rental price of $2 per GPU hour, that run cost about $5.576 million[61]. The number has been widely cited, although it covers only one formal training run and excludes prior experiments and hardware purchases; it shows that algorithms and systems engineering can improve efficiency under export-control constraints.
+
+DeepSeek-R1, released in January 2025, was another turning point. It used pure reinforcement learning to elicit long chains of thought, approached the strongest closed reasoning models on math, code, and reasoning benchmarks, and released weights and distilled small models under MIT license; its paper later made the cover of Nature, bringing large-model RL reasoning research into a mainstream journal[19]. After its release, the market began reassessing compute demand, and developers began listing Chinese models among frontier options. DeepSeek-V3.2 at the end of 2025 introduced sparse attention (DSA) to further cut compute and memory for long text[11].
+
+On April 24, 2026, DeepSeek released the V4 Preview and open-sourced its weights: V4-Pro has 1.6 trillion total and 49 billion active parameters per token, V4-Flash 284 billion total and 13 billion active; both offer a default 1 million-token context and use token-wise compression plus DSA sparse attention. DeepSeek claims leading open-model results in agentic coding, the broadest knowledge among open models—behind only Gemini 3.1 Pro—and reasoning rivaling top closed models[10]. V4’s pricing remains low, continuing the strategy of lowering prices through efficiency. DeepSeek’s main weakness is in products and channels: it has only a chat app, lacking gateways and cloud ecosystems like Doubao or Qwen; in March 2026 its app had about 127 million monthly users, behind Doubao and Qwen[41]; core researchers have been poached by big tech with rich offers; and compute supply remains tight.
+
+### 7.2 Alibaba’s Qwen: An Open-Source Matrix and a Cloud Ecosystem
+
+Alibaba’s Qwen is one of the broadest model families in the open-source world. From Qwen1 in 2023 through Qwen2, Qwen2.5, and Qwen3 in 2025, Alibaba pursued an “all sizes, all modalities, all open” matrix strategy: from 0.5B models that run on phones to flagship cloud models, from the coding model Qwen3-Coder to the vision-language Qwen3-VL and omni-modal Qwen3-Omni, nearly every size ships open weights, keeping Qwen at the top of global downloads and derivative fine-tunes. It does not aim to rank first on every leaderboard, but it covers sizes from 0.5B to flagship models, which suits enterprise private deployment and academic research.
+
+The flagship open release of 2026 came on December 4: Qwen4-35B-A3B, with 35 billion total parameters and roughly 3 billion active per step, a sparse mixture-of-experts architecture supporting a 1 million-token context, natively accepting text, images, and video, under Apache 2.0[40]. The model targets devices and low-cost deployment, continuing Qwen’s policy of opening models across sizes; larger Qwen4 flagships are offered via cloud APIs. Commercially, Alibaba follows “open models bring traffic, cloud and compute charge money”: the more popular the models, the more enterprises deploy and call them on Alibaba Cloud. The Qwen app had about 166 million monthly users in March 2026, the second-largest AI-native app in China[41]. Alibaba’s problem is that open models do not directly recoup training costs; it needs to monetize through cloud services and its ecosystem while competing with ByteDance’s traffic advantage and DeepSeek’s efficiency.
+
+### 7.3 Moonshot, Zhipu, and MiniMax: Three Chinese Frontier Model Companies
+
+Moonshot AI began with long context. Kimi K2 in 2025, with 1 trillion sparse MoE parameters and 32 billion active, became one of the strongest open models of its time; K2 Thinking proved open reasoning models could compete on agent tasks. On July 16, 2026, Moonshot released Kimi K3: 2.8 trillion total parameters, native visual understanding, and a 1 million-token context; on July 27 it fully open-sourced the weights, technical report, and training infrastructure, claiming the largest open-source model by parameter count at the time[45]. K3 topped the Frontend Code Arena coding leaderboard, the first open model to surpass leading closed models there; a surge of users led it to pause new consumer subscriptions from July 19, a sign of the demand[45]. Moonshot’s strength is model capability; its weaknesses are capital and compute far below big tech, and consumer monetization is still being explored.
+
+Zhipu (Z.ai) spun out of Tsinghua University’s knowledge engineering lab and was among the earliest Chinese pretraining companies; its GLM series has stayed open since the ChatGLM era. On February 11, 2026, Zhipu launched and open-sourced GLM-5: 744 billion total and 40 billion active parameters, pretraining data expanded from 23T to 28.5T tokens, DeepSeek sparse attention integrated for the first time, and asynchronous agent reinforcement learning in its self-built Slime framework; it scored 77.8 on SWE-bench Verified and 56.2 on Terminal-Bench 2.0, ranking fourth globally and first among open models on Artificial Analysis[14]. GLM-5 also completed inference adaptation for Huawei Ascend, Moore Threads, Cambricon, Kunlunxin, Enflame, Hygon, and other domestic chips. Commercially, Zhipu runs “open models + Coding Plan subscription + enterprise MaaS”; demand for coding plans exceeded supply, and the company raised prices and limited sales on February 12. On January 8, 2026, Zhipu listed on the Hong Kong Stock Exchange main board, becoming the world’s first listed company centered on general AGI foundation models[64].
+
+MiniMax focuses on models across modalities with relatively fast open-source releases. M2 and M2.1 in 2025 opened overseas API markets with extremely low prices and agent capabilities; on June 1, 2026, M3 introduced MiniMax Sparse Attention (MSA), a 1 million-token context, native image and video input, and computer-desktop operation, with MiniMax claiming one twentieth the per-token compute of the previous generation at a million tokens and over nine times faster prefill; SWE-Bench Pro reached 59.0%[12]. On December 3 MiniMax open-sourced its flagship M4; it also has multiple models for video (H3 series), speech, and music generation[46]. In March 2026 it was absent from the top three AI-native apps, showing that its revenue relies more on model supply and its consumer app presence is still weak.
+
+### 7.4 ByteDance, Baidu, and Tencent: Platform Ecosystems
+
+ByteDance combines large-scale traffic gateways, in-house frontier models, and cloud services. On February 14, 2026 it released the Doubao-Seed-2.0 series, focused on complex real-world task execution: the flagship Pro earned gold-medal-level results at IMO, CMO, and ICPC, scored 54.2 on HLE-Text, and emphasized long context, visual reasoning, and real-time video understanding[63]; Seedance 2.0 for video and Seedream 5.0 Lite for images followed. QuestMobile data show that by March 2026 the Doubao app had about 345 million monthly users, first among AI-native apps and far ahead in usage frequency[41]; Volcano Engine sells models and compute to enterprises. ByteDance’s strengths are Douyin-scale traffic and recommendation algorithms plus abundant cash flow; its weakness is a weaker reputation among overseas developers than DeepSeek or Qwen.
+
+Baidu’s Ernie Bot was China’s earliest ChatGPT-style consumer product, and the ERNIE series began pretraining back in 2019. Baidu open-sourced ERNIE 4.5 in 2025, released ERNIE 5.0, and has since iterated to ERNIE 5.x, filling in multimodality and reasoning. Its strengths are the full stack of search, maps, Apollo autonomous driving, Kunlun chips, and enterprise customers on the Qianfan platform; its consumer AI gateway has been overtaken by Doubao, DeepSeek, and Qwen, and traditional search advertising is being changed by AI search.
+
+Tencent’s strategy focuses on internal deployment: integrating large models into existing high-frequency products. Tencent Hunyuan released version 2.0 at the end of 2025 and deployed it widely internally; in 2026 it released the reasoning model Hy3 and, on November 4, Hy4—with 770 billion total and 49 billion active parameters, visual understanding and computer operation for the first time, open-sourced on November 20[16]. Hunyuan has fewer public leaderboard results; its focus is calls inside WorkBuddy and other office tools, Tencent Meeting, Yuanbao, and the WeChat ecosystem. Tencent has WeChat and QQ gateways, cash flow from games and ads, and in-house compute, and it has not rushed to charge consumers subscriptions.
+
+| Company   | Flagship / representative model at the end of 2026 | Route and openness                             | Strongest asset                                       | Main weakness                            |
+| --------- | -------------------------------------------------- | ---------------------------------------------- | ----------------------------------------------------- | ---------------------------------------- |
+| DeepSeek  | V4 Pro / Flash (April preview)                     | Sparse MoE + DSA, MIT open weights             | Extreme efficiency and value, open-source reputation  | No super-app gateway or cloud ecosystem  |
+| Alibaba   | Qwen4-35B-A3B, Qwen4 series                        | Full-size open source + cloud flagships        | Most complete open shelf, cloud ecosystem             | Long payback on open source              |
+| Moonshot  | Kimi K3 (2.8T parameters)                          | Flagship open source + consumer app            | Long context and frontier capability                  | Limited capital and compute              |
+| Zhipu     | GLM-5 (744B/40B)                                   | Open source + Coding subscription + enterprise | Coding agents and domestic-chip adaptation            | Customer concentration and profitability |
+| MiniMax   | M4, M3, H3 video                                   | Open source across modalities + API + apps     | Multimodal capability and sparse-attention efficiency | Weak consumer gateway                    |
+| ByteDance | Doubao-Seed-2.0                                    | Closed + Volcano Engine                        | Largest consumer app and traffic distribution         | Weaker overseas developer ecosystem      |
+| Baidu     | ERNIE 5.x                                          | Partial open source + cloud                    | Search, autonomous driving, full stack                | Consumer gateway overtaken               |
+| Tencent   | Hunyuan Hy4 (open-sourced in November)             | Open source + internal ecosystem               | WeChat-scale distribution and cash flow               | Weaker consumer AI brand                 |
+
+### 7.5 Huawei Ascend and Domestic Compute
+
+Export controls on advanced AI chips are an important background for China’s compute landscape. Since the United States imposed restrictions on advanced GPUs in 2022, Nvidia’s China-specific versions have been repeatedly tightened; by 2026 the most advanced AI chips can no longer legally enter China, and domestic AI accelerator shipments increased. Citing IDC, Caijing reports that in the first half of 2026 China’s data-center AI accelerator shipments totaled 2.008 million units: Nvidia shipped 678,000, down 44% year over year, with its share falling to 33.8%; Huawei Ascend, Alibaba T-Head, Cambricon, Baidu Kunlunxin, Hygon, and others together shipped about 1.1 million units, over half the market[42].
+
+Huawei Ascend ships the most among domestic AI chips. Its September 2025 roadmap puts volume supply of the Ascend 950 series in 2026, with the 950DT for inference and 950PR for training; rotating chairman Eric Xu said in December 2026 that Ascend shipments exceeded one million units that year, could grow tenfold over five years, and would double compute roughly every year[42]. The Ascend 950DT has 144GB of memory per chip and inference performance about 40% of Nvidia’s Blackwell series, mainly serving inference; training-cluster scale and interconnect still trail Nvidia. Ecosystem is another gate: CUDA has more than a decade of operator libraries and developer habits, while Ascend’s CANN stack is still catching up; models such as GLM-5 completed adaptation to domestic chips, reflecting both commercial considerations and supply constraints. Beyond chips, advanced foundry capacity, HBM supply, and data-center power are also major limits, which Chapter 9 discusses.
+
+---
+
+## 8. Beyond Text: Transformer Applications in Multimodality, Science, and the Physical World
+
+Machine translation was the earliest application of the Transformer. Self-attention does not depend on the physical form of the input: images can be cut into patches, audio into frames, proteins into amino acids, and user behavior into events; these can all be represented as token sequences and processed by the same architecture. This generality is the precondition for its spread to other domains.
+
+### 8.1 Vision: From ViT to Diffusion Transformers
+
+In 2020, Dosovitskiy and colleagues at Google proposed the Vision Transformer (ViT): split a 224×224 image into 16×16 patches, flatten each patch into a “token,” add positional encodings, and feed the sequence to a standard Transformer encoder for image classification[48]. On medium-scale data, ViT performed worse than well-designed convolutional networks; once training data grew to hundreds of millions or billions of image-text pairs, ViT surpassed them, showing that with enough data a weaker inductive bias can also be an advantage in vision. In 2021, OpenAI’s CLIP used contrastive learning to align an image encoder with a text encoder, turning “describe an image in natural language” into computable vector matching[49] and became a foundation for text-to-image and multimodal understanding systems.
+
+In generative modeling, Transformers were also used as the denoising backbone of diffusion models. At the end of 2022, Peebles and Xie proposed the Diffusion Transformer (DiT), replacing the U-Net common in diffusion models with a Transformer and showing scalability: larger models and more compute yield better generation[50]. Models such as Stable Diffusion 3 adopted multimodal diffusion Transformer architectures, and video models such as Sora, Veo, Kling, and Seedance mostly use DiT extensions over spatiotemporal tokens. After 2025, popular image generation and editing features such as Gemini’s Nano Banana line treated image generation as one output modality of a model, sharing a backbone with text generation.
+
+### 8.2 Video, Speech, and Music
+
+Video generation is the most compute-intensive Transformer application. OpenAI’s Sora in 2024 split video into spacetime patches and used a diffusion Transformer to generate up to a minute of HD video in one shot; its technical report called it an early exploration of “world simulators”[56]. Sora 2 and Veo 3 in 2025 added synchronized sound effects and dialogue; Kling (Kuaishou), Seedance (ByteDance), and Hailuo (MiniMax) turned video generation into products for global creators[46]. A few seconds of video require large numbers of spatiotemporal tokens and GPU computation, one reason compute demand expanded from text chat to multimodal generation after 2025.
+
+Speech recognition and synthesis were also affected by Transformers. In 2022, OpenAI’s Whisper trained an encoder-decoder Transformer on 680,000 hours of weakly supervised multilingual audio, allowing one model to support dozens of languages without training a dedicated model for each[51]. Today’s real-time voice assistants are moving away from a simple chain of speech recognition, text LLM, and speech synthesis toward end-to-end speech-to-speech models that preserve tone, emotion, pauses, and interruption; on the synthesis side, streaming voice models such as those from ElevenLabs and music generators such as Suno, Udio, and MiniMax Music have emerged. The Transformer’s role here is to discretize audio into tokens and share an approximate training paradigm with text and images.
+
+### 8.3 Science and Mathematics: Structure Prediction and Theorem Proving
+
+In the natural sciences, an early and influential case comes from structural biology. DeepMind’s AlphaFold 2 used an attention-based Evoformer module to process relationships between multiple sequence alignments and amino-acid pairs, reaching accuracy close to experimental methods in the 2021 CASP14 assessment[52]. AlphaFold 3 in 2024 added a diffusion module to predict structures of proteins, DNA, RNA, ligands, and small molecules in one model[53]. AlphaFold’s full training objective differs from a standard language model, but its core relational modeling uses self-attention. Protein language models such as ESM and molecular generation models more directly treat amino acids and atoms as “sentences.”
+
+Mathematics and theoretical science are another area of application. Combined with reinforcement learning from verifiable rewards, Transformers have made progress in competition math, formal proofs, and theoretical problems: OpenAI says GPT-6 Astra scores 98% on FrontierMath Tier 4 and has helped resolve several long-open problems[25]. Vendor-reported numbers need independent validation. The observable direction is that when models unfold reasoning chains, call symbolic tools, and receive verifiable feedback, they solve problems better than a next-token predictor and are beginning to be used for assisted reasoning in mathematics and research.
+
+### 8.4 Recommendation, Advertising, and Robotics: Entering the Physical World
+
+Recommendation is a Transformer application with high commercial value but less public discussion. In 2024 Meta proposed HSTU (Hierarchical Sequential Transducer), treating user behavior sequences as tokens and modeling them with Transformer-style self-attention, scaling recommendation models toward trillions of parameters to serve advertising and content ranking directly[54]. Kuaishou, Alibaba, ByteDance, and other Chinese companies are advancing generative recommendation: systems move from scoring and ranking items to directly generating the next item a user may want. Ad bidding, creative generation, and campaign optimization also use Transformers; for companies such as Meta, Google, and ByteDance whose main revenue comes from advertising, model improvements can show up relatively quickly in recommendation and ad performance, which is one reason they keep investing in compute.
+
+Robotics and autonomous driving are directions for Transformer applications in the physical world. Since 2022, vision-language-action models have become the mainstream paradigm for embodied intelligence: camera frames and natural-language instructions go in, robot arm or action tokens come out (or discrete action sequences). Figure, Tesla Optimus, Unitree, Agibot, and others are trying to use multimodal LLMs as robot “brains,” paired with reinforcement learning for motor control. Waymo and Tesla’s end-to-end driving approaches are also rebuilding perception and planning with large models. Whether the Transformer suffices for general embodied intelligence is unsettled, but it is already the dominant skeleton of the field.
+
+---
+
+## 9. Compute and Energy: The Cost of the Transformer
+
+Transformer compute grows with parameters, data, and context length; model capability and accelerator performance rose together over the past nine years. By 2026, constraints include not only whether GPUs can be bought but also electricity, land, and data-center construction timelines. This explains why an architecture paper is connected to energy planning and industrial policy.
+
+### 9.1 From P100 to Rubin: A Compute Curve
+
+The paper trained its base model on eight NVIDIA P100 GPUs rated at about 9.5 TFLOPS (trillion floating-point operations per second) single precision, finishing 100,000 steps in twelve hours. Frontier training in 2026 often uses hundreds of thousands of GPUs or TPUs, with compute six to eight orders of magnitude larger than in 2017. Drivers include: process nodes from 16nm toward 3nm and below; architectures shifting from general stream processors to Tensor Cores and systolic arrays; precision dropping from FP32 to FP16, BF16, FP8, even FP4; packaging moving from monolithic dies to CoWoS (advanced packaging that places the compute die and memory next to each other on one substrate) and HBM (high-bandwidth memory) stacks; and interconnect moving from PCIe to NVLink, InfiniBand, and optics. Each generation offers more compute within a similar rack power budget and data-center footprint, with higher cooling demands.
+
+The flagship platform of 2026 is NVIDIA’s Vera Rubin. In February 2026, NVIDIA said it had delivered Vera Rubin samples to some customers and planned volume shipments in the second half of the year; the platform includes an 88-core Vera CPU, a Rubin GPU with 288GB of HBM4, a Rubin CPX with 128GB of GDDR7, NVLink 6.0 switches, a BlueField-4 DPU, Spectrum-6 optical Ethernet, and a 1.6 Tb/s Quantum-CX9 InfiniBand NIC, built around modular cable-free trays; Foxconn, Quanta, Supermicro, and Wistron received first samples[43]. Beyond NVIDIA, Google’s TPU (seventh-generation Ironwood in 2025), Amazon Trainium, Huawei Ascend, Alibaba T-Head PPUs, Cambricon, and Baidu Kunlunxin are also participating in this market, while Broadcom and Marvell build custom ASICs for clouds. Supply-side bottlenecks concentrate in TSMC’s advanced nodes and CoWoS packaging, and in HBM high-bandwidth memory dominated by SK hynix, Samsung, and Micron.
+
+### 9.2 Data Centers, Electricity, and Capital Expenditure
+
+Data-center electricity use has become a global issue. The International Energy Agency’s 2025 report _Energy and AI_ estimated global data-center electricity use at about 415 TWh (terawatt-hours; 1 TWh = 1 billion kWh) in 2024, roughly 1.5% of world demand, potentially rising to about 945 TWh by 2030, with AI-specific data centers accounting for a growing share[55]. In the United States, data centers are expected to account for nearly half of electricity demand growth; grid interconnection queues, transmission upgrades, cooling water, and land permits are becoming more difficult constraints than chips. Since 2025, several uncommon power solutions have appeared: long-term power purchase agreements with nuclear plants, restarting retired reactors, building behind-the-meter gas turbines, and locating data centers in the Middle East or Southeast Asia where power is cheaper.
+
+Capital expenditure by major cloud and chip companies is also rising. According to Reuters and Bloomberg projections cited by China Economic Net, the four companies Microsoft, Alphabet, Amazon, and Meta are expected to spend more than $650 billion on AI-related capital expenditure in 2026, up about 60% year over year, mainly on data centers, AI chips, networking, backup generators, and power equipment[44]. That spending is supported by fast-growing AI revenue: Anthropic’s annualized revenue was about $81 billion at the end of October 2026[34], and OpenAI and Google’s AI products are in their fastest growth periods in history. Skeptics point out that training frontier models still costs exponentially more, that most enterprise AI spending has not turned into measurable profit, that chips depreciate faster than data centers, and that some circular deals—chip vendors investing in model companies that then buy chips—may make reported revenue exceed final demand. Optimists see early electrification-style infrastructure spending; pessimists see overbuilding reminiscent of railway mania. These judgments cannot be tested before 2027.
+
+Placing the numbers from §9.2 into a feedback loop gives Figure 9.1: capital expenditure, data centers, compute, models, products, and revenue feed one another and also constrain one another.
+
+<AttnFlywheelFigure lang="en" />
+
+### 9.3 Export Controls, Supply Chains, and Domestic Substitution
+
+Compute supply is also affected by export controls. Since 2022 the United States has repeatedly tightened export controls on advanced AI chips to China; China-market variants such as Nvidia’s H20 have been banned, conditionally allowed, and restricted again, and by 2026 the most advanced training chips can no longer legally enter China. The policy produced two opposite results: Nvidia’s China share has fallen and it has shifted toward sovereign AI and other markets, while China accelerated domestic substitution across chips, frameworks, and models. In the first half of 2026, domestic chips already exceeded half of China’s AI accelerator shipments[42]. Huawei Ascend 950DT, Alibaba T-Head PPUs, Cambricon MLUs, Baidu Kunlunxin, and Hygon DCUs each occupy different niches, with Ascend taking the largest share thanks to Huawei Cloud and its full-stack capability[42].
+
+Domestic substitution has made progress and still has gaps. In inference, products such as Ascend 950DT can already carry a large share of LLM serving; in hundred-thousand-card-scale training, interconnect bandwidth, and software ecosystem maturity, domestic chips still trail NVIDIA’s newest products. Further upstream, advanced foundry capacity and HBM supply are constrained by lithography equipment and export controls, and capacity ramps take time. This is why Chinese teams such as DeepSeek, Zhipu, and MiniMax care so deeply about sparse attention, low-precision training, and architectural efficiency: when single-chip compute lags, only systems and algorithms can improve utilization.
+
+---
+
+## 10. The Application Layer: Business Models Built on the Transformer
+
+Infrastructure and models ultimately earn revenue through applications. By 2026, Transformer-based businesses include model APIs, subscriptions, advertising, enterprise software, coding agents, content generation, and outcome-based pricing. This chapter reviews which activities have stable revenue and which remain in an investment phase.
+
+### 10.1 Conversation and Search: The Consumer Gateway
+
+ChatGPT is one of the earliest mass-market entry points for generative AI. A free chat interface lets ordinary users access GPT’s capabilities directly, and Plus, Pro, Business, and Enterprise tiers charge for it; in 2026 OpenAI also introduced advertising into ChatGPT. Google promoted Gemini through the Gemini app, AI Overviews in Search, and a Workspace sidebar; the Gemini app surpassed 1 billion monthly users in 2026[30]. Anthropic’s Claude has fewer users than ChatGPT but focuses more on enterprise and developer subscriptions. China’s consumer apps are mainly occupied by Doubao, Qwen, DeepSeek, Yuanbao, and Kimi: QuestMobile data show about 440 million monthly users across AI-native apps in March 2026, with Doubao at about 345 million, Qwen at about 166 million, and DeepSeek at about 127 million[41].
+
+Search is changing as well. The ten blue links are gradually being replaced by direct, cited answers: Perplexity organizes answers with citations and follow-ups; Google embeds AI Overviews in results; Quark, Baidu, and Metaso in China are trying similar approaches. Search business models are affected: if users click fewer links, click-based ad revenue falls; if answers are model-generated, the revenue-sharing arrangements for content creators need to be reworked. By 2026 these questions have no stable answers, but they will shape traffic and ad revenue over the next few years.
+
+### 10.2 Coding: The Fastest-Commercializing Application
+
+Among professional work, programming is the area where the Transformer has changed practice most visibly. In 2021, GitHub Copilot, powered by Codex, offered code completion and brought large models into the editor; from 2024 to 2025 Cursor, Windsurf, Devin, Claude Code, and OpenAI Codex moved from completion to agentic coding: describe a requirement in natural language, and the model reads the repository, edits multiple files, runs tests, reads errors, fixes them iteratively, and submits a reviewable change. Anthropic’s prospectus disclosed that Claude Code, launched in 2025, became an important revenue source, and enterprise customers using it spend more than those who do not[34].
+
+Coding became a high-value domain for LLMs relatively early for several reasons. Compilation, tests, and type checking provide deterministic signals, so models can correct themselves and reinforcement learning can define rewards; an engineer’s hourly cost can cover a large token bill, so enterprises are willing to pay; open-source code is one of the most structurally dense reasoning corpora on the internet; and command lines, Git, and test frameworks provide existing tool interfaces that an agent can call. “Vibe coding,” which emerged in 2025, lets non-professional developers generate apps from descriptions; “agentic engineering,” promoted by Zhipu and others in 2026, asks models to complete complex systems engineering rather than snippets. The costs are real too: vulnerable generated code, license contamination, declining maintainability, and a compressed growth path for junior programmers.
+
+### 10.3 Enterprise Software and Agents: From Seats to Outcomes
+
+Enterprise is the largest revenue segment for model companies. Microsoft embedded Copilot in Microsoft 365, GitHub, Dynamics 365, and security products, making AI a default feature of office software; Salesforce launched Agentforce to give every customer-service and sales workflow an AI agent; ServiceNow, SAP, and Workday are moving similarly. In verticals, Harvey serves law, Glean enterprise search, and Sierra and Decagon customer-service agents; what they share is combining general models with industry data, workflows, permission systems, evaluation, and human fallback to sell to enterprises with strict accuracy demands.
+
+Enterprise AI in 2026 is shifting from selling seats to selling outcomes. Early customers bought Copilot seats per user only to find low adoption and hard-to-quantify returns; many surveys showed most generative AI pilots produced no measurable financial return. New pricing models are emerging: per resolved ticket, per completed contract review, per hour saved. That puts vendors on the hook for results and pushes them deep into customers’ processes, making retrieval, tool calls, permissions, auditing, and evaluation solid. For startups, general model capability is becoming a public good; durable advantages come from proprietary data, distribution, integration depth, and trust. For incumbents, enterprise software is both an important monetization channel and a layer that AI-native startups may reimplement.
+
+### 10.4 Content Creation and Consumer Applications
+
+Multimodal models made content creation the most visible consumer AI use case. In images, Midjourney, Flux, Stable Diffusion, Google’s Nano Banana line, and ByteDance’s Seedream let ordinary people generate posters, illustrations, and photorealistic images from a few sentences; in video, OpenAI’s Sora, Google’s Veo, Kuaishou’s Kling, ByteDance’s Seedance, and MiniMax’s Hailuo cut the cost of short films, ads, and animation to a fraction; in audio, Suno, Udio, and ElevenLabs changed music demos, voice-over, and audio content; design tools Canva and Figma embed generation into designers’ workflows. Education platforms such as Duolingo and Khanmigo, and companionship apps such as Character.AI, Talkie (Xingye), and Replika, rely on Transformers for personalized dialogue and generation.
+
+Content generation brings equally large controversies and opportunities. Copyright is the core conflict: models trained on unauthorized content generate images, text, and voices highly similar to real people and works, triggering litigation worldwide among creators, record labels, news organizations, and model companies. By 2026 some cases have ended in licensing deals while others remain in court; regulators are advancing AI-content labeling, training-data transparency, and likeness and voice protections. For platforms, generated content lowers production costs but makes quality work harder to find; for creators, whether personal style, knowledge, and audience relationships are hard for models to copy will affect their income under new distribution methods.
+
+### 10.5 Business Models: Value Distribution
+
+The industries around the Transformer can be divided into five layers.
+
+<Layers label="The Transformer value stack" caption="Higher layers are closer to end users; lower layers depend more on electricity, land, and chips. Profit distribution across the layers changes with technology cycles.">
+
+<Layer title="Applications and Agents" note="ChatGPT, Claude Code, Copilot, Doubao, Kling, vertical SaaS" tone="mint" />
+<Layer title="Models" note="OpenAI, Anthropic, Google, Meta, DeepSeek, Qwen, Kimi, GLM, MiniMax" />
+<Layer
+  title="Cloud and Inference Platforms"
+  note="Azure, AWS, Google Cloud, Alibaba Cloud, Volcano Engine, CoreWeave"
+/>
+<Layer title="Chips and Systems" note="NVIDIA, Google TPU, Amazon Trainium, Huawei Ascend, Cambricon" />
+<Layer title="Energy and Data Centers" note="Electricity, cooling, land, networking, gas turbines, nuclear power" />
+
+</Layers>
+
+From 2023 to 2024, profit stayed mainly in the chip layer; NVIDIA’s gross margins and market value reflected tight compute supply. From 2025 to 2026, the model layer also produced high-revenue companies: Anthropic’s annualized revenue reached roughly $81 billion[34], OpenAI’s valuation and revenue rose together, and Google’s cloud revenue was helped by AI demand. The model layer is internally diverse: closed frontier models can charge higher prices while open models keep lowering the unit price of generic inference; margins from selling tokens alone shrink, so model companies move into applications (Claude Code, ChatGPT Ads, the Gemini app) or into chips and data centers.
+
+In the application layer, opportunities appear more often in domains that require integration with real systems, responsibility for outcomes, industry knowledge, and compliance audits; these steps are not easily replaced by a general model. Consumer subscriptions and advertising are large but highly competitive; coding and enterprise agents have higher value per unit and faster growth; content and companionship products have large traffic but limited paid conversion. The key question for the next few years is who holds users, data, workflows, and trust when model calls become cheap enough.
+
+---
+
+## 11. Limits, Controversies, and Alternative Architectures
+
+Judging a paper as “the greatest” involves not only what it enabled but also the problems it left to address. By 2026, the Transformer and the large models built on it face technical, commercial, and governance controversies at the same time.
+
+### 11.1 Hallucination, Copyright, and Liability
+
+Large language models generate the most plausible continuation, not a database lookup, so they can invent facts, cite nonexistent papers, or fabricate legal provisions—a phenomenon called hallucination. Retrieval-augmented generation (RAG), tool calls, citation verification, better calibration, and inference-time self-checking can mitigate hallucination but cannot eliminate it; in law, medicine, and finance, outputs must be reviewed by qualified humans, and responsibility cannot simply be shifted to the machine. Copyright is equally unresolved: training requires massive text, images, and code whose creators mostly never authorized use or received payment; courts around the world disagree on the boundaries of fair use, and litigation and licensing negotiations in 2026 are still shaping the rules. As models become more capable and are used in more settings, the impact of these problems grows.
+
+### 11.2 Evaluation and Interpretability
+
+The entire industry compares models on benchmarks, yet benchmarks saturate and leak: test questions seep into training data, vendor-reported scores are hard to verify independently, and a single aggregate hides large differences across languages, cultures, and risk levels. Since 2025, evaluations focused on coding, research, and agentic work—SWE-bench, FrontierMath, GDPval, ARC-AGI—have emerged alongside stricter third-party audits and system cards. Interpretability is harder still: in a trillion-parameter model, attention heads, FFN neurons, and residual streams jointly produce an answer, and attributing a behavior to one component is often oversimplified. Mechanistic interpretability, sparse autoencoders, and circuit analysis are advancing, trying to break the network into readable features and circuits, but reliable explanation of model behavior remains an open problem. As models operate computers, execute trades, and influence physical devices, trustworthiness, verifiability, and traceability matter more than leaderboard scores.
+
+### 11.3 The Data Wall, Energy, and the Scaling Debate
+
+Whether continuing to scale models will keep improving capability has been debated since 2024. One camp argues that high-quality human text is running out (the data wall) and marginal returns to parameters are diminishing; in 2023 Schaeffer and colleagues pointed out that some “emergent abilities” might be artifacts of discontinuous metrics[57]. Another camp argues that multimodal data, synthetic data, reinforcement-learning environments, test-time compute, and agent interaction provide new sources of scaling, and that capability on verifiable tasks such as coding and research still rises with scale. The situation in 2025–2026 is more complex: pure pretraining parameter races have slowed, while RL post-training, test-time compute, tool use, and sparse architectures have become new sources of growth. Scaling laws still hold, but their shape differs from 2020 expectations.
+
+### 11.4 Post-Transformer Candidates: Mamba, Linear Attention, and Hybrids
+
+The Transformer has alternatives; its main problems are the quadratic cost of self-attention and the KV cache that grows linearly with generated length. In 2023, Gu and Dao proposed Mamba, a selective state-space model sequence architecture. It can be understood as giving the model a fixed-size internal state that is updated step by step with the input and selectively keeps or drops information, with no attention scores computed for every pair of tokens; it trains in parallel like a convolution and, at inference, keeps only the current state like an RNN; its cost scales linearly with sequence length, giving it clear advantages on long sequences[58]. RWKV, linear attention, and gated linear units followed. Their common problem: in language-modeling quality, training stability, and hardware fit, pure linear models at very large scale still struggle to fully match Transformers, so hybrid architectures emerged: AI21’s Jamba alternates Transformer attention layers with Mamba layers[60]; Qwen3-Next, Nemotron-H, MiniMax’s sparse-attention route, DeepSeek’s DSA, and V4’s compression-plus-sparse attention keep full attention only where it matters most and replace the rest with linear or sparse structure. The current trend is toward sparser, more layered attention that relies more on routing; a new architecture would need to prove equal scaling efficiency at very large scale and gain support from hardware and software ecosystems before it could replace the Transformer.
+
+### 11.5 Evaluating “the Greatest Paper of the Century”
+
+Returning to the question at the start: does _Attention Is All You Need_ deserve the label “the greatest paper of this century”? The evaluation depends on the criterion. On scientific originality, attention came from Bahdanau and colleagues, and work on removing recurrence predates the paper; the Transformer’s main contribution was to combine existing components into a trainable, extensible whole. On industrial and everyday impact, the paper’s reach is broad: in nine years it went from a machine-translation model to a technical basis for large-scale compute investment, affecting search, coding, content, office work, education, and research, and contributing indirectly to the formation of several highly valued companies. Its role resembles engineering integrations such as the separate condenser or alternating-current systems: the individual principles were not original, but the combination made large-scale deployment possible.
+
+A more specific statement is that the Transformer is one of the most widely influential computer science papers of the 21st century. It did not invent intelligence on its own, but it provided a simple, parallel, general structure through which growth in data and compute could be converted into capability. From the eight authors in 2017 to the engineers who later trained models on clusters of hundreds of thousands of accelerators and deployed products to users worldwide, the paper’s influence was accumulated through this later work.
+
+---
+
+## 12. Conclusion
+
+From an eight-page manuscript on arXiv in June 2017 to the GPT-6.3 Astra and Gemini 4 Neon releases of December 2026, and to Anthropic’s hundred-billion-dollar listing, the Transformer has passed through nine years. In that time it expanded from machine translation to code generation, image and video generation, protein-structure prediction, and coding agents that execute long tasks; the electricity consumption, copyright lawsuits, and export controls around it also entered public-policy debate.
+
+Several observations follow directly from this history. Simple, scalable structures absorb later improvements more easily than systems built on large amounts of hand-written rules; the Transformer’s interface was simple enough that sparsity, MoE, and reasoning training could be added on top. Compute, data, and algorithms are not independent variables; scaling laws, hardware roadmaps, and software engineering together determine whether a technology leaves the laboratory. Competition between open and closed models, between the United States and China, between chips and applications accelerated the spread of capability and also the spread of risk. Before 2017, few expected RNNs to be replaced so quickly; over the next nine years, the Transformer may remain the main backbone or retreat to particular settings as RNNs did, but the questions it raised and the engineering system around it will continue to exist.
+
+The paper’s title says attention is all you need. Nine years later, attention is one part of the model structure; data scale, compute, training methods, and engineering implementation also determine the final result.
+
+---
+
+## References
+
+1. [Attention Is All You Need (Vaswani et al., NeurIPS 2017)](https://arxiv.org/abs/1706.03762)
+2. [Transformer: A Novel Neural Network Architecture for Language Understanding (Google Research Blog, 2017-08-31)](https://research.google/blog/transformer-a-novel-neural-network-architecture-for-language-understanding/)
+3. [Long Short-Term Memory (Hochreiter & Schmidhuber, 1997)](https://doi.org/10.1162/neco.1997.9.8.1735)
+4. [Convolutional Sequence to Sequence Learning (Gehring et al., 2017)](https://arxiv.org/abs/1705.03122)
+5. [Neural Machine Translation by Jointly Learning to Align and Translate (Bahdanau et al., 2014)](https://arxiv.org/abs/1409.0473)
+6. [Scaling Laws for Neural Language Models (Kaplan et al., 2020)](https://arxiv.org/abs/2001.08361)
+7. [Training Compute-Optimal Large Language Models (Hoffmann et al., 2022)](https://arxiv.org/abs/2203.15556)
+8. [RoFormer: Enhanced Transformer with Rotary Position Embedding (Su et al., 2021)](https://arxiv.org/abs/2104.09864)
+9. [FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness (Dao et al., 2022)](https://arxiv.org/abs/2205.14135)
+10. [DeepSeek-V4 Preview: Entering the Era of Affordable Million-Token Context (DeepSeek, 2026-04-24)](https://www.deepseek.com/en/news/v4-preview/)
+11. [DeepSeek-V3.2-Exp Technical Report: DeepSeek Sparse Attention (arXiv:2512.02556)](https://arxiv.org/abs/2512.02556)
+12. [MiniMax M3: Frontier Coding, 1M Context, Native Multimodality (MiniMax, 2026-06-01)](https://www.minimax.cn/blog/minimax-m3)
+13. [Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer (Shazeer et al., 2017)](https://arxiv.org/abs/1701.06538)
+14. [GLM-5 Open Source: From Code to Engineering (Zhipu AI, 2026-02-11)](https://www.zhipuai.cn/zh/research/154)
+15. [Build with Muse Spark Open (Meta for Developers, 2026-10-15)](https://developer.meta.com/ai/resources/blog/build-with-muse-spark-open/)
+16. [Tencent Hunyuan Releases Hy4, Joining the Ranks of the World’s Leading Open-Source AI Models (Tencent, 2026-11-04)](https://www.tencent.com/zh-cn/tencent-launches-hy4-joining-the-ranks-of-the-worlds-leading-open-source-ai-models/)
+17. [Chain-of-Thought Prompting Elicits Reasoning in Large Language Models (Wei et al., 2022)](https://arxiv.org/abs/2201.11903)
+18. [Training Language Models to Follow Instructions with Human Feedback (Ouyang et al., 2022)](https://arxiv.org/abs/2203.02155)
+19. [DeepSeek-R1 Incentivizes Reasoning in LLMs through Reinforcement Learning (Nature, 2025)](https://www.nature.com/articles/s41586-025-09422-z)
+20. [BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding (Devlin et al., 2018)](https://arxiv.org/abs/1810.04805)
+21. [Language Models are Unsupervised Multitask Learners (GPT-2, Radford et al., 2019)](https://cdn.openai.com/better-language-models/language_models_are_unsupervised_multitask_learners.pdf)
+22. [Language Models are Few-Shot Learners (GPT-3, Brown et al., 2020)](https://arxiv.org/abs/2005.14165)
+23. [Exploring the Limits of Transfer Learning with a Unified Text-to-Text Transformer (T5, Raffel et al., 2019)](https://arxiv.org/abs/1910.10683)
+24. [GPT-4 Technical Report (OpenAI, 2023)](https://arxiv.org/abs/2303.08774)
+25. [GPT-6 Astra: A New Generation of Intelligence (OpenAI, 2026)](https://openai.com/index/gpt-6-astra/)
+26. [GPT-6.2 System Card (OpenAI Deployment Safety Hub, 2026-11-17)](https://deploymentsafety.openai.com/gpt-6-2-astra-sol/respecting-warnings)
+27. [OpenAI GPT-6.3 Astra Brings Audio and Video Directly into the Model (OpenAI Hub, 2026-12-12)](https://www.openai-hub.com/news/3262)
+28. [Introducing Gemini 4 Neon (Google Blog, 2026-11-23)](https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-neon)
+29. [Gemini: A Family of Highly Capable Multimodal Models (Google, 2023)](https://arxiv.org/abs/2312.11805)
+30. [More than 1 Billion People Are Using the Gemini App Every Month (Google, 2026)](https://goo.gle/46uJ1gQ)
+31. [Introducing Claude Opus 5 (Anthropic, 2026-07-24)](https://www.anthropic.com/news/claude-opus-5)
+32. [Claude Fable 5 (Anthropic, 2026-06-09)](https://www.anthropic.com/claude/fable)
+33. [Introducing Claude Opus 4.5 (Anthropic, 2025-11-24)](https://www.anthropic.com/news/claude-opus-4-5)
+34. [Anthropic Becomes the “Largest IPO Ever”: AI Pricing Moves from Stories to Delivery (2026-11)](https://gxt.hlj.gov.cn/gxt/c107049/202611/c00_31998924.shtml)
+35. [The Llama 3 Herd of Models (Meta AI, 2024)](https://arxiv.org/abs/2407.21783)
+36. [Introducing Muse Spark: Scaling Towards Personal Superintelligence (Meta AI, 2026)](https://ai.meta.com/blog/introducing-muse-spark-msl)
+37. [Announcing Amazon Nova 2.5 Sonic for More Capable Voice Agents (AWS, 2026-10)](https://aws.amazon.com/cn/about-aws/whats-new/2026/10/amazon-nova-2.5-Sonic)
+38. [WWDC 2026: Apple and Google Gemini Rebuild Siri AI (ezone, 2026)](https://server2.e-zone.com.hk/article/20099209/WWDC-2026-Apple-Google-Gemini-%E5%BE%B9%E5%BA%95%E9%87%8D%E5%BB%BA-Siri-AI-%E8%B7%A8-App-%E5%9F%B7%E8%A1%8C%E4%BB%BB%E5%8B%99-%E5%A4%9A%E8%BC%AA%E5%B0%8D%E8%A9%B1-%E7%9B%B8%E6%A9%9F%E5%8D%B3%E5%95%8F%E5%8D%B3%E7%AD%94-%E4%BB%8A%E7%A7%8B-iOS-27-%E7%99%BB%E5%A0%B4)
+39. [Microsoft Build 2026: Be Yourself at Work (Microsoft Blog, 2026)](https://blogs.microsoft.com/?p=52562936)
+40. [Qwen4-35B-A3B Model Page (Qwen, 2026-12)](https://www.qianwenai.com/models/qwen4-35b-a3b?region=cn-beijing)
+41. [QuestMobile Releases the 2026 China Mobile Internet Spring Report (China Economic Net, 2026-05-11)](https://www.ce.cn/cysc/tech/gd2012/202605/t20260511_2958574.shtml)
+42. [Huawei Ascend Ships over One Million Cards a Year as Domestic Chip Capacity Rises (Caijing, 2026-12)](https://www.mycaijing.com/article/detail/588308)
+43. [NVIDIA Delivers Vera Rubin AI Platform Samples, Volume Production to Start in H2 (Tencent News, 2026-02-26)](https://news.qq.com/rain/a/20260226A045YG00)
+44. [Tech Giants’ AI Competition Heats Up; 2026 Capex Expected Around $650 Billion (China Economic Net, 2026-02-24)](https://www.ce.cn/cysc/newmain/yc/jsxw/202602/t20260224_2783137.shtml)
+45. [Open-Source Ecosystem Matures as Moonshot’s Kimi K3 Goes Fully Open (CCTV, 2026-07-29)](https://news.cctv.cn/2026/07/29/ARTIaepkWeDrEVUe64xpEuPq260729.shtml)
+46. [MiniMax Model Release Notes: M4 (2026-12-03)](http://platform.minimax.cn/docs/release-notes/models)
+47. [Mistral 5. Nano and Flash (Mistral AI, 2026)](https://mistral.ai/news/mistral-5/)
+48. [An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale (Dosovitskiy et al., 2020)](https://arxiv.org/abs/2010.11929)
+49. [Learning Transferable Visual Models From Natural Language Supervision (CLIP, Radford et al., 2021)](https://arxiv.org/abs/2103.00020)
+50. [Scalable Diffusion Models with Transformers (DiT, Peebles & Xie, 2022)](https://arxiv.org/abs/2212.09748)
+51. [Robust Speech Recognition via Large-Scale Weak Supervision (Whisper, Radford et al., 2022)](https://arxiv.org/abs/2212.04356)
+52. [Highly Accurate Protein Structure Prediction with AlphaFold (Jumper et al., Nature, 2021)](https://www.nature.com/articles/s41586-021-03819-2)
+53. [Accurate Structure Prediction of Biomolecular Interactions with AlphaFold 3 (Abramson et al., Nature, 2024)](https://www.nature.com/articles/s41586-024-07487-w)
+54. [Actions Speak Louder than Words: Trillion-Parameter Sequential Transducers for Generative Recommendations (Meta, 2024)](https://arxiv.org/abs/2402.17152)
+55. [Energy and AI (International Energy Agency, 2025)](https://www.iea.org/reports/energy-and-ai)
+56. [Video Generation Models as World Simulators (OpenAI, 2024)](https://openai.com/index/video-generation-models-as-world-simulators/)
+57. [Are Emergent Abilities of Large Language Models a Mirage? (Schaeffer et al., 2023)](https://arxiv.org/abs/2304.15004)
+58. [Mamba: Linear-Time Sequence Modeling with Selective State Spaces (Gu & Dao, 2023)](https://arxiv.org/abs/2312.00752)
+59. [Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity (Fedus et al., 2021)](https://arxiv.org/abs/2101.03961)
+60. [Jamba: A Hybrid Transformer-Mamba Language Model (Lieber et al., 2024)](https://arxiv.org/abs/2403.19887)
+61. [DeepSeek-V3 Technical Report (DeepSeek, 2024)](https://arxiv.org/abs/2412.19437)
+62. [xAI Grok 5: xAI’s New Frontier Model (VeraxonAI, 2026-11)](https://www.veraxonaieval.com/articles/xai-grok-5-release.html)
+63. [Doubao Family Models Upgrade Together as Volcano Engine Doubles Down on AI Applications and Cloud (Guangming Net, 2026-02-15)](https://m.gmw.cn/gmsogh/202602/15/38600006.html)
+64. [“World’s First Large-Model Stock” Zhipu Rings the Bell at HKEX (China Daily, 2026-01-08)](https://cn.chinadaily.com.cn/a/202601/08/WS695f5b9da310942cc499a93e.html)
+
+---
+
+## Appendix: Glossary
+
+| Term                                        | Definition                                                                                                                                                                                                                 |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Token                                       | The basic unit of text a model reads and writes—a character, a word, or part of a word; the model looks up each token’s index to obtain a vector.                                                                          |
+| Embedding                                   | A lookup matrix mapping token indices to dense vectors; after training, tokens with similar usage tend to have vectors pointing in similar directions.                                                                     |
+| Softmax                                     | Converting a set of real-valued scores into nonnegative weights that sum to 1; as scores spread apart, the weight concentrates on the largest entry.                                                                       |
+| Gradient and backpropagation                | The gradient says which direction to adjust a parameter to reduce the loss; backpropagation is the algorithm that computes each parameter’s gradient layer by layer from the output backward.                              |
+| Self-attention                              | A mechanism in which each position matches its query against every position’s key in a sequence and mixes the corresponding values by weight, folding context into its own representation.                                 |
+| Cross-attention                             | Attention whose queries come from the decoder and whose keys and values come from the encoder output, letting the decoder read the input sequence as it generates each word.                                               |
+| Autoregressive generation                   | Generating one token at a time and appending it back to the input to produce a whole sequence; used by the original paper’s decoder and by GPT-style models.                                                               |
+| Inductive bias                              | Assumptions and preferences built into a model’s structure, such as convolution’s preference for local correlation; the Transformer removed the structural assumptions of recurrence and convolution.                      |
+| Query / key / value                         | The three vector roles in attention: the query says what I am looking for, the key says what label I carry, and the value is the content delivered when selected.                                                          |
+| Scaled dot-product attention                | Attention that computes QKᵀ/√d_k, normalizes rows with softmax, and multiplies by V; dividing by √d_k controls dot-product variance and prevents softmax saturation.                                                       |
+| Multi-head attention                        | Projecting queries, keys, and values into several low-dimensional subspaces, running attention in parallel, then concatenating and linearly mapping the results so the model can track different relations simultaneously. |
+| Positional encoding                         | Vectors injected into the input to convey token order; the original Transformer used sine and cosine functions, later evolving into learned positions, relative positions, and RoPE.                                       |
+| Feed-forward network (FFN)                  | A two-layer fully connected network applied independently to every position, usually expanding, activating, and contracting; it accounts for most Transformer parameters.                                                  |
+| Residual connection and layer normalization | Adding each sub-layer’s output back to its input and normalizing, which makes deep Transformers trainable.                                                                                                                 |
+| Encoder-decoder                             | An architecture in which an encoder understands the input sequence and a decoder generates the output sequence step by step with cross-attention; the original Transformer and T5 use it.                                  |
+| Causal mask                                 | A mask that sets future-position scores in decoder self-attention to negative infinity so prediction i depends only on earlier outputs.                                                                                    |
+| KV cache                                    | Cached keys and values of past tokens used during autoregressive inference to avoid recomputing the whole prefix; memory grows linearly with context length.                                                               |
+| RoPE (rotary position embedding)            | A scheme that encodes relative positions by rotating query and key vectors; widely used by Llama, Qwen, DeepSeek, Kimi, and others.                                                                                        |
+| Grouped-query attention (GQA)               | Sharing fewer key-value heads among query heads to shrink the KV cache with limited quality loss; MQA is the extreme case with one shared key-value group.                                                                 |
+| Mixture of experts (MoE)                    | Splitting the feed-forward layer into many expert subnetworks and routing each token to a few of them, decoupling total parameters from per-token compute.                                                                 |
+| Scaling laws                                | Empirical power-law relations between loss and parameters, data, and compute; Chinchilla gives a compute-optimal ratio of about 20 tokens per parameter.                                                                   |
+| Chain of thought (CoT)                      | Generating intermediate reasoning steps before a final answer, either elicited by prompts or trained with reinforcement learning.                                                                                          |
+| Test-time compute                           | Spending more inference-time compute—longer thinking, multiple samples, search and verification—to improve answers.                                                                                                        |
+| RAG (retrieval-augmented generation)        | Retrieving relevant passages from an external knowledge base before generation, reducing hallucination and connecting private knowledge.                                                                                   |
+| Agent                                       | An AI system that perceives an environment, plans, calls tools, corrects itself from feedback, and sustains multi-step tasks.                                                                                              |
+| Diffusion Transformer (DiT)                 | A Transformer used as the denoising backbone of a diffusion model instead of a U-Net; it scales image and video generation quality with model size and compute, and underpins many image and video generators.             |
+
+> Note: Product versions, commercial figures, and benchmark results for 2026 come from the public links listed above (retrieved and verified on December 21, 2026). Vendor-reported benchmark scores are directional signals, not independent evaluations.

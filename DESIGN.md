@@ -93,71 +93,73 @@ the interface only points attention at the right place.
 
 ### Color roles
 
-| Role       | Dark                    | Light                 | Use                                     |
-| ---------- | ----------------------- | --------------------- | --------------------------------------- |
-| Background | `#0a0e11`               | `#ffffff`             | Page canvas                             |
-| Panel      | `#10161b`               | `#ffffff`             | Case panel, personnel card, contact     |
-| Panel 2    | `#0d1318`               | `#f5f7f6`             | Rail, secondary surface                 |
-| Ink        | `#e9e5dc`               | `#101613`             | Primary text                            |
-| Muted      | `rgba(233,229,220,.52)` | `rgba(16,22,19,.60)`  | Secondary text, labels                  |
-| Muted 2    | `rgba(233,229,220,.34)` | `rgba(16,22,19,.36)`  | Meta, indices, disabled                 |
-| Line       | `rgba(233,229,220,.13)` | `rgba(16,22,19,.12)`  | Hairline borders                        |
-| Line 2     | `rgba(233,229,220,.06)` | `rgba(16,22,19,.06)`  | Inner rules, bar tracks                 |
-| Mint       | `#8fe3c0`               | `#0b7a63`             | Primary accent, links, active, positive |
-| Mint dim   | `rgba(143,227,192,.16)` | `rgba(11,122,99,.13)` | Halo, fills, tags                       |
-| Amber      | `#ffb35c`               | `#8a5a00`             | Cost, attention, caution                |
-| Amber dim  | `rgba(255,179,92,.14)`  | `rgba(138,90,0,.12)`  | Amber fills                             |
-| Red        | `#ff6b5a`               | `#b42318`             | Errors only                             |
-| On mint    | `#07100c`               | `#f9fbfa`             | Text on a mint-filled button            |
+| Role       | Dark                    | Light                | Use                                     |
+| ---------- | ----------------------- | -------------------- | --------------------------------------- |
+| Background | `#000000`               | `#ffffff`            | Page canvas                             |
+| Panel      | `#0a0a0a`               | `#ffffff`            | Case panel, personnel card, contact     |
+| Panel 2    | `#050505`               | `#ffffff`            | Rail, secondary surface                 |
+| Ink        | `#f4f4f4`               | `#0a0a0a`            | Primary text                            |
+| Muted      | `rgba(244,244,244,.56)` | `rgba(10,10,10,.64)` | Secondary text, labels                  |
+| Muted 2    | `rgba(244,244,244,.36)` | `rgba(10,10,10,.42)` | Meta, indices, disabled                 |
+| Line       | `rgba(244,244,244,.17)` | `rgba(10,10,10,.16)` | Hairline borders                        |
+| Line 2     | `rgba(244,244,244,.08)` | `rgba(10,10,10,.08)` | Inner rules, bar tracks                 |
+| Mint       | `#8fe3c0`               | `#08705a`            | Primary accent, links, active, positive |
+| Mint dim   | `rgba(143,227,192,.15)` | `rgba(8,112,90,.12)` | Halo, fills, tags                       |
+| Amber      | `#ffb35c`               | `#8a5400`            | Cost, attention, caution                |
+| Amber dim  | `rgba(255,179,92,.14)`  | `rgba(138,84,0,.12)` | Amber fills                             |
+| Red        | `#ff6b5a`               | `#b42318`            | Errors only                             |
+| On mint    | `#000000`               | `#ffffff`            | Text on a mint-filled button            |
 
 ### Rules
 
 - Mint is the only primary accent. Amber marks cost or attention. Red is for
   errors and never decoration.
 - Buttons filled with mint use the page background as their text color.
-- Light mode uses a neutral canvas and cool gray surfaces. Do not introduce warm
-  cream, beige, or terracotta.
+- Dark mode uses a pure black canvas with neutral near-black panels and neutral
+  white text. Light mode uses a pure white canvas with pure white surfaces and
+  neutral black text. Do not introduce warm cream, beige, pale yellow, or
+  terracotta.
 - Dark mode shows the 72px page grid at very low opacity; light mode uses a
-  clean, grid-free canvas so it reads as paper white.
+  clean, grid-free canvas so it reads as pure white.
 - Charts, bars, and track fills use role tokens, never one-off colors.
 
 ### Token block
 
 ```css
 :root {
-  --ni-bg: #0a0e11;
-  --ni-panel: #10161b;
-  --ni-panel-2: #0d1318;
-  --ni-ink: #e9e5dc;
-  --ni-muted: rgba(233, 229, 220, 0.52);
-  --ni-muted-2: rgba(233, 229, 220, 0.34);
-  --ni-line: rgba(233, 229, 220, 0.13);
-  --ni-line-2: rgba(233, 229, 220, 0.06);
+  --ni-bg: #000000;
+  --ni-panel: #0a0a0a;
+  --ni-panel-2: #050505;
+  --ni-ink: #f4f4f4;
+  --ni-muted: rgba(244, 244, 244, 0.56);
+  --ni-muted-2: rgba(244, 244, 244, 0.36);
+  --ni-line: rgba(244, 244, 244, 0.17);
+  --ni-line-2: rgba(244, 244, 244, 0.08);
   --ni-mint: #8fe3c0;
-  --ni-mint-dim: rgba(143, 227, 192, 0.16);
+  --ni-mint-dim: rgba(143, 227, 192, 0.15);
   --ni-amber: #ffb35c;
   --ni-amber-dim: rgba(255, 179, 92, 0.14);
   --ni-red: #ff6b5a;
-  --ni-on-mint: #07100c;
-  --ni-grid: rgba(233, 229, 220, 0.025);
+  --ni-on-mint: #000000;
+  --ni-grid: rgba(244, 244, 244, 0.03);
 }
 
 html[data-theme='light'] {
   --ni-bg: #ffffff;
   --ni-panel: #ffffff;
-  --ni-panel-2: #f5f7f6;
-  --ni-ink: #101613;
-  --ni-muted: rgba(16, 22, 19, 0.6);
-  --ni-muted-2: rgba(16, 22, 19, 0.36);
-  --ni-line: rgba(16, 22, 19, 0.12);
-  --ni-line-2: rgba(16, 22, 19, 0.06);
-  --ni-mint: #0b7a63;
-  --ni-mint-dim: rgba(11, 122, 99, 0.13);
-  --ni-amber: #8a5a00;
-  --ni-amber-dim: rgba(138, 90, 0, 0.12);
+  --ni-panel-2: #ffffff;
+  --ni-ink: #0a0a0a;
+  --ni-muted: rgba(10, 10, 10, 0.64);
+  --ni-muted-2: rgba(10, 10, 10, 0.42);
+  --ni-line: rgba(10, 10, 10, 0.16);
+  --ni-line-2: rgba(10, 10, 10, 0.08);
+  --ni-mint: #08705a;
+  --ni-mint-dim: rgba(8, 112, 90, 0.12);
+  --ni-amber: #8a5400;
+  --ni-amber-dim: rgba(138, 84, 0, 0.12);
   --ni-red: #b42318;
-  --ni-on-mint: #f9fbfa;
-  --ni-grid: rgba(16, 22, 19, 0.03);
+  --ni-on-mint: #ffffff;
+  --ni-grid: rgba(10, 10, 10, 0.02);
 }
 ```
 
@@ -187,8 +189,8 @@ html[data-theme='light'] {
 | Body               | `15.5px`                    | 400       | `-0.012em` | Line-height 1.55                                                                                     |
 | Secondary body     | `12.5–13px`                 | 400       | 0          | Line-height 1.55                                                                                     |
 | Mono label         | `9–10px`                    | 400       | `0.12em`   | Uppercase, JetBrains Mono; zh tracking `0.04em`                                                      |
-| Article prose (zh) | `19px`                      | 400       | `0`        | Line-height 1.8, max 1000px                                                                          |
-| Article prose (en) | `18px`                      | 400       | `0`        | Line-height 1.75, max 880px                                                                          |
+| Article prose (zh) | `19px`                      | 400       | `0`        | Line-height 1.8, max 1120px                                                                          |
+| Article prose (en) | `18px`                      | 400       | `0`        | Line-height 1.75, max 1040px                                                                         |
 
 - Mono labels are always uppercase in English and keep `0.04em` tracking in
   Chinese.
@@ -339,7 +341,7 @@ static dot; streaming chat uses a pulse that is disabled under reduced motion.
 Eleven content components are injected into every article: `Callout`,
 `Takeaways`, `Steps`, `Tabs`, `Figure`, `Compare`, `Timeline`, `Stats`,
 `Details`, `Term`, and `LinkCard`. They live inside the shared prose measure
-(1000px Chinese / 880px English) and keep the same visual grammar as the rest
+(1120px Chinese / 1040px English) and keep the same visual grammar as the rest
 of the site. Every MDX figure uses `width: 100%`, so text, tables, code, and
 instruments align on both edges.
 
@@ -472,10 +474,13 @@ separate visual systems.
 4. Reading layout: at `min-width: 1121px` the rail leaves the page entirely and
    becomes an overlay drawer, opened by a fixed 40px menu button at the
    top-left. The meta row keeps only the path label. The article canvas is
-   1000px; Chinese prose is 1000px at 19px / 1.8 and English prose is 880px at
-   18px / 1.75. MDX figures are 100% of the prose measure, so text and
-   instruments share identical edges. Below 1121px the rail returns to the top
-   bar and the reading button disappears.
+   1120px with a 200px TOC rail and a 28px gap; Chinese prose is 1120px at 19px
+   / 1.8 and English prose is 1040px at 18px / 1.75. MDX figures are 100% of
+   the prose measure, so text and instruments share identical edges. The
+   back-to-top control sits at the bottom of the sticky TOC rail on desktop;
+   below 1121px it is fixed at the bottom-right, aligned with the bottom-left
+   TOC trigger. Below 1121px the rail returns to the top bar and the reading
+   button disappears.
 5. Prose details: hairline code blocks with a hover/focus copy control, mint
    links, tables with hairline borders, figures with mono captions, and a
    hover/focus `#` section link on every H2.
