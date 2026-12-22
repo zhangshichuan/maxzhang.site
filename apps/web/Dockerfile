@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:24-slim AS builder
+FROM node:26-slim AS builder
 
 WORKDIR /repo
 
@@ -26,7 +26,7 @@ RUN pnpm install --frozen-lockfile
 COPY apps/web apps/web
 RUN pnpm --filter web build
 
-FROM node:24-slim AS runner
+FROM node:26-slim AS runner
 
 ENV NODE_ENV=production
 ENV PORT=3000
