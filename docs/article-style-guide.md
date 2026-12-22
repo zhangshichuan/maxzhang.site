@@ -97,7 +97,7 @@ After editing an article, run the following in order:
 
 1. `node scripts/check-ai-style.mjs` (the primary check for these rules; must report 0 hits)
 2. `node scripts/check-article-figures.mjs <slug>` (figure structure, numbering, bilingual pairing; see Section 7)
-3. `pnpm --filter web exec prettier --write apps/web/articles/zh/<slug>.mdx` (format the edited article)
+3. `pnpm exec oxfmt apps/web/articles/zh/<slug>.mdx` (format the edited article)
 4. `pnpm lint` (run lint)
 
 ## 7. Article Figures

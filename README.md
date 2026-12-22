@@ -101,8 +101,8 @@ Web defaults to TTS on `http://localhost:8001`, chat on `http://localhost:9000`,
 | `pnpm dev:otel` / `pnpm dev:otel:stop`      | Start / stop the observability stack                              |
 | `pnpm build`                                | Generate MDX, build `.output`, and run `tsc --noEmit`             |
 | `pnpm start`                                | Run the production server (`node .output/server/index.mjs`)       |
-| `pnpm lint`                                 | Check-only: tsc, eslint, prettier check, prisma format check      |
-| `pnpm format`                               | Fix: eslint --fix, prettier --write, prisma format                |
+| `pnpm lint`                                 | Check-only: tsc, oxlint, oxfmt --check, prisma format check       |
+| `pnpm format`                               | Fix: oxlint --fix, oxfmt, prisma format                           |
 | `pnpm test` / `pnpm test:watch`             | Vitest single run / watch mode                                    |
 | `pnpm db:migrate` / `pnpm db:studio`        | Prisma migrations / database UI                                   |
 | `cd apps/services/chat && go test ./...`    | Go chat service tests                                             |
@@ -112,7 +112,7 @@ Web defaults to TTS on `http://localhost:8001`, chat on `http://localhost:9000`,
 
 CI runs `go vet ./...`, `go test -race ./...`, and `go build ./...` for each of the four Go services, alongside `pnpm lint`, `pnpm test`, and `pnpm build` for the web app.
 
-Husky's pre-commit hook runs ESLint/Prettier only on staged files through `lint-staged`; it never formats or stages unrelated working-tree changes.
+Husky's pre-commit hook runs Oxc (`oxlint`/`oxfmt`) only on staged files through `lint-staged`; it never formats or stages unrelated working-tree changes.
 
 ## Content Maintenance
 

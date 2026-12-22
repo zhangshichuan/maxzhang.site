@@ -30,7 +30,7 @@ const watch = process.argv.includes('--watch')
 const remarkPlugins = [remarkFrontmatter, remarkGfm, remarkGuardCollapsedLists, remarkTocLinks]
 
 /**
- * Prettier collapses a Markdown list inside JSX when the list touches the
+ * Oxfmt collapses a Markdown list inside JSX when the list touches the
  * opening or closing tag. The result still looks like a list in the editor but
  * compiles to a single paragraph. Require a blank line around every list that
  * is a direct child of a JSX component, and fail with the component name.
@@ -65,7 +65,7 @@ function remarkGuardCollapsedLists() {
         if ((child.type === 'text' || child.type === 'paragraph') && looksLikeCollapsedList(child)) {
           file.fail(
             `A Markdown list inside <${node.name ?? 'component'}> was collapsed into text. ` +
-              'Leave a blank line before and after the list, then run Prettier again.',
+              'Leave a blank line before and after the list, then run Oxfmt again.',
             child,
           )
         }
@@ -82,7 +82,7 @@ function remarkGuardCollapsedLists() {
         if (beforeStart != null && listStart != null && !hasBlankLineBetween(beforeStart, listStart)) {
           file.fail(
             `A Markdown list inside <${node.name ?? 'component'}> needs a blank line before it. ` +
-              'Otherwise Prettier collapses the list into one paragraph.',
+              'Otherwise Oxfmt collapses the list into one paragraph.',
             child,
           )
         }
@@ -90,7 +90,7 @@ function remarkGuardCollapsedLists() {
         if (listEnd != null && afterEnd != null && !hasBlankLineBetween(listEnd, afterEnd)) {
           file.fail(
             `A Markdown list inside <${node.name ?? 'component'}> needs a blank line after it. ` +
-              'Otherwise Prettier collapses the list into one paragraph.',
+              'Otherwise Oxfmt collapses the list into one paragraph.',
             child,
           )
         }

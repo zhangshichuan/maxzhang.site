@@ -57,7 +57,7 @@ const zh = {
       {
         title: '在 MDX 里直接使用。',
         body: '前后留空行，尤其是列表。',
-        nested: ['列表前留空行', '列表后留空行', '否则 Prettier 会压平'],
+        nested: ['列表前留空行', '列表后留空行', '否则 Oxfmt 会压平'],
       },
       { title: '用 lint 和 build 验证。', body: 'pnpm lint 只检查，pnpm format 才写文件。' },
     ],
@@ -151,7 +151,7 @@ const zh = {
     },
     second: {
       title: 'Markdown 列表为什么要留空行？',
-      body: 'Prettier 会把紧贴 JSX 标签的列表压成一个段落。构建脚本会检测这种形状并直接失败，提示你补空行。',
+      body: 'Oxfmt 会把紧贴 JSX 标签的列表压成一个段落。构建脚本会检测这种形状并直接失败，提示你补空行。',
       code: '<Takeaways>\n\n- first point\n- second point\n\n</Takeaways>',
     },
   },
@@ -225,7 +225,7 @@ const en: typeof zh = {
       {
         title: 'Use it directly in MDX.',
         body: 'Leave blank lines around it, especially around lists.',
-        nested: ['Blank line before the list', 'Blank line after the list', 'Otherwise Prettier collapses it'],
+        nested: ['Blank line before the list', 'Blank line after the list', 'Otherwise Oxfmt collapses it'],
       },
       { title: 'Verify with lint and build.', body: 'pnpm lint only checks; pnpm format writes files.' },
     ],
@@ -319,7 +319,7 @@ const en: typeof zh = {
     },
     second: {
       title: 'Why do Markdown lists need blank lines?',
-      body: 'Prettier collapses a list that touches a JSX tag into one paragraph. The build script detects that shape and fails with a hint to add blank lines.',
+      body: 'Oxfmt collapses a list that touches a JSX tag into one paragraph. The build script detects that shape and fails with a hint to add blank lines.',
       code: '<Takeaways>\n\n- first point\n- second point\n\n</Takeaways>',
     },
   },

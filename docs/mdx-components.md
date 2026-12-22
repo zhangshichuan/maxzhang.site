@@ -66,7 +66,7 @@ tree, or Mermaid templates.
   links, emphasis, lists, code, tables, and nested components.
 - Do not wrap a component in a paragraph. Leave a blank line around block
   components, as with a normal Markdown block.
-- **Leave a blank line before and after a Markdown list inside JSX.** Prettier
+- **Leave a blank line before and after a Markdown list inside JSX.** Oxfmt
   collapses a list that directly touches an opening tag into one paragraph.
   The build rejects that collapsed shape with a fix hint, but the blank lines
   are what keep the list valid in the first place.

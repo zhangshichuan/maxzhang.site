@@ -274,9 +274,9 @@ node scripts/check-article-figures.mjs <slug>
 pnpm --filter web exec vitest run tests/shared/components/mdx/content.test.ts
 
 # 3. Types, formatting, lint, Chinese style
-pnpm --filter web exec prettier --write src/shared/components/mdx/article-figures/<slug>.tsx articles/zh/<slug>.mdx articles/en/<slug>.mdx
+pnpm exec oxfmt apps/web/src/shared/components/mdx/article-figures/<slug>.tsx apps/web/articles/zh/<slug>.mdx apps/web/articles/en/<slug>.mdx
 pnpm --filter web exec tsc --noEmit
-pnpm --filter web exec eslint src/shared/components/mdx/article-figures/<slug>.tsx
+pnpm exec oxlint apps/web/src/shared/components/mdx/article-figures/<slug>.tsx
 node scripts/check-ai-style.mjs <slug>
 
 # 4. Regenerate MDX so the dev server picks up article changes
@@ -302,5 +302,5 @@ the page.
       9.5px; no element lies outside the viewBox.
 - [ ] Colors are tokens only; tinted fills use the supported opacity values.
 - [ ] The barrel was regenerated with `node scripts/build-article-figures-index.mjs`, so the component is exported from `article-figures/index.ts`.
-- [ ] `check-article-figures`, Vitest, Prettier, ESLint and tsc pass.
+- [ ] `check-article-figures`, Vitest, Oxfmt, Oxlint and tsc pass.
 - [ ] Both themes and a 390px viewport were checked.

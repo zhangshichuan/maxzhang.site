@@ -3,5 +3,5 @@
 ## Conventions
 
 - JS/TS shared libraries managed by pnpm workspace
-- Examples: `shared-types`, `eslint-config`
+- Examples: `shared-types`, `shared-config`
 - Added as needed in the future

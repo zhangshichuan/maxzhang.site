@@ -34,7 +34,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-// eslint-disable-next-line no-control-regex -- 需要过滤 C0/C1 控制符与 Unicode 双向格式字符
+// oxlint-disable-next-line no-control-regex -- 需要过滤 C0/C1 控制符与 Unicode 双向格式字符
 const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g
 
 function cleanString(value: unknown): string {
