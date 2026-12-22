@@ -114,7 +114,7 @@ Both are memory-safe, compile to small self-contained binaries, and are easy to 
 
 **Lint and format with Oxc.** `oxlint` and `oxfmt` replace ESLint and Prettier (ADR-0020). Both run from the repository root with `.oxlintrc.json` and `.oxfmtrc.json`; `oxlint` runs ESLint/TypeScript/React hooks rules plus `eslint-plugin-better-tailwindcss` (configured with `settings["better-tailwindcss"].cwd = "./apps/web"` and the Tailwind v4 entry point `apps/web/src/styles/design-system.css`), while `oxfmt` formats JS/TS/JSON/CSS/Markdown/MDX/YAML and sorts Tailwind classes against the same stylesheet. Do not add ESLint or Prettier configs or dependencies; `schema.prisma` remains on `prisma format`.
 
-**Pin prerelease dependencies exactly.** `nitro 3.0.260610-beta`, `h3 2.0.1-rc.22`, and `@tanstack/react-start 1.168.34` are pinned without caret ranges; a caret on a beta can pull an unexpected prerelease on the next install. Upgrade them deliberately with a smoke test of prerender, server functions, and the production server.
+**Pin prerelease dependencies exactly.** `nitro 3.0.260610-beta`, `h3 2.0.1-rc.22`, and `@tanstack/react-start 1.170.1` are pinned without caret ranges; a caret on a beta can pull an unexpected prerelease on the next install. Upgrade them deliberately with a smoke test of prerender, server functions, and the production server.
 
 **Styling is Tailwind-only.** Use Tailwind CSS utilities for styling in TSX (including arbitrary values and token-backed classes). Do **not** add new custom CSS files: design tokens and global styles live in the existing `apps/web/src/styles/*` files (Tailwind v4 `@theme` tokens and the like). Only when Tailwind cannot express something, such as `@keyframes`, complex selectors, or third-party overrides, may CSS be added, and it must go into those existing global stylesheets, never a new `.css` file. No CSS-in-JS.
 
@@ -162,7 +162,7 @@ All phases were completed on 2026-12-22. They are kept as a record of what chang
 
 - TTS contract made single-owner: web normalizes and hashes; TTS verifies the hash without re-normalizing, removing the 10/128 article-locale mismatch.
 - Go 1.22 (EOL 2025-02-11) bumped to Go 1.27 in modules, Dockerfiles, CI, and local dev; Node 24 LTS in Docker and CI.
-- Prerelease npm dependencies pinned exactly: `nitro 3.0.260610-beta`, `h3 2.0.1-rc.22`, `@tanstack/react-start 1.168.34`.
+- Prerelease npm dependencies pinned exactly: `nitro 3.0.260610-beta`, `h3 2.0.1-rc.22`, `@tanstack/react-start 1.170.1`.
 
 ### Phase 1 — Go rewrite of storage and TTS (completed)
 

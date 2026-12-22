@@ -26,7 +26,7 @@ The full assessment, measurements, rules, and completed migration plan live in [
 6. **Rust:** not adopted. Revisit only for a measured CPU-bound hot path, a strict memory ceiling, or a Rust-only library, and then in one isolated service with an ADR.
 7. **No Python, no NestJS, no Next.js, no Turborepo.** Python and uv are no longer prerequisites. Turborepo is a task runner, not a framework, and is not needed while there is one JS app; pnpm workspace scripts are sufficient. Stay on TanStack Start.
 8. **Frontend styling rule.** Style with Tailwind CSS utilities in TSX (including arbitrary values and token-backed classes). Do not add new custom CSS files: design tokens and global styles live in the existing `apps/web/src/styles/*` files (Tailwind v4 `@theme` tokens etc.). Only when Tailwind cannot express something (`@keyframes`, complex selectors, third-party overrides) may CSS be added, and it must go into those existing global stylesheets. No CSS-in-JS.
-9. **Pin prerelease dependencies exactly:** `nitro 3.0.260610-beta`, `h3 2.0.1-rc.22`, `@tanstack/react-start 1.168.34`.
+9. **Pin prerelease dependencies exactly:** `nitro 3.0.260610-beta`, `h3 2.0.1-rc.22`, `@tanstack/react-start 1.170.1`.
 10. **Topology:** five long-running containers (web, chat, news, storage, tts) plus a one-shot `migrate` image (Prisma migrate deploy, compose profile `migrate`). Only web is public.
 11. **CI/CD:** PRs and pushes run `verify` and the Go matrix; only `main` pushes and manual dispatches build multi-arch images and push them to GHCR and deploy by pulling the exact `sha-<commit>` tag. See ADR-0019.
 
