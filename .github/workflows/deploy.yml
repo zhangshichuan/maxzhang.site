@@ -1,89 +1,190 @@
-name: Deploy to maxzhang.site
+name: CI/CD
 
 on:
+  pull_request:
   push:
     branches:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
 jobs:
-  deploy:
+  verify:
     runs-on: ubuntu-latest
-
     env:
-      # 仅安装/构建 Prisma 客户端需要；部署密钥在对应步骤内按需引用。
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
-
+      DATABASE_URL: file:./prisma/dev.db
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
         with:
-          # 取回上一个提交，供 IndexNow 增量推送计算变更文件；拿不到时会回退为全量。
-          fetch-depth: 2
+          # 版本取自根 package.json 的 packageManager
+          run_install: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@v7.2.0
         with:
-          node-version: '22'
-          # v5 默认会尝试在 corepack 启用前执行 pnpm，这里关掉，交给下一步 corepack enable
-          package-manager-cache: false
-
-      - name: Enable Corepack
-        run: corepack enable
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.22'
-          cache: false
+      - name: Lint
+        run: pnpm lint
 
       - name: Test
-        run: |
-          pnpm test
-          (cd apps/services/news && go test -race ./... && go vet ./...)
+        run: pnpm test
 
-      - name: Build application
+      - name: Build
         run: pnpm build
 
-      - name: Prepare deployment artifacts
+  go:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [chat, news, storage, tts]
+    defaults:
+      run:
+        working-directory: apps/services/${{ matrix.service }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version: '1.27'
+          cache: true
+          cache-dependency-path: apps/services/*/go.sum
+
+      - name: Vet, test and build
         run: |
-          mkdir -p deployment
+          go vet ./...
+          go test -race ./...
+          go build ./...
 
-          # 服务器上用 docker compose build 重新构建镜像，
-          # 需要完整的仓库源码（TanStack 多阶段构建 + TTS 服务）
-          cp -r apps deployment/apps
-          # 去掉本地安装/构建产物：node_modules 符号链接、.output、.next 都不进 tar
-          rm -rf deployment/apps/web/node_modules deployment/apps/web/.output deployment/apps/web/.next
-          cp docker-compose.yml .dockerignore deployment/
-          cp package.json pnpm-lock.yaml pnpm-workspace.yaml deployment/
+  build-images:
+    if: github.event_name != 'pull_request'
+    needs: [verify, go]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: web
+            context: .
+            file: apps/web/Dockerfile
+          # buildx 的 --file 相对仓库根目录解析（不是相对 context），所以统一写根相对路径。
+          - name: migrate
+            context: apps/web
+            file: apps/web/Dockerfile.prisma
+          - name: chat
+            context: apps/services/chat
+            file: apps/services/chat/Dockerfile
+          - name: news
+            context: apps/services/news
+            file: apps/services/news/Dockerfile
+          - name: storage
+            context: apps/services/storage
+            file: apps/services/storage/Dockerfile
+          - name: tts
+            context: apps/services/tts
+            file: apps/services/tts/Dockerfile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
 
-      - name: Archive production artifacts
-        run: |
-          cd deployment
-          tar -czf ../release.tar.gz *
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4.4.0
 
-      - name: Upload release files
-        uses: appleboy/scp-action@v0.1.7
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/maxzhang-site-${{ matrix.name }}
+          tags: |
+            type=sha,format=long,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build-images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          # 取回上一个提交，供 IndexNow 增量推送计算变更文件；拿不到时会回退为全量。
+          fetch-depth: 2
+
+      - name: Copy docker-compose.yml to server
+        uses: appleboy/scp-action@v1.0.0
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
-          source: 'release.tar.gz'
-          target: ${{secrets.DEPLOY_PATH}}
+          source: docker-compose.yml
+          target: ${{ secrets.DEPLOY_PATH }}
+          overwrite: true
 
       - name: Run deploy on server
-        uses: appleboy/ssh-action@v1.0.3
+        uses: appleboy/ssh-action@v1.2.5
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          IMAGE_TAG: sha-${{ github.sha }}
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
+          envs: GHCR_TOKEN,GITHUB_ACTOR,IMAGE_TAG
           script: |
             set -euo pipefail
             umask 077
             cd "${{ secrets.DEPLOY_PATH }}"
+
+            # 引号 heredoc 按原样写入密钥，避免 shell 二次展开；IMAGE_TAG 取本次构建的镜像 tag。
             cat > .env <<'EOF'
             DATABASE_URL=${{ secrets.DATABASE_URL }}
             DEEPSEEK_API_KEY=${{ secrets.DEEPSEEK_API_KEY }}
@@ -91,38 +192,49 @@ jobs:
             ADMIN_PASSWORD=${{ secrets.ADMIN_PASSWORD }}
             NEWS_REFRESH_TOKEN=${{ secrets.NEWS_REFRESH_TOKEN }}
             EOF
+            printf 'IMAGE_TAG=%s\n' "$IMAGE_TAG" >> .env
 
-            # 清理旧的构建文件
-            rm -rf apps docker-compose.yml .dockerignore package.json pnpm-lock.yaml pnpm-workspace.yaml
+            # 用临时 DOCKER_CONFIG 登录 GHCR，退出（成功或失败）时登出并删除凭据。
+            DOCKER_CONFIG=$(mktemp -d)
+            export DOCKER_CONFIG
+            cleanup() {
+              docker logout ghcr.io >/dev/null 2>&1 || true
+              rm -rf "$DOCKER_CONFIG"
+            }
+            trap cleanup EXIT
 
-            # 解压新文件
-            tar -xzf release.tar.gz
-            rm release.tar.gz
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
-            # 构建镜像（先构建迁移镜像，迁移不依赖应用镜像）
-            docker compose build migrate
-            docker compose build app
-            docker compose build tts
-            docker compose build chat
-            docker compose build storage
-            docker compose build news
+            # 连同 migrate（profile: migrate）一起拉取，确保迁移镜像就绪后再停旧应用。
+            docker compose --profile migrate pull
 
-            # 迁移期间停掉旧应用，避免 SQLite 被占用；失败时恢复旧容器并终止部署。
-            # 没有 set -e 时迁移失败会被忽略，新应用会带着旧 schema 启动。
+            # 迁移期间停掉旧应用，避免 SQLite 被占用；任一步失败都恢复旧容器并终止部署。
             docker compose stop app 2>/dev/null || true
-            if ! docker compose run --rm migrate; then
-              echo "数据库迁移失败，恢复旧应用并终止部署" >&2
+            restore_app() {
+              echo "$1，恢复旧应用并终止部署" >&2
               docker compose start app 2>/dev/null || true
               exit 1
+            }
+            if ! docker compose run --rm migrate; then
+              restore_app "数据库迁移失败"
             fi
             # 二次确认没有待执行的迁移；有则退出，避免带病发布。
-            docker compose run --rm migrate ./node_modules/.bin/prisma migrate status
+            if ! docker compose run --rm migrate ./node_modules/.bin/prisma migrate status; then
+              restore_app "迁移状态校验失败"
+            fi
 
             # 启动应用
-            docker compose up -d
+            if ! docker compose up -d --remove-orphans; then
+              restore_app "应用启动失败"
+            fi
 
-            # 清理无用的镜像
-            docker image prune -f
+            # 清理 7 天前未使用的旧镜像，避免每次发布累积 sha-<commit> 标签
+            docker image prune -af --filter "until=168h"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '24'
 
       - name: Notify IndexNow
         if: ${{ success() }}

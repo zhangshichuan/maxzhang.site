@@ -1,3 +1,3 @@
 module maxzhang/chat
 
-go 1.22
+go 1.27

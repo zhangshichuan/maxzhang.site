@@ -51,6 +51,7 @@ import { Route as ZhPhotosSlugRouteImport } from './routes/zh/photos/$slug'
 import { Route as ZhPostsIndexRouteImport } from './routes/zh/posts/index'
 import { Route as ZhPostsSlugRouteImport } from './routes/zh/posts/$slug'
 import { Route as ApiTtsLocaleSlugRouteImport } from './routes/api/tts/$locale/$slug'
+import { Route as EnPhotosPhotosIdFileRouteImport } from './routes/_en/photos/photos/$id/$file'
 
 const EnRouteRoute = EnRouteRouteImport.update({
   id: '/_en',
@@ -261,6 +262,11 @@ const ApiTtsLocaleSlugRoute = ApiTtsLocaleSlugRouteImport.update({
   path: '/api/tts/$locale/$slug',
   getParentRoute: () => rootRouteImport,
 } as any)
+const EnPhotosPhotosIdFileRoute = EnPhotosPhotosIdFileRouteImport.update({
+  id: '/photos/$id/$file',
+  path: '/photos/$id/$file',
+  getParentRoute: () => EnPhotosRouteRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof EnIndexRoute
@@ -304,6 +310,7 @@ export interface FileRoutesByFullPath {
   '/zh/photos/': typeof ZhPhotosIndexRoute
   '/zh/posts/': typeof ZhPostsIndexRoute
   '/api/tts/$locale/$slug': typeof ApiTtsLocaleSlugRoute
+  '/photos/photos/$id/$file': typeof EnPhotosPhotosIdFileRoute
 }
 export interface FileRoutesByTo {
   '/llms.txt': typeof LlmsDottxtRoute
@@ -342,6 +349,7 @@ export interface FileRoutesByTo {
   '/zh/photos': typeof ZhPhotosIndexRoute
   '/zh/posts': typeof ZhPostsIndexRoute
   '/api/tts/$locale/$slug': typeof ApiTtsLocaleSlugRoute
+  '/photos/photos/$id/$file': typeof EnPhotosPhotosIdFileRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -387,6 +395,7 @@ export interface FileRoutesById {
   '/zh/photos/': typeof ZhPhotosIndexRoute
   '/zh/posts/': typeof ZhPostsIndexRoute
   '/api/tts/$locale/$slug': typeof ApiTtsLocaleSlugRoute
+  '/_en/photos/photos/$id/$file': typeof EnPhotosPhotosIdFileRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -432,6 +441,7 @@ export interface FileRouteTypes {
     | '/zh/photos/'
     | '/zh/posts/'
     | '/api/tts/$locale/$slug'
+    | '/photos/photos/$id/$file'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/llms.txt'
@@ -470,6 +480,7 @@ export interface FileRouteTypes {
     | '/zh/photos'
     | '/zh/posts'
     | '/api/tts/$locale/$slug'
+    | '/photos/photos/$id/$file'
   id:
     | '__root__'
     | '/_en'
@@ -514,6 +525,7 @@ export interface FileRouteTypes {
     | '/zh/photos/'
     | '/zh/posts/'
     | '/api/tts/$locale/$slug'
+    | '/_en/photos/photos/$id/$file'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -826,17 +838,26 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiTtsLocaleSlugRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/_en/photos/photos/$id/$file': {
+      id: '/_en/photos/photos/$id/$file'
+      path: '/photos/$id/$file'
+      fullPath: '/photos/photos/$id/$file'
+      preLoaderRoute: typeof EnPhotosPhotosIdFileRouteImport
+      parentRoute: typeof EnPhotosRouteRoute
+    }
   }
 }
 
 interface EnPhotosRouteRouteChildren {
   EnPhotosSlugRoute: typeof EnPhotosSlugRoute
   EnPhotosIndexRoute: typeof EnPhotosIndexRoute
+  EnPhotosPhotosIdFileRoute: typeof EnPhotosPhotosIdFileRoute
 }
 
 const EnPhotosRouteRouteChildren: EnPhotosRouteRouteChildren = {
   EnPhotosSlugRoute: EnPhotosSlugRoute,
   EnPhotosIndexRoute: EnPhotosIndexRoute,
+  EnPhotosPhotosIdFileRoute: EnPhotosPhotosIdFileRoute,
 }
 
 const EnPhotosRouteRouteWithChildren = EnPhotosRouteRoute._addFileChildren(

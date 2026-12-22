@@ -4,9 +4,9 @@
  *
  * 默认同时拉起：
  *   - Web 开发服务器（Vite + TanStack Start，:3000）
- *   - TTS 服务（uv + uvicorn，:8001，自动热重载）
+ *   - TTS 服务（go run .，:8001）
  *   - 夜宴聊天服务（go run .，:9000）
- *   - 摄影存储服务（Storage，:9001）
+ *   - 摄影存储服务（go run .，:9001）
  *   - AI 资讯服务（go run .，:9002）
  *
  * 环境变量按服务放在各自目录的 .env（均被 gitignore），
@@ -190,17 +190,14 @@ function cleanDevCaches() {
 }
 
 function startTts() {
-  if (!hasBin('uv')) {
-    log('dev', '未安装 uv，跳过 TTS 服务（pip 安装 astral-sh/uv 后即可）')
+  if (!hasBin('go', ['version'])) {
+    log('dev', '未安装 Go，跳过 TTS 服务')
     return
   }
   const ttsDir = path.join(root, 'apps/services/tts')
   const env = mergeEnv(process.env, envFromFiles(['apps/services/tts/.env']))
-  log('tts', '正在启动（uv run uvicorn :8001 --reload）…')
-  start('tts', 'uv', ['run', 'uvicorn', 'app.main:app', '--host', '0.0.0.0', '--port', '8001', '--reload'], {
-    cwd: ttsDir,
-    env,
-  })
+  log('tts', '正在启动（go run . :8001）…')
+  start('tts', 'go', ['run', '.'], { cwd: ttsDir, env })
 }
 
 function startChat() {
@@ -251,12 +248,17 @@ function startNews() {
 }
 
 function startStorage() {
+  if (!hasBin('go', ['version'])) {
+    log('dev', '未安装 Go，跳过存储服务')
+    return
+  }
   const fileEnv = envFromFiles(['apps/services/storage/.env'])
   const env = mergeEnv(process.env, fileEnv)
   // 默认写到 Web 的 public/photos，让 Vite dev 直接伺服（生产由 docker-compose 注入 /data/photos）
   if (!env.PHOTOS_DIR) env.PHOTOS_DIR = path.join(root, 'apps/web/public/photos')
-  log('storage', '正在启动（pnpm --filter storage dev :9001）…')
-  start('storage', 'pnpm', ['--filter', 'storage', 'dev'], { env })
+  const storageDir = path.join(root, 'apps/services/storage')
+  log('storage', '正在启动（go run . :9001）…')
+  start('storage', 'go', ['run', '.'], { cwd: storageDir, env })
 }
 
 async function startWeb() {

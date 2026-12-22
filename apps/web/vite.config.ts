@@ -7,8 +7,8 @@ import { defineConfig, type Plugin } from 'vite'
 /**
  * dev 防盗链中间件
  *
- * Vite dev 直接伺服 public/photos，Nitro 全局中间件不会经过静态资源，
- * 所以在这里做与 server/middleware/hotlink.ts 等价的检查。
+ * Vite dev 直接伺服 public/photos，不经过生产环境的照片路由
+ * （src/routes/_en/photos/photos/$id/$file.ts），所以在这里做等价检查。
  */
 function hotlinkProtectionPlugin(): Plugin {
   return {

@@ -1,4 +1,4 @@
-FROM golang:1.22-alpine AS builder
+FROM golang:1.27-alpine AS builder
 
 WORKDIR /src
 
@@ -7,8 +7,9 @@ COPY . .
 
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/chat .
 
-FROM alpine:3.20
+FROM alpine:3.25
 
+RUN apk add --no-cache ca-certificates
 RUN addgroup -S app && adduser -S -G app app
 
 WORKDIR /app
@@ -19,5 +20,8 @@ RUN mkdir -p /app/data && chown -R app:app /app/data
 USER app
 
 EXPOSE 9000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:9000/healthz || exit 1
 
 CMD ["/app/chat"]

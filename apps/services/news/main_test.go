@@ -456,16 +456,17 @@ func TestRefreshConflictWhenBusy(t *testing.T) {
 
 func TestHTTPClientRedirectPolicy(t *testing.T) {
 	client := newHTTPClient(time.Second)
-	via := []*http.Request{httptest.NewRequest(http.MethodGet, "https://example.com/feed", nil)}
+	// Use a public IP literal so the test never depends on local DNS resolution
+	// (split-horizon/fake-IP proxies can map example.com to a private address).
+	via := []*http.Request{httptest.NewRequest(http.MethodGet, "https://1.1.1.1/feed", nil)}
 
 	cases := []struct {
 		target  string
 		wantErr bool
 	}{
-		{"https://example.com/feed2", false},
-		{"https://www.example.com/feed2", false},
-		{"https://evil.example.net/feed2", true},
-		{"http://example.com/feed2", true},
+		{"https://1.1.1.1/feed2", false},
+		{"https://1.0.0.1/feed2", true},
+		{"http://1.1.1.1/feed2", true},
 	}
 	for _, tc := range cases {
 		req := httptest.NewRequest(http.MethodGet, tc.target, nil)
@@ -473,6 +474,10 @@ func TestHTTPClientRedirectPolicy(t *testing.T) {
 		if (err != nil) != tc.wantErr {
 			t.Errorf("redirect to %s error=%v, wantErr=%v", tc.target, err, tc.wantErr)
 		}
+	}
+
+	if !sameRedirectHost("www.example.com", "example.com") || sameRedirectHost("example.com", "evil.example.net") {
+		t.Fatalf("sameRedirectHost www normalization broken")
 	}
 
 	loopbackVia := []*http.Request{httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8000/feed", nil)}

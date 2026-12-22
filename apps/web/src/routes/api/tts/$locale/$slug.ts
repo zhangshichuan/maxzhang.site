@@ -89,7 +89,7 @@ export const Route = createFileRoute('/api/tts/$locale/$slug')({
 
         // 409 = 已在生成中：轮询缓存，就绪后返回文件（支持 Range/拖动）
         if (generated.status === 409) {
-          for (let attempt = 0; attempt < 90; attempt += 1) {
+          for (let attempt = 0; attempt < 150; attempt += 1) {
             await new Promise((resolve) => setTimeout(resolve, 2000))
             let ready: Response
             try {

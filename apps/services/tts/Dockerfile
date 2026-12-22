@@ -1,22 +1,37 @@
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+FROM golang:1.27-alpine AS builder
 
-ENV PYTHONUNBUFFERED=1
+# 默认走官方代理；网络受限时可用 --build-arg GOPROXY=https://goproxy.cn,direct 覆盖
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/tts .
+
+FROM alpine:3.25
+
+RUN apk add --no-cache ca-certificates \
+  && addgroup -S app && adduser -S -G app app \
+  && mkdir -p /data/tts \
+  && chown -R app:app /data/tts
+
 ENV TTS_CACHE_DIR=/data/tts
-# 容器内直连 PyPI 慢，走清华镜像
-ENV UV_DEFAULT_INDEX="https://pypi.tuna.tsinghua.edu.cn/simple"
 
 WORKDIR /app
 
-# 依赖由 uv 管理（pyproject.toml + uv.lock）
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+COPY --from=builder /out/tts /app/tts
+COPY --from=builder /src/THIRD_PARTY_NOTICES.md /app/THIRD_PARTY_NOTICES.md
 
-COPY app ./app
-
-ENV PATH="/app/.venv/bin:$PATH"
-
-RUN mkdir -p /data/tts
+USER app
 
 EXPOSE 8001
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8001"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:8001/healthz || exit 1
+
+CMD ["/app/tts"]

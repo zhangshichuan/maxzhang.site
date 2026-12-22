@@ -7,15 +7,17 @@ Live site: <https://maxzhang.site>
 ## Tech Stack
 
 - **Web**: TanStack Start (TanStack Router + Vite + Nitro), React 19, TypeScript
-- **Styling**: Tailwind CSS 4; the Night Instrument design system is defined in [DESIGN.md](DESIGN.md)
+- **Styling**: Tailwind CSS 4 utilities only (no new custom CSS files); the Night Instrument design system is defined in [DESIGN.md](DESIGN.md)
 - **Data**: Prisma + SQLite (Better-SQLite3 driver adapter)
 - **Content**: MDX compiled at build time, 64 articles each in English and Chinese; remark-gfm, bespoke article figures, and shared MDX content components
 - **i18n**: thin self-hosted layer. English is the default with no URL prefix; Chinese lives under `/zh`. The URL is authoritative; a boot script redirects first visits to `/zh` when the device language or a stored `mz-locale` choice is Chinese, while explicit `/zh` URLs always stay Chinese.
-- **TTS**: `apps/services/tts` (FastAPI + edge-tts, managed with uv); content-hash caching and streaming MP3 responses
-- **Long Table (Night Banquet)**: `apps/services/chat` (Go standard library + DeepSeek, stateless streaming relay); prompts for 14 distilled personas live in `apps/services/chat/personas/`
-- **Photography storage**: `apps/services/storage` (NestJS + sharp, provider abstraction); v1 uses a server-local disk adapter, and a Qiniu adapter is ready for later use
+- **Backend services**: all four services under `apps/services/` are Go 1.27, standard library first; no Python, Node/NestJS, or Rust
+- **TTS**: `apps/services/tts` (Go standard library + edge-tts-go); content-hash caching, Range requests, and streaming MP3 responses; article text is normalized and hashed once on the web side
+- **Long Table (Night Banquet)**: `apps/services/chat` (Go standard library + DeepSeek streaming relay, global budget/quota, AI comment replies); prompts for 14 distilled personas live in `apps/services/chat/personas/`
+- **Photography storage**: `apps/services/storage` (Go standard library + imaging/webp/goexif, provider abstraction); v1 uses a server-local disk adapter, and a Qiniu adapter is ready for later use; fails closed with 503 when `STORAGE_API_KEY` is empty
 - **AI news**: `apps/services/news` (Go standard library) periodically fetches public RSS/Atom feeds and groups them into models, tools, embodied AI, and industry
-- **Deployment**: Docker Compose multi-service stack; GitHub Actions builds and deploys on every push to `main`
+- **Toolchains**: Go 1.27, Node 24 LTS in Docker/CI (local Node 24+), pnpm 10; Python and uv are not required
+- **Deployment**: Docker Compose stack of five containers plus a `migrate` image; GitHub Actions verifies PRs and `main`, builds multi-arch images to GHCR on `main`, and deploys by pulling the exact commit tag (see [docs/adr/0019-ci-built-images-and-ghcr.md](docs/adr/0019-ci-built-images-and-ghcr.md))
 
 ## Repository Layout
 
@@ -31,10 +33,10 @@ apps/
     src/server/      # server infrastructure such as the Prisma client
     src/styles/      # Night Instrument tokens, pages, and MDX styles
     tests/           # Vitest tests mirroring src/features
-  services/
-    tts/             # FastAPI + edge-tts streaming narration service (uv)
-    chat/            # Go service for Long Table (DeepSeek streaming relay, port 9000)
-    storage/         # NestJS photo processing and storage service (port 9001)
+  services/          # four Go 1.27 services (see apps/services/README.md)
+    tts/             # Go streaming narration service (edge-tts-go, port 8001)
+    chat/            # Go service for Long Table, quotas, and AI comment replies (port 9000)
+    storage/         # Go photo processing and storage service (port 9001)
     news/            # Go AI news crawler and translation service (port 9002)
 docs/
   adr/               # architecture decision records
@@ -48,7 +50,7 @@ AGENTS.md            # repository guidelines for contributors
 
 ## Local Development
 
-Prerequisites: Node.js 22+, pnpm 10, Python 3.12+, uv, and Go 1.22+.
+Prerequisites: Node.js 24+, pnpm 10, and Go 1.27+. Python and uv are no longer required.
 
 ```bash
 cp apps/web/.env.example apps/web/.env
@@ -60,9 +62,9 @@ pnpm dev            # start Web + TTS + chat + storage + news together
 `pnpm dev` starts five processes through `scripts/dev.mjs`:
 
 - **Web**: Vite + TanStack Start dev server at http://localhost:3000 with hot reload.
-- **TTS**: `uv run uvicorn app.main:app --port 8001 --reload`.
+- **TTS**: `go run .` on port 8001.
 - **Chat**: `go run .` on port 9000. Requires `DEEPSEEK_API_KEY`; put it in `apps/services/chat/.env` (the file takes precedence over shell environment variables).
-- **Storage**: `pnpm --filter storage dev` on port 9001. Set `STORAGE_API_KEY` and `PHOTOS_DIR` in `apps/services/storage/.env`.
+- **Storage**: `go run .` on port 9001. Set `STORAGE_API_KEY` and `PHOTOS_DIR` in `apps/services/storage/.env`; the service returns 503 while `STORAGE_API_KEY` is empty.
 - **News**: `go run .` on port 9002. Fetches public AI news sources every 24 hours by default and writes state to `tmp/news-dev.json`; override port, cadence, and data file through `apps/services/news/.env`.
 
 Before starting services, the dev script terminates leftover processes on ports 3000 / 8001 / 9000 / 9001 / 9002 (SIGTERM first, then SIGKILL after one second) so stale instances do not hold ports.
@@ -83,7 +85,7 @@ Environment variables live in per-service `.env` files (all gitignored; see each
 
 - `apps/web/.env`: `DATABASE_URL`, `PUSH_API_KEY`, optional `TTS_BASE_URL`, `CHAT_BASE_URL`, `STORAGE_BASE_URL`, `NEWS_BASE_URL`; read automatically by Vite/Nitro in development.
 - `apps/services/chat/.env`: `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL`, `DEEPSEEK_BASE_URL`, and related settings; read and injected by `scripts/dev.mjs` (`.env` takes precedence over the parent environment).
-- `apps/services/tts/.env`: optional settings such as `TTS_CACHE_DIR`, injected by `scripts/dev.mjs`.
+- `apps/services/tts/.env`: optional settings such as `TTS_CACHE_DIR`, `TTS_MAX_TEXT_LENGTH` (default 200000), and `TTS_GENERATION_TIMEOUT_SECONDS` (default 7200), injected by `scripts/dev.mjs`.
 - `apps/services/storage/.env`: `STORAGE_API_KEY`, `STORAGE_PROVIDER=local`, `PHOTOS_DIR`, injected by `scripts/dev.mjs`.
 - `apps/services/news/.env`: optional `NEWS_REFRESH_HOURS`, `NEWS_MAX_ITEMS`, `NEWS_DATA_FILE`, `NEWS_REFRESH_TOKEN`, `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL`; local `scripts/dev.mjs` falls back to `apps/services/chat/.env` for DeepSeek credentials.
 
@@ -91,20 +93,24 @@ Web defaults to TTS on `http://localhost:8001`, chat on `http://localhost:9000`,
 
 ## Common Commands
 
-| Command                                  | Description                                                       |
-| ---------------------------------------- | ----------------------------------------------------------------- |
-| `pnpm dev`                               | Start Web + TTS + chat + storage + news                           |
-| `pnpm dev:web`                           | Start Web only (:3000)                                            |
-| `pnpm dev:services`                      | Start TTS (:8001) + chat (:9000) + storage (:9001) + news (:9002) |
-| `pnpm dev:otel` / `pnpm dev:otel:stop`   | Start / stop the observability stack                              |
-| `pnpm build`                             | Generate MDX, build `.output`, and run `tsc --noEmit`             |
-| `pnpm start`                             | Run the production server (`node .output/server/index.mjs`)       |
-| `pnpm lint`                              | Check-only: tsc, eslint, prettier check, prisma format check      |
-| `pnpm format`                            | Fix: eslint --fix, prettier --write, prisma format                |
-| `pnpm test` / `pnpm test:watch`          | Vitest single run / watch mode                                    |
-| `pnpm db:migrate` / `pnpm db:studio`     | Prisma migrations / database UI                                   |
-| `cd apps/services/chat && go test ./...` | Go chat service tests                                             |
-| `cd apps/services/news && go test ./...` | Go news service tests                                             |
+| Command                                     | Description                                                       |
+| ------------------------------------------- | ----------------------------------------------------------------- |
+| `pnpm dev`                                  | Start Web + TTS + chat + storage + news                           |
+| `pnpm dev:web`                              | Start Web only (:3000)                                            |
+| `pnpm dev:services`                         | Start TTS (:8001) + chat (:9000) + storage (:9001) + news (:9002) |
+| `pnpm dev:otel` / `pnpm dev:otel:stop`      | Start / stop the observability stack                              |
+| `pnpm build`                                | Generate MDX, build `.output`, and run `tsc --noEmit`             |
+| `pnpm start`                                | Run the production server (`node .output/server/index.mjs`)       |
+| `pnpm lint`                                 | Check-only: tsc, eslint, prettier check, prisma format check      |
+| `pnpm format`                               | Fix: eslint --fix, prettier --write, prisma format                |
+| `pnpm test` / `pnpm test:watch`             | Vitest single run / watch mode                                    |
+| `pnpm db:migrate` / `pnpm db:studio`        | Prisma migrations / database UI                                   |
+| `cd apps/services/chat && go test ./...`    | Go chat service tests                                             |
+| `cd apps/services/news && go test ./...`    | Go news service tests                                             |
+| `cd apps/services/storage && go test ./...` | Go storage service tests                                          |
+| `cd apps/services/tts && go test ./...`     | Go TTS service tests                                              |
+
+CI runs `go vet ./...`, `go test -race ./...`, and `go build ./...` for each of the four Go services, alongside `pnpm lint`, `pnpm test`, and `pnpm build` for the web app.
 
 Husky's pre-commit hook runs ESLint/Prettier only on staged files through `lint-staged`; it never formats or stages unrelated working-tree changes.
 
@@ -131,9 +137,10 @@ Husky's pre-commit hook runs ESLint/Prettier only on staged files through `lint-
 - Works are the unit of the photography archive: one work can contain 1–10 photos (carousel), bilingual captions, and reader comments.
 - Admin entry: `/login` is a standalone sign-in page that leads to `/admin` (work list, upload, delete, sign out). The passphrase is `ADMIN_PASSWORD`; the cookie is HttpOnly and SameSite=Strict, plus Secure in production.
 - Brute-force protection is persisted in SQLite: 5 failures / 15 minutes locks for 15 minutes, 10 / 1 hour locks for 1 hour, and 20 / 24 hours locks for 24 hours. Optional `ADMIN_ALLOWED_IPS` supports IPv4/CIDR allowlists.
-- Upload path: browser → Web server function → internal storage service → local disk. The storage service uses sharp to create visually lossless display copies (WebP q95/3000px large and q85/800px thumbnail), strips EXIF, and extracts capture settings and GPS into SQLite.
-- Originals remain only on the owner's machine; the server never keeps original files. Display copies are served by Web: dev writes to `apps/web/public/photos` (served directly by Vite at `/photos/*`), and production mounts the `photos_data` volume at `.output/public/photos`.
-- Storage is pluggable: currently `STORAGE_PROVIDER=local`, with a Qiniu adapter ready once ICP filing is available.
+- Upload path: browser → Web server function → internal Go storage service → local disk. The storage service (Go standard library + `imaging` Lanczos resampling, pure-Go `webp`, and `goexif`) creates visually lossless display copies (WebP q95/3000px large and q85/800px thumbnail), strips EXIF from outputs, and extracts capture settings and GPS into SQLite.
+- Originals remain only on the owner's machine; the server never keeps original files. The storage service writes display copies to the `photos_data` volume, which Web serves same-origin: dev writes to `apps/web/public/photos` (served directly by Vite at `/photos/*`), and production mounts `photos_data` at `.output/public/photos`.
+- Storage auth is fail-closed: the service answers `503` while `STORAGE_API_KEY` is empty.
+- Storage is pluggable: `STORAGE_PROVIDER=local` by default, with a Qiniu REST adapter ready once ICP filing is available.
 
 ## Long Table (formerly Night Banquet)
 
@@ -164,15 +171,21 @@ Husky's pre-commit hook runs ESLint/Prettier only on staged files through `lint-
 
 ## Deployment
 
-`docker compose up -d` orchestrates five services:
+`docker compose up -d` runs five long-running services, plus a one-shot `migrate` image (`prisma migrate deploy`, compose profile `migrate`):
 
-- `app`: TanStack Start app (:3000), SQLite data volume `sqlite_data`
-- `tts`: narration service (internal only), cache volume `tts_data` (30 days / 1GB automatic cleanup)
-- `chat`: Long Table chat service (internal only, :9000), requires `DEEPSEEK_API_KEY`, defaults to `deepseek-v4-flash`
-- `storage`: photography storage service (internal only, :9001), display-copy volume `photos_data`, requires `STORAGE_API_KEY` and `ADMIN_PASSWORD`
-- `news`: AI news service (internal only, :9002), cache and crawl state volume `news_data`; fetches on first start and refreshes daily
+- `app` (web): TanStack Start app (:3000, the only public service), SQLite data volume `sqlite_data`; serves the `photos_data` volume same-origin
+- `tts`: Go narration service (internal only, :8001), cache volume `tts_data` (30 days / 1 GiB automatic cleanup)
+- `chat`: Go Long Table and AI comment reply service (internal only, :9000), requires `DEEPSEEK_API_KEY`, defaults to `deepseek-v4-flash`, quota state volume `chat_data`
+- `storage`: Go photography storage service (internal only, :9001), display-copy volume `photos_data`, requires `STORAGE_API_KEY` (returns 503 when empty)
+- `news`: Go AI news service (internal only, :9002), cache and crawl state volume `news_data`; fetches on first start and refreshes daily
 
-Pushing to `main` triggers GitHub Actions: build → package source → SCP to server → `docker compose build` → migrate → restart. IndexNow submissions run after deployment.
+Pushing to `main` (or a manual workflow dispatch) triggers GitHub Actions:
+
+1. `verify` (Node 24, pnpm cache): `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm test`, `pnpm build`; plus a `go` matrix over chat, news, storage, and tts (Go 1.27): `go vet ./...`, `go test -race ./...`, `go build ./...`. Pull requests run only these checks.
+2. `build-images`: Buildx builds multi-arch (`linux/amd64`, `linux/arm64`) images and pushes them to GHCR as `ghcr.io/zhangshichuan/maxzhang-site-{web,migrate,chat,news,storage,tts}`, tagged `sha-<full commit sha>` and `latest`, with provenance, SBOM, and GitHub Actions cache.
+3. `deploy`: copies `docker-compose.yml` to the server via SCP, logs in to GHCR with the ephemeral `GITHUB_TOKEN` in a temporary `DOCKER_CONFIG` directory (logged out and removed via `trap`), writes `.env` (secrets plus `IMAGE_TAG=sha-<commit>`), runs `docker compose --profile migrate pull`, stops `app`, runs `docker compose run --rm migrate` (rolling back with `docker compose start app` on failure), verifies `prisma migrate status`, runs `docker compose up -d --remove-orphans`, prunes unused images older than 7 days, and triggers IndexNow.
+
+No source tarball is shipped to the server, and images are never built on the production host. Dependabot checks GitHub Actions, npm, Go modules per service, and Docker weekly. See [docs/adr/0019-ci-built-images-and-ghcr.md](docs/adr/0019-ci-built-images-and-ghcr.md).
 
 ## Related Documentation
 
@@ -181,5 +194,8 @@ Pushing to `main` triggers GitHub Actions: build → package source → SCP to s
 - [docs/article-style-guide.md](docs/article-style-guide.md) — article sentence-pattern and figure rules
 - [docs/article-figures.md](docs/article-figures.md) — writing article-specific figures as React/MDX components
 - [docs/mdx-components.md](docs/mdx-components.md) — shared MDX content component reference
+- [docs/tech-stack.md](docs/tech-stack.md) — accepted tech stack and architecture standard (Go-only backend, TanStack Start web, service and CI/CD rules)
+- [docs/adr/0018-tech-stack-standard.md](docs/adr/0018-tech-stack-standard.md) — tech stack standard decision record
+- [docs/adr/0019-ci-built-images-and-ghcr.md](docs/adr/0019-ci-built-images-and-ghcr.md) — CI-built images and GHCR deployment decision record
 - [apps/web/ARCHITECTURE.md](apps/web/ARCHITECTURE.md) — Web architecture
 - [docs/adr](docs/adr) — architecture decision records (stack migration, i18n, MDX, TTS, Long Table, photography, quotas)
