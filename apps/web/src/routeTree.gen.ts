@@ -16,9 +16,7 @@ import { Route as SitemapDotxmlRouteImport } from './routes/sitemap[.]xml'
 import { Route as ZhRouteRouteImport } from './routes/zh/route'
 import { Route as EnIndexRouteImport } from './routes/_en/index'
 import { Route as EnAboutRouteImport } from './routes/_en/about'
-import { Route as EnAdminRouteImport } from './routes/_en/admin'
 import { Route as EnChatRouteImport } from './routes/_en/chat'
-import { Route as EnLoginRouteImport } from './routes/_en/login'
 import { Route as EnMdxDemoRouteImport } from './routes/_en/mdx-demo'
 import { Route as EnNewsRouteImport } from './routes/_en/news'
 import { Route as EnPhotosRouteRouteImport } from './routes/_en/photos/route'
@@ -26,9 +24,7 @@ import { Route as EnPostsRouteRouteImport } from './routes/_en/posts/route'
 import { Route as EnSearchRouteImport } from './routes/_en/search'
 import { Route as ZhIndexRouteImport } from './routes/zh/index'
 import { Route as ZhAboutRouteImport } from './routes/zh/about'
-import { Route as ZhAdminRouteImport } from './routes/zh/admin'
 import { Route as ZhChatRouteImport } from './routes/zh/chat'
-import { Route as ZhLoginRouteImport } from './routes/zh/login'
 import { Route as ZhMdxDemoRouteImport } from './routes/zh/mdx-demo'
 import { Route as ZhNewsRouteImport } from './routes/zh/news'
 import { Route as ZhPhotosRouteRouteImport } from './routes/zh/photos/route'
@@ -40,18 +36,16 @@ import { Route as EnPhotosIndexRouteImport } from './routes/_en/photos/index'
 import { Route as EnPhotosSlugRouteImport } from './routes/_en/photos/$slug'
 import { Route as EnPostsIndexRouteImport } from './routes/_en/posts/index'
 import { Route as EnPostsSlugRouteImport } from './routes/_en/posts/$slug'
-import { Route as ApiPhotosDeleteRouteImport } from './routes/api/photos/delete'
-import { Route as ApiPhotosLoginRouteImport } from './routes/api/photos/login'
-import { Route as ApiPhotosLogoutRouteImport } from './routes/api/photos/logout'
-import { Route as ApiPhotosStatusRouteImport } from './routes/api/photos/status'
-import { Route as ApiPhotosUploadRouteImport } from './routes/api/photos/upload'
+import { Route as EnTasteIndexRouteImport } from './routes/_en/taste/index'
+import { Route as EnTasteSlugRouteImport } from './routes/_en/taste/$slug'
 import { Route as ZhCategoriesCategoryRouteImport } from './routes/zh/categories/$category'
 import { Route as ZhPhotosIndexRouteImport } from './routes/zh/photos/index'
 import { Route as ZhPhotosSlugRouteImport } from './routes/zh/photos/$slug'
 import { Route as ZhPostsIndexRouteImport } from './routes/zh/posts/index'
 import { Route as ZhPostsSlugRouteImport } from './routes/zh/posts/$slug'
+import { Route as ZhTasteIndexRouteImport } from './routes/zh/taste/index'
+import { Route as ZhTasteSlugRouteImport } from './routes/zh/taste/$slug'
 import { Route as ApiTtsLocaleSlugRouteImport } from './routes/api/tts/$locale/$slug'
-import { Route as EnPhotosPhotosIdFileRouteImport } from './routes/_en/photos/photos/$id/$file'
 
 const EnRouteRoute = EnRouteRouteImport.update({
   id: '/_en',
@@ -87,19 +81,9 @@ const EnAboutRoute = EnAboutRouteImport.update({
   path: '/about',
   getParentRoute: () => EnRouteRoute,
 } as any)
-const EnAdminRoute = EnAdminRouteImport.update({
-  id: '/admin',
-  path: '/admin',
-  getParentRoute: () => EnRouteRoute,
-} as any)
 const EnChatRoute = EnChatRouteImport.update({
   id: '/chat',
   path: '/chat',
-  getParentRoute: () => EnRouteRoute,
-} as any)
-const EnLoginRoute = EnLoginRouteImport.update({
-  id: '/login',
-  path: '/login',
   getParentRoute: () => EnRouteRoute,
 } as any)
 const EnMdxDemoRoute = EnMdxDemoRouteImport.update({
@@ -137,19 +121,9 @@ const ZhAboutRoute = ZhAboutRouteImport.update({
   path: '/about',
   getParentRoute: () => ZhRouteRoute,
 } as any)
-const ZhAdminRoute = ZhAdminRouteImport.update({
-  id: '/admin',
-  path: '/admin',
-  getParentRoute: () => ZhRouteRoute,
-} as any)
 const ZhChatRoute = ZhChatRouteImport.update({
   id: '/chat',
   path: '/chat',
-  getParentRoute: () => ZhRouteRoute,
-} as any)
-const ZhLoginRoute = ZhLoginRouteImport.update({
-  id: '/login',
-  path: '/login',
   getParentRoute: () => ZhRouteRoute,
 } as any)
 const ZhMdxDemoRoute = ZhMdxDemoRouteImport.update({
@@ -207,30 +181,15 @@ const EnPostsSlugRoute = EnPostsSlugRouteImport.update({
   path: '/$slug',
   getParentRoute: () => EnPostsRouteRoute,
 } as any)
-const ApiPhotosDeleteRoute = ApiPhotosDeleteRouteImport.update({
-  id: '/api/photos/delete',
-  path: '/api/photos/delete',
-  getParentRoute: () => rootRouteImport,
+const EnTasteIndexRoute = EnTasteIndexRouteImport.update({
+  id: '/taste/',
+  path: '/taste/',
+  getParentRoute: () => EnRouteRoute,
 } as any)
-const ApiPhotosLoginRoute = ApiPhotosLoginRouteImport.update({
-  id: '/api/photos/login',
-  path: '/api/photos/login',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ApiPhotosLogoutRoute = ApiPhotosLogoutRouteImport.update({
-  id: '/api/photos/logout',
-  path: '/api/photos/logout',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ApiPhotosStatusRoute = ApiPhotosStatusRouteImport.update({
-  id: '/api/photos/status',
-  path: '/api/photos/status',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ApiPhotosUploadRoute = ApiPhotosUploadRouteImport.update({
-  id: '/api/photos/upload',
-  path: '/api/photos/upload',
-  getParentRoute: () => rootRouteImport,
+const EnTasteSlugRoute = EnTasteSlugRouteImport.update({
+  id: '/taste/$slug',
+  path: '/taste/$slug',
+  getParentRoute: () => EnRouteRoute,
 } as any)
 const ZhCategoriesCategoryRoute = ZhCategoriesCategoryRouteImport.update({
   id: '/categories/$category',
@@ -257,15 +216,20 @@ const ZhPostsSlugRoute = ZhPostsSlugRouteImport.update({
   path: '/$slug',
   getParentRoute: () => ZhPostsRouteRoute,
 } as any)
+const ZhTasteIndexRoute = ZhTasteIndexRouteImport.update({
+  id: '/taste/',
+  path: '/taste/',
+  getParentRoute: () => ZhRouteRoute,
+} as any)
+const ZhTasteSlugRoute = ZhTasteSlugRouteImport.update({
+  id: '/taste/$slug',
+  path: '/taste/$slug',
+  getParentRoute: () => ZhRouteRoute,
+} as any)
 const ApiTtsLocaleSlugRoute = ApiTtsLocaleSlugRouteImport.update({
   id: '/api/tts/$locale/$slug',
   path: '/api/tts/$locale/$slug',
   getParentRoute: () => rootRouteImport,
-} as any)
-const EnPhotosPhotosIdFileRoute = EnPhotosPhotosIdFileRouteImport.update({
-  id: '/photos/$id/$file',
-  path: '/photos/$id/$file',
-  getParentRoute: () => EnPhotosRouteRoute,
 } as any)
 
 export interface FileRoutesByFullPath {
@@ -279,16 +243,12 @@ export interface FileRoutesByFullPath {
   '/zh/photos': typeof ZhPhotosRouteRouteWithChildren
   '/zh/posts': typeof ZhPostsRouteRouteWithChildren
   '/about': typeof EnAboutRoute
-  '/admin': typeof EnAdminRoute
   '/chat': typeof EnChatRoute
-  '/login': typeof EnLoginRoute
   '/mdx-demo': typeof EnMdxDemoRoute
   '/news': typeof EnNewsRoute
   '/search': typeof EnSearchRoute
   '/zh/about': typeof ZhAboutRoute
-  '/zh/admin': typeof ZhAdminRoute
   '/zh/chat': typeof ZhChatRoute
-  '/zh/login': typeof ZhLoginRoute
   '/zh/mdx-demo': typeof ZhMdxDemoRoute
   '/zh/news': typeof ZhNewsRoute
   '/zh/rss.xml': typeof ZhRssDotxmlRoute
@@ -297,36 +257,30 @@ export interface FileRoutesByFullPath {
   '/categories/$category': typeof EnCategoriesCategoryRoute
   '/photos/$slug': typeof EnPhotosSlugRoute
   '/posts/$slug': typeof EnPostsSlugRoute
-  '/api/photos/delete': typeof ApiPhotosDeleteRoute
-  '/api/photos/login': typeof ApiPhotosLoginRoute
-  '/api/photos/logout': typeof ApiPhotosLogoutRoute
-  '/api/photos/status': typeof ApiPhotosStatusRoute
-  '/api/photos/upload': typeof ApiPhotosUploadRoute
+  '/taste/$slug': typeof EnTasteSlugRoute
   '/zh/categories/$category': typeof ZhCategoriesCategoryRoute
   '/zh/photos/$slug': typeof ZhPhotosSlugRoute
   '/zh/posts/$slug': typeof ZhPostsSlugRoute
+  '/zh/taste/$slug': typeof ZhTasteSlugRoute
   '/photos/': typeof EnPhotosIndexRoute
   '/posts/': typeof EnPostsIndexRoute
+  '/taste/': typeof EnTasteIndexRoute
   '/zh/photos/': typeof ZhPhotosIndexRoute
   '/zh/posts/': typeof ZhPostsIndexRoute
+  '/zh/taste/': typeof ZhTasteIndexRoute
   '/api/tts/$locale/$slug': typeof ApiTtsLocaleSlugRoute
-  '/photos/photos/$id/$file': typeof EnPhotosPhotosIdFileRoute
 }
 export interface FileRoutesByTo {
   '/llms.txt': typeof LlmsDottxtRoute
   '/rss.xml': typeof RssDotxmlRoute
   '/sitemap.xml': typeof SitemapDotxmlRoute
   '/about': typeof EnAboutRoute
-  '/admin': typeof EnAdminRoute
   '/chat': typeof EnChatRoute
-  '/login': typeof EnLoginRoute
   '/mdx-demo': typeof EnMdxDemoRoute
   '/news': typeof EnNewsRoute
   '/search': typeof EnSearchRoute
   '/zh/about': typeof ZhAboutRoute
-  '/zh/admin': typeof ZhAdminRoute
   '/zh/chat': typeof ZhChatRoute
-  '/zh/login': typeof ZhLoginRoute
   '/zh/mdx-demo': typeof ZhMdxDemoRoute
   '/zh/news': typeof ZhNewsRoute
   '/zh/rss.xml': typeof ZhRssDotxmlRoute
@@ -336,20 +290,18 @@ export interface FileRoutesByTo {
   '/categories/$category': typeof EnCategoriesCategoryRoute
   '/photos/$slug': typeof EnPhotosSlugRoute
   '/posts/$slug': typeof EnPostsSlugRoute
-  '/api/photos/delete': typeof ApiPhotosDeleteRoute
-  '/api/photos/login': typeof ApiPhotosLoginRoute
-  '/api/photos/logout': typeof ApiPhotosLogoutRoute
-  '/api/photos/status': typeof ApiPhotosStatusRoute
-  '/api/photos/upload': typeof ApiPhotosUploadRoute
+  '/taste/$slug': typeof EnTasteSlugRoute
   '/zh/categories/$category': typeof ZhCategoriesCategoryRoute
   '/zh/photos/$slug': typeof ZhPhotosSlugRoute
   '/zh/posts/$slug': typeof ZhPostsSlugRoute
+  '/zh/taste/$slug': typeof ZhTasteSlugRoute
   '/photos': typeof EnPhotosIndexRoute
   '/posts': typeof EnPostsIndexRoute
+  '/taste': typeof EnTasteIndexRoute
   '/zh/photos': typeof ZhPhotosIndexRoute
   '/zh/posts': typeof ZhPostsIndexRoute
+  '/zh/taste': typeof ZhTasteIndexRoute
   '/api/tts/$locale/$slug': typeof ApiTtsLocaleSlugRoute
-  '/photos/photos/$id/$file': typeof EnPhotosPhotosIdFileRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -363,16 +315,12 @@ export interface FileRoutesById {
   '/zh/photos': typeof ZhPhotosRouteRouteWithChildren
   '/zh/posts': typeof ZhPostsRouteRouteWithChildren
   '/_en/about': typeof EnAboutRoute
-  '/_en/admin': typeof EnAdminRoute
   '/_en/chat': typeof EnChatRoute
-  '/_en/login': typeof EnLoginRoute
   '/_en/mdx-demo': typeof EnMdxDemoRoute
   '/_en/news': typeof EnNewsRoute
   '/_en/search': typeof EnSearchRoute
   '/zh/about': typeof ZhAboutRoute
-  '/zh/admin': typeof ZhAdminRoute
   '/zh/chat': typeof ZhChatRoute
-  '/zh/login': typeof ZhLoginRoute
   '/zh/mdx-demo': typeof ZhMdxDemoRoute
   '/zh/news': typeof ZhNewsRoute
   '/zh/rss.xml': typeof ZhRssDotxmlRoute
@@ -382,20 +330,18 @@ export interface FileRoutesById {
   '/_en/categories/$category': typeof EnCategoriesCategoryRoute
   '/_en/photos/$slug': typeof EnPhotosSlugRoute
   '/_en/posts/$slug': typeof EnPostsSlugRoute
-  '/api/photos/delete': typeof ApiPhotosDeleteRoute
-  '/api/photos/login': typeof ApiPhotosLoginRoute
-  '/api/photos/logout': typeof ApiPhotosLogoutRoute
-  '/api/photos/status': typeof ApiPhotosStatusRoute
-  '/api/photos/upload': typeof ApiPhotosUploadRoute
+  '/_en/taste/$slug': typeof EnTasteSlugRoute
   '/zh/categories/$category': typeof ZhCategoriesCategoryRoute
   '/zh/photos/$slug': typeof ZhPhotosSlugRoute
   '/zh/posts/$slug': typeof ZhPostsSlugRoute
+  '/zh/taste/$slug': typeof ZhTasteSlugRoute
   '/_en/photos/': typeof EnPhotosIndexRoute
   '/_en/posts/': typeof EnPostsIndexRoute
+  '/_en/taste/': typeof EnTasteIndexRoute
   '/zh/photos/': typeof ZhPhotosIndexRoute
   '/zh/posts/': typeof ZhPostsIndexRoute
+  '/zh/taste/': typeof ZhTasteIndexRoute
   '/api/tts/$locale/$slug': typeof ApiTtsLocaleSlugRoute
-  '/_en/photos/photos/$id/$file': typeof EnPhotosPhotosIdFileRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -410,16 +356,12 @@ export interface FileRouteTypes {
     | '/zh/photos'
     | '/zh/posts'
     | '/about'
-    | '/admin'
     | '/chat'
-    | '/login'
     | '/mdx-demo'
     | '/news'
     | '/search'
     | '/zh/about'
-    | '/zh/admin'
     | '/zh/chat'
-    | '/zh/login'
     | '/zh/mdx-demo'
     | '/zh/news'
     | '/zh/rss.xml'
@@ -428,36 +370,30 @@ export interface FileRouteTypes {
     | '/categories/$category'
     | '/photos/$slug'
     | '/posts/$slug'
-    | '/api/photos/delete'
-    | '/api/photos/login'
-    | '/api/photos/logout'
-    | '/api/photos/status'
-    | '/api/photos/upload'
+    | '/taste/$slug'
     | '/zh/categories/$category'
     | '/zh/photos/$slug'
     | '/zh/posts/$slug'
+    | '/zh/taste/$slug'
     | '/photos/'
     | '/posts/'
+    | '/taste/'
     | '/zh/photos/'
     | '/zh/posts/'
+    | '/zh/taste/'
     | '/api/tts/$locale/$slug'
-    | '/photos/photos/$id/$file'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/llms.txt'
     | '/rss.xml'
     | '/sitemap.xml'
     | '/about'
-    | '/admin'
     | '/chat'
-    | '/login'
     | '/mdx-demo'
     | '/news'
     | '/search'
     | '/zh/about'
-    | '/zh/admin'
     | '/zh/chat'
-    | '/zh/login'
     | '/zh/mdx-demo'
     | '/zh/news'
     | '/zh/rss.xml'
@@ -467,20 +403,18 @@ export interface FileRouteTypes {
     | '/categories/$category'
     | '/photos/$slug'
     | '/posts/$slug'
-    | '/api/photos/delete'
-    | '/api/photos/login'
-    | '/api/photos/logout'
-    | '/api/photos/status'
-    | '/api/photos/upload'
+    | '/taste/$slug'
     | '/zh/categories/$category'
     | '/zh/photos/$slug'
     | '/zh/posts/$slug'
+    | '/zh/taste/$slug'
     | '/photos'
     | '/posts'
+    | '/taste'
     | '/zh/photos'
     | '/zh/posts'
+    | '/zh/taste'
     | '/api/tts/$locale/$slug'
-    | '/photos/photos/$id/$file'
   id:
     | '__root__'
     | '/_en'
@@ -493,16 +427,12 @@ export interface FileRouteTypes {
     | '/zh/photos'
     | '/zh/posts'
     | '/_en/about'
-    | '/_en/admin'
     | '/_en/chat'
-    | '/_en/login'
     | '/_en/mdx-demo'
     | '/_en/news'
     | '/_en/search'
     | '/zh/about'
-    | '/zh/admin'
     | '/zh/chat'
-    | '/zh/login'
     | '/zh/mdx-demo'
     | '/zh/news'
     | '/zh/rss.xml'
@@ -512,20 +442,18 @@ export interface FileRouteTypes {
     | '/_en/categories/$category'
     | '/_en/photos/$slug'
     | '/_en/posts/$slug'
-    | '/api/photos/delete'
-    | '/api/photos/login'
-    | '/api/photos/logout'
-    | '/api/photos/status'
-    | '/api/photos/upload'
+    | '/_en/taste/$slug'
     | '/zh/categories/$category'
     | '/zh/photos/$slug'
     | '/zh/posts/$slug'
+    | '/zh/taste/$slug'
     | '/_en/photos/'
     | '/_en/posts/'
+    | '/_en/taste/'
     | '/zh/photos/'
     | '/zh/posts/'
+    | '/zh/taste/'
     | '/api/tts/$locale/$slug'
-    | '/_en/photos/photos/$id/$file'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -534,11 +462,6 @@ export interface RootRouteChildren {
   LlmsDottxtRoute: typeof LlmsDottxtRoute
   RssDotxmlRoute: typeof RssDotxmlRoute
   SitemapDotxmlRoute: typeof SitemapDotxmlRoute
-  ApiPhotosDeleteRoute: typeof ApiPhotosDeleteRoute
-  ApiPhotosLoginRoute: typeof ApiPhotosLoginRoute
-  ApiPhotosLogoutRoute: typeof ApiPhotosLogoutRoute
-  ApiPhotosStatusRoute: typeof ApiPhotosStatusRoute
-  ApiPhotosUploadRoute: typeof ApiPhotosUploadRoute
   ApiTtsLocaleSlugRoute: typeof ApiTtsLocaleSlugRoute
 }
 
@@ -593,25 +516,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof EnAboutRouteImport
       parentRoute: typeof EnRouteRoute
     }
-    '/_en/admin': {
-      id: '/_en/admin'
-      path: '/admin'
-      fullPath: '/admin'
-      preLoaderRoute: typeof EnAdminRouteImport
-      parentRoute: typeof EnRouteRoute
-    }
     '/_en/chat': {
       id: '/_en/chat'
       path: '/chat'
       fullPath: '/chat'
       preLoaderRoute: typeof EnChatRouteImport
-      parentRoute: typeof EnRouteRoute
-    }
-    '/_en/login': {
-      id: '/_en/login'
-      path: '/login'
-      fullPath: '/login'
-      preLoaderRoute: typeof EnLoginRouteImport
       parentRoute: typeof EnRouteRoute
     }
     '/_en/mdx-demo': {
@@ -663,25 +572,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ZhAboutRouteImport
       parentRoute: typeof ZhRouteRoute
     }
-    '/zh/admin': {
-      id: '/zh/admin'
-      path: '/admin'
-      fullPath: '/zh/admin'
-      preLoaderRoute: typeof ZhAdminRouteImport
-      parentRoute: typeof ZhRouteRoute
-    }
     '/zh/chat': {
       id: '/zh/chat'
       path: '/chat'
       fullPath: '/zh/chat'
       preLoaderRoute: typeof ZhChatRouteImport
-      parentRoute: typeof ZhRouteRoute
-    }
-    '/zh/login': {
-      id: '/zh/login'
-      path: '/login'
-      fullPath: '/zh/login'
-      preLoaderRoute: typeof ZhLoginRouteImport
       parentRoute: typeof ZhRouteRoute
     }
     '/zh/mdx-demo': {
@@ -761,40 +656,19 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof EnPostsSlugRouteImport
       parentRoute: typeof EnPostsRouteRoute
     }
-    '/api/photos/delete': {
-      id: '/api/photos/delete'
-      path: '/api/photos/delete'
-      fullPath: '/api/photos/delete'
-      preLoaderRoute: typeof ApiPhotosDeleteRouteImport
-      parentRoute: typeof rootRouteImport
+    '/_en/taste/': {
+      id: '/_en/taste/'
+      path: '/taste'
+      fullPath: '/taste/'
+      preLoaderRoute: typeof EnTasteIndexRouteImport
+      parentRoute: typeof EnRouteRoute
     }
-    '/api/photos/login': {
-      id: '/api/photos/login'
-      path: '/api/photos/login'
-      fullPath: '/api/photos/login'
-      preLoaderRoute: typeof ApiPhotosLoginRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/photos/logout': {
-      id: '/api/photos/logout'
-      path: '/api/photos/logout'
-      fullPath: '/api/photos/logout'
-      preLoaderRoute: typeof ApiPhotosLogoutRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/photos/status': {
-      id: '/api/photos/status'
-      path: '/api/photos/status'
-      fullPath: '/api/photos/status'
-      preLoaderRoute: typeof ApiPhotosStatusRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/photos/upload': {
-      id: '/api/photos/upload'
-      path: '/api/photos/upload'
-      fullPath: '/api/photos/upload'
-      preLoaderRoute: typeof ApiPhotosUploadRouteImport
-      parentRoute: typeof rootRouteImport
+    '/_en/taste/$slug': {
+      id: '/_en/taste/$slug'
+      path: '/taste/$slug'
+      fullPath: '/taste/$slug'
+      preLoaderRoute: typeof EnTasteSlugRouteImport
+      parentRoute: typeof EnRouteRoute
     }
     '/zh/categories/$category': {
       id: '/zh/categories/$category'
@@ -831,6 +705,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ZhPostsSlugRouteImport
       parentRoute: typeof ZhPostsRouteRoute
     }
+    '/zh/taste/': {
+      id: '/zh/taste/'
+      path: '/taste'
+      fullPath: '/zh/taste/'
+      preLoaderRoute: typeof ZhTasteIndexRouteImport
+      parentRoute: typeof ZhRouteRoute
+    }
+    '/zh/taste/$slug': {
+      id: '/zh/taste/$slug'
+      path: '/taste/$slug'
+      fullPath: '/zh/taste/$slug'
+      preLoaderRoute: typeof ZhTasteSlugRouteImport
+      parentRoute: typeof ZhRouteRoute
+    }
     '/api/tts/$locale/$slug': {
       id: '/api/tts/$locale/$slug'
       path: '/api/tts/$locale/$slug'
@@ -838,26 +726,17 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiTtsLocaleSlugRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/_en/photos/photos/$id/$file': {
-      id: '/_en/photos/photos/$id/$file'
-      path: '/photos/$id/$file'
-      fullPath: '/photos/photos/$id/$file'
-      preLoaderRoute: typeof EnPhotosPhotosIdFileRouteImport
-      parentRoute: typeof EnPhotosRouteRoute
-    }
   }
 }
 
 interface EnPhotosRouteRouteChildren {
   EnPhotosSlugRoute: typeof EnPhotosSlugRoute
   EnPhotosIndexRoute: typeof EnPhotosIndexRoute
-  EnPhotosPhotosIdFileRoute: typeof EnPhotosPhotosIdFileRoute
 }
 
 const EnPhotosRouteRouteChildren: EnPhotosRouteRouteChildren = {
   EnPhotosSlugRoute: EnPhotosSlugRoute,
   EnPhotosIndexRoute: EnPhotosIndexRoute,
-  EnPhotosPhotosIdFileRoute: EnPhotosPhotosIdFileRoute,
 }
 
 const EnPhotosRouteRouteWithChildren = EnPhotosRouteRoute._addFileChildren(
@@ -882,28 +761,28 @@ interface EnRouteRouteChildren {
   EnPhotosRouteRoute: typeof EnPhotosRouteRouteWithChildren
   EnPostsRouteRoute: typeof EnPostsRouteRouteWithChildren
   EnAboutRoute: typeof EnAboutRoute
-  EnAdminRoute: typeof EnAdminRoute
   EnChatRoute: typeof EnChatRoute
-  EnLoginRoute: typeof EnLoginRoute
   EnMdxDemoRoute: typeof EnMdxDemoRoute
   EnNewsRoute: typeof EnNewsRoute
   EnSearchRoute: typeof EnSearchRoute
   EnIndexRoute: typeof EnIndexRoute
   EnCategoriesCategoryRoute: typeof EnCategoriesCategoryRoute
+  EnTasteSlugRoute: typeof EnTasteSlugRoute
+  EnTasteIndexRoute: typeof EnTasteIndexRoute
 }
 
 const EnRouteRouteChildren: EnRouteRouteChildren = {
   EnPhotosRouteRoute: EnPhotosRouteRouteWithChildren,
   EnPostsRouteRoute: EnPostsRouteRouteWithChildren,
   EnAboutRoute: EnAboutRoute,
-  EnAdminRoute: EnAdminRoute,
   EnChatRoute: EnChatRoute,
-  EnLoginRoute: EnLoginRoute,
   EnMdxDemoRoute: EnMdxDemoRoute,
   EnNewsRoute: EnNewsRoute,
   EnSearchRoute: EnSearchRoute,
   EnIndexRoute: EnIndexRoute,
   EnCategoriesCategoryRoute: EnCategoriesCategoryRoute,
+  EnTasteSlugRoute: EnTasteSlugRoute,
+  EnTasteIndexRoute: EnTasteIndexRoute,
 }
 
 const EnRouteRouteWithChildren =
@@ -941,30 +820,30 @@ interface ZhRouteRouteChildren {
   ZhPhotosRouteRoute: typeof ZhPhotosRouteRouteWithChildren
   ZhPostsRouteRoute: typeof ZhPostsRouteRouteWithChildren
   ZhAboutRoute: typeof ZhAboutRoute
-  ZhAdminRoute: typeof ZhAdminRoute
   ZhChatRoute: typeof ZhChatRoute
-  ZhLoginRoute: typeof ZhLoginRoute
   ZhMdxDemoRoute: typeof ZhMdxDemoRoute
   ZhNewsRoute: typeof ZhNewsRoute
   ZhRssDotxmlRoute: typeof ZhRssDotxmlRoute
   ZhSearchRoute: typeof ZhSearchRoute
   ZhIndexRoute: typeof ZhIndexRoute
   ZhCategoriesCategoryRoute: typeof ZhCategoriesCategoryRoute
+  ZhTasteSlugRoute: typeof ZhTasteSlugRoute
+  ZhTasteIndexRoute: typeof ZhTasteIndexRoute
 }
 
 const ZhRouteRouteChildren: ZhRouteRouteChildren = {
   ZhPhotosRouteRoute: ZhPhotosRouteRouteWithChildren,
   ZhPostsRouteRoute: ZhPostsRouteRouteWithChildren,
   ZhAboutRoute: ZhAboutRoute,
-  ZhAdminRoute: ZhAdminRoute,
   ZhChatRoute: ZhChatRoute,
-  ZhLoginRoute: ZhLoginRoute,
   ZhMdxDemoRoute: ZhMdxDemoRoute,
   ZhNewsRoute: ZhNewsRoute,
   ZhRssDotxmlRoute: ZhRssDotxmlRoute,
   ZhSearchRoute: ZhSearchRoute,
   ZhIndexRoute: ZhIndexRoute,
   ZhCategoriesCategoryRoute: ZhCategoriesCategoryRoute,
+  ZhTasteSlugRoute: ZhTasteSlugRoute,
+  ZhTasteIndexRoute: ZhTasteIndexRoute,
 }
 
 const ZhRouteRouteWithChildren =
@@ -976,11 +855,6 @@ const rootRouteChildren: RootRouteChildren = {
   LlmsDottxtRoute: LlmsDottxtRoute,
   RssDotxmlRoute: RssDotxmlRoute,
   SitemapDotxmlRoute: SitemapDotxmlRoute,
-  ApiPhotosDeleteRoute: ApiPhotosDeleteRoute,
-  ApiPhotosLoginRoute: ApiPhotosLoginRoute,
-  ApiPhotosLogoutRoute: ApiPhotosLogoutRoute,
-  ApiPhotosStatusRoute: ApiPhotosStatusRoute,
-  ApiPhotosUploadRoute: ApiPhotosUploadRoute,
   ApiTtsLocaleSlugRoute: ApiTtsLocaleSlugRoute,
 }
 export const routeTree = rootRouteImport

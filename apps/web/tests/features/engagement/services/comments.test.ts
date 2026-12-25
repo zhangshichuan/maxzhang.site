@@ -40,6 +40,7 @@ vi.mock('@/src/server/db', () => ({
   },
 }))
 
+import { commentAllowsAiReplies } from '@/src/features/engagement/model'
 import { addComment, engagementRules, validateCommentInput } from '@/src/features/engagement/services'
 
 const createdAt = new Date('2026-01-01T00:00:00.000Z')
@@ -228,5 +229,68 @@ describe('评论服务', () => {
     await addComment('post-1', 'reply', 'fp-1', 3)
     expect(generateArticleReplyMock).toHaveBeenCalledTimes(2)
     expect(generateArticleReplyMock).toHaveBeenLastCalledWith(9, undefined)
+  })
+
+  it('会在品味档案命名空间里回复读者时不触发 AI', async () => {
+    const humanParent = createdComment({ id: 2, slug: 'taste:bu-wo-pei' })
+    const reply = createdComment({ id: 11, slug: 'taste:bu-wo-pei', parentId: 2 })
+    commentCreateMock.mockReturnValue('comment-create-op')
+    commentLogCreateMock.mockReturnValue('comment-log-op')
+    transactionMock.mockResolvedValue([reply])
+    getRemainingCommentsMock.mockResolvedValue(3)
+    findFirstMock.mockResolvedValueOnce(humanParent)
+
+    await expect(addComment('taste:bu-wo-pei', 'reply', 'fp-1', 2)).resolves.toEqual({
+      success: true,
+      remaining: 2,
+      comment: reply,
+    })
+
+    expect(generateArticleReplyMock).not.toHaveBeenCalled()
+  })
+
+  it('会在品味档案命名空间里引用留言时不触发 AI', async () => {
+    const comment = createdComment({ id: 12, slug: 'taste:homeland', quote: '&lt;b&gt;Quote&lt;/b&gt;' })
+    commentCreateMock.mockReturnValue('comment-create-op')
+    commentLogCreateMock.mockReturnValue('comment-log-op')
+    transactionMock.mockResolvedValue([comment])
+    getRemainingCommentsMock.mockResolvedValue(3)
+
+    await expect(
+      addComment(
+        'taste:homeland',
+        'hello',
+        'fp-1',
+        undefined,
+        ' <b>Quote</b> ',
+        { quoteStart: 10, quoteEnd: 25 },
+        'zh',
+      ),
+    ).resolves.toEqual({
+      success: true,
+      remaining: 2,
+      comment,
+    })
+
+    expect(commentCreateMock).toHaveBeenCalledWith({
+      data: {
+        slug: 'taste:homeland',
+        fingerprint: 'fp-1',
+        content: 'hello',
+        quote: '&lt;b&gt;Quote&lt;/b&gt;',
+        quoteStart: 10,
+        quoteEnd: 25,
+        quotePrefix: null,
+        quoteSuffix: null,
+        parentId: null,
+      },
+    })
+    expect(generateArticleReplyMock).not.toHaveBeenCalled()
+  })
+
+  it('会只在非品味命名空间允许 AI 回复', () => {
+    expect(commentAllowsAiReplies('some-article-slug')).toBe(true)
+    expect(commentAllowsAiReplies('taste:bu-wo-pei')).toBe(false)
+    expect(commentAllowsAiReplies('taste:homeland')).toBe(false)
   })
 })

@@ -1,6 +1,6 @@
 # Max Zhang — Personal Website
 
-Max Zhang's personal site: bilingual technical writing (English and Chinese), article annotations with AI replies, photography, the Long Table AI roundtable, a daily AI news feed, and on-demand article narration generated with edge-tts.
+Max Zhang's personal site: bilingual technical writing (English and Chinese), article annotations with AI replies, a taste archive (records and screen works with cast plates), the Long Table AI roundtable, a daily AI news feed, and on-demand article narration generated with edge-tts.
 
 Live site: <https://maxzhang.site>
 
@@ -14,7 +14,7 @@ Live site: <https://maxzhang.site>
 - **Backend services**: all four services under `apps/services/` are Go 1.27, standard library first; no Python, Node/NestJS, or Rust
 - **TTS**: `apps/services/tts` (Go standard library + edge-tts-go); content-hash caching, Range requests, and streaming MP3 responses; article text is normalized and hashed once on the web side
 - **Long Table (Night Banquet)**: `apps/services/chat` (Go standard library + DeepSeek streaming relay, global budget/quota, AI comment replies); prompts for 14 distilled personas live in `apps/services/chat/personas/`
-- **Photography storage**: `apps/services/storage` (Go standard library + imaging/webp/goexif, provider abstraction); v1 uses a server-local disk adapter, and a Qiniu adapter is ready for later use; fails closed with 503 when `STORAGE_API_KEY` is empty
+- **Legacy storage**: `apps/services/storage` (Go standard library + imaging/webp/goexif, provider abstraction) stays in the stack for now, but Web no longer calls it after the photography upload flow was retired; fails closed with 503 when `STORAGE_API_KEY` is empty
 - **AI news**: `apps/services/news` (Go standard library) periodically fetches public RSS/Atom feeds and groups them into models, tools, embodied AI, and industry
 - **Toolchains**: Go 1.27, Node 24 LTS in Docker/CI (local Node 24+), pnpm 10; Python and uv are not required
 - **Deployment**: Docker Compose stack of five containers plus a `migrate` image; GitHub Actions verifies PRs and `main`, builds multi-arch images to GHCR on `main`, and deploys by pulling the exact commit tag (see [docs/adr/0019-ci-built-images-and-ghcr.md](docs/adr/0019-ci-built-images-and-ghcr.md))
@@ -36,7 +36,7 @@ apps/
   services/          # four Go 1.27 services (see apps/services/README.md)
     tts/             # Go streaming narration service (edge-tts-go, port 8001)
     chat/            # Go service for Long Table, quotas, and AI comment replies (port 9000)
-    storage/         # Go photo processing and storage service (port 9001)
+    storage/         # Go legacy image storage service (port 9001; retired from Web)
     news/            # Go AI news crawler and translation service (port 9002)
 docs/
   adr/               # architecture decision records
@@ -132,15 +132,15 @@ Husky's pre-commit hook runs Oxc (`oxlint`/`oxfmt`) only on staged files through
 - Quotas are hard gates in SQLite: 500/day site-wide (`AI_COMMENT_DAILY_LIMIT`), 30/day per fingerprint (`AI_COMMENT_PER_USER_DAILY_LIMIT`), and 100 per article per 24 hours (`AI_COMMENT_PER_ARTICLE_DAILY_LIMIT`). Concurrent requests reserve atomically and release on failure. User comments have separate limits: 30 per article per 24 hours per fingerprint and 50 per 24 hours site-wide per fingerprint. AI annotations and Long Table share the chat service's daily character budget, call cap, and concurrency gate (Compose sets `CHAT_DAILY_BUDGET_CHARS=8,000,000`, `DEEPSEEK_DAILY_LIMIT=1,500`, `CHAT_MAX_CONCURRENCY=6`). When a reply refuses because the article does not cover a topic, the system retries once; the retry counts as one Web-level reply but both chat calls are billed against the chat budget. See `apps/web/src/features/engagement/services/ai-reply.server.ts` and `apps/services/chat/main.go`.
 - Prose anchoring uses the UTF-16 offset saved when the comment was created and falls back to quote text matching after edits. Highlighting uses the CSS Custom Highlight API without mutating the React-managed article DOM.
 
-## Photography Module
+## Taste Archive
 
-- Works are the unit of the photography archive: one work can contain 1–10 photos (carousel), bilingual captions, and reader comments.
-- Admin entry: `/login` is a standalone sign-in page that leads to `/admin` (work list, upload, delete, sign out). The passphrase is `ADMIN_PASSWORD`; the cookie is HttpOnly and SameSite=Strict, plus Secure in production.
-- Brute-force protection is persisted in SQLite: 5 failures / 15 minutes locks for 15 minutes, 10 / 1 hour locks for 1 hour, and 20 / 24 hours locks for 24 hours. Optional `ADMIN_ALLOWED_IPS` supports IPv4/CIDR allowlists.
-- Upload path: browser → Web server function → internal Go storage service → local disk. The storage service (Go standard library + `imaging` Lanczos resampling, pure-Go `webp`, and `goexif`) creates visually lossless display copies (WebP q95/3000px large and q85/800px thumbnail), strips EXIF from outputs, and extracts capture settings and GPS into SQLite.
-- Originals remain only on the owner's machine; the server never keeps original files. The storage service writes display copies to the `photos_data` volume, which Web serves same-origin: dev writes to `apps/web/public/photos` (served directly by Vite at `/photos/*`), and production mounts `photos_data` at `.output/public/photos`.
-- Storage auth is fail-closed: the service answers `503` while `STORAGE_API_KEY` is empty.
-- Storage is pluggable: `STORAGE_PROVIDER=local` by default, with a Qiniu REST adapter ready once ICP filing is available.
+- `/taste` (zh: `/zh/taste`) is the taste archive: one page per work, split into Side A (records — a specific song with its album sleeve) and Side B (screen — a film or series poster). Legacy `/photos`, `/photos/<slug>`, `/zh/photos`, and `/zh/photos/<slug>` URLs 302 to `/taste`. The public photography pages, admin/sign-in pages, and `/api/photos/*` routes are retired.
+- Entries are code, not uploads: `apps/web/src/features/taste/data/works.ts` holds bilingual copy, album facts, lyrics, curator notes, tags, and cast plates. Artwork lives in `apps/web/public/media/taste/<slug>/` and is referenced as `/media/taste/<slug>/<file>`.
+- Records: the detail page stages the sleeve with the vinyl half exposed and plays a 30-second preview clip (`preview`); playing spins the disc, pausing freezes it.
+- Screen works: the detail page shows the poster first, then the cast plates chosen for that title. Each plate is a 4:5 portrait with a short note on why it was picked; clicking a cast card opens the plate viewer (arrow keys flip plates inside that actor, Esc closes).
+- Assets come from public catalogues and are credited on each work (`coverCredit`, per-photo `credit`): album covers and preview clips from the iTunes Search API (`country=tw`), posters and cast stills from Douban. Extend the archive by editing `works.ts` and dropping files under `public/media/taste/`.
+- Comments reuse the shared `Comment` table under the `taste:<slug>` namespace. The engagement service skips AI replies for that prefix (`commentAllowsAiReplies`), so taste threads stay reader-to-reader; replies and quotes never call the AI.
+- The Go storage service, `photos_data` volume, and Prisma photography models are no longer referenced by Web; they stay in the repo until a follow-up cleanup removes them.
 
 ## Long Table (formerly Night Banquet)
 

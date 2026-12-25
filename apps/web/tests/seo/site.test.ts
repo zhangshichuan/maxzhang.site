@@ -146,7 +146,7 @@ describe('site SEO surfaces', () => {
     expect(paths).not.toContain('/photos')
     expect(paths).not.toContain('/chat')
 
-    for (const required of ['/', '/posts', '/news', '/about']) {
+    for (const required of ['/', '/posts', '/news', '/about', '/taste']) {
       const entry = entries.find((item) => item.path === required)
       expect(entry, required).toBeDefined()
       expect(entry?.locales).toEqual(['en', 'zh'])
@@ -170,7 +170,7 @@ describe('site SEO surfaces', () => {
       expect(entry?.lastmod).toMatch(/^\d{4}-\d{2}-\d{2}$/)
     }
 
-    expect(entries).toHaveLength(4 + enSlugs.length + CATEGORIES.length)
+    expect(entries).toHaveLength(5 + enSlugs.length + CATEGORIES.length)
     expect(entries.every((entry) => entry.locales.every((locale) => locale === 'en' || locale === 'zh'))).toBe(true)
   })
 

@@ -7,13 +7,14 @@ import { getAllPostSummaries } from './posts.server'
 
 /**
  * 只有真正有独立内容的页面才进 sitemap。
- * /photos（暂无照片）与 /chat（纯客户端应用壳）在内容就绪前不提交，避免空页/薄页稀释整站质量。
+ * /chat（纯客户端应用壳）暂不提交；/photos 已下线并 302 到 /taste。
  */
 const STATIC_PAGES: Array<{ path: string; changefreq: SitemapChangeFreq; priority: number; withLastmod?: boolean }> = [
   { path: '/', changefreq: 'daily', priority: 1, withLastmod: true },
   { path: '/posts', changefreq: 'daily', priority: 0.9, withLastmod: true },
   { path: '/news', changefreq: 'daily', priority: 0.6 },
   { path: '/about', changefreq: 'monthly', priority: 0.7 },
+  { path: '/taste', changefreq: 'weekly', priority: 0.7 },
 ]
 
 function latestDate(posts: PostSummary[]): string | undefined {

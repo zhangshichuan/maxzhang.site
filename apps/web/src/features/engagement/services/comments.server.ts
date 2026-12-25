@@ -1,5 +1,5 @@
 import { getRemainingComments, getRemainingCommentsForFingerprint } from '@/src/features/engagement/queries'
-import { MAX_QUOTE_LENGTH, type Comment } from '@/src/features/engagement/model'
+import { MAX_QUOTE_LENGTH, commentAllowsAiReplies, type Comment } from '@/src/features/engagement/model'
 import {
   engagementRules,
   normalizeQuoteAnchor,
@@ -112,7 +112,8 @@ export async function addComment(
   }
 
   // 引用讨论里的根评论和任何回复都交给 AI；普通评论线程没有引用根，服务层会跳过。
-  const shouldAskAi = parentId !== undefined || safeQuote !== null
+  // 品味档案（taste:<slug>）是纯读者线程：回复和引用都不触发 AI。
+  const shouldAskAi = commentAllowsAiReplies(slug) && (parentId !== undefined || safeQuote !== null)
   if (shouldAskAi) {
     try {
       const aiResult = await generateArticleReply(createdComment.id, locale)

@@ -24,8 +24,8 @@
 ## 1. Product Context
 
 - **What this is:** Max Zhang's personal site, a TanStack Start monolith with
-  writing (`/posts`), AI news (`/news`), photography, about, the Long
-  Table (`/chat`), admin, and login.
+  writing (`/posts`), AI news (`/news`), the taste archive (`/taste`),
+  about, and the Long Table (`/chat`).
 - **Who it is for:** hiring teams, AI product peers, readers of product writing,
   and photography/design peers.
 - **Brand position:** Product-minded AI builder in Chengdu. Turning model
@@ -70,7 +70,8 @@ the interface only points attention at the right place.
 - No Bodoni, fashion mastheads, vermilion rules, or magazine issue numbers.
 - No card shadows, large rounded corners, or floating glass toolbars.
 - No fake live data, fake terminals, or fake monitoring walls.
-- Photography stays in full color. Never grayscale or invert it.
+- Artwork — album sleeves, posters, cast portraits — stays in full color.
+  Never grayscale or invert it.
 - Every animation has a `prefers-reduced-motion` fallback.
 
 ---
@@ -223,7 +224,7 @@ html[data-theme='light'] {
 1. `MZ®` wordmark.
 2. Primary navigation, each row numbered `01–06` and separated by hairlines:
    `01 Overview → /`, `02 Notes → /posts`, `03 News → /news`,
-   `04 Photography → /photos`, `05 Long Table → /chat`,
+   `04 Taste → /taste`, `05 Long Table → /chat`,
    `06 About → /about`. The active destination uses `--ni-mint`, a 2px mint left
    rule, and `aria-current="page"`. Hover and focus are color-only—no
    translation, scale, or floating.
@@ -235,18 +236,18 @@ html[data-theme='light'] {
 
 ### Meta row copy
 
-| Page        | Left label                     |
-| ----------- | ------------------------------ |
-| Home        | `Chengdu / 2026`               |
-| Notes       | `Notes / 2026 / Index`         |
-| News        | `News / 2026 / Index`          |
-| Article     | `Notes / 2026 / Article`       |
-| About       | `Profile / 2026 / About`       |
-| Photography | `Archive / 2026 / Photography` |
-| Long Table  | `Channel / 2026 / Long Table`  |
-| Admin       | `Private / 2026 / Admin`       |
-| Login       | `Private / 2026 / Access`      |
-| MDX gallery | `Lab / 2026 / MDX components`  |
+| Page        | Left label                    |
+| ----------- | ----------------------------- |
+| Home        | `Chengdu / 2026`              |
+| Notes       | `Notes / 2026 / Index`        |
+| News        | `News / 2026 / Index`         |
+| Article     | `Notes / 2026 / Article`      |
+| About       | `Profile / 2026 / About`      |
+| Taste       | `Archive / 2026 / Taste`      |
+| Long Table  | `Channel / 2026 / Long Table` |
+| Admin       | `Private / 2026 / Admin`      |
+| Login       | `Private / 2026 / Access`     |
+| MDX gallery | `Lab / 2026 / MDX components` |
 
 Chinese pages mirror these labels through `Common.meta.labels` in
 `apps/web/messages/zh.json`. The path label starts with a mint dot; no right-side
@@ -490,18 +491,82 @@ separate visual systems.
    arrow (`rel="nofollow noopener noreferrer"`), and optional summary. Empty and
    unavailable states render inside the same section frame.
 
-### Photography (`/photos`)
+### Taste (`/taste`)
 
-1. Page head: kicker `Archive 003 / Photography`, H1 `Photography` in a solo
-   page-head grid.
-2. Metrics row: works, frames, author, year range.
-3. Grid: 3 columns on desktop, 2 on tablet, 1 on mobile. Each tile is a
-   1px-bordered panel with a full-color image, index `01`, optional frame
-   count, caption, date/location, tags, and comment count.
-4. Lightbox: portal overlay, image left and instrument rail right. Close button
-   top right, arrow keys, swipe, ESC. EXIF is a collapsed details row. Hash deep
-   links use `#photo/<slug>`; legacy `/photos/<slug>` URLs 302 to the list hash.
+A curated archive of the records and screens that shaped Max's taste. The
+artwork — sleeves, posters, cast portraits — is the only saturated color on the
+page; the Night Instrument frame stays monochrome around it.
+
+1. Page head: kicker `Archive 004 / Taste`, H1 `Taste` in a solo page-head
+   grid, followed by a one-line lede under the title (max 46ch, muted, 15.5px).
+2. Metrics row: `Records` (songs), `Screen` (films and series), `Plates`
+   (curated cast portraits), and `Span` (earliest–latest year).
+3. `Side A — Records`: section header index `A`, title `Records`, right label
+   `n tracks`. Grid `repeat(auto-fill, minmax(220px, 1fr))`; every tile
+   reserves a strip on its right for the disc reveal. Each tile is a sleeve: a
+   square stage (`aspect-ratio: 1 / 1`, `--ni-panel-2` mat, 1px hairline)
+   holding the uncropped album cover with `object-fit: contain`; behind the
+   sleeve, a black vinyl disc with hairline grooves and a mint centre label
+   slides out `34%` to the right on hover/focus-visible. Below: track title
+   (16–17px), artist · album · year in muted, and a mono footer with index
+   (`A-01`), duration, and comment count.
+4. `Side B — Screen`: section header index `B`, title `Screen`, right label
+   `n titles`. Poster grid `repeat(auto-fill, minmax(210px, 1fr))`. Each poster
+   is a 2 / 3 hairline frame with a mono format chip (`Film` / `Series`) top
+   left and index (`B-01`) top right. On hover/focus a dark caption veil
+   (always black, white mono text, mint cue) rises from the bottom listing the
+   first cast names and `View cast plates →`. Below: title, original title,
+   year · creator, comment count.
 5. Empty state: `000 / Archive empty` panel with a short line.
+6. Footer line: curator credit and the artwork credit
+   (`Artwork: Apple Music / Douban, shown for personal curation only`).
+
+### Taste detail (`/taste/$slug`)
+
+Both kinds share a hairline back link (`← Taste`), a two-column spread
+(`minmax(0, 0.92fr) minmax(0, 1fr)`, 28–56px gap; one column at 900px), a
+hairline meta table, a short first-person note, tag chips, prev/next rows, and
+the shared comment section at the bottom. Comments on taste works never trigger
+AI replies.
+
+**Record (`kind: music`)**
+
+1. Left stage: the album sleeve at up to 460px with a vinyl disc half exposed at
+   rest to its right; an audio strip below holds a 44px square play/pause
+   button, a 2px progress track (`--ni-mint` fill, `--ni-line-2` track), and
+   mono `0:00 / 0:30` time. The 30-second preview clip is stored locally.
+2. While audio plays the disc turns at 12s per revolution and the sleeve stays
+   still; pausing stops the disc at its current angle.
+3. Right column: kicker `Side A · Track 07 / 2007`, H1 song title (page-title
+   scale), artist and album line, the note paragraph, an optional lyric line in
+   a 2px mint left-rule blockquote, then a `Liner notes` hairline table
+   (artist, album, year, track, duration, genre) and tag chips.
+
+**Screen (`kind: screen`)**
+
+1. Left: the poster at up to 400px in a 2 / 3 hairline frame with a mono index
+   plate beneath it (`B-03 · Series`).
+2. Right: kicker `Side B · Series / 2011 / United States`, H1 title, original
+   title in mono uppercase, the note paragraph, and a `Title card` hairline
+   table (creator, genres, country, seasons / episodes or runtime, year). No
+   external rating is shown; this is a personal canon, not a review.
+3. `01 Cast plates`: section title `Cast`, right label `n people / m plates`.
+   Grid `repeat(auto-fill, minmax(168px, 1fr))`; 4 / 5 portrait frames with a
+   1px hairline. Each plate is a button holding the curated portrait, mono
+   index (`P-01`), then the actor's name, Latin name in mono, and `as <role>`.
+   A member without a photo falls back to a hairline monogram panel.
+4. Cast viewer: a portal dialog with a dim backdrop, photo left (max 76vh) and
+   instrument rail right: `Plate 01 / 02`, actor name, role, the member's
+   chosen note, photo credit, a thumbnail strip of that actor's selected
+   photos, and prev/next. ESC closes, ←/→ move through the actor's photos, body
+   scroll locks, and focus returns to the triggering plate. At 700px and below
+   it becomes a bottom sheet (photo on top, rail below).
+5. Prev/next rows at the bottom cycle through every work in the archive.
+
+### Redirects
+
+Legacy `/photos` and `/photos/<slug>` URLs 302 to `/taste`. The photo upload
+admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
 
 ### Long Table (`/chat`)
 
@@ -530,15 +595,6 @@ separate visual systems.
   (one per guest); `BUSY`, `SERVICE_BUSY`, `DAILY_LIMIT`, and
   `SERVICE_DAILY_LIMIT` use the existing amber notice or the red limit state.
 
-### Admin and login
-
-- Admin: page head, four metric panels, and a hairline table of works with
-  cover thumb, caption, date, photo count, and delete action. Upload is a mint
-  primary button.
-- Login: centered panel, left stamp column with `Private archive` and access
-  state, right form with a single passphrase field and mint submit button.
-- Both use the same shell, rail, and meta row; no separate admin theme.
-
 ### 404
 
 - Large `404` in display scale, mono kicker, one sentence, and a mint
@@ -560,9 +616,15 @@ separate visual systems.
 - Bars draw from 0 to their width once on first paint, 500ms, ease-out.
 - No scroll parallax, scroll-jacking, particles, or looping background
   animation. The portrait offset is pointer-reactive only.
+- Taste archive: on hover/focus a sleeve's vinyl disc slides out `34%` to the
+  right over 0.7s `cubic-bezier(0.16, 1, 0.3, 1)`; while a 30-second preview
+  plays, the disc turns at 12s per revolution and stops on pause. Poster
+  caption veils rise 8px and fade in over 0.35s; cast portraits scale 1.02 and
+  turn their hairline mint over 0.45s. Detail spreads enter once with a 10px
+  rise and fade, cast plates staggered 40ms apart.
 - Under `prefers-reduced-motion: reduce`, all transforms and reveals are
-  disabled, hero spotlight/echo/sheen layers are hidden, and content is fully
-  visible immediately.
+  disabled, hero spotlight/echo/sheen layers are hidden, taste discs stay
+  hidden and still, and content is fully visible immediately.
 - Focus states are always visible: 2px mint outline, 2px offset, square corners.
 
 ### Figure motion
@@ -618,10 +680,8 @@ separate visual systems.
 | MDX article components  | `apps/web/src/shared/components/mdx/` + `src/styles/mdx.css`                  |
 | Article figures         | `apps/web/src/shared/components/mdx/article-figures/` + `article-figures.css` |
 | About                   | `apps/web/src/features/about/components/about-page.tsx`                       |
-| Photography             | `apps/web/src/features/photos/components/photos-index.tsx`                    |
+| Taste                   | `apps/web/src/features/taste/components/` + `src/styles/instrument-pages.css` |
 | Long Table              | `apps/web/src/features/chat/components/chat-interface.tsx`                    |
-| Admin                   | `apps/web/src/features/photos/components/admin-console.tsx`                   |
-| Login                   | `apps/web/src/features/photos/components/admin-login-page.tsx`                |
 | 404                     | `apps/web/src/shared/components/not-found.tsx`                                |
 
 ### Rules for changes
