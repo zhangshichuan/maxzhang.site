@@ -734,16 +734,25 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   scrolling thread and the composer docked at its bottom. At 1120px and below
   the columns stack, the stage becomes a shorter band (max 320px), and the
   composer stays sticky to the bottom of the viewport.
-- Stage 3D (Three.js, dynamically imported): a dark circular table with a
-  hairline rim, twenty seat posts around the rim, each carrying an HTML mono
-  monogram plate projected from the 3D seat positions. The active speaker's
-  plate enlarges to a mint-outlined name pill and the seat glows mint; pointer
-  movement produces a restrained camera parallax (fine pointers only). The
-  renderer uses device pixel ratio capped at 2, pauses when offscreen or hidden,
-  and re-reads the Day/Night tokens on theme change.
+- Stage 3D (Three.js, dynamically imported): a precision instrument table in
+  the Night Instrument language. A lathed round tabletop has a chamfered outer
+  rim, a recessed under-edge, and a soft ground shadow; concentric hairline
+  inlay rings, radial ticks, and a low center hub with a mint pin turn the top
+  into a dial. Twenty flush seat sockets sit on the inner rim, each aligned with
+  an HTML mono monogram plate projected just outside the table. When a guest
+  speaks, the plate enlarges to a mint-outlined name pill, the seat socket and
+  its halo turn mint, and a thin mint indicator line extends from the center hub
+  to the speaker. The palette switches with Day/Night (graphite and brushed
+  steel in dark mode, warm bone and graphite inlay in light mode) and re-reads
+  tokens on theme change. Pointer movement produces a restrained camera parallax
+  (fine pointers only). The renderer uses device pixel ratio capped at 2 and
+  pauses when offscreen or hidden.
 - Stage 2D fallback (SSR, no-WebGL, failed dynamic import, and
-  `prefers-reduced-motion: reduce`): a CSS hairline ellipse with the same
-  twenty monogram plates positioned around it and the same active highlight.
+  `prefers-reduced-motion: reduce`): the same instrument table drawn in CSS,
+  with a soft-shaded ellipse, chamfered hairline rim, concentric inlay rings, a
+  masked ring of twenty ticks, a center hub with a mint pin, and a mint
+  indicator line to the active seat, carrying the same twenty monogram plates
+  around it and the same active highlight.
   Both stages expose the active speaker through text as well: the strip under
   the stage reads `Round · Name, Field` while someone speaks and the roster
   count when idle.
@@ -796,10 +805,11 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   dragging the sheet drag bar moves the sheet 1:1, and release eases back over
   0.24s or dismisses over 0.2s.
 - Round Table stage: the camera follows the pointer within a ±0.35 x / ±0.2 y
-  range with easing; the active seat lifts its plate and turns its rim mint
-  over 0.35s. Rendering stops when the stage leaves the viewport or the tab is
-  hidden. Under `prefers-reduced-motion: reduce` the 2D fallback renders and
-  nothing animates.
+  range with easing; the active seat lifts its plate, turns its socket rim
+  mint, and eases the center indicator line to that seat over 0.35s. Rendering
+  stops when the stage leaves the viewport or the tab is hidden. Under
+  `prefers-reduced-motion: reduce` the 2D fallback renders and nothing
+  animates.
 - Under `prefers-reduced-motion: reduce`, all transforms and reveals are
   disabled, hero spotlight/echo/sheen layers are hidden, taste discs stay
   hidden and still, and content is fully visible immediately.
@@ -859,8 +869,8 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   devices hide cast viewer arrows in favour of swipe, drag the sheet header to
   dismiss, and get pressed states where desktop gets hover; fine pointers keep
   arrows, hover reveals, and keyboard shortcuts.
-- On the Round Table page the stage stacks above the thread (at most 230px tall,
-  156–230px at phone widths, and collapsed entirely at 760px height or less so
+- On the Round Table page the stage stacks above the thread (at most 250px tall,
+  188–250px at phone widths, and collapsed entirely at 760px height or less so
   the starters keep priority) and the composer dock sticks above the tab bar;
   the app shell drops the footer so the dock rests just above the tab bar at the
   end of the scroll. On a 390×844 screen the empty state keeps all three starters
