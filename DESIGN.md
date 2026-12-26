@@ -754,16 +754,18 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   Instrument language, drawn entirely with DOM, CSS, and SVG (no WebGL chunk).
   A hairline outer ellipse (rx 41%, ry 28.5%, centered at 50% / 43%) and a
   fixed twenty-tick bezel read as the table rim, with a fainter inner ellipse
-  marking the well and ticks sitting between the seat stations. A glass signal
-  orb (21% of the stage width) floats at the center with a mint halo, soft
-  internal light drift, a bright core, a top-left gloss, and a hairline rim.
-  The twenty guests are circular monogram tokens riding the ellipse; depth
-  scales them from 0.67 at the back to 1.17 at the front and fades them from
-  0.38 to 1, with z-index following depth. The
+  marking the well and ticks sitting between the seat stations. A matte signal
+  dial (21% of the stage width) sits at the center: a flat ink disc with a
+  hairline rim, a concentric hairline ring, twelve index ticks, a hairline
+  label ring, and a small mint lamp; no gloss, gradient shading, or drop
+  shadow. The twenty guests are circular monogram tokens riding the ellipse;
+  depth scales them from 0.67 at the back to 1.17 at the front and fades them
+  from 0.38 to 1, with z-index following depth. The
   front position is the focused seat, and a readout inside the bottom of the
   plate shows `NN / 20`, the guest's short name, and their field. In dark mode
-  the plate is obsidian with a pale mint orb; in light mode it is warm paper
-  with an emerald glass orb and the same hairlines.
+  the plate is obsidian with an ink-black dial, pale hairlines, and a mint
+  lamp; in light mode it is warm paper with a paper-white dial, dark hairlines,
+  and an emerald lamp.
 - Stage interaction: dragging horizontally rotates the orbit with pointer
   capture and inertia, then snaps to the nearest seat (about 2.2 stage widths
   per revolution); `touch-action: pan-y` keeps vertical page scrolling native.
@@ -772,10 +774,11 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   Clicking or tapping a token turns it to the front; non-drag movement above a
   small threshold cancels the click. Hover lifts and brightens a token on fine
   pointers. When the active speaker changes, the orbit turns that guest to the
-  front with a 420–650ms ease-out tween; the orb grows speaking ripples and a mint
-  hairline beam runs from the orb to the active token, on the orbit even if the
-  reader drags away. Pointer movement on fine pointers shifts the orb gloss and
-  halo by a few pixels. Idle orbit drift and autoplay are off. The stage is
+  front with a 420–650ms ease-out tween; the dial lamp breathes, hairline
+  ripples expand from the dial rim, and a mint hairline beam runs from the dial
+  to the active token, tracked on the orbit even if the reader drags away.
+  Pointer movement on fine pointers shifts the dial plate and its outer wash by
+  a couple of pixels. Idle orbit drift and autoplay are off. The stage is
   decorative (`aria-hidden`), while the strip under it stays the accessible
   readout: `Round · Name, Field` while someone speaks and the roster count when
   idle, inside `aria-live="polite"`.
@@ -784,10 +787,10 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   seat 01), so SSR and hydration match. The client controller updates left, top,
   transform, opacity, z-index, and the beam with rAF only while dragging or
   settling; it idles when still. Under
-  `prefers-reduced-motion: reduce` drag, inertia, parallax, orb ripples, beam
-  flow, and breathing stop; clicking or a speaker change jumps to the target
-  instantly. Without JavaScript the static orbital plate and the readout still
-  render.
+  `prefers-reduced-motion: reduce` drag, inertia, parallax, dial ripples, and
+  lamp breathing stop, and the beam holds still; clicking or a speaker change
+  jumps to the target instantly. Without JavaScript the static orbital plate
+  and the readout still render.
 - Thread: local-only messages. User messages align right with a mint-dim
   surface; guest messages align left with a panel surface and a mono name/field
   header; the streaming guest uses typing dots or a mint caret. While the host
@@ -839,12 +842,11 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   and fade over 0.25s; reduced motion shows the new panel instantly.
 - Round Table stage: dragging rotates the orbit one-to-one, release carries
   velocity with friction and eases into the nearest seat; clicking a token or a
-  speaker change turns it to the front with a 420–650ms ease-out tween. The orb
-  breathes gently on idle, drifts its internal light, and answers a speaking
-  guest with expanding mint ripples, a brighter core, and a flowing dashed beam
-  to the active token.
-  Fine pointers shift the orb gloss and halo by a few pixels; the animation
-  loop runs only while dragging or settling. Under
+  speaker change turns it to the front with a 420–650ms ease-out tween. The dial
+  holds still at idle; a speaking guest starts the lamp breathing, expanding
+  hairline ripples from the dial rim, and the flowing dashed beam to the active
+  token. Fine pointers shift the dial plate and its outer wash by a couple of
+  pixels; the animation loop runs only while dragging or settling. Under
   `prefers-reduced-motion: reduce` the orbit is static, and focus and speaker
   changes jump without motion or ripples.
 - Under `prefers-reduced-motion: reduce`, all transforms and reveals are

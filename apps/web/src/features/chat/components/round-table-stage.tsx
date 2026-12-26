@@ -38,6 +38,20 @@ const TICKS = GUESTS.map((_, index) => {
   }
 })
 
+const DIAL_TICKS = Array.from({ length: 12 }, (_, index) => {
+  const angle = (index / 12) * TWO_PI - Math.PI / 2
+  const major = index % 3 === 0
+  const inner = major ? 40.5 : 43
+  const outer = 46
+  return {
+    major,
+    x1: (50 + Math.cos(angle) * inner).toFixed(2),
+    y1: (50 + Math.sin(angle) * inner).toFixed(2),
+    x2: (50 + Math.cos(angle) * outer).toFixed(2),
+    y2: (50 + Math.sin(angle) * outer).toFixed(2),
+  }
+})
+
 function guestIndex(id: GuestId | null): number {
   if (!id) return -1
   return GUESTS.findIndex((guest) => guest.id === id)
@@ -55,10 +69,11 @@ function seatInitialStyle(index: number, rotation: number): CSSProperties {
 }
 
 /**
- * 圆桌舞台：椭圆轨道、固定刻度环与中央玻璃信号球组成轨道圆桌，二十位
- * 宾客是轨道上的圆形字标。SSR 渲染首屏座位位置，客户端控制器负责拖拽
- * 惯性、吸附、点击聚焦、发言者自动转到前排与信号连线；舞台本身对辅助
- * 技术隐藏，下方 strip 继续播报当前发言者与在座人数。
+ * 圆桌舞台：椭圆轨道、固定刻度环与中央哑光信号盘组成轨道圆桌，二十位
+ * 宾客是轨道上的圆形字标。信号盘是扁平墨色圆盘加同心细线、十二道刻度与
+ * 中心薄荷指示灯，不依赖高光或立体渐变。SSR 渲染首屏座位位置，客户端
+ * 控制器负责拖拽惯性、吸附、点击聚焦、发言者自动转到前排与信号连线；
+ * 舞台本身对辅助技术隐藏，下方 strip 继续播报当前发言者与在座人数。
  */
 export function RoundTableStage({ activeGuestId, locale }: RoundTableStageProps) {
   const t = useTranslations('Chat')
@@ -146,18 +161,28 @@ export function RoundTableStage({ activeGuestId, locale }: RoundTableStageProps)
         </svg>
 
         <div className="rt-orb">
-          <span className="rt-orb-halo" />
+          <span className="rt-orb-wash" />
           <span className="rt-orb-ripples">
             <i className="rt-orb-ripple" />
             <i className="rt-orb-ripple" />
           </span>
           <span className="rt-orb-body">
-            <span className="rt-orb-swirl rt-orb-swirl--a" />
-            <span className="rt-orb-swirl rt-orb-swirl--b" />
-            <span className="rt-orb-swirl rt-orb-swirl--c" />
-            <span className="rt-orb-core" />
-            <span className="rt-orb-gloss" />
-            <span className="rt-orb-rim" />
+            <svg className="rt-orb-dial" viewBox="0 0 100 100" aria-hidden="true">
+              <circle className="rt-orb-groove" cx="50" cy="50" r="36" />
+              {DIAL_TICKS.map((tick, index) => (
+                <line
+                  key={index}
+                  className={cn('rt-orb-tick', tick.major && 'is-major')}
+                  x1={tick.x1}
+                  y1={tick.y1}
+                  x2={tick.x2}
+                  y2={tick.y2}
+                />
+              ))}
+              <circle className="rt-orb-label" cx="50" cy="50" r="22" />
+              <circle className="rt-orb-lamp-ring" cx="50" cy="50" r="9" />
+              <circle className="rt-orb-lamp" cx="50" cy="50" r="3.5" />
+            </svg>
           </span>
         </div>
 
