@@ -1,8 +1,17 @@
+import { getGuest, isGuestId, type GuestId } from '@/src/shared/guests'
+
 export const NEWS_CATEGORIES = ['models', 'tools', 'embodied', 'industry'] as const
 
 export type NewsCategory = (typeof NEWS_CATEGORIES)[number]
 
 export type NewsLocale = 'en' | 'zh'
+
+export interface NewsTake {
+  guestId: GuestId
+  thesis: string
+  body: string
+  change: string
+}
 
 export interface NewsItem {
   id: string
@@ -13,6 +22,8 @@ export interface NewsItem {
   summary: string
   publishedAt: string
   language: string
+  /** 两位不同领域嘉宾的视角；缺失或不合法时为空数组。 */
+  takes: NewsTake[]
 }
 
 export interface NewsFeed {
@@ -99,6 +110,37 @@ function safeIsoString(value: unknown): string | null {
   return Number.isNaN(date.getTime()) ? null : date.toISOString()
 }
 
+const TAKE_LIMITS = {
+  zh: { thesis: 18, body: 110, change: 40 },
+  en: { thesis: 80, body: 320, change: 120 },
+} as const
+
+function normalizeTakes(value: unknown, locale: NewsLocale): NewsTake[] {
+  if (!Array.isArray(value)) return []
+  const limits = TAKE_LIMITS[locale]
+  const thesisKey = locale === 'zh' ? 'thesisZh' : 'thesisEn'
+  const bodyKey = locale === 'zh' ? 'bodyZh' : 'bodyEn'
+  const changeKey = locale === 'zh' ? 'changeZh' : 'changeEn'
+  const seen = new Set<GuestId>()
+  const takes: NewsTake[] = []
+  for (const raw of value) {
+    if (takes.length >= 2) break
+    if (!isRecord(raw)) continue
+    const guestId = typeof raw.guestId === 'string' ? raw.guestId.trim() : ''
+    if (!isGuestId(guestId) || seen.has(guestId)) continue
+    const thesis = cleanString(raw[thesisKey])
+    const body = cleanString(raw[bodyKey])
+    const change = cleanString(raw[changeKey])
+    if (!thesis || !body || !change) continue
+    if (thesis.length > limits.thesis || body.length > limits.body || change.length > limits.change) continue
+    seen.add(guestId)
+    takes.push({ guestId, thesis, body, change })
+  }
+  if (takes.length !== 2) return []
+  if (getGuest(takes[0].guestId).field.en === getGuest(takes[1].guestId).field.en) return []
+  return takes
+}
+
 /**
  * 归一化上游 /api/news 响应。
  *
@@ -148,6 +190,7 @@ export function normalizeNewsFeed(payload: unknown, limit = 48, locale: NewsLoca
       summary,
       publishedAt,
       language,
+      takes: normalizeTakes(raw.takes, locale),
     })
   }
 

@@ -29,18 +29,20 @@ export function HomeNews({ items }: { items: NewsItem[] }) {
       <ol className="ni-news-list">
         {latest.map((item) => (
           <li className="ni-news-item" key={item.id}>
-            <div className="ni-news-meta ni-mono">
-              <span className={TAG_CLASS[item.category]}>{tFeed('categories.' + item.category)}</span>
-              <span className="ni-news-source">{item.source}</span>
-              <time dateTime={item.publishedAt}>{formatNewsTimestamp(item.publishedAt, locale)}</time>
+            <div className="ni-news-body">
+              <div className="ni-news-meta ni-mono">
+                <span className={TAG_CLASS[item.category]}>{tFeed('categories.' + item.category)}</span>
+                <span className="ni-news-source">{item.source}</span>
+                <time dateTime={item.publishedAt}>{formatNewsTimestamp(item.publishedAt, locale)}</time>
+              </div>
+              <a className="ni-news-title" href={item.url} target="_blank" rel="nofollow noopener noreferrer">
+                <span>{item.title}</span>
+                <span className="ni-news-go" aria-hidden="true">
+                  ↗
+                </span>
+              </a>
+              {item.summary ? <p className="ni-news-summary">{item.summary}</p> : null}
             </div>
-            <a className="ni-news-title" href={item.url} target="_blank" rel="nofollow noopener noreferrer">
-              <span>{item.title}</span>
-              <span className="ni-news-go" aria-hidden="true">
-                ↗
-              </span>
-            </a>
-            {item.summary ? <p className="ni-news-summary">{item.summary}</p> : null}
           </li>
         ))}
       </ol>
