@@ -246,7 +246,7 @@ outside `FigureFrame` only after updating this document and the checker.
 
 ## 7. What is retired
 
-The following were removed on 2026-12-21 and must not be reintroduced:
+The following are retired and must not be reintroduced:
 
 - generic animated figures: `Flow`, `Layers`, `Loop`, `Matrix`, `Orbit`,
   `Sequence`, `Curve`, `Bars`, `Tree`, `BeforeAfter`, `Sketch`;

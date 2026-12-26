@@ -30,13 +30,9 @@ catalogue. Each article owns its figures as React/MDX components under
 [`docs/article-figures.md`](./article-figures.md) and Section 7 of
 [`docs/article-style-guide.md`](./article-style-guide.md).
 
-## Why these components
+## Component selection
 
-The set was chosen against established documentation systems (Docusaurus
-admonitions/tabs/details, Starlight asides/steps/tabs/cards/file tree/badges)
-and against the actual shape of this site's writing: long technical and
-product essays in Chinese and English, heavy on tables, lists, caveats,
-procedures, and numeric examples.
+Use these components when they fit the content:
 
 | Need                                         | Component   | Why not Markdown alone                                                                    |
 | -------------------------------------------- | ----------- | ----------------------------------------------------------------------------------------- |
@@ -52,8 +48,7 @@ procedures, and numeric examples.
 | Recommend substantial follow-up reading      | `LinkCard`  | Inline links disappear inside a paragraph                                                 |
 | Explain a term without breaking the sentence | `Term`      | A parenthetical or footnote interrupts the sentence                                       |
 
-Docs-only components such as file trees, badges, and icon sets were deliberately
-left out. If an article needs a diagram, chart, state machine, or other figure,
+File trees, badges, and icon sets are not part of this set. If an article needs a diagram, chart, state machine, or other figure,
 write a bespoke component for that article's content following
 `docs/article-figures.md`. Do not reintroduce generic flow, layer, matrix,
 tree, or Mermaid templates.
@@ -384,24 +379,6 @@ If the explanation needs more than two sentences, use `Details` or a `Callout`.
 | Follow-up reading             | `LinkCard`                                                    |
 | Four or more comparable rows  | Markdown table                                                |
 | A diagram, mechanism or chart | A bespoke figure for this article (`docs/article-figures.md`) |
-
-## Research notes
-
-The selection drew on conventions that have survived in large documentation
-systems, then removed components that only make sense for API docs:
-
-- Docusaurus: admonitions, tabs, details, and code blocks.
-- Starlight: asides, steps, tabs, cards, file trees, and badges.
-- MDX: JSX children as first-class content, which is why every component keeps
-  normal Markdown inside its body.
-
-File trees, badges, icon sets, and link buttons were left out because this is an
-essay site, not a product manual. The essay-specific additions are `Takeaways`,
-`Compare`, `Timeline`, `Stats`, `Figure`, `LinkCard`, and `Term`. Diagrams are
-not part of this shared set; each article's figures are its own components.
-
-The final component set reflects that survey; one-off research notes are not
-kept in the repository.
 
 ## Implementation map
 

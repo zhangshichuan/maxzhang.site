@@ -3,9 +3,9 @@
 This guide defines the rules for articles under `apps/web/articles/{zh,en}/*.mdx`.
 Sections 1–6 are the sentence-pattern rules for Chinese articles under
 `apps/web/articles/zh/*.mdx`. They apply to Chinese articles only; English
-articles under `apps/web/articles/en/` are unchanged by those rules. A one-time
-cleanup on 2026-12-20 brought all 63 Chinese articles to zero hits; body text
-added or rewritten afterward must not reintroduce the patterns listed below.
+articles under `apps/web/articles/en/` are unchanged by those rules. All
+Chinese articles must have zero hits; body text added or rewritten must not
+reintroduce the patterns listed below.
 
 Section 7 is the figure rule set and applies to every article in both
 languages.
@@ -185,8 +185,7 @@ The old generic figures (`Flow`, `Layers`, `Loop`, `Matrix`, `Orbit`,
 instruments (`TokenBudget`, `Sampling`, `EvalScorecard`, `AgentTrace`,
 `CostLatency`, `PromptDiff`, `ClaimAudit`, `ModelFrontier`,
 `RAGInspector`, `Predict`, `Check`), the animated scenes, and Mermaid blocks
-were removed on 2026-12-21. Do not use or reintroduce them, or equivalents
-under new names.
+are retired. Do not use or reintroduce them, or equivalents under new names.
 
 ### 7.5 Figure review
 
