@@ -74,7 +74,7 @@ func translationRetryInterval(failures int) time.Duration {
 func (s *service) refreshTimeout() time.Duration {
 	timeout := s.cfg.FetchTimeout + 5*time.Second
 	if s.translationEnabled() {
-		timeout += s.translationTimeout() + s.takesTimeout()
+		timeout += s.translationTimeout()
 	}
 	return timeout
 }

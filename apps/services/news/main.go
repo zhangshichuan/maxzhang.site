@@ -47,6 +47,7 @@ func loadConfig() Config {
 		DeepSeekModel:               envOr("DEEPSEEK_MODEL", defaultDeepSeekModel),
 		TranslateTimeout:            defaultTranslateTimeout,
 		TakesTimeout:                defaultTakesTimeout,
+		TakesDailyLimit:             defaultTakesDailyLimit,
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("NEWS_REFRESH_HOURS")); raw != "" {
@@ -91,6 +92,13 @@ func loadConfig() Config {
 			log.Printf("news: ignore invalid NEWS_TAKES_TIMEOUT_SECONDS=%q", raw)
 		}
 	}
+	if raw := strings.TrimSpace(os.Getenv("NEWS_TAKES_DAILY_LIMIT")); raw != "" {
+		if limit, err := strconv.Atoi(raw); err == nil && limit >= 1 && limit <= 200 {
+			cfg.TakesDailyLimit = limit
+		} else {
+			log.Printf("news: ignore invalid NEWS_TAKES_DAILY_LIMIT=%q", raw)
+		}
+	}
 	return cfg
 }
 
@@ -119,20 +127,8 @@ func runScheduler(ctx context.Context, svc *service) {
 		}
 	}
 
-	takesIfNeeded := func() {
-		if !svc.takesRetryDue(svc.now()) {
-			return
-		}
-		takesCtx, cancel := context.WithTimeout(ctx, svc.takesTimeout())
-		defer cancel()
-		if err := svc.takesPending(takesCtx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("news: takes pass failed: %v", err)
-		}
-	}
-
 	refreshIfNeeded()
 	translateIfNeeded()
-	takesIfNeeded()
 	ticker := time.NewTicker(schedulerTick)
 	defer ticker.Stop()
 	for {
@@ -142,7 +138,6 @@ func runScheduler(ctx context.Context, svc *service) {
 		case <-ticker.C:
 			refreshIfNeeded()
 			translateIfNeeded()
-			takesIfNeeded()
 		}
 	}
 }
@@ -156,12 +151,16 @@ func main() {
 
 	go runScheduler(ctx, svc)
 
+	writeTimeout := svc.refreshTimeout()
+	if takesTimeout := svc.takesRequestTimeout(); takesTimeout > writeTimeout {
+		writeTimeout = takesTimeout
+	}
 	server := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           svc.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      svc.refreshTimeout() + 15*time.Second,
+		WriteTimeout:      writeTimeout + 15*time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
@@ -174,7 +173,7 @@ func main() {
 			}
 		}
 		log.Printf(
-			"AI news service listening on :%s (interval=%s, retention=%s, max_items=%d, feeds=%d, translation=%t, takes=%t, model=%s)",
+			"AI news service listening on :%s (interval=%s, retention=%s, max_items=%d, feeds=%d, translation=%t, takes=%t, takes_daily_limit=%d, model=%s)",
 			cfg.Port,
 			cfg.RefreshInterval,
 			cfg.Retention,
@@ -182,6 +181,7 @@ func main() {
 			len(cfg.Feeds),
 			svc.translationEnabled(),
 			svc.takesEnabled(),
+			cfg.TakesDailyLimit,
 			cfg.DeepSeekModel,
 		)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
