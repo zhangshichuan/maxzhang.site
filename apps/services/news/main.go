@@ -46,6 +46,7 @@ func loadConfig() Config {
 		DeepSeekBaseURL:             envOr("DEEPSEEK_BASE_URL", defaultDeepSeekBaseURL),
 		DeepSeekModel:               envOr("DEEPSEEK_MODEL", defaultDeepSeekModel),
 		TranslateTimeout:            defaultTranslateTimeout,
+		TakesTimeout:                defaultTakesTimeout,
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("NEWS_REFRESH_HOURS")); raw != "" {
@@ -83,6 +84,13 @@ func loadConfig() Config {
 			log.Printf("news: ignore invalid NEWS_TRANSLATE_TIMEOUT_SECONDS=%q", raw)
 		}
 	}
+	if raw := strings.TrimSpace(os.Getenv("NEWS_TAKES_TIMEOUT_SECONDS")); raw != "" {
+		if seconds, err := strconv.Atoi(raw); err == nil && seconds >= 10 && seconds <= 180 {
+			cfg.TakesTimeout = time.Duration(seconds) * time.Second
+		} else {
+			log.Printf("news: ignore invalid NEWS_TAKES_TIMEOUT_SECONDS=%q", raw)
+		}
+	}
 	return cfg
 }
 
@@ -111,8 +119,20 @@ func runScheduler(ctx context.Context, svc *service) {
 		}
 	}
 
+	takesIfNeeded := func() {
+		if !svc.takesRetryDue(svc.now()) {
+			return
+		}
+		takesCtx, cancel := context.WithTimeout(ctx, svc.takesTimeout())
+		defer cancel()
+		if err := svc.takesPending(takesCtx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("news: takes pass failed: %v", err)
+		}
+	}
+
 	refreshIfNeeded()
 	translateIfNeeded()
+	takesIfNeeded()
 	ticker := time.NewTicker(schedulerTick)
 	defer ticker.Stop()
 	for {
@@ -122,6 +142,7 @@ func runScheduler(ctx context.Context, svc *service) {
 		case <-ticker.C:
 			refreshIfNeeded()
 			translateIfNeeded()
+			takesIfNeeded()
 		}
 	}
 }
@@ -153,13 +174,14 @@ func main() {
 			}
 		}
 		log.Printf(
-			"AI news service listening on :%s (interval=%s, retention=%s, max_items=%d, feeds=%d, translation=%t, model=%s)",
+			"AI news service listening on :%s (interval=%s, retention=%s, max_items=%d, feeds=%d, translation=%t, takes=%t, model=%s)",
 			cfg.Port,
 			cfg.RefreshInterval,
 			cfg.Retention,
 			cfg.MaxItems,
 			len(cfg.Feeds),
 			svc.translationEnabled(),
+			svc.takesEnabled(),
 			cfg.DeepSeekModel,
 		)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

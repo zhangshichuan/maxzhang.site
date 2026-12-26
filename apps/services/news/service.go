@@ -28,6 +28,7 @@ const (
 	defaultFetchTimeout     = 15 * time.Second
 	minRetryInterval        = 15 * time.Minute
 	defaultTranslateTimeout = 30 * time.Second
+	defaultTakesTimeout     = 40 * time.Second
 	defaultDeepSeekBaseURL  = "https://api.deepseek.com"
 	defaultDeepSeekModel    = "deepseek-v4-flash"
 )
@@ -48,23 +49,25 @@ type Config struct {
 	DeepSeekBaseURL  string
 	DeepSeekModel    string
 	TranslateTimeout time.Duration
+	TakesTimeout     time.Duration
 }
 
 // NewsItem 是返回给 Web 端的一条资讯。
 type NewsItem struct {
-	ID          string    `json:"id"`
-	Title       string    `json:"title"`
-	URL         string    `json:"url"`
-	Source      string    `json:"source"`
-	SourceID    string    `json:"sourceId"`
-	Category    string    `json:"category"`
-	Summary     string    `json:"summary"`
-	PublishedAt time.Time `json:"publishedAt"`
-	Language    string    `json:"language"`
-	TitleZh     string    `json:"titleZh,omitempty"`
-	TitleEn     string    `json:"titleEn,omitempty"`
-	SummaryZh   string    `json:"summaryZh,omitempty"`
-	SummaryEn   string    `json:"summaryEn,omitempty"`
+	ID          string      `json:"id"`
+	Title       string      `json:"title"`
+	URL         string      `json:"url"`
+	Source      string      `json:"source"`
+	SourceID    string      `json:"sourceId"`
+	Category    string      `json:"category"`
+	Summary     string      `json:"summary"`
+	PublishedAt time.Time   `json:"publishedAt"`
+	Language    string      `json:"language"`
+	TitleZh     string      `json:"titleZh,omitempty"`
+	TitleEn     string      `json:"titleEn,omitempty"`
+	SummaryZh   string      `json:"summaryZh,omitempty"`
+	SummaryEn   string      `json:"summaryEn,omitempty"`
+	Takes       []GuestTake `json:"takes,omitempty"`
 }
 
 type feedError struct {
@@ -80,6 +83,9 @@ type state struct {
 	LastTranslateAttemptAt *time.Time  `json:"lastTranslateAttemptAt,omitempty"`
 	TranslateFailures      int         `json:"translateFailures,omitempty"`
 	LastTranslateError     string      `json:"lastTranslateError,omitempty"`
+	LastTakesAttemptAt     *time.Time  `json:"lastTakesAttemptAt,omitempty"`
+	TakesFailures          int         `json:"takesFailures,omitempty"`
+	LastTakesError         string      `json:"lastTakesError,omitempty"`
 	FailedFeeds            []feedError `json:"failedFeeds,omitempty"`
 }
 
@@ -107,6 +113,9 @@ func newService(cfg Config) *service {
 	}
 	if cfg.TranslateTimeout <= 0 {
 		cfg.TranslateTimeout = defaultTranslateTimeout
+	}
+	if cfg.TakesTimeout <= 0 {
+		cfg.TakesTimeout = defaultTakesTimeout
 	}
 	cfg.DeepSeekBaseURL = normalizeDeepSeekBaseURL(cfg.DeepSeekBaseURL)
 	cfg.DeepSeekModel = strings.TrimSpace(cfg.DeepSeekModel)
@@ -143,6 +152,9 @@ func (s *service) snapshot() state {
 		LastTranslateAttemptAt: s.state.LastTranslateAttemptAt,
 		TranslateFailures:      s.state.TranslateFailures,
 		LastTranslateError:     s.state.LastTranslateError,
+		LastTakesAttemptAt:     s.state.LastTakesAttemptAt,
+		TakesFailures:          s.state.TakesFailures,
+		LastTakesError:         s.state.LastTakesError,
 		FailedFeeds:            failed,
 	}
 }
@@ -218,6 +230,9 @@ func (s *service) refreshLocked(ctx context.Context) error {
 		LastTranslateAttemptAt: previous.LastTranslateAttemptAt,
 		TranslateFailures:      previous.TranslateFailures,
 		LastTranslateError:     previous.LastTranslateError,
+		LastTakesAttemptAt:     previous.LastTakesAttemptAt,
+		TakesFailures:          previous.TakesFailures,
+		LastTakesError:         previous.LastTakesError,
 		FailedFeeds:            failures,
 	}
 	if len(incoming) > 0 {
@@ -235,6 +250,8 @@ func (s *service) refreshLocked(ctx context.Context) error {
 	if !s.translationEnabled() {
 		next.LastTranslateError = ""
 		next.TranslateFailures = 0
+		next.LastTakesError = ""
+		next.TakesFailures = 0
 	}
 	s.state = next
 	s.mu.Unlock()
@@ -258,6 +275,7 @@ func (s *service) refreshLocked(ctx context.Context) error {
 	} else {
 		final.TranslateFailures = 0
 	}
+	final = s.applyTakesPass(ctx, final, attempt)
 	s.mu.Lock()
 	s.state = final
 	s.mu.Unlock()
@@ -302,9 +320,29 @@ func mergeItems(existing, incoming []NewsItem, now time.Time, retention time.Dur
 				if item.Summary == "" {
 					item.Summary = previous.Summary
 				}
+				if item.TitleZh == "" {
+					item.TitleZh = previous.TitleZh
+				}
+				if item.TitleEn == "" {
+					item.TitleEn = previous.TitleEn
+				}
+				if item.SummaryZh == "" {
+					item.SummaryZh = previous.SummaryZh
+				}
+				if item.SummaryEn == "" {
+					item.SummaryEn = previous.SummaryEn
+				}
+				if len(item.Takes) == 0 {
+					item.Takes = previous.Takes
+				}
 				byID[item.ID] = item
-			} else if previous.Summary == "" && item.Summary != "" {
-				previous.Summary = item.Summary
+			} else if (previous.Summary == "" && item.Summary != "") || (len(previous.Takes) == 0 && len(item.Takes) > 0) {
+				if previous.Summary == "" && item.Summary != "" {
+					previous.Summary = item.Summary
+				}
+				if len(previous.Takes) == 0 && len(item.Takes) > 0 {
+					previous.Takes = item.Takes
+				}
 				byID[item.ID] = previous
 			}
 			return
@@ -476,6 +514,8 @@ func (s *service) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 		"lastAttemptAt":      current.LastAttemptAt,
 		"translationEnabled": s.translationEnabled(),
 		"untranslatedItems":  countUntranslated(current.Items),
+		"takesEnabled":       s.takesEnabled(),
+		"itemsWithTakes":     countItemsWithTakes(current.Items),
 	})
 }
 
@@ -508,6 +548,8 @@ func (s *service) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		"lastAttemptAt":      current.LastAttemptAt,
 		"translationEnabled": s.translationEnabled(),
 		"untranslatedItems":  countUntranslated(current.Items),
+		"takesEnabled":       s.takesEnabled(),
+		"itemsWithTakes":     countItemsWithTakes(current.Items),
 	})
 }
 
