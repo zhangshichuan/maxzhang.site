@@ -818,7 +818,12 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   the locale switch's size and interaction.
 - Minimum 44px touch targets on the app shell, including top-bar controls,
   bottom tabs, hub chips, news filters, composer actions, track play buttons,
-  cast viewer controls, and the viewer close button.
+  cast viewer controls, and the viewer close button. Small inline targets
+  (section links, the article category and comment links, the contact email,
+  footer links) keep their type size and grow a transparent hit area to 44px;
+  news rows use a stretched title link so the whole item can be tapped. The
+  audio speed select and every text field use 16px type on touch so iOS never
+  zooms.
 - Hover is never the only way to reach an action: hover-only reveals are
   gated behind fine pointers, and touch gestures always keep button
   alternatives (thumbnail strip, close button, play buttons).
@@ -837,8 +842,11 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   with five destinations. There is no hamburger menu or collapsed nav list.
 - Both bars add their own `env(safe-area-inset-top/bottom)`; content, TOC
   trigger, back-to-top, and the chat composer sit clear of the tab bar.
-- Article TOC opens as a bottom sheet above the tab bar; the tab bar stays below
-  every modal overlay in z-index so scrims and dialogs cover it cleanly.
+- Article TOC opens as a bottom sheet above the tab bar with 44px rows; the tab
+  bar stays below every modal overlay in z-index so scrims and dialogs cover it
+  cleanly. Code copy buttons on the app shell grow to a 44px row above the
+  block, and horizontally scrolling code blocks and figures keep momentum
+  scrolling with contained overscroll.
 - Every primary control is at least 44×44px; text inputs and textareas are at
   least 16px to prevent iOS zoom, including the comment form inside the
   portalled cast viewer.
@@ -846,10 +854,23 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   devices hide cast viewer arrows in favour of swipe, drag the sheet header to
   dismiss, and get pressed states where desktop gets hover; fine pointers keep
   arrows, hover reveals, and keyboard shortcuts.
-- On the Round Table page the stage stacks above the thread (at most 320px tall,
-  280px at 700px and below) and the composer dock sticks above the tab bar. When
-  the composer field has focus the tab bar slides away and the dock pins to the
-  bottom edge, including its safe-area padding.
+- On the Round Table page the stage stacks above the thread (at most 230px tall,
+  156–230px at phone widths, and collapsed entirely at 760px height or less so
+  the starters keep priority) and the composer dock sticks above the tab bar. On
+  a 390×844 screen the empty state keeps all three starters and the dock visible
+  together, laid out as 44px rows with the index inline; the short privacy row
+  in the dock is hidden on the app shell because the empty state already carries
+  it, and the desktop keyboard hint (`ENTER 发送 · SHIFT+ENTER 换行`) is hidden
+  on coarse pointers in favour of the send button and a right-aligned character
+  count. On short phones (640px tall
+  or less) the intro line and character counter step aside and the starter list
+  runs gutter to gutter, so the three starters, the privacy labels and the
+  composer still fit on one screen down to 320×568. When the composer field has
+  focus the tab bar slides away and the dock pins to the bottom edge, including
+  its safe-area padding.
+- The text-selection quote trigger floats above the tab bar on phones instead of
+  covering it; the annotation panel, quote sheet, and selection textarea follow
+  the same 16px and 44px rules as other touch forms.
 - The homepage collection shelf, hub tabs, and news filters become horizontal
   scroll strips on narrow screens instead of wrapping into tall grids.
 - Wide-screen back-to-top aligns to the content column, not the viewport edge.
