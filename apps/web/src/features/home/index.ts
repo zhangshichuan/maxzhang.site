@@ -1,2 +1,2 @@
-export { FeaturedNotes, HomeCollection, HomeNews, HomeRoundTable, NightHome } from './components'
+export { FeaturedNotes, HomeCollection, HomeNews, NightHome } from './components'
 export { getFeaturedPostsFn } from './server-functions'

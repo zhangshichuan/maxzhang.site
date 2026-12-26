@@ -1,6 +1,6 @@
 # Max Zhang — Personal Website
 
-Max Zhang's personal site: bilingual technical writing, article annotations with AI replies, the Round Table AI discussion, a records / screen / books collection, a daily AI news feed, and on-demand article narration.
+Max Zhang's personal site: bilingual technical writing, article annotations with AI replies, a records / screen / books collection, a daily AI news feed with guest perspectives, and on-demand article narration.
 
 Live site: <https://maxzhang.site>
 
@@ -8,7 +8,7 @@ Live site: <https://maxzhang.site>
 
 - **Web**: TanStack Start (TanStack Router + Vite + Nitro), React 19, TypeScript, Tailwind CSS 4, Prisma + SQLite.
 - **Design**: Night Instrument (dark + light), defined in [DESIGN.md](DESIGN.md).
-- **Services**: four Go 1.27 services under `apps/services/`: `chat` (:9000, DeepSeek SSE relay, Round Table, comment replies and moderation), `tts` (:8001, edge-tts streaming), `storage` (:9001, legacy image processing), and `news` (:9002, RSS/Atom AI news).
+- **Services**: four Go 1.27 services under `apps/services/`: `chat` (:9000, DeepSeek SSE relay, comment replies and moderation), `tts` (:8001, edge-tts streaming), `storage` (:9001, legacy image processing), and `news` (:9002, RSS/Atom AI news with translation and guest perspectives).
 - **Content**: build-time MDX with per-article React/MDX figures; English unprefixed and Chinese under `/zh`.
 - **Delivery**: Docker Compose stack behind host Nginx; GitHub Actions verifies, builds multi-arch images to GHCR, and deploys the exact commit tag.
 
@@ -53,10 +53,9 @@ For Go services, run `go test ./...`, `go vet ./...`, and `go build ./...` insid
 ## Features
 
 - **Articles**: 64 MDX articles each in English and Chinese, shared content components, article-specific figures, and on-demand narration.
-- **Round Table**: `/chat` seats 20 AI guests; the host routes each round to at most two guests, and the web UI keeps the conversation in `localStorage`.
 - **Collection**: `/taste` presents records, screen works with cast plates, and books, with per-work and per-cast comments.
 - **Comments and moderation**: quoted article annotations trigger AI replies; all comments pass through the asynchronous moderation queue in the chat service.
-- **AI news**: `/news` groups the daily feed into models, tools, embodied AI, and industry.
+- **AI news**: `/news` groups the daily feed into models, tools, embodied AI, and industry, with expandable guest perspectives on items whose summaries are long enough.
 
 ## Contributing Workflow
 

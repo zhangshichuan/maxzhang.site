@@ -1,13 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { FingerprintRegistrar } from '@/src/features/engagement'
-import {
-  FeaturedNotes,
-  HomeCollection,
-  HomeNews,
-  HomeRoundTable,
-  NightHome,
-  getFeaturedPostsFn,
-} from '@/src/features/home'
+import { FeaturedNotes, HomeCollection, HomeNews, NightHome, getFeaturedPostsFn } from '@/src/features/home'
 import { getHomeNewsFn } from '@/src/features/news'
 import { getCollectionPreviewFn } from '@/src/features/taste'
 import { pageSeoHead, personJsonLd, websiteJsonLd } from '@/src/i18n/seo'
@@ -41,7 +34,6 @@ function HomeComponent() {
       <FeaturedNotes posts={posts} />
       <HomeNews items={news} />
       <HomeCollection items={collection} />
-      <HomeRoundTable />
     </>
   )
 }

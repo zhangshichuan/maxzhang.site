@@ -21,10 +21,6 @@ export function NightFooter() {
             {t('github')} ↗
           </a>{' '}
           · <a href="mailto:zsc.guru@qq.com">{t('email')}</a>
-          <span className="ni-foot-chat">
-            {' '}
-            · <Link href="/chat">{tn('chat')}</Link>
-          </span>
         </span>
         <span className="ni-foot-legal">
           {t('copyright', { year: new Date().getFullYear() })}

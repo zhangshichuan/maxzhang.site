@@ -7,7 +7,7 @@ import { getAllPostSummaries } from './posts.server'
 
 /**
  * 只有真正有独立内容的页面才进 sitemap。
- * /chat（纯客户端应用壳）暂不提交；/photos 已下线并 302 到 /taste。
+ * /chat 已下线并 301 到 /news；/photos 已下线并 302 到 /taste。
  */
 const STATIC_PAGES: Array<{ path: string; changefreq: SitemapChangeFreq; priority: number; withLastmod?: boolean }> = [
   { path: '/', changefreq: 'daily', priority: 1, withLastmod: true },

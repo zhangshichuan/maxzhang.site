@@ -4,7 +4,7 @@ import { useRouterState } from '@tanstack/react-router'
 import { stripLocale } from '@/i18n/routing'
 import { useTranslations } from '@/src/i18n/client'
 
-type Section = 'home' | 'posts' | 'article' | 'news' | 'about' | 'taste' | 'chat' | 'demo'
+type Section = 'home' | 'posts' | 'article' | 'news' | 'about' | 'taste' | 'demo'
 
 function getSection(internalPath: string): Section {
   if (internalPath === '/') return 'home'
@@ -15,7 +15,6 @@ function getSection(internalPath: string): Section {
   if (internalPath === '/taste' || internalPath.startsWith('/taste/')) return 'taste'
   if (internalPath.startsWith('/photos')) return 'taste'
   if (internalPath === '/search') return 'posts'
-  if (internalPath === '/chat') return 'chat'
   if (internalPath === '/mdx-demo') return 'demo'
   return 'home'
 }

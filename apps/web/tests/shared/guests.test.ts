@@ -1,9 +1,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { getGuest, GUESTS, GUEST_IDS, guestName, isGuestId } from '@/src/features/chat/model/guests'
+import { getGuest, GUESTS, GUEST_IDS, guestName, isGuestId } from '@/src/shared/guests'
 
-describe('圆桌宾客名录', () => {
+describe('共享嘉宾名录', () => {
   it('固定 20 位，id 唯一且与 chat 服务的提示词文件一一对应', () => {
     expect(GUEST_IDS.length).toBe(20)
     expect(GUESTS.length).toBe(20)

@@ -1,6 +1,6 @@
 import type { Locale } from '@/i18n/routing'
 
-/** 圆桌固定坐着的 20 位宾客；顺序就是桌上的座位顺序。 */
+/** 固定 20 位嘉宾；顺序与 chat 服务的 personas 保持一致。 */
 export const GUEST_IDS = [
   'steve-jobs',
   'elon-musk',

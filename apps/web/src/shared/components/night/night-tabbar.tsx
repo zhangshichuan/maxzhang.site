@@ -1,7 +1,7 @@
 'use client'
 
 import { useRouterState } from '@tanstack/react-router'
-import { FileText, Film, House, MessagesSquare, Newspaper } from 'lucide-react'
+import { FileText, Film, House, Newspaper } from 'lucide-react'
 import { stripLocale } from '@/i18n/routing'
 import { Link, useTranslations } from '@/src/i18n/client'
 import { cn } from '@/src/shared/utils/cn'
@@ -12,7 +12,6 @@ const TAB_ICONS: Record<TabKey, typeof House> = {
   posts: FileText,
   news: Newspaper,
   taste: Film,
-  chat: MessagesSquare,
 }
 
 export function NightTabBar() {

@@ -37,8 +37,8 @@ host Nginx  (TLS, HTTP/2, gzip, cache + security headers from deploy/nginx)
 web  (TanStack Start on Node 24, the only published service, loopback only)
   |- SQLite (sqlite_data)
   |- photos_data volume
-  |- chat    (Go, :9000, internal)  --> DeepSeek (SSE relay, Round Table, budget, comment replies and moderation; chat_data)
-  |- news    (Go, :9002, internal)  --> RSS/Atom feeds + DeepSeek translation (news_data)
+  |- chat    (Go, :9000, internal)  --> DeepSeek (SSE relay, budget, comment replies and moderation; chat_data)
+  |- news    (Go, :9002, internal)  --> RSS/Atom feeds + DeepSeek translation and guest perspectives (news_data)
   |- storage (Go, :9001, internal)  --> local disk (photos_data) or Qiniu (Lanczos resize, WebP, EXIF)
   '- tts     (Go, :8001, internal)  --> Edge TTS (content-hash cache on tts_data, Range, chunked MP3 stream)
 
