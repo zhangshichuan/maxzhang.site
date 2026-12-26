@@ -44,6 +44,7 @@ docs/
   article-style-guide.md
   article-figures.md # per-article React/MDX figure guide
   mdx-components.md  # MDX authoring reference
+deploy/              # host config as code (nginx, journald, sshd, docker, apply script)
 scripts/             # dev launcher, article style/figure checkers, IndexNow helper
 DESIGN.md            # current design-system source of truth
 AGENTS.md            # repository guidelines for contributors
@@ -198,7 +199,9 @@ Pushing to `main` (or a manual workflow dispatch) triggers GitHub Actions:
 
 1. `verify` (Node 24, pnpm cache): `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm test`, `pnpm build`; plus a `go` matrix over chat, news, storage, and tts (Go 1.27): `go vet ./...`, `go test -race ./...`, `go build ./...`. Pull requests run only these checks.
 2. `build-images`: Buildx builds multi-arch (`linux/amd64`, `linux/arm64`) images and pushes them to GHCR as `ghcr.io/zhangshichuan/maxzhang-site-{web,migrate,chat,news,storage,tts}`, tagged `sha-<full commit sha>` and `latest`, with provenance, SBOM, and GitHub Actions cache.
-3. `deploy`: copies `docker-compose.yml` to the server via SCP, logs in to GHCR with the ephemeral `GITHUB_TOKEN` in a temporary `DOCKER_CONFIG` directory (logged out and removed via `trap`), writes `.env` (secrets plus `IMAGE_TAG=sha-<commit>`), runs `docker compose --profile migrate pull`, stops `app`, runs `docker compose run --rm migrate` (rolling back with `docker compose start app` on failure), verifies `prisma migrate status`, runs `docker compose up -d --remove-orphans`, prunes unused images older than 7 days, and triggers IndexNow.
+3. `deploy`: copies `docker-compose.yml` and `deploy/` to the server via SCP, applies host configuration (Nginx, journald, sshd, Docker defaults) with `deploy/server/apply-server-config.sh` (backing up to `/var/backups/maxzhang` and rolling back on failure), logs in to GHCR with the ephemeral `GITHUB_TOKEN` in a temporary `DOCKER_CONFIG` directory (logged out and removed via `trap`), writes `.env` (secrets plus `IMAGE_TAG=sha-<commit>`), prunes Docker build cache and unused images older than 7 days, runs `docker compose --profile migrate pull`, stops `app`, runs `docker compose run --rm migrate` (rolling back with `docker compose start app` on failure), verifies `prisma migrate status`, runs `docker compose up -d --remove-orphans`, and triggers IndexNow.
+
+Host Nginx terminates TLS with HTTP/2, gzip, and the cache and security headers defined in `deploy/nginx/`, and proxies to `127.0.0.1:3000`. Compose binds `app` to loopback only, caps container logs at 10 MB x 3, and drops privileges. The full server configuration map, host-only settings, and rollback steps are in [docs/server-config.md](docs/server-config.md) and [docs/adr/0023-server-config-as-code.md](docs/adr/0023-server-config-as-code.md).
 
 No source tarball is shipped to the server, and images are never built on the production host. Dependabot checks GitHub Actions, npm, Go modules per service, and Docker weekly. See [docs/adr/0019-ci-built-images-and-ghcr.md](docs/adr/0019-ci-built-images-and-ghcr.md).
 
@@ -212,5 +215,7 @@ No source tarball is shipped to the server, and images are never built on the pr
 - [docs/tech-stack.md](docs/tech-stack.md) — accepted tech stack and architecture standard (Go-only backend, TanStack Start web, service and CI/CD rules)
 - [docs/adr/0018-tech-stack-standard.md](docs/adr/0018-tech-stack-standard.md) — tech stack standard decision record
 - [docs/adr/0019-ci-built-images-and-ghcr.md](docs/adr/0019-ci-built-images-and-ghcr.md) — CI-built images and GHCR deployment decision record
+- [docs/server-config.md](docs/server-config.md) — server configuration as code, host settings, and rollback
+- [docs/adr/0023-server-config-as-code.md](docs/adr/0023-server-config-as-code.md) — server configuration as code decision record
 - [apps/web/ARCHITECTURE.md](apps/web/ARCHITECTURE.md) — Web architecture
 - [docs/adr](docs/adr) — architecture decision records (stack migration, i18n, MDX, TTS, Round Table, comment moderation, photography, quotas)

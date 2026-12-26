@@ -39,6 +39,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Validate deploy configuration
+        run: |
+          bash -n deploy/server/apply-server-config.sh
+          node -e "JSON.parse(require('fs').readFileSync('deploy/docker/daemon.json', 'utf8'))"
+
       - name: Lint
         run: pnpm lint
 
@@ -158,13 +163,14 @@ jobs:
           # 取回上一个提交，供 IndexNow 增量推送计算变更文件；拿不到时会回退为全量。
           fetch-depth: 2
 
-      - name: Copy docker-compose.yml to server
+      - name: Copy compose and server config to server
         uses: appleboy/scp-action@v1.0.0
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
-          source: docker-compose.yml
+          # deploy/ holds the nginx, journald, sshd, and Docker daemon files applied below.
+          source: 'docker-compose.yml,deploy'
           target: ${{ secrets.DEPLOY_PATH }}
           overwrite: true
 
@@ -183,6 +189,10 @@ jobs:
             set -euo pipefail
             umask 077
             cd "${{ secrets.DEPLOY_PATH }}"
+
+            # 先下发宿主机配置（nginx、journald、sshd、Docker 默认值）。脚本会备份到
+            # /var/backups/maxzhang，并在校验或 reload 失败时自动回滚并终止部署。
+            sudo -n bash deploy/server/apply-server-config.sh
 
             # 引号 heredoc 按原样写入密钥，避免 shell 二次展开；IMAGE_TAG 取本次构建的镜像 tag。
             cat > .env <<'EOF'
@@ -204,6 +214,10 @@ jobs:
             trap cleanup EXIT
 
             printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+            # 镜像只在 CI 构建，服务器不保留构建缓存；先回收空间再拉取新镜像，避免磁盘被占满。
+            docker builder prune -af >/dev/null 2>&1 || true
+            docker image prune -af --filter "until=168h" >/dev/null || true
 
             # 连同 migrate（profile: migrate）一起拉取，确保迁移镜像就绪后再停旧应用。
             docker compose --profile migrate pull
@@ -227,9 +241,6 @@ jobs:
             if ! docker compose up -d --remove-orphans; then
               restore_app "应用启动失败"
             fi
-
-            # 清理 7 天前未使用的旧镜像，避免每次发布累积 sha-<commit> 标签
-            docker image prune -af --filter "until=168h"
 
       - name: Setup Node.js
         uses: actions/setup-node@v7.2.0

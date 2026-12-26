@@ -1,0 +1,84 @@
+# Managed in maxzhang.site (deploy/nginx/sites/maxzhang.site).
+# CI installs this file to /etc/nginx/sites-available/maxzhang.site and links
+# /etc/nginx/sites-enabled/maxzhang.site to it.
+
+# Cache policy helpers. The app owns hashed assets and sitemap/RSS cache headers;
+# nginx only fills the gaps for HTML, server functions, and unhashed public files.
+map "$upstream_http_content_type $uri" $maxzhang_cache_control {
+    default "";
+    ~*^text/html "no-cache";
+    ~*/_serverFn/ "no-store";
+    ~*/(?:media|sketches)/ "public, max-age=86400";
+    ~*/(?:favicon\.ico|apple-touch-icon\.png|icon-.*\.png|og-image.*\.png|manifest\.webmanifest|robots\.txt)$ "public, max-age=86400";
+}
+
+# Gzip weakens ETags to W/"..."; strip the prefix before forwarding If-None-Match
+# so the app can still answer 304 for compressible responses.
+map $http_if_none_match $maxzhang_if_none_match {
+    default $http_if_none_match;
+    ~^W/(.*)$ $1;
+}
+
+# Only send Connection: upgrade for real upgrade requests.
+map $http_upgrade $maxzhang_connection_upgrade {
+    default upgrade;
+    "" close;
+}
+
+# HTTP: ACME challenge + redirect everything to apex HTTPS
+server {
+    listen 80;
+    listen [::]:80;
+    server_name maxzhang.site www.maxzhang.site;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://maxzhang.site$request_uri;
+    }
+}
+
+# HTTPS apex: main app
+server {
+    server_name maxzhang.site;
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2 ipv6only=on;
+    ssl_certificate /etc/letsencrypt/live/maxzhang.site/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/maxzhang.site/privkey.pem;
+    include /etc/letsencrypt/options-ssl-nginx.conf;
+    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+    include /etc/nginx/snippets/maxzhang-security-headers.conf;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $maxzhang_connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_cache_bypass $http_upgrade;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header If-None-Match $maxzhang_if_none_match;
+
+        # nginx does not inherit add_header directives into a location that sets
+        # its own, so repeat the security headers here.
+        include /etc/nginx/snippets/maxzhang-security-headers.conf;
+        add_header Cache-Control $maxzhang_cache_control always;
+    }
+}
+
+# HTTPS www: redirect to apex
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name www.maxzhang.site;
+    ssl_certificate /etc/letsencrypt/live/maxzhang.site/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/maxzhang.site/privkey.pem;
+    include /etc/letsencrypt/options-ssl-nginx.conf;
+    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+    include /etc/nginx/snippets/maxzhang-security-headers.conf;
+    return 301 https://maxzhang.site$request_uri;
+}
