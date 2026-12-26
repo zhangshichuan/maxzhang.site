@@ -34,7 +34,7 @@ Images are built only in CI, so the host never needs build cache; pruning before
 - **Compression:** gzip level 5 for text, CSS, JavaScript, JSON, manifest, XML, RSS, and SVG, with `Vary: Accept-Encoding`.
 - **Caching:** the app owns hashed `/assets/*` (`public, max-age=31536000, immutable`) and sitemap/RSS/llms cache headers. Nginx adds `no-cache` for HTML, `no-store` for `/_serverFn/`, and one day for `/media/`, `/sketches/`, icons, manifest, and robots.
 - **Weak ETags:** gzip turns upstream ETags into `W/"..."`. A map strips the `W/` prefix from `If-None-Match` before proxying so conditional requests still return 304.
-- **Security headers:** `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, `Strict-Transport-Security` (one year), and `Permissions-Policy` (camera, geolocation, microphone disabled). `server_tokens off` hides the nginx version. CSP is intentionally omitted because the app uses inline boot and analytics scripts.
+- **Security headers:** `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, `Strict-Transport-Security` (one year), and `Permissions-Policy` (camera, geolocation, microphone disabled), and `X-Permitted-Cross-Domain-Policies: none` (blocks legacy cross-domain policy files). `server_tokens off` hides the nginx version. CSP is intentionally omitted because the app uses inline boot and analytics scripts.
 - **Upgrades:** `Connection: upgrade` is sent upstream only when the client asks for an upgrade.
 
 ## Host settings outside the repository
