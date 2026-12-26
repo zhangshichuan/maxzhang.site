@@ -2,11 +2,10 @@
 
 ## nuwa-skill personas
 
-The persona prompts in `personas/` are adapted from the public examples in
-[alchaincyf/nuwa-skill](https://github.com/alchaincyf/nuwa-skill). They were
-trimmed for a conversational dinner-table format and wrapped with the rules in
-`personas.go`. The underlying research, mental models, voice samples, and
-boundary notes remain the work of the original authors.
+The persona prompts in `personas/` were originally adapted from the public
+examples in [alchaincyf/nuwa-skill](https://github.com/alchaincyf/nuwa-skill),
+then rewritten as short voice-first dinner-table briefs and wrapped with the
+rules in `personas.go`. The MIT license and attribution remain below.
 
 - Source: <https://github.com/alchaincyf/nuwa-skill>
 - MIT License
