@@ -625,9 +625,9 @@ around it.
 
 All kinds share a hairline back link (`← Collection`), a two-column spread
 (`minmax(0, 0.92fr) minmax(0, 1fr)`, 28–56px gap; one column at 900px), a
-hairline meta table, a short first-person note, tag chips, quote annotations on
-the text, prev/next rows limited to the work's own category, and the shared
-comment section at the bottom. Comments on taste works, quotes and cast plate
+hairline meta table, an official synopsis or catalogue introduction, tag chips,
+quote annotations on the text, prev/next rows limited to the work's own
+category, and the shared comment section at the bottom. Comments on taste works, quotes and cast plate
 threads never trigger AI replies.
 
 Text inside the notes column (`.ni-taste-quotable`) supports the article quote
@@ -646,11 +646,11 @@ clicking a highlight opens the annotation popover.
 2. While audio plays the disc turns at 12s per revolution and the sleeve stays
    still; pausing stops the disc at its current angle.
 3. Right column: kicker `Album / 2007`, H1 album title (page-title scale),
-   artist line, the album note paragraph, a `Liner notes` hairline table
+   artist line, the album introduction paragraph, a `Liner notes` hairline table
    (artist, year, track count, genre) and tag chips.
 4. `01 Tracks`: section title `Tracks`, right label `n tracks`. Each row is a
    4-column grid: track number (mono), title with optional lyric excerpt
-   (2px mint left rule) and note, mono duration, and a 36px play button (44px
+   (2px mint left rule), mono duration, and a 36px play button (44px
    on the app shell and touch pointers, with a mint pressed fill). A row with
    a preview toggles its own clip in the stage player; the active row's number
    and title turn mint. Rows without a preview keep an empty slot.
@@ -660,8 +660,8 @@ clicking a highlight opens the annotation popover.
 1. Left: the poster at up to 400px in a 2 / 3 hairline frame with a mono index
    plate beneath it (`B-03 · Series`).
 2. Right: kicker `Series / 2011 / United States`, H1 title, original
-   title in mono uppercase, the note paragraph, and a `Title card` hairline
-   table (creator, genres, country, seasons / episodes or runtime, year). No
+   title in mono uppercase, the official synopsis paragraph, and a `Title card`
+   hairline table (creator, genres, country, seasons / episodes or runtime, year). No
    external rating is shown; this is a personal canon, not a review. A title
    with no cast plates skips step 3 entirely.
 3. `01 Cast plates`: section title `Cast`, right label `n people / m plates`.
@@ -670,10 +670,10 @@ clicking a highlight opens the annotation popover.
    index (`P-01`), then the actor's name, Latin name in mono, and `as <role>`.
    A member without a photo falls back to a hairline monogram panel.
 4. Cast viewer: a portal dialog with a dim backdrop, photo left (max 76vh) and
-   instrument rail right: `Plate 01 / 02`, actor name, role, the member's
-   chosen note, photo credit, a thumbnail strip of that actor's selected
-   photos, prev/next, and the member's own comment thread (compact shared
-   comment UI, slug `taste:<slug>:cast:<memberId>`). While focus is in a
+   instrument rail right: `Plate 01 / 02`, actor name, role, photo credit, a
+   thumbnail strip of that actor's selected photos, prev/next, and the member's
+   own comment thread (compact shared comment UI, slug
+   `taste:<slug>:cast:<memberId>`). While focus is in a
    comment field the viewer hotkeys (Esc, ←/→) are suspended. ESC closes, ←/→
    move through the actor's photos, body scroll locks, and focus returns to the
    triggering plate. At 700px and below it becomes a bottom sheet (photo on top,
@@ -709,8 +709,9 @@ clicking a highlight opens the annotation popover.
 1. Left: the cover in a 2 / 3 hairline mat up to 360px, a mono index plate
    beneath it (`C-02 · Book`), and the cover credit.
 2. Right: kicker `Book / 2017`, H1 title, the original-language title in mono
-   uppercase when it differs, author line, note paragraph, and a `Colophon`
-   hairline table (author, published, publisher, pages) plus tag chips. There
+   uppercase when it differs, author line, publisher's introduction paragraph,
+   and a `Colophon` hairline table (author, published, publisher, pages) plus
+   tag chips. There
    is no separate numbered section below the spread; comments start after the
    prev/next rows.
 

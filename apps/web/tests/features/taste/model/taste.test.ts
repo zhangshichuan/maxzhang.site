@@ -46,6 +46,7 @@ describe('taste archive model', () => {
           expect(track.title.en).toBeTruthy()
           expect(Number.isInteger(track.trackNo) && track.trackNo > 0).toBe(true)
           expect(track.durationSeconds).toBeGreaterThan(0)
+          expect('note' in track).toBe(false)
           if (track.preview) expect(track.preview.startsWith(`/media/taste/${work.slug}/`)).toBe(true)
         }
         continue
@@ -180,8 +181,9 @@ describe('taste archive model', () => {
         expect(member.role).toBeTruthy()
         for (const photo of member.photos) {
           expect(photo.credit).toBe('Douban')
-          expect(photo.note?.zh).toBeTruthy()
-          expect(photo.note?.en).toBeTruthy()
+          expect(photo.alt.zh).toBe(member.name.zh)
+          expect(photo.alt.en).toBe(member.name.en)
+          expect('note' in photo).toBe(false)
         }
       }
     }

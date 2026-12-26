@@ -176,7 +176,6 @@ export function RecordDetail({ work }: RecordDetailProps) {
                         <p>{localized(track.lyric, locale)}</p>
                       </blockquote>
                     )}
-                    {track.note && <p className="ni-track-note">{localized(track.note, locale)}</p>}
                   </div>
                   <span className="ni-track-duration ni-mono">{formatClock(track.durationSeconds)}</span>
                   {track.preview ? (

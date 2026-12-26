@@ -16,6 +16,7 @@ export interface TasteWorkBase {
   cover: string
   coverAlt: LocalizedText
   coverCredit: string
+  /** Official synopsis or catalogue introduction. */
   note: LocalizedText
   tags: LocalizedText[]
 }
@@ -28,7 +29,6 @@ export interface TasteTrack {
   /** Public path to the short audio preview clip. */
   preview?: string
   lyric?: LocalizedText
-  note?: LocalizedText
 }
 
 /** A record: one album on the shelf. Its songs live in `tracks`. */
@@ -42,7 +42,6 @@ export interface TasteAlbum extends TasteWorkBase {
 export interface TasteCastPhoto {
   src: string
   alt: LocalizedText
-  note?: LocalizedText
   credit: string
 }
 

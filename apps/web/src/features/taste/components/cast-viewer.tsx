@@ -487,7 +487,6 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
           <p className="ni-cv-name">{name}</p>
           {member.latinName !== name && <p className="ni-cv-latin ni-mono">{member.latinName}</p>}
           <p className="ni-cv-role">{t('asRole', { role: member.role })}</p>
-          {photo.note && <p className="ni-cv-note">{localized(photo.note, locale)}</p>}
 
           <div className="ni-cv-thumbs">
             {member.photos.map((item, i) => (
