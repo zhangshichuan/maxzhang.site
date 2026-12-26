@@ -717,8 +717,9 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
 
 ### Round Table (`/chat`)
 
-- A normal shell page with footer; no lobby and no guest picking. All twenty
-  guests are seated from the start and the page is opened directly.
+- A normal shell page; no lobby and no guest picking. All twenty guests are
+  seated from the start and the page is opened directly. On the app shell the
+  footer is hidden so the conversation fills the screen above the tab bar.
 - Compact page head: kicker `Channel 005 / Round Table`, H1 `Round Table`,
   right-side meta with `20 at the table`, quota `used / 100`, status dot, and a
   small clear-conversation menu. A round costs one credit regardless of how
@@ -856,11 +857,13 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   arrows, hover reveals, and keyboard shortcuts.
 - On the Round Table page the stage stacks above the thread (at most 230px tall,
   156–230px at phone widths, and collapsed entirely at 760px height or less so
-  the starters keep priority) and the composer dock sticks above the tab bar. On
-  a 390×844 screen the empty state keeps all three starters and the dock visible
-  together, laid out as 44px rows with the index inline; the short privacy row
-  in the dock is hidden on the app shell because the empty state already carries
-  it, and the desktop keyboard hint (`ENTER 发送 · SHIFT+ENTER 换行`) is hidden
+  the starters keep priority) and the composer dock sticks above the tab bar;
+  the app shell drops the footer so the dock rests just above the tab bar at the
+  end of the scroll. On a 390×844 screen the empty state keeps all three starters
+  and the dock visible together, laid out as 44px rows with the index inline;
+  the short privacy row in the dock is hidden on the app shell because the empty
+  state already carries it, and the desktop keyboard hint
+  (`ENTER 发送 · SHIFT+ENTER 换行`) is hidden
   on coarse pointers in favour of the send button and a right-aligned character
   count. On short phones (640px tall
   or less) the intro line and character counter step aside and the starter list
@@ -868,9 +871,10 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   composer still fit on one screen down to 320×568. When the composer field has
   focus the tab bar slides away and the dock pins to the bottom edge, including
   its safe-area padding.
-- The text-selection quote trigger floats above the tab bar on phones instead of
-  covering it; the annotation panel, quote sheet, and selection textarea follow
-  the same 16px and 44px rules as other touch forms.
+- The text-selection quote trigger floats above the tab bar on phones, clear of
+  the TOC trigger and back-to-top controls, instead of covering it; the
+  annotation panel, quote sheet, and selection textarea follow the same 16px and
+  44px rules as other touch forms.
 - The homepage collection shelf, hub tabs, and news filters become horizontal
   scroll strips on narrow screens instead of wrapping into tall grids.
 - Wide-screen back-to-top aligns to the content column, not the viewport edge.
