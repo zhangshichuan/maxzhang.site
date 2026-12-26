@@ -732,30 +732,46 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   the left stage is sticky at `top: 24px` with a maximum height of `68vh`; the
   right talk column is `calc(100dvh - 220px)` (min 520px) with an internally
   scrolling thread and the composer docked at its bottom. At 1120px and below
-  the columns stack, the stage becomes a shorter band (max 320px), and the
+  the columns stack, the stage is centered at up to 500px wide, and the
   composer stays sticky to the bottom of the viewport.
-- Stage 3D (Three.js, dynamically imported): a precision instrument table in
-  the Night Instrument language. A lathed round tabletop has a chamfered outer
-  rim, a recessed under-edge, and a soft ground shadow; concentric hairline
-  inlay rings, radial ticks, and a low center hub with a mint pin turn the top
-  into a dial. Twenty flush seat sockets sit on the inner rim, each aligned with
-  an HTML mono monogram plate projected just outside the table. When a guest
-  speaks, the plate enlarges to a mint-outlined name pill, the seat socket and
-  its halo turn mint, and a thin mint indicator line extends from the center hub
-  to the speaker. The palette switches with Day/Night (graphite and brushed
-  steel in dark mode, warm bone and graphite inlay in light mode) and re-reads
-  tokens on theme change. Pointer movement produces a restrained camera parallax
-  (fine pointers only). The renderer uses device pixel ratio capped at 2 and
-  pauses when offscreen or hidden.
-- Stage 2D fallback (SSR, no-WebGL, failed dynamic import, and
-  `prefers-reduced-motion: reduce`): the same instrument table drawn in CSS,
-  with a soft-shaded ellipse, chamfered hairline rim, concentric inlay rings, a
-  masked ring of twenty ticks, a center hub with a mint pin, and a mint
-  indicator line to the active seat, carrying the same twenty monogram plates
-  around it and the same active highlight.
-  Both stages expose the active speaker through text as well: the strip under
-  the stage reads `Round · Name, Field` while someone speaks and the roster
-  count when idle.
+- Stage (orbital round table): a framed observation plate in the Night
+  Instrument language, drawn entirely with DOM, CSS, and SVG (no WebGL chunk).
+  A hairline outer ellipse (rx 41%, ry 28.5%, centered at 50% / 43%) and a
+  fixed twenty-tick bezel read as the table rim, with a fainter inner ellipse
+  marking the well and ticks sitting between the seat stations. A glass signal
+  orb (21% of the stage width) floats at the center with a mint halo, soft
+  internal light drift, a bright core, a top-left gloss, and a hairline rim.
+  The twenty guests are circular monogram tokens riding the ellipse; depth
+  scales them from 0.67 at the back to 1.17 at the front and fades them from
+  0.38 to 1, with z-index following depth. The
+  front position is the focused seat, and a readout inside the bottom of the
+  plate shows `NN / 20`, the guest's short name, and their field. In dark mode
+  the plate is obsidian with a pale mint orb; in light mode it is warm paper
+  with an emerald glass orb and the same hairlines.
+- Stage interaction: dragging horizontally rotates the orbit with pointer
+  capture and inertia, then snaps to the nearest seat (about 2.2 stage widths
+  per revolution); `touch-action: pan-y` keeps vertical page scrolling native.
+  The strip shows a small mono hint at its right edge (`Drag to orbit · Tap a
+  seat` / `拖动旋转 · 点按聚焦`, hidden from assistive tech).
+  Clicking or tapping a token turns it to the front; non-drag movement above a
+  small threshold cancels the click. Hover lifts and brightens a token on fine
+  pointers. When the active speaker changes, the orbit turns that guest to the
+  front with a 420–650ms ease-out tween; the orb grows speaking ripples and a mint
+  hairline beam runs from the orb to the active token, on the orbit even if the
+  reader drags away. Pointer movement on fine pointers shifts the orb gloss and
+  halo by a few pixels. Idle orbit drift and autoplay are off. The stage is
+  decorative (`aria-hidden`), while the strip under it stays the accessible
+  readout: `Round · Name, Field` while someone speaks and the roster count when
+  idle, inside `aria-live="polite"`.
+- Stage motion and fallback: seat positions render deterministically on the
+  server from the first focused seat (the active guest when present, otherwise
+  seat 01), so SSR and hydration match. The client controller updates left, top,
+  transform, opacity, z-index, and the beam with rAF only while dragging or
+  settling; it idles when still. Under
+  `prefers-reduced-motion: reduce` drag, inertia, parallax, orb ripples, beam
+  flow, and breathing stop; clicking or a speaker change jumps to the target
+  instantly. Without JavaScript the static orbital plate and the readout still
+  render.
 - Thread: local-only messages. User messages align right with a mint-dim
   surface; guest messages align left with a panel surface and a mono name/field
   header; the streaming guest uses typing dots or a mint caret. While the host
@@ -804,12 +820,16 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   committed swipe settles over 0.26s `cubic-bezier(0.22, 0.61, 0.36, 1)`;
   dragging the sheet drag bar moves the sheet 1:1, and release eases back over
   0.24s or dismisses over 0.2s.
-- Round Table stage: the camera follows the pointer within a ±0.35 x / ±0.2 y
-  range with easing; the active seat lifts its plate, turns its socket rim
-  mint, and eases the center indicator line to that seat over 0.35s. Rendering
-  stops when the stage leaves the viewport or the tab is hidden. Under
-  `prefers-reduced-motion: reduce` the 2D fallback renders and nothing
-  animates.
+- Round Table stage: dragging rotates the orbit one-to-one, release carries
+  velocity with friction and eases into the nearest seat; clicking a token or a
+  speaker change turns it to the front with a 420–650ms ease-out tween. The orb
+  breathes gently on idle, drifts its internal light, and answers a speaking
+  guest with expanding mint ripples, a brighter core, and a flowing dashed beam
+  to the active token.
+  Fine pointers shift the orb gloss and halo by a few pixels; the animation
+  loop runs only while dragging or settling. Under
+  `prefers-reduced-motion: reduce` the orbit is static, and focus and speaker
+  changes jump without motion or ripples.
 - Under `prefers-reduced-motion: reduce`, all transforms and reveals are
   disabled, hero spotlight/echo/sheen layers are hidden, taste discs stay
   hidden and still, and content is fully visible immediately.
@@ -869,9 +889,10 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   devices hide cast viewer arrows in favour of swipe, drag the sheet header to
   dismiss, and get pressed states where desktop gets hover; fine pointers keep
   arrows, hover reveals, and keyboard shortcuts.
-- On the Round Table page the stage stacks above the thread (at most 250px tall,
-  188–250px at phone widths, and collapsed entirely at 760px height or less so
-  the starters keep priority) and the composer dock sticks above the tab bar;
+- On the Round Table page the stage stacks above the thread (at most 280px tall,
+  226–280px at phone widths, and collapsed entirely at 760px height or less so
+  the starters keep priority); horizontal drags rotate the orbit while vertical
+  drags scroll the page, and the composer dock sticks above the tab bar;
   the app shell drops the footer so the dock rests just above the tab bar at the
   end of the scroll. On a 390×844 screen the empty state keeps all three starters
   and the dock visible together, laid out as 44px rows with the index inline;
@@ -914,7 +935,7 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
 | Homepage hero                   | `apps/web/src/features/home/components/night-home.tsx`                                          |
 | Homepage selected notes         | `apps/web/src/features/home/components/featured-notes.tsx`                                      |
 | Homepage news/collection/invite | `apps/web/src/features/home/components/`                                                        |
-| Round Table stage               | `apps/web/src/features/chat/components/round-table-stage.tsx` + `round-table-scene.ts`          |
+| Round Table stage               | `apps/web/src/features/chat/components/round-table-stage.tsx` + `round-table-orbit.ts`          |
 | Notes index                     | `apps/web/src/features/posts/components/posts-client.tsx`                                       |
 | Article                         | `apps/web/src/features/posts/components/post-page.tsx`                                          |
 | AI news                         | `apps/web/src/features/news/components/news-feed.tsx` + `news-page.tsx`                         |
