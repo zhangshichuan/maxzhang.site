@@ -405,21 +405,31 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
         tabIndex={-1}
       />
       <div ref={panelRef} className="ni-cv-panel" tabIndex={-1}>
-        {sheetDrag && (
+        {sheetDrag ? (
           <div
             className="ni-cv-grab"
-            aria-hidden="true"
             onPointerDown={onGrabPointerDown}
             onPointerMove={onGrabPointerMove}
             onPointerUp={finishSheetDrag}
             onPointerCancel={finishSheetDrag}
           >
-            <span className="ni-cv-grip" />
+            <span className="ni-cv-grip" aria-hidden="true" />
+            <button
+              ref={closeRef}
+              type="button"
+              className="ni-cv-close"
+              onClick={onClose}
+              aria-label={t('close')}
+              onPointerDown={(event) => event.stopPropagation()}
+            >
+              <X className="size-4" aria-hidden="true" />
+            </button>
           </div>
+        ) : (
+          <button ref={closeRef} type="button" className="ni-cv-close" onClick={onClose} aria-label={t('close')}>
+            <X className="size-4" aria-hidden="true" />
+          </button>
         )}
-        <button ref={closeRef} type="button" className="ni-cv-close" onClick={onClose} aria-label={t('close')}>
-          <X className="size-4" aria-hidden="true" />
-        </button>
 
         <div
           className={cn('ni-cv-stage', swipe && 'is-swipe')}

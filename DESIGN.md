@@ -684,10 +684,11 @@ clicking a highlight opens the annotation popover.
    photo becomes a three-slide wrap-around track that follows the finger,
    snaps to the next or previous plate on a 48–96px drag or a quick flick
    (`transform 0.26s cubic-bezier(0.22, 0.61, 0.36, 1)`), and shows a mono
-   `01 / 02` counter chip on the stage. In the phone sheet a 48px drag bar with
-   a centred grip sits above the photo; dragging it down moves the sheet with
-   the finger and dismisses it on a 72–140px pull or a fast flick, while the
-   backdrop fades in step. The thumbnail strip stays as the
+   `01 / 02` counter chip on the stage. In the phone sheet a sticky 48px drag
+   bar with a centred grip and the close button at its right stays pinned above
+   the scrolling content; dragging it down moves the sheet with the finger and
+   dismisses it on a 72–140px pull or a fast flick, while the backdrop fades in
+   step. The thumbnail strip stays as the
    single-pointer alternative for WCAG 2.5.1. The touch hint reads
    `Swipe to switch · Pull down to close`, dropping the half that does not
    apply. On touch the close button is 44px, comment textareas inside the
