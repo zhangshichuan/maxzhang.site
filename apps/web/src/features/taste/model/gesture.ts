@@ -12,6 +12,23 @@ export interface PlateSwipeInput {
 /** -1 = previous plate, 1 = next plate, 0 = snap back to the current plate. */
 export type PlateSwipeDirection = -1 | 0 | 1
 
+/**
+ * Track offset that settles a committed swipe onto the chosen neighbouring
+ * slide. The base offset belongs to the current slide, so next moves the track
+ * left by one slide and previous moves it right.
+ */
+export function plateSwipeTarget({
+  base,
+  direction,
+  width,
+}: {
+  base: number
+  direction: Exclude<PlateSwipeDirection, 0>
+  width: number
+}): number {
+  return base - direction * width
+}
+
 export function resolvePlateSwipe({ dx, dy, velocityX, width }: PlateSwipeInput): PlateSwipeDirection {
   const distance = Math.abs(dx)
   if (distance === 0 || distance <= Math.abs(dy)) return 0

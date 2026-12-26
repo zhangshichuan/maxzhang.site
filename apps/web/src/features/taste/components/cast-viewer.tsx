@@ -8,6 +8,7 @@ import { cn } from '@/src/shared/utils'
 import {
   localized,
   padTwo,
+  plateSwipeTarget,
   resolvePlateSwipe,
   resolveSheetDismiss,
   tasteCastCommentSlug,
@@ -42,6 +43,7 @@ interface PlateDrag {
   lastTime: number
   velocityX: number
   width: number
+  base: number
   mode: 'pending' | 'horizontal' | 'skip'
 }
 
@@ -128,7 +130,7 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
     [],
   )
 
-  // Centre the three-slide window whenever the plate changes or the viewport
+  // Centre the wrap-around track whenever the plate changes or the viewport
   // switches between the desktop single image and the touch track.
   useLayoutEffect(() => {
     pendingDirRef.current = 0
@@ -139,7 +141,9 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
     const track = trackRef.current
     if (!track) return
     track.style.transition = 'none'
-    track.style.transform = swipe ? `translate3d(${-track.clientWidth}px, 0, 0)` : 'translate3d(0, 0, 0)'
+    track.style.transform = swipe
+      ? `translate3d(${-(safeIndex + 1) * track.clientWidth}px, 0, 0)`
+      : 'translate3d(0, 0, 0)'
     track.style.transition = ''
   }, [member.id, portalReady, safeIndex, swipe, count])
 
@@ -149,12 +153,12 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
       const track = trackRef.current
       if (!track || plateDragRef.current) return
       track.style.transition = 'none'
-      track.style.transform = `translate3d(${-track.clientWidth}px, 0, 0)`
+      track.style.transform = `translate3d(${-(safeIndex + 1) * track.clientWidth}px, 0, 0)`
       track.style.transition = ''
     }
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
-  }, [swipe])
+  }, [swipe, safeIndex])
 
   const step = useCallback(
     (delta: number) => {
@@ -207,9 +211,9 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
     if (pendingDirRef.current !== 0) finishPlateCommit()
   }
 
-  function snapTrackBack(track: HTMLDivElement, width: number) {
+  function snapTrackBack(track: HTMLDivElement, base: number) {
     track.style.transition = prefersReducedMotion() ? 'none' : `transform ${SNAP_BACK_MS}ms ${SWIPE_EASE}`
-    track.style.transform = `translate3d(${-width}px, 0, 0)`
+    track.style.transform = `translate3d(${base}px, 0, 0)`
   }
 
   function onStagePointerDown(event: React.PointerEvent<HTMLDivElement>) {
@@ -217,6 +221,7 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
     if (pendingDirRef.current !== 0) return
     const track = trackRef.current
     if (!track) return
+    const width = track.clientWidth
     plateDragRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -224,7 +229,8 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
       lastDx: 0,
       lastTime: performance.now(),
       velocityX: 0,
-      width: track.clientWidth,
+      width,
+      base: -(safeIndex + 1) * width,
       mode: 'pending',
     }
   }
@@ -255,7 +261,7 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
     drag.velocityX = (clamped - drag.lastDx) / elapsed
     drag.lastDx = clamped
     drag.lastTime = now
-    track.style.transform = `translate3d(${-drag.width + clamped}px, 0, 0)`
+    track.style.transform = `translate3d(${drag.base + clamped}px, 0, 0)`
   }
 
   function finishPlateDrag(event: React.PointerEvent<HTMLDivElement>) {
@@ -269,26 +275,24 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
     const track = trackRef.current
     if (!track) return
     if (event.type === 'pointercancel') {
-      snapTrackBack(track, drag.width)
+      snapTrackBack(track, drag.base)
       return
     }
     const dx = Math.max(-drag.width, Math.min(drag.width, event.clientX - drag.startX))
     const dy = event.clientY - drag.startY
     const direction = resolvePlateSwipe({ dx, dy, velocityX: drag.velocityX, width: drag.width })
     if (direction === 0) {
-      snapTrackBack(track, drag.width)
+      snapTrackBack(track, drag.base)
       return
     }
     if (prefersReducedMotion()) {
       track.style.transition = 'none'
-      track.style.transform = `translate3d(${-drag.width}px, 0, 0)`
-      track.style.transition = ''
       setIndex((current) => (current + direction + count) % count)
       return
     }
     pendingDirRef.current = direction
     track.style.transition = `transform ${SWIPE_SETTLE_MS}ms ${SWIPE_EASE}`
-    track.style.transform = `translate3d(${-drag.width + direction * drag.width}px, 0, 0)`
+    track.style.transform = `translate3d(${plateSwipeTarget({ base: drag.base, direction, width: drag.width })}px, 0, 0)`
     commitTimerRef.current = window.setTimeout(finishPlateCommit, SWIPE_SETTLE_MS + 90)
   }
 
@@ -382,8 +386,12 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
   const photo = member.photos[safeIndex]
   const name = localized(member.name, locale)
   const slides = swipe
-    ? [member.photos[(safeIndex - 1 + count) % count], member.photos[safeIndex], member.photos[(safeIndex + 1) % count]]
-    : [member.photos[safeIndex]]
+    ? [
+        { key: 'clone-start', photo: member.photos[count - 1] },
+        ...member.photos.map((item, i) => ({ key: `photo-${i}`, photo: item })),
+        { key: 'clone-end', photo: member.photos[0] },
+      ]
+    : [{ key: 'single', photo: member.photos[safeIndex] }]
   const touchHints = [count > 1 ? t('viewer.hintSwipe') : null, sheetDrag ? t('viewer.hintPull') : null].filter(Boolean)
   const hint = touch ? touchHints.join(' · ') : count > 1 ? t('viewer.hint') : t('viewer.hintClose')
 
@@ -439,8 +447,8 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
           onPointerCancel={finishPlateDrag}
         >
           <div className="ni-cv-track" ref={trackRef} onTransitionEnd={onTrackTransitionEnd}>
-            {slides.map((item, slot) => (
-              <div className="ni-cv-slide" key={slot}>
+            {slides.map(({ key, photo: item }) => (
+              <div className="ni-cv-slide" key={key}>
                 <img className="ni-cv-photo" src={item.src} alt={localized(item.alt, locale)} draggable={false} />
               </div>
             ))}

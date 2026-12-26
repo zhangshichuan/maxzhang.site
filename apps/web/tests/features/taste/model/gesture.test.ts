@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { resolvePlateSwipe, resolveSheetDismiss } from '@/src/features/taste/model'
+import { plateSwipeTarget, resolvePlateSwipe, resolveSheetDismiss } from '@/src/features/taste/model'
 
 describe('cast viewer plate swipe', () => {
   it('ignores vertical or diagonal-dominant gestures', () => {
@@ -13,6 +13,13 @@ describe('cast viewer plate swipe', () => {
     expect(resolvePlateSwipe({ dx: 49, dy: 0, velocityX: 0, width: 200 })).toBe(-1)
     expect(resolvePlateSwipe({ dx: -90, dy: 0, velocityX: 0, width: 900 })).toBe(0)
     expect(resolvePlateSwipe({ dx: -97, dy: 0, velocityX: 0, width: 900 })).toBe(1)
+  })
+
+  it('settles toward the chosen slide in the swipe direction', () => {
+    const width = 390
+    expect(plateSwipeTarget({ base: -width, direction: 1, width })).toBe(-2 * width)
+    expect(plateSwipeTarget({ base: -width, direction: -1, width })).toBe(0)
+    expect(plateSwipeTarget({ base: -2 * width, direction: 1, width })).toBe(-3 * width)
   })
 
   it('accepts a quick flick even below the distance threshold', () => {

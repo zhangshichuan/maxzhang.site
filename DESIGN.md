@@ -681,10 +681,14 @@ clicking a highlight opens the annotation popover.
    Desktop and touch are two interaction models. Fine pointers keep visible
    prev/next arrows, the `Esc to close · ← → to switch` hint, and the
    thumbnail buttons. On touch pointers the arrows are not rendered at all: the
-   photo becomes a three-slide wrap-around track that follows the finger,
-   snaps to the next or previous plate on a 48–96px drag or a quick flick
+   photo becomes a wrap-around track that follows the finger and settles
+   toward the chosen neighbouring plate on a 48–96px drag or a quick flick
    (`transform 0.26s cubic-bezier(0.22, 0.61, 0.36, 1)`), and shows a mono
-   `01 / 02` counter chip on the stage. In the phone sheet a sticky 48px drag
+   `01 / 02` counter chip on the stage. Every slide keeps a stable key and the
+   track carries matching clones at both ends, so a swipe only moves the track
+   and never swaps image sources: the plate that follows the finger lands in
+   place without a flash, and a wrap-around commit jumps from a clone to its
+   identical twin before the next frame. In the phone sheet a sticky 48px drag
    bar with a centred grip and the close button at its right stays pinned above
    the scrolling content; dragging it down moves the sheet with the finger and
    dismisses it on a 72–140px pull or a fast flick, while the backdrop fades in
