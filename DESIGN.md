@@ -253,8 +253,10 @@ html[data-theme='light'] {
   a full-bleed scroll-snap row of cards sized `min(42vw, 156px)`. Hub tabs and
   news filters are full-bleed single-row scroll strips on the app shell, with
   44px touch targets.
-- **Footer:** the app shell tightens footer spacing and hides the duplicated
-  footer nav links, since the tab bar already carries the primary destinations.
+- **Footer:** the app shell tightens footer spacing into a single line and drops
+  what the shell already shows: the brand line (app bar), the nav links and the
+  chat link (tab bar), and the location (home hero). The row keeps only the
+  GitHub and email links plus the copyright, so it never wraps on phones.
 - **PWA:** `manifest.webmanifest` declares standalone display, theme and
   background `#000000`, and 192/512/maskable icons; the root document adds
   apple/mobile web-app meta tags, a 180px apple-touch-icon, and updates
