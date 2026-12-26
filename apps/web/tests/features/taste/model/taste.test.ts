@@ -11,6 +11,7 @@ import {
   tasteCommentSlug,
   tasteHref,
   tasteNeighbors,
+  tasteTabTarget,
   tasteWingLabel,
 } from '@/src/features/taste/model'
 
@@ -148,6 +149,16 @@ describe('taste archive model', () => {
 
     expect(tasteNeighbors('missing', TASTE_WORKS, 'en')).toEqual({ prev: null, next: null })
     expect(tasteNeighbors(first.slug, [first], 'en')).toEqual({ prev: null, next: null })
+  })
+
+  it('moves taste category tabs with arrow, Home, and End keys', () => {
+    expect(tasteTabTarget(0, 'ArrowRight', 3)).toBe(1)
+    expect(tasteTabTarget(2, 'ArrowRight', 3)).toBe(0)
+    expect(tasteTabTarget(0, 'ArrowLeft', 3)).toBe(2)
+    expect(tasteTabTarget(1, 'Home', 3)).toBe(0)
+    expect(tasteTabTarget(0, 'End', 3)).toBe(2)
+    expect(tasteTabTarget(0, 'Enter', 3)).toBeNull()
+    expect(tasteTabTarget(0, 'ArrowRight', 0)).toBeNull()
   })
 
   it('keeps taste threads in their own comment namespace with AI replies off', () => {

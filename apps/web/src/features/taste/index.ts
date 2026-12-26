@@ -11,6 +11,7 @@ export {
   tasteCommentSlug,
   tasteHref,
   tasteNeighbors,
+  tasteTabTarget,
   tasteWingLabel,
 } from './model'
 export type {

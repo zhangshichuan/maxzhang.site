@@ -589,10 +589,25 @@ around it.
    `clamp(18px, 1.8vw, 24px)`, row padding 10px, height around 72px. At 640px
    and below it becomes four columns plus the `Span` cell on a second row
    instead of collapsing into a tall single column.
-3. `A — Records`: section header index `A`, title `Records`, right label
-   `n albums`. Grid `repeat(auto-fill, minmax(220px, 1fr))`; every tile
-   reserves a strip on its right for the disc reveal. Each tile is an album
-   sleeve: a square stage (`aspect-ratio: 1 / 1`, `--ni-panel-2` mat, 1px
+3. Category tabs: a three-cell hairline selector (`.ni-taste-tabs`) sits below
+   the metrics row. Cells are fixed in order `A Records` (`n albums`),
+   `B Screen` (`n titles`), `C Books` (`n books`); each cell stacks a 9px
+   mono index, the section title (17–19px), and a 9px mono count label. Three
+   equal columns at every width; no horizontal scrolling or page overflow on
+   mobile. Inactive cells use `--ni-muted`, a transparent background, and
+   hairline dividers. The active cell uses the panel surface, `--ni-ink` title,
+   and a 2px mint rule along its bottom edge; fine-pointer hover and keyboard
+   focus brighten the title and border, touch adds a mint-dim pressed fill.
+   Every cell is at least 64px tall (44px+ touch target). Semantics:
+   `role="tablist"` with an accessible label, buttons with `role="tab"`,
+   `aria-selected`, `aria-controls`, roving `tabIndex`, and
+   ArrowLeft / ArrowRight / Home / End keyboard selection. Only one panel
+   (`role="tabpanel"`, labelled by its tab) is visible; switching fades and
+   rises the panel 8px over 0.25s. The vertical stack of three archive sections
+   is gone; the tab selector is the section header.
+4. `A — Records` panel: grid `repeat(auto-fill, minmax(220px, 1fr))`; every
+   tile reserves a strip on its right for the disc reveal. Each tile is an
+   album sleeve: a square stage (`aspect-ratio: 1 / 1`, `--ni-panel-2` mat, 1px
    hairline) holding the uncropped album cover with `object-fit: contain`;
    behind the sleeve, a black vinyl disc with hairline grooves and a mint
    centre label slides out `34%` to the right on hover/focus-visible on fine
@@ -600,24 +615,24 @@ around it.
    hairline. Below: album title (16–17px), artist · year in muted, and a mono
    footer with track count and comment count. Songs live inside the album page,
    not on the shelf.
-4. `B — Screen`: section header index `B`, title `Screen`, right label
-   `n titles`. Poster grid `repeat(auto-fill, minmax(210px, 1fr))`. Each poster
-   is a 2 / 3 hairline frame with a mono format chip (`Film` / `Series`) top
-   left and index (`B-01`) top right. On fine pointers, hover/focus lifts a
-   dark caption veil (always black, white mono text, mint cue) from the bottom
-   listing the first cast names and `View cast plates →`. A title without cast
-   plates (an animated film, for example) lists its genres and uses
-   `View details →` instead. Touch devices skip the veil and keep the poster
-   clean; the pressed frame turns mint and the plates wait on the detail page.
-   Below: title, original title, year · creator, comment count.
-5. `C — Books`: section header index `C`, title `Books`, right label
-   `n books`. Grid `repeat(auto-fill, minmax(190px, 1fr))`. Each tile is a
-   2 / 3 hairline mat (`--ni-panel-2`) holding the uncropped cover centred,
-   with index (`C-01`) top left. Below: title, author · year, and a mono
-   footer with page count and comment count. Hover/focus turns the frame and
-   title mint on fine pointers; touch uses the pressed frame.
-6. Empty state: `000 / Archive empty` panel with a short line.
-7. Footer line: curator credit and the artwork credit (record covers from
+5. `B — Screen` panel: poster grid `repeat(auto-fill, minmax(210px, 1fr))`.
+   Each poster is a 2 / 3 hairline frame with a mono format chip
+   (`Film` / `Series`) top left and index (`B-01`) top right. On fine pointers,
+   hover/focus lifts a dark caption veil (always black, white mono text, mint
+   cue) from the bottom listing the first cast names and
+   `View cast plates →`. A title without cast plates (an animated film, for
+   example) lists its genres and uses `View details →` instead. Touch devices
+   skip the veil and keep the poster clean; the pressed frame turns mint and
+   the plates wait on the detail page. Below: title, original title,
+   year · creator, comment count.
+6. `C — Books` panel: grid `repeat(auto-fill, minmax(190px, 1fr))`. Each tile
+   is a 2 / 3 hairline mat (`--ni-panel-2`) holding the uncropped cover
+   centred, with index (`C-01`) top left. Below: title, author · year, and a
+   mono footer with page count and comment count. Hover/focus turns the frame
+   and title mint on fine pointers; touch uses the pressed frame.
+7. Empty state: `000 / Archive empty` panel with a short line. A category tab
+   with zero entries shows its own short empty line inside the active panel.
+8. Footer line: curator credit and the artwork credit (record covers from
    Apple Music, screen posters from TMDB, book covers and cast portraits from
    Douban; shown for personal curation only).
 
@@ -820,7 +835,8 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   apart. In the cast viewer a finger drag moves the plate track 1:1 and a
   committed swipe settles over 0.26s `cubic-bezier(0.22, 0.61, 0.36, 1)`;
   dragging the sheet drag bar moves the sheet 1:1, and release eases back over
-  0.24s or dismisses over 0.2s.
+  0.24s or dismisses over 0.2s. Category tabs switch panels with an 8px rise
+  and fade over 0.25s; reduced motion shows the new panel instantly.
 - Round Table stage: dragging rotates the orbit one-to-one, release carries
   velocity with friction and eases into the nearest seat; clicking a token or a
   speaker change turns it to the front with a 420–650ms ease-out tween. The orb

@@ -131,6 +131,17 @@ export function splitTasteWorks(works: TasteWork[]): {
   return { records, screens, books }
 }
 
+/** Next tab index for WAI-ARIA tabs keyboard navigation; null when the key is not handled. */
+export function tasteTabTarget(current: number, key: string, count: number): number | null {
+  if (count <= 0) return null
+  const normalized = ((current % count) + count) % count
+  if (key === 'ArrowRight') return (normalized + 1) % count
+  if (key === 'ArrowLeft') return (normalized - 1 + count) % count
+  if (key === 'Home') return 0
+  if (key === 'End') return count - 1
+  return null
+}
+
 const WING_LETTERS: Record<TasteKind, string> = { music: 'A', screen: 'B', book: 'C' }
 
 /** Wing label such as A-01 for the first album or C-02 for the second book. */
