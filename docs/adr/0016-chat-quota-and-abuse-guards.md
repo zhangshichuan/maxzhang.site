@@ -1,5 +1,7 @@
 # Night Banquet quotas and abuse protection
 
+Status: updated in part by [ADR-0022](0022-round-table-host-routing.md) (Round Table charges one credit per round and caps history at 120 messages / 30,000 characters).
+
 Night Banquet keeps the DeepSeek key inside the chat service, but `/chat` is a public entry point; if you only rate-limit by "request count," a round at a three-guest table calls the model three times, and long context costs far more than short questions, so 100 rounds/day alone cannot stop quota abuse. This decision splits protection into four layers: first prove it is a "real visit," then limit per-client frequency, and finally use the global budget as a backstop.
 
 ## Decision

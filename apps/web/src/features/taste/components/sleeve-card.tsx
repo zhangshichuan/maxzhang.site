@@ -1,13 +1,13 @@
 import { Link, useLocale, useTranslations } from '@/src/i18n/client'
-import { formatClock, localized, padTwo, tasteHref, type TasteMusicWork } from '../model'
+import { localized, tasteHref, type TasteAlbum } from '../model'
 
 interface SleeveCardProps {
-  work: TasteMusicWork
+  work: TasteAlbum
   label: string
   commentCount: number
 }
 
-/** A record on the shelf: album sleeve with a vinyl disc that slides out on hover/focus. */
+/** An album on the shelf: sleeve with a vinyl disc that slides out on hover/focus. */
 export function SleeveCard({ work, label, commentCount }: SleeveCardProps) {
   const locale = useLocale()
   const t = useTranslations('TastePage')
@@ -26,11 +26,11 @@ export function SleeveCard({ work, label, commentCount }: SleeveCardProps) {
       </span>
       <span className="ni-sleeve-title">{title}</span>
       <span className="ni-sleeve-meta">
-        {localized(work.artist, locale)} · {localized(work.album, locale)} · {work.albumYear}
+        {localized(work.artist, locale)} · {work.year}
       </span>
       <span className="ni-sleeve-foot ni-mono">
-        <span>{t('trackMeta', { track: padTwo(work.trackNo), duration: formatClock(work.durationSeconds) })}</span>
-        <span>{t('commentsCount', { count: commentCount })}</span>
+        <span>{t(work.tracks.length === 1 ? 'albumTracksOne' : 'albumTracks', { count: work.tracks.length })}</span>
+        <span>{t(commentCount === 1 ? 'commentsCountOne' : 'commentsCount', { count: commentCount })}</span>
       </span>
     </Link>
   )

@@ -6,7 +6,7 @@ import { breadcrumbJsonLd, collectionPageJsonLd, pageSeoHead } from '@/src/i18n/
 export const Route = createFileRoute('/_en/taste/')({
   loader: ({ context }) => loadTasteIndexFn({ data: { locale: context.locale } }),
   head: () => {
-    const title = getMessage('en', 'TastePage.meta.title') ?? 'Taste — Max Zhang'
+    const title = getMessage('en', 'TastePage.meta.title') ?? 'Collection — Max Zhang'
     const description = getMessage('en', 'TastePage.meta.description') ?? ''
     return pageSeoHead({
       locale: 'en',
@@ -17,7 +17,7 @@ export const Route = createFileRoute('/_en/taste/')({
         collectionPageJsonLd('en', { path: '/taste', name: title, description }),
         breadcrumbJsonLd('en', [
           { name: getMessage('en', 'Common.nav.home') ?? 'Home', path: '/' },
-          { name: getMessage('en', 'Common.nav.taste') ?? 'Taste', path: '/taste' },
+          { name: getMessage('en', 'Common.nav.taste') ?? 'Collection', path: '/taste' },
         ]),
       ],
     })

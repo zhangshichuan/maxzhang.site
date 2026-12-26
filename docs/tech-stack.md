@@ -19,13 +19,13 @@ When this document conflicts with an older ADR, this document wins. It supersede
 
 Post-refactor snapshot: one TanStack Start web app and four Go 1.27 services.
 
-| Component               | Stack (post-refactor)                                                                                         | Measured footprint                                                     | Verdict                      |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------- |
-| `apps/web`              | TanStack Start (Router + Vite + Nitro), React 19, Tailwind CSS 4, Prisma 7 + SQLite, build-time MDX, BFF      | production server ~52 MB RSS after one request (Vite dev is dev-only)  | Keep; only public service    |
-| `apps/services/chat`    | Go 1.27 standard library, SSE relay to DeepSeek, Long Table, global budget/quota, AI comment replies          | 7.0 MB binary, 8.8 MB RSS                                              | Keep                         |
-| `apps/services/news`    | Go 1.27 standard library, RSS/Atom scheduler + DeepSeek translation                                           | 6.9 MB binary, 18.2 MB RSS                                             | Keep                         |
-| `apps/services/storage` | Go 1.27 standard library + imaging (Lanczos), gen2brain/webp, goexif; local disk / Qiniu provider             | ~0.9 s to encode a 24 MP image (post-refactor RSS not re-measured)     | Keep (rewritten from NestJS) |
-| `apps/services/tts`     | Go 1.27 standard library + edge-tts-go (pinned pseudo-version); content-hash cache, Range, chunked MP3 stream | ~1.4 s for short text via Edge TTS (post-refactor RSS not re-measured) | Keep (rewritten from Python) |
+| Component               | Stack (post-refactor)                                                                                                             | Measured footprint                                                     | Verdict                      |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------- |
+| `apps/web`              | TanStack Start (Router + Vite + Nitro), React 19, Tailwind CSS 4, Prisma 7 + SQLite, build-time MDX, BFF                          | production server ~52 MB RSS after one request (Vite dev is dev-only)  | Keep; only public service    |
+| `apps/services/chat`    | Go 1.27 standard library, SSE relay to DeepSeek, Round Table host routing, global budget/quota, AI comment replies and moderation | 7.0 MB binary, 8.8 MB RSS                                              | Keep                         |
+| `apps/services/news`    | Go 1.27 standard library, RSS/Atom scheduler + DeepSeek translation                                                               | 6.9 MB binary, 18.2 MB RSS                                             | Keep                         |
+| `apps/services/storage` | Go 1.27 standard library + imaging (Lanczos), gen2brain/webp, goexif; local disk / Qiniu provider                                 | ~0.9 s to encode a 24 MP image (post-refactor RSS not re-measured)     | Keep (rewritten from NestJS) |
+| `apps/services/tts`     | Go 1.27 standard library + edge-tts-go (pinned pseudo-version); content-hash cache, Range, chunked MP3 stream                     | ~1.4 s for short text via Edge TTS (post-refactor RSS not re-measured) | Keep (rewritten from Python) |
 
 ### What the 2026-12-22 refactor fixed
 
@@ -57,7 +57,7 @@ Browser
 web  (TanStack Start on Node 24, :3000, the only public service)
   |- SQLite (sqlite_data)              views, comments, AI replies, photo metadata, admin lockouts
   |- photos_data volume                storage writes display copies; web serves them same-origin
-  |- chat    (Go, :9000, internal)  --> DeepSeek (SSE relay, Long Table, global budget, AI comment replies; chat_data)
+  |- chat    (Go, :9000, internal)  --> DeepSeek (SSE relay, Round Table, global budget, AI comment replies and moderation; chat_data)
   |- news    (Go, :9002, internal)  --> RSS/Atom feeds + DeepSeek translation (news_data)
   |- storage (Go, :9001, internal)  --> local disk (photos_data) or Qiniu (Lanczos resize, WebP, EXIF)
   '- tts     (Go, :8001, internal)  --> Edge TTS (content-hash cache on tts_data, Range, chunked MP3 stream)

@@ -26,6 +26,29 @@ function ttsDevAudioPlugin(): Plugin {
 }
 
 /**
+ * Nitro 3 beta 的 dev 中间件不把 .json 当作资源处理
+ *
+ * 浏览器请求编译后的 JSON 模块（如 /messages/zh.json?import）时，请求会被
+ * 交给 SSR 处理并返回 404 HTML，客户端入口随之加载失败、整页无法 hydrate。
+ * 这里在 Nitro 中间件之前把 JSON 模块请求标记为脚本请求，让 Vite 正常编译。
+ */
+function jsonModuleDevPlugin(): Plugin {
+  return {
+    name: 'json-module-dev',
+    apply: 'serve',
+    configureServer(server) {
+      server.middlewares.use((req, _res, next) => {
+        const url = req.url ?? ''
+        if (url.includes('?import') && /\.json(?:\?|$)/i.test(url)) {
+          req.headers['sec-fetch-dest'] = 'script'
+        }
+        next()
+      })
+    },
+  }
+}
+
+/**
  * TanStack Start（Vite + Nitro）配置
  *
  * - MDX 由 scripts/generate-mdx.mjs 在构建期编译为 TSX 模块，
@@ -46,6 +69,7 @@ export default defineConfig({
     tsconfigPaths: true,
   },
   plugins: [
+    jsonModuleDevPlugin(),
     ttsDevAudioPlugin(),
     tailwindcss(),
     tanstackStart({

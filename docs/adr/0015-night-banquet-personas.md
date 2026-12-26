@@ -1,5 +1,7 @@
 # Night Banquet: turning Tree Hollow into an optional roundtable of distilled personas
 
+Status: superseded in part by [ADR-0022](0022-round-table-host-routing.md) (twenty seated guests, host routing, one credit per round).
+
 `/chat` was originally a single "Tree Hollow" listener. It is now "Night Banquet": users choose 1 of 14 distilled personas for a one-on-one conversation, or choose 2–3 to start a table; each guest speaks in order, can see what earlier guests have said, and can rebut one another.
 
 ## Decision

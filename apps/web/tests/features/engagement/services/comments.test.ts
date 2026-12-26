@@ -166,6 +166,9 @@ describe('评论服务', () => {
         quotePrefix: null,
         quoteSuffix: null,
         parentId: null,
+        moderation: {
+          create: { slug: 'post-1', fingerprint: 'fp-1' },
+        },
       },
     })
     expect(commentLogCreateMock).toHaveBeenCalledWith({
@@ -207,6 +210,9 @@ describe('评论服务', () => {
         quotePrefix: null,
         quoteSuffix: null,
         parentId: null,
+        moderation: {
+          create: { slug: 'post-1', fingerprint: 'fp-1' },
+        },
       },
     })
     expect(generateArticleReplyMock).toHaveBeenCalledWith(7, 'zh')
@@ -283,6 +289,9 @@ describe('评论服务', () => {
         quotePrefix: null,
         quoteSuffix: null,
         parentId: null,
+        moderation: {
+          create: { slug: 'taste:homeland', fingerprint: 'fp-1' },
+        },
       },
     })
     expect(generateArticleReplyMock).not.toHaveBeenCalled()

@@ -1,7 +1,5 @@
 import { CATEGORIES, categoryTitle } from '@/src/features/posts/model/categories'
-import { Link, useLocale } from '@/src/i18n/client'
-
-const LABEL = { en: 'Browse by category', zh: '按分类浏览' } as const
+import { Link, useLocale, useTranslations } from '@/src/i18n/client'
 
 interface CategoryNavProps {
   counts: Record<string, number>
@@ -11,9 +9,10 @@ interface CategoryNavProps {
 /** 分类聚合页的导航：列表页与分类页共用。 */
 export function CategoryNav({ counts, active }: CategoryNavProps) {
   const locale = useLocale()
+  const t = useTranslations('PostsPage')
 
   return (
-    <nav className="ni-hub-tabs" aria-label={LABEL[locale]}>
+    <nav className="ni-hub-tabs" aria-label={t('categoriesLabel')}>
       {CATEGORIES.map((category) => {
         const isActive = active === category.slug
         return (

@@ -34,7 +34,7 @@ Article bodies support selecting text to post a quote comment. This capability n
 - User comments themselves are still rate-limited separately: 30 per fingerprint per article per 24 hours, and 50 per fingerprint site-wide per 24 hours; AI replies do not consume the user comment quota.
 - Each generation creates a `pending` record in `AiReply`, with `triggerCommentId` unique; on completion it changes to `done`, and on failure to `failed` while releasing the global slot. Records still `pending` after twice the timeout are cleaned up periodically, avoiding permanently held quota after a process crash.
 - Model timeouts, upstream failures, and empty replies leave no AI comment and do not continue to occupy that day's quota.
-- AI annotations and Night Banquet share the chat service's site-wide budget and concurrency gates: `CHAT_DAILY_BUDGET_CHARS`, `DEEPSEEK_DAILY_LIMIT`, `CHAT_MAX_CONCURRENCY`; the web layer also has `AI_COMMENT_DAILY_LIMIT`, `AI_COMMENT_PER_USER_DAILY_LIMIT`, `AI_COMMENT_PER_ARTICLE_DAILY_LIMIT`, `AI_COMMENT_TIMEOUT_MS`, and the chat service has `COMMENT_REPLY_TIMEOUT_SECONDS`.
+- AI annotations and the Round Table share the chat service's site-wide budget and concurrency gates: `CHAT_DAILY_BUDGET_CHARS`, `DEEPSEEK_DAILY_LIMIT`, `CHAT_MAX_CONCURRENCY`; the web layer also has `AI_COMMENT_DAILY_LIMIT`, `AI_COMMENT_PER_USER_DAILY_LIMIT`, `AI_COMMENT_PER_ARTICLE_DAILY_LIMIT`, `AI_COMMENT_TIMEOUT_MS`, and the chat service has `COMMENT_REPLY_TIMEOUT_SECONDS`.
 
 ### 5. Real-time trade-off
 

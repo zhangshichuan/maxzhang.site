@@ -34,7 +34,7 @@ export function ScreenDetail({ work, label }: ScreenDetailProps) {
           <p className="ni-screen-credit ni-mono">{t('screen.coverCredit', { credit: work.coverCredit })}</p>
         </div>
 
-        <div className="ni-taste-notes">
+        <div className="ni-taste-notes ni-taste-quotable">
           <p className="ni-kicker ni-mono">{t('screen.kicker', { format: formatLabel, year: work.year, country })}</p>
           <h1 className="ni-page-title ni-taste-title">{title}</h1>
           {work.originalTitle !== title && <p className="ni-taste-original ni-mono">{work.originalTitle}</p>}
@@ -53,7 +53,12 @@ export function ScreenDetail({ work, label }: ScreenDetailProps) {
             {work.seasons && work.episodes ? (
               <div>
                 <dt>{t('screen.seasons')}</dt>
-                <dd>{t('screen.seasonEpisodes', { seasons: work.seasons, episodes: work.episodes })}</dd>
+                <dd>
+                  {t(work.seasons === 1 ? 'screen.seasonEpisodesOneSeason' : 'screen.seasonEpisodes', {
+                    seasons: work.seasons,
+                    episodes: work.episodes,
+                  })}
+                </dd>
               </div>
             ) : work.runtimeMinutes ? (
               <div>
@@ -124,7 +129,7 @@ export function ScreenDetail({ work, label }: ScreenDetailProps) {
         </section>
       )}
 
-      {active && <CastViewer member={active} onClose={() => setActiveMember(null)} />}
+      {active && <CastViewer member={active} workSlug={work.slug} onClose={() => setActiveMember(null)} />}
     </>
   )
 }

@@ -7,6 +7,7 @@ import {
   type QuoteAnchorInput,
 } from '@/src/features/engagement/services/comment-validation'
 import { generateArticleReply } from '@/src/features/engagement/services/ai-reply.server'
+import { scheduleModerationProcessing } from '@/src/features/engagement/services/moderation.server'
 import { escapeHtml } from '@/src/shared/utils'
 import { prisma } from '@/src/server/db'
 
@@ -95,6 +96,10 @@ export async function addComment(
         quotePrefix: quoteAnchor?.quotePrefix || null,
         quoteSuffix: quoteAnchor?.quoteSuffix || null,
         parentId: parentId ?? null,
+        // 同一事务写入异步审核队列，评论接口不等模型返回。
+        moderation: {
+          create: { slug, fingerprint },
+        },
       },
     }),
     prisma.commentLog.create({
@@ -112,7 +117,7 @@ export async function addComment(
   }
 
   // 引用讨论里的根评论和任何回复都交给 AI；普通评论线程没有引用根，服务层会跳过。
-  // 品味档案（taste:<slug>）是纯读者线程：回复和引用都不触发 AI。
+  // 书影音档案（taste:<slug>）是纯读者线程：回复和引用都不触发 AI。
   const shouldAskAi = commentAllowsAiReplies(slug) && (parentId !== undefined || safeQuote !== null)
   if (shouldAskAi) {
     try {
@@ -127,6 +132,9 @@ export async function addComment(
       result.aiError = 'UPSTREAM_ERROR'
     }
   }
+
+  // 评论已经落库，后台审核在下一个事件循环处理；测试环境不会启动定时器。
+  scheduleModerationProcessing()
 
   return result
 }

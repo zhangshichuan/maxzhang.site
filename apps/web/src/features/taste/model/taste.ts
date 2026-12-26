@@ -1,6 +1,6 @@
 import type { Locale } from '@/i18n/routing'
 
-export type TasteKind = 'music' | 'screen'
+export type TasteKind = 'music' | 'screen' | 'book'
 export type ScreenFormat = 'film' | 'series'
 
 export interface LocalizedText {
@@ -20,18 +20,23 @@ export interface TasteWorkBase {
   tags: LocalizedText[]
 }
 
-export interface TasteMusicWork extends TasteWorkBase {
-  kind: 'music'
-  artist: LocalizedText
-  album: LocalizedText
-  albumYear: number
+export interface TasteTrack {
+  id: string
+  title: LocalizedText
   trackNo: number
-  trackCount: number
   durationSeconds: number
-  genre: LocalizedText
-  lyric?: LocalizedText
   /** Public path to the short audio preview clip. */
   preview?: string
+  lyric?: LocalizedText
+  note?: LocalizedText
+}
+
+/** A record: one album on the shelf. Its songs live in `tracks`. */
+export interface TasteAlbum extends TasteWorkBase {
+  kind: 'music'
+  artist: LocalizedText
+  genre: LocalizedText
+  tracks: TasteTrack[]
 }
 
 export interface TasteCastPhoto {
@@ -63,7 +68,16 @@ export interface TasteScreenWork extends TasteWorkBase {
   cast: TasteCastMember[]
 }
 
-export type TasteWork = TasteMusicWork | TasteScreenWork
+export interface TasteBook extends TasteWorkBase {
+  kind: 'book'
+  author: LocalizedText
+  /** Original-language title, shown when it differs from the localized title. */
+  originalTitle?: string
+  publisher: LocalizedText
+  pages: number
+}
+
+export type TasteWork = TasteAlbum | TasteScreenWork | TasteBook
 
 export interface TasteNeighbor {
   slug: string
@@ -78,6 +92,11 @@ export const TASTE_COMMENT_PREFIX = 'taste:'
 
 export function tasteCommentSlug(slug: string): string {
   return TASTE_COMMENT_PREFIX + slug
+}
+
+/** Comment thread for one cast member of a screen work. */
+export function tasteCastCommentSlug(workSlug: string, memberId: string): string {
+  return TASTE_COMMENT_PREFIX + workSlug + ':cast:' + memberId
 }
 
 export function localized(text: LocalizedText, locale: Locale | string): string {
@@ -97,17 +116,25 @@ export function formatClock(totalSeconds: number): string {
   return Math.floor(safe / 60) + ':' + padTwo(safe % 60)
 }
 
-export function splitTasteWorks(works: TasteWork[]): { records: TasteMusicWork[]; screens: TasteScreenWork[] } {
-  const records: TasteMusicWork[] = []
+export function splitTasteWorks(works: TasteWork[]): {
+  records: TasteAlbum[]
+  screens: TasteScreenWork[]
+  books: TasteBook[]
+} {
+  const records: TasteAlbum[] = []
   const screens: TasteScreenWork[] = []
+  const books: TasteBook[] = []
   for (const work of works) {
     if (work.kind === 'music') records.push(work)
-    else screens.push(work)
+    else if (work.kind === 'screen') screens.push(work)
+    else books.push(work)
   }
-  return { records, screens }
+  return { records, screens, books }
 }
 
-/** Wing label such as A-01 for the first record or B-02 for the second screen work. */
+const WING_LETTERS: Record<TasteKind, string> = { music: 'A', screen: 'B', book: 'C' }
+
+/** Wing label such as A-01 for the first album or C-02 for the second book. */
 export function tasteWingLabel(work: TasteWork, works: TasteWork[]): string {
   let position = 0
   for (const item of works) {
@@ -115,7 +142,7 @@ export function tasteWingLabel(work: TasteWork, works: TasteWork[]): string {
     if (item.slug === work.slug) break
     position += 1
   }
-  return (work.kind === 'music' ? 'A' : 'B') + '-' + padTwo(position + 1)
+  return WING_LETTERS[work.kind] + '-' + padTwo(position + 1)
 }
 
 export function countCastPhotos(works: TasteWork[]): number {
@@ -145,16 +172,22 @@ export function tasteNeighbor(work: TasteWork, works: TasteWork[], locale: Local
   }
 }
 
-/** Prev/next across the whole archive, wrapping at both ends. Null when there is only one work. */
+/**
+ * Prev/next stay inside the work's own category (albums with albums, screen
+ * works with screen works, books with books), wrapping at both ends. Null
+ * when there is only one work in that category.
+ */
 export function tasteNeighbors(
   slug: string,
   works: TasteWork[],
   locale: Locale | string,
 ): { prev: TasteNeighbor | null; next: TasteNeighbor | null } {
-  if (works.length <= 1) return { prev: null, next: null }
-  const index = works.findIndex((work) => work.slug === slug)
-  if (index === -1) return { prev: null, next: null }
-  const prev = works[(index - 1 + works.length) % works.length]
-  const next = works[(index + 1) % works.length]
+  const current = works.find((work) => work.slug === slug)
+  if (!current) return { prev: null, next: null }
+  const siblings = works.filter((work) => work.kind === current.kind)
+  if (siblings.length <= 1) return { prev: null, next: null }
+  const index = siblings.findIndex((work) => work.slug === slug)
+  const prev = siblings[(index - 1 + siblings.length) % siblings.length]
+  const next = siblings[(index + 1) % siblings.length]
   return { prev: tasteNeighbor(prev, works, locale), next: tasteNeighbor(next, works, locale) }
 }

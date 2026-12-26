@@ -7,20 +7,24 @@ export {
   localized,
   padTwo,
   splitTasteWorks,
+  tasteCastCommentSlug,
   tasteCommentSlug,
   tasteHref,
   tasteNeighbors,
   tasteWingLabel,
 } from './model'
 export type {
+  CollectionPreviewItem,
   LocalizedText,
   ScreenFormat,
+  TasteAlbum,
+  TasteBook,
   TasteCastMember,
   TasteCastPhoto,
   TasteKind,
-  TasteMusicWork,
   TasteNeighbor,
   TasteScreenWork,
+  TasteTrack,
   TasteWork,
 } from './model'
-export { loadTasteIndexFn, loadTasteWorkFn } from './server-functions'
+export { getCollectionPreviewFn, loadTasteIndexFn, loadTasteWorkFn } from './server-functions'

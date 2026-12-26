@@ -24,8 +24,8 @@
 ## 1. Product Context
 
 - **What this is:** Max Zhang's personal site, a TanStack Start monolith with
-  writing (`/posts`), AI news (`/news`), the taste archive (`/taste`),
-  about, and the Long Table (`/chat`).
+  writing (`/posts`), AI news (`/news`), the collection (`/taste`),
+  about, and the Round Table (`/chat`).
 - **Who it is for:** hiring teams, AI product peers, readers of product writing,
   and photography/design peers.
 - **Brand position:** Product-minded AI builder in Chengdu. Turning model
@@ -183,7 +183,8 @@ html[data-theme='light'] {
 | ------------------ | --------------------------- | --------- | ---------- | ---------------------------------------------------------------------------------------------------- |
 | Hero H1            | `clamp(42px, 5.45vw, 80px)` | 450 / 340 | `-0.038em` | Two-line uppercase slogan; line 2 mint and 340; line-height 0.97; mobile `clamp(34px, 10.8vw, 54px)` |
 | Hero H1 (zh pages) | same                        | same      | same       | Slogan stays Latin with `lang="en"`; Chinese chrome never shrinks the hero                           |
-| Page H1            | `clamp(42px, 5.4vw, 70px)`  | 470       | `-0.055em` | Inner pages, max 16ch, line-height 1.02; zh `clamp(32px, 4.2vw, 54px)`                               |
+| Page H1            | `clamp(42px, 5.4vw, 70px)`  | 470       | `-0.055em` | Detail pages, max 16ch, line-height 1.02; zh `clamp(32px, 4.2vw, 54px)`                              |
+| Compact page H1    | `clamp(26px, 2.6vw, 34px)`  | 470       | `-0.045em` | Notes, News, Collection, About, Round Table mastheads; zh `clamp(22px, 2.2vw, 28px)`                 |
 | Section title      | `clamp(22px, 2.3vw, 29px)`  | 470       | `-0.035em` | Section header, line-height 1.1                                                                      |
 | Case H3            | `clamp(34px, 3.8vw, 50px)`  | 450       | `-0.055em` | Max 10ch                                                                                             |
 | Metric value       | `clamp(34px, 3.3vw, 50px)`  | 430       | `-0.06em`  | Tabular numerals                                                                                     |
@@ -224,7 +225,7 @@ html[data-theme='light'] {
 1. `MZ®` wordmark.
 2. Primary navigation, each row numbered `01–06` and separated by hairlines:
    `01 Overview → /`, `02 Notes → /posts`, `03 News → /news`,
-   `04 Taste → /taste`, `05 Long Table → /chat`,
+   `04 Collection → /taste`, `05 Round Table → /chat`,
    `06 About → /about`. The active destination uses `--ni-mint`, a 2px mint left
    rule, and `aria-current="page"`. Hover and focus are color-only—no
    translation, scale, or floating.
@@ -236,18 +237,18 @@ html[data-theme='light'] {
 
 ### Meta row copy
 
-| Page        | Left label                    |
-| ----------- | ----------------------------- |
-| Home        | `Chengdu / 2026`              |
-| Notes       | `Notes / 2026 / Index`        |
-| News        | `News / 2026 / Index`         |
-| Article     | `Notes / 2026 / Article`      |
-| About       | `Profile / 2026 / About`      |
-| Taste       | `Archive / 2026 / Taste`      |
-| Long Table  | `Channel / 2026 / Long Table` |
-| Admin       | `Private / 2026 / Admin`      |
-| Login       | `Private / 2026 / Access`     |
-| MDX gallery | `Lab / 2026 / MDX components` |
+| Page        | Left label                     |
+| ----------- | ------------------------------ |
+| Home        | `Chengdu / 2026`               |
+| Notes       | `Notes / 2026 / Index`         |
+| News        | `News / 2026 / Index`          |
+| Article     | `Notes / 2026 / Article`       |
+| About       | `Profile / 2026 / About`       |
+| Collection  | `Archive / 2026 / Collection`  |
+| Round Table | `Channel / 2026 / Round Table` |
+| Admin       | `Private / 2026 / Admin`       |
+| Login       | `Private / 2026 / Access`      |
+| MDX gallery | `Lab / 2026 / MDX components`  |
 
 Chinese pages mirror these labels through `Common.meta.labels` in
 `apps/web/messages/zh.json`. The path label starts with a mint dot; no right-side
@@ -257,7 +258,7 @@ status text is shown.
 
 ## 6. Homepage Anatomy (reference implementation)
 
-Homepage renders exactly two blocks inside the shell, then the shared footer:
+Homepage renders five numbered blocks inside the shell, then the shared footer:
 
 1. **Hero** — two-column cover, `minmax(0, 1fr) clamp(280px, 33%, 356px)`,
    vertically centered, gap `clamp(24px, 3.2vw, 48px)`, padding
@@ -288,8 +289,26 @@ Homepage renders exactly two blocks inside the shell, then the shared footer:
    `Selected notes` (localized), and right link `All notes ↗` to `/posts`.
    Below is the shared `PostItem` list: index, title, category, date, mint
    arrow; hover shifts the row 8px and turns the title mint. Section index `01`
-   is reserved for the hero. No metrics, case panel, principles, method, writing
-   list, or contact block live on the homepage; AI news lives at `/news`.
+   is reserved for the hero.
+3. **Latest news (`#dispatches`)** — section header with index `03`, local
+   title `Latest dispatches`, and right link `All news ↗` to `/news`. The
+   newest five items reuse the news row grammar (category tag, source, time,
+   external title link with mint arrow, one-line summary). When the news service
+   has no items, this block is omitted entirely instead of showing an error.
+4. **Collection (`#collection`)** — section header with index `04`, title
+   `Collection`, and right link `Browse collection ↗` to `/taste`. Five
+   curated works (mixed album, screen and book) sit in one hairline shelf:
+   evenly sized 4 / 5 mats holding each uncropped cover, with title and one
+   muted meta line underneath. Covers stay full color; hover turns the mat
+   border and title mint.
+5. **Round Table (`#round-table`)** — section index `05`; a single hairline
+   panel split into copy on the left (title, one short line, mint text link
+   `Join the table →` to `/chat`) and a decorative ellipse of twenty mono
+   monograms on the right. The monograms are typographic markers, not portraits.
+   On narrow screens the ellipse sits above the copy and scales down.
+
+No metrics, case panel, principles, method, writing list, or contact block live
+on the homepage; the contact CTA stays in the hero.
 
 ---
 
@@ -299,6 +318,15 @@ Homepage renders exactly two blocks inside the shell, then the shared footer:
 
 Mono, uppercase, muted; preceded by a 28px mint rule. Used at the top of every
 page and major section intro.
+
+### Compact masthead
+
+List and utility pages (`/posts`, `/news`, `/taste`, `/about`, `/chat`
+and category pages) use `.ni-page--compact` and `.ni-page-head--compact`:
+page top padding drops to `clamp(16px, 1.8vw, 26px)`, the head has a single row
+with the kicker and compact H1 on the left and optional mono metadata or counts
+on the right, and its bottom padding is `clamp(14px, 1.6vw, 20px)`. The default
+head stays reserved for article and collection detail pages.
 
 ### Button
 
@@ -421,18 +449,17 @@ separate visual systems.
 
 ### Notes index (`/posts`)
 
-1. Page head: kicker `Notes 002 / Index`, H1 `Notes` in a solo page-head grid
-   (no right-hand description or note), then category navigation chips with
-   counts.
-2. Metrics pair: `Notes` count and `Latest` date, using the same metric
-   primitives as the homepage.
-3. `01 Index`: section header with `Index` title and count label; search field
-   filters titles and summaries with Fuse and keeps `?q=` in the URL.
-4. When a query is active, a status row shows the result count and a clear
+1. Compact page head: kicker `Notes 002 / Index`, H1 `Notes`, and a right-side
+   mono meta pair with entry count and latest date. No metric cards and no second
+   `Index` section header.
+2. Toolbar row: category navigation chips with counts on the left and the search
+   field on the right, sharing one hairline row (they stack below 900px).
+3. Search filters titles and summaries with Fuse and keeps `?q=` in the URL.
+   When a query is active, a status row shows the result count and a clear
    action; results reuse the list-row layout (index, title, summary, meta,
    category, tags, mint arrow).
-5. Empty states: `000 / No notes` and `000 / No match` panels.
-6. Legacy `/search?q=` redirects to `/posts?q=`; there is no separate search
+4. Empty states: `000 / No notes` and `000 / No match` panels.
+5. Legacy `/search?q=` redirects to `/posts?q=`; there is no separate search
    page.
 
 ### Article (`/posts/$slug`)
@@ -441,16 +468,19 @@ separate visual systems.
 2. H1 in page-title scale, max 18ch.
 3. Meta row: date, author, views, comments, AI-assisted tag, then audio player
    inline in the same mono metadata style; wraps naturally on narrow screens.
-4. Reading layout: at `min-width: 1121px` the rail leaves the page entirely and
+4. Reading layout: at `min-width: 1680px` the fixed rail stays visible in a
+   1640px shell (216px rail plus a 1404px content column). The article layout
+   is a 200px TOC rail, a 28px gap and a 1120px prose column; the meta row
+   keeps its path label. From 1121px to 1679px the rail leaves the page and
    becomes an overlay drawer, opened by a fixed 40px menu button at the
-   top-left. The meta row keeps only the path label. The article canvas is
-   1120px with a 200px TOC rail and a 28px gap; Chinese prose is 1120px at 19px
-   / 1.8 and English prose is 1040px at 18px / 1.75. MDX figures are 100% of
-   the prose measure, so text and instruments share identical edges. The
-   back-to-top control sits at the bottom of the sticky TOC rail on desktop;
-   below 1121px it is fixed at the bottom-right, aligned with the bottom-left
-   TOC trigger. Below 1121px the rail returns to the top bar and the reading
-   button disappears.
+   top-left; the meta row keeps only the path label and the same 200px TOC +
+   28px gap + 1120px prose column fills the 1404px canvas. Chinese prose is
+   1120px at 19px / 1.8 and English prose is 1040px at 18px / 1.75. MDX
+   figures are 100% of the prose measure, so text and instruments share
+   identical edges. The back-to-top control sits at the bottom of the sticky
+   TOC rail on desktop; below 1121px it is fixed at the bottom-right, aligned
+   with the bottom-left TOC trigger. Below 1121px the rail returns to the top
+   bar and the reading button disappears.
 5. Prose details: hairline code blocks with a hover/focus copy control, mint
    links, tables with hairline borders, figures with mono captions, and a
    hover/focus `#` section link on every H2.
@@ -470,86 +500,120 @@ separate visual systems.
 
 ### About (`/about`)
 
-1. Page head: kicker `Personnel file 001 / Profile`, H1 `About` in a solo
-   page-head grid.
-2. `01 Intro`: two-column copy on the left and a full-color portrait panel on
-   the right with `Max Zhang` / `Plate 01` caption.
-3. `02 Record`: facts list on the left (mono labels, ink values), experience
-   timeline on the right (period, role, company, note). Hairline rows.
-4. `03 Contact`: the site's contact panel — large statement, underlined email,
+1. Compact page head: kicker `Personnel file 001 / Details`, H1 `About`.
+2. `01 Details`: two-column copy on the left and a full-color portrait panel
+   on the right with `Max Zhang` / `Plate 01` caption. The copy runs longer
+   than a short bio: early years, the 2016 Shulian Yixin chapter with explicit
+   ownership, the Ruisheng Tianhe AI advertising platform, and the current
+   Tencent Kaiwu work. Cost reductions are stated in percent, not unit prices.
+3. `02 Evaluation`: an evaluation section with a short lede and a hairline
+   three-column method grid (reviewers, protocol, decision), followed by a
+   four-cell metric strip summarising the double-blind review: 10 reviewers
+   (5 designers + 5 video producers), hidden model and parameters, randomized
+   order, and the ship-rate and cost-per-usable-video outcomes. No charts or
+   decorative illustrations.
+4. `03 Record`: facts list on the left (mono labels, ink values), experience
+   timeline on the right (period, role, company, note). Hairline rows. The
+   Shulian Yixin entry states ownership explicitly.
+5. `04 Contact`: the site's contact panel — large statement, underlined email,
    status and short body on the right, with a GitHub link. Contact lives here
    and in the homepage hero CTA, not in a separate page.
 
 ### News (`/news`)
 
-1. Page head: kicker `News 003 / Daily sweep`, H1 `News` in a solo page-head
-   grid.
-2. `03 Latest dispatches`: `NewsFeed` section with a mono update/status label,
-   category filters (`All`, `Models`, `Tools`, `Embodied AI`, `Industry`) with
-   counts, and a hairline-divided list.
+1. Compact page head: kicker `News 003 / Daily sweep`, H1 `News`, and the mono
+   update/status label on the right.
+2. `NewsFeed` renders directly below with no second heading: category filters
+   (`All`, `Models`, `Tools`, `Embodied AI`, `Industry`) with counts and a
+   hairline-divided list.
 3. Each item: category tag, source, timestamp, external title link with a mint
    arrow (`rel="nofollow noopener noreferrer"`), and optional summary. Empty and
    unavailable states render inside the same section frame.
 
-### Taste (`/taste`)
+### Collection (`/taste`)
 
-A curated archive of the records and screens that shaped Max's taste. The
-artwork — sleeves, posters, cast portraits — is the only saturated color on the
-page; the Night Instrument frame stays monochrome around it.
+A curated collection of the records, screens and books that shaped Max's taste.
+The artwork — sleeves, posters, book covers, cast portraits — is the only
+saturated colour on the page; the Night Instrument frame stays monochrome
+around it.
 
-1. Page head: kicker `Archive 004 / Taste`, H1 `Taste` in a solo page-head
-   grid, followed by a one-line lede under the title (max 46ch, muted, 15.5px).
-2. Metrics row: `Records` (songs), `Screen` (films and series), `Plates`
-   (curated cast portraits), and `Span` (earliest–latest year).
-3. `Side A — Records`: section header index `A`, title `Records`, right label
-   `n tracks`. Grid `repeat(auto-fill, minmax(220px, 1fr))`; every tile
-   reserves a strip on its right for the disc reveal. Each tile is a sleeve: a
-   square stage (`aspect-ratio: 1 / 1`, `--ni-panel-2` mat, 1px hairline)
-   holding the uncropped album cover with `object-fit: contain`; behind the
-   sleeve, a black vinyl disc with hairline grooves and a mint centre label
-   slides out `34%` to the right on hover/focus-visible. Below: track title
-   (16–17px), artist · album · year in muted, and a mono footer with index
-   (`A-01`), duration, and comment count.
-4. `Side B — Screen`: section header index `B`, title `Screen`, right label
+1. Compact page head: kicker `Archive 004 / Collection` and H1 `Collection`.
+   No lede or tagline copy while the owner has not written one.
+2. Compact metrics row (`.ni-metrics--compact`): `Records` (albums), `Screen`
+   (films and series), `Books` (books), `Plates` (curated cast portraits), and
+   `Span` (earliest–latest year). Five equal columns; labels 9px mono, values
+   `clamp(18px, 1.8vw, 24px)`, row padding 10px, height around 72px. At 640px
+   and below it becomes four columns plus the `Span` cell on a second row
+   instead of collapsing into a tall single column.
+3. `A — Records`: section header index `A`, title `Records`, right label
+   `n albums`. Grid `repeat(auto-fill, minmax(220px, 1fr))`; every tile
+   reserves a strip on its right for the disc reveal. Each tile is an album
+   sleeve: a square stage (`aspect-ratio: 1 / 1`, `--ni-panel-2` mat, 1px
+   hairline) holding the uncropped album cover with `object-fit: contain`;
+   behind the sleeve, a black vinyl disc with hairline grooves and a mint
+   centre label slides out `34%` to the right on hover/focus-visible. Below:
+   album title (16–17px), artist · year in muted, and a mono footer with track
+   count and comment count. Songs live inside the album page, not on the shelf.
+4. `B — Screen`: section header index `B`, title `Screen`, right label
    `n titles`. Poster grid `repeat(auto-fill, minmax(210px, 1fr))`. Each poster
    is a 2 / 3 hairline frame with a mono format chip (`Film` / `Series`) top
    left and index (`B-01`) top right. On hover/focus a dark caption veil
    (always black, white mono text, mint cue) rises from the bottom listing the
-   first cast names and `View cast plates →`. Below: title, original title,
-   year · creator, comment count.
-5. Empty state: `000 / Archive empty` panel with a short line.
-6. Footer line: curator credit and the artwork credit
-   (`Artwork: Apple Music / Douban, shown for personal curation only`).
+   first cast names and `View cast plates →`. A title without cast plates (an
+   animated film, for example) lists its genres and uses `View details →`
+   instead. Below: title, original title, year · creator, comment count.
+5. `C — Books`: section header index `C`, title `Books`, right label
+   `n books`. Grid `repeat(auto-fill, minmax(190px, 1fr))`. Each tile is a
+   2 / 3 hairline mat (`--ni-panel-2`) holding the uncropped cover centred,
+   with index (`C-01`) top left. Below: title, author · year, and a mono
+   footer with page count and comment count. Hover/focus turns the frame and
+   title mint.
+6. Empty state: `000 / Archive empty` panel with a short line.
+7. Footer line: curator credit and the artwork credit (record covers from
+   Apple Music, screen posters from TMDB, book covers and cast portraits from
+   Douban; shown for personal curation only).
 
-### Taste detail (`/taste/$slug`)
+### Collection detail (`/taste/$slug`)
 
-Both kinds share a hairline back link (`← Taste`), a two-column spread
+All kinds share a hairline back link (`← Collection`), a two-column spread
 (`minmax(0, 0.92fr) minmax(0, 1fr)`, 28–56px gap; one column at 900px), a
-hairline meta table, a short first-person note, tag chips, prev/next rows, and
-the shared comment section at the bottom. Comments on taste works never trigger
-AI replies.
+hairline meta table, a short first-person note, tag chips, quote annotations on
+the text, prev/next rows limited to the work's own category, and the shared
+comment section at the bottom. Comments on taste works, quotes and cast plate
+threads never trigger AI replies.
 
-**Record (`kind: music`)**
+Text inside the notes column (`.ni-taste-quotable`) supports the article quote
+interaction: selecting text shows the `Quote & comment` trigger, posted quotes
+are highlighted through the `ni-comment-quote` CSS Custom Highlight, and
+clicking a highlight opens the annotation popover.
+
+**Record (`kind: music`)** — one album per page
 
 1. Left stage: the album sleeve at up to 460px with a vinyl disc half exposed at
    rest to its right; an audio strip below holds a 44px square play/pause
-   button, a 2px progress track (`--ni-mint` fill, `--ni-line-2` track), and
-   mono `0:00 / 0:30` time. The 30-second preview clip is stored locally.
+   button, the cued track title, a 2px progress track (`--ni-mint` fill,
+   `--ni-line-2` track), and mono `0:00 / 0:30` time. Preview clips are stored
+   locally, one per track.
 2. While audio plays the disc turns at 12s per revolution and the sleeve stays
    still; pausing stops the disc at its current angle.
-3. Right column: kicker `Side A · Track 07 / 2007`, H1 song title (page-title
-   scale), artist and album line, the note paragraph, an optional lyric line in
-   a 2px mint left-rule blockquote, then a `Liner notes` hairline table
-   (artist, album, year, track, duration, genre) and tag chips.
+3. Right column: kicker `Album / 2007`, H1 album title (page-title scale),
+   artist line, the album note paragraph, a `Liner notes` hairline table
+   (artist, year, track count, genre) and tag chips.
+4. `01 Tracks`: section title `Tracks`, right label `n tracks`. Each row is a
+   4-column grid: track number (mono), title with optional lyric excerpt
+   (2px mint left rule) and note, mono duration, and a 36px play button. A row
+   with a preview toggles its own clip in the stage player; the active row's
+   number and title turn mint. Rows without a preview keep an empty slot.
 
 **Screen (`kind: screen`)**
 
 1. Left: the poster at up to 400px in a 2 / 3 hairline frame with a mono index
    plate beneath it (`B-03 · Series`).
-2. Right: kicker `Side B · Series / 2011 / United States`, H1 title, original
+2. Right: kicker `Series / 2011 / United States`, H1 title, original
    title in mono uppercase, the note paragraph, and a `Title card` hairline
    table (creator, genres, country, seasons / episodes or runtime, year). No
-   external rating is shown; this is a personal canon, not a review.
+   external rating is shown; this is a personal canon, not a review. A title
+   with no cast plates skips step 3 entirely.
 3. `01 Cast plates`: section title `Cast`, right label `n people / m plates`.
    Grid `repeat(auto-fill, minmax(168px, 1fr))`; 4 / 5 portrait frames with a
    1px hairline. Each plate is a button holding the curated portrait, mono
@@ -558,42 +622,73 @@ AI replies.
 4. Cast viewer: a portal dialog with a dim backdrop, photo left (max 76vh) and
    instrument rail right: `Plate 01 / 02`, actor name, role, the member's
    chosen note, photo credit, a thumbnail strip of that actor's selected
-   photos, and prev/next. ESC closes, ←/→ move through the actor's photos, body
-   scroll locks, and focus returns to the triggering plate. At 700px and below
-   it becomes a bottom sheet (photo on top, rail below).
-5. Prev/next rows at the bottom cycle through every work in the archive.
+   photos, prev/next, and the member's own comment thread (compact shared
+   comment UI, slug `taste:<slug>:cast:<memberId>`). While focus is in a
+   comment field the viewer hotkeys (Esc, ←/→) are suspended. ESC closes, ←/→
+   move through the actor's photos, body scroll locks, and focus returns to the
+   triggering plate. At 700px and below it becomes a bottom sheet (photo on top,
+   rail below).
+5. Prev/next rows at the bottom stay inside the same category: albums wrap
+   through albums, screen works wrap through screen works and books wrap
+   through books; a category with a single work shows no rows.
+
+**Book (`kind: book`)**
+
+1. Left: the cover in a 2 / 3 hairline mat up to 360px, a mono index plate
+   beneath it (`C-02 · Book`), and the cover credit.
+2. Right: kicker `Book / 2017`, H1 title, the original-language title in mono
+   uppercase when it differs, author line, note paragraph, and a `Colophon`
+   hairline table (author, published, publisher, pages) plus tag chips. There
+   is no separate numbered section below the spread; comments start after the
+   prev/next rows.
 
 ### Redirects
 
 Legacy `/photos` and `/photos/<slug>` URLs 302 to `/taste`. The photo upload
 admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
 
-### Long Table (`/chat`)
+### Round Table (`/chat`)
 
-- Full-height app page inside the shell; no footer.
-- Lobby: guest list (14 distilled minds) with field filters, curated tables,
-  selection tray, and a mint `Start talking` button. A 1px hairline and a
-  monogram identify each guest; selected cards use a mint border and
-  `--ni-mint-dim` surface.
-- Header: live dot, table date, round count, title `The Long Table` (localized),
-  subtitle, status pill, and a menu for changing/clearing the table.
-- Table strip: selected guests as compact numbered hairlines; the current
-  speaker's monogram is mint.
-- Body: local-only message thread. User messages align right with a mint-dim
+- A normal shell page with footer; no lobby and no guest picking. All twenty
+  guests are seated from the start and the page is opened directly.
+- Compact page head: kicker `Channel 005 / Round Table`, H1 `Round Table`,
+  right-side meta with `20 at the table`, quota `used / 100`, status dot, and a
+  small clear-conversation menu. A round costs one credit regardless of how
+  many guests reply.
+- Layout: on desktop a two-column grid `minmax(0, 0.95fr) minmax(0, 1.05fr)`;
+  the left stage is sticky at `top: 24px` with a maximum height of `68vh`; the
+  right talk column is `calc(100dvh - 220px)` (min 520px) with an internally
+  scrolling thread and the composer docked at its bottom. At 1120px and below
+  the columns stack, the stage becomes a shorter band (max 320px), and the
+  composer stays sticky to the bottom of the viewport.
+- Stage 3D (Three.js, dynamically imported): a dark circular table with a
+  hairline rim, twenty seat posts around the rim, each carrying an HTML mono
+  monogram plate projected from the 3D seat positions. The active speaker's
+  plate enlarges to a mint-outlined name pill and the seat glows mint; pointer
+  movement produces a restrained camera parallax (fine pointers only). The
+  renderer uses device pixel ratio capped at 2, pauses when offscreen or hidden,
+  and re-reads the Day/Night tokens on theme change.
+- Stage 2D fallback (SSR, no-WebGL, failed dynamic import, and
+  `prefers-reduced-motion: reduce`): a CSS hairline ellipse with the same
+  twenty monogram plates positioned around it and the same active highlight.
+  Both stages expose the active speaker through text as well: the strip under
+  the stage reads `Round · Name, Field` while someone speaks and the roster
+  count when idle.
+- Thread: local-only messages. User messages align right with a mint-dim
   surface; guest messages align left with a panel surface and a mono name/field
-  header. The streaming guest uses typing dots or a mint caret.
-- Composer docked at the bottom: textarea, mint send button, keyboard hint,
-  character count.
-- Empty state: `Table · date`, one short line, three starter questions, and
-  privacy labels.
-- Group chat runs guests in selection order, one after another. A round is one
-  user message plus one reply from each guest; the table seats at most three.
+  header; the streaming guest uses typing dots or a mint caret. While the host
+  picks a speaker the pending bubble reads `Taking the question…`.
+- Empty state: one short line, three starter questions that span product,
+  evaluation and leverage, and privacy labels.
+- Composer: textarea, mint send button, keyboard hint, character count.
 - Every guest is an AI perspective distilled from public material, not the
-  person.
-- Security/limits are visible, not hidden: the header (and the mobile table
-  strip) shows `Quota used / 100`; the lobby tray shows `N credits per round`
-  (one per guest); `BUSY`, `SERVICE_BUSY`, `DAILY_LIMIT`, and
-  `SERVICE_DAILY_LIMIT` use the existing amber notice or the red limit state.
+  person. The host picks one responder on the first round (or a random guest
+  when the topic is unclear) and at most two on later rounds; a second
+  responder sees the first reply and is instructed to add or disagree, not
+  repeat. Named guests take priority.
+- Security/limits stay visible: the masthead shows quota `used / 100`;
+  `BUSY`, `SERVICE_BUSY`, `DAILY_LIMIT`, and `SERVICE_DAILY_LIMIT` use the
+  existing amber notice or the red limit state.
 
 ### 404
 
@@ -616,12 +711,17 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
 - Bars draw from 0 to their width once on first paint, 500ms, ease-out.
 - No scroll parallax, scroll-jacking, particles, or looping background
   animation. The portrait offset is pointer-reactive only.
-- Taste archive: on hover/focus a sleeve's vinyl disc slides out `34%` to the
+- Collection: on hover/focus a sleeve's vinyl disc slides out `34%` to the
   right over 0.7s `cubic-bezier(0.16, 1, 0.3, 1)`; while a 30-second preview
   plays, the disc turns at 12s per revolution and stops on pause. Poster
   caption veils rise 8px and fade in over 0.35s; cast portraits scale 1.02 and
   turn their hairline mint over 0.45s. Detail spreads enter once with a 10px
   rise and fade, cast plates staggered 40ms apart.
+- Round Table stage: the camera follows the pointer within a ±0.35 x / ±0.2 y
+  range with easing; the active seat lifts its plate and turns its rim mint
+  over 0.35s. Rendering stops when the stage leaves the viewport or the tab is
+  hidden. Under `prefers-reduced-motion: reduce` the 2D fallback renders and
+  nothing animates.
 - Under `prefers-reduced-motion: reduce`, all transforms and reveals are
   disabled, hero spotlight/echo/sheen layers are hidden, taste discs stay
   hidden and still, and content is fully visible immediately.
@@ -655,34 +755,38 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
 - Every primary control is at least 44×44px; text inputs and textareas are at
   least 16px to prevent iOS zoom.
 - Composer, menu, and back-to-top respect `env(safe-area-inset-bottom/top)`.
-- The night banquet page subtracts the measured rail height from `100dvh`, so
-  the page itself never scrolls and the composer stays visible.
+- The Round Table page stacks its stage above the thread, keeps the stage
+  band at most 320px tall, and pins the composer to the bottom with
+  `env(safe-area-inset-bottom)` while the thread scrolls with the page.
 - Wide-screen back-to-top aligns to the content column, not the viewport edge.
 
 ---
 
 ## 11. Implementation Map
 
-| Concern                 | File                                                                          |
-| ----------------------- | ----------------------------------------------------------------------------- |
-| Tokens, shell, homepage | `apps/web/src/styles/instrument.css`                                          |
-| Inner-page primitives   | `apps/web/src/styles/instrument-pages.css`                                    |
-| Theme boot + toggle     | `apps/web/src/shared/components/night/theme.ts`                               |
-| Language boot + choice  | `apps/web/src/shared/components/night/locale.ts`                              |
-| Rail                    | `apps/web/src/shared/components/night/night-rail.tsx`                         |
-| Meta row                | `apps/web/src/shared/components/night/night-meta.tsx`                         |
-| Shell + footer          | `apps/web/src/shared/components/night/night-shell.tsx`                        |
-| Homepage hero           | `apps/web/src/features/home/components/night-home.tsx`                        |
-| Homepage selected notes | `apps/web/src/features/home/components/featured-notes.tsx`                    |
-| Notes index             | `apps/web/src/features/posts/components/posts-client.tsx`                     |
-| Article                 | `apps/web/src/features/posts/components/post-page.tsx`                        |
-| AI news                 | `apps/web/src/features/news/components/news-feed.tsx` + `news-page.tsx`       |
-| MDX article components  | `apps/web/src/shared/components/mdx/` + `src/styles/mdx.css`                  |
-| Article figures         | `apps/web/src/shared/components/mdx/article-figures/` + `article-figures.css` |
-| About                   | `apps/web/src/features/about/components/about-page.tsx`                       |
-| Taste                   | `apps/web/src/features/taste/components/` + `src/styles/instrument-pages.css` |
-| Long Table              | `apps/web/src/features/chat/components/chat-interface.tsx`                    |
-| 404                     | `apps/web/src/shared/components/not-found.tsx`                                |
+| Concern                         | File                                                                                   |
+| ------------------------------- | -------------------------------------------------------------------------------------- |
+| Tokens, shell, homepage         | `apps/web/src/styles/instrument.css`                                                   |
+| Inner-page primitives           | `apps/web/src/styles/instrument-pages.css`                                             |
+| Theme boot + toggle             | `apps/web/src/shared/components/night/theme.ts`                                        |
+| Language boot + choice          | `apps/web/src/shared/components/night/locale.ts`                                       |
+| Rail                            | `apps/web/src/shared/components/night/night-rail.tsx`                                  |
+| Meta row                        | `apps/web/src/shared/components/night/night-meta.tsx`                                  |
+| Shell + footer                  | `apps/web/src/shared/components/night/night-shell.tsx`                                 |
+| Homepage hero                   | `apps/web/src/features/home/components/night-home.tsx`                                 |
+| Homepage selected notes         | `apps/web/src/features/home/components/featured-notes.tsx`                             |
+| Homepage news/collection/invite | `apps/web/src/features/home/components/`                                               |
+| Round Table stage               | `apps/web/src/features/chat/components/round-table-stage.tsx` + `round-table-scene.ts` |
+| Notes index                     | `apps/web/src/features/posts/components/posts-client.tsx`                              |
+| Article                         | `apps/web/src/features/posts/components/post-page.tsx`                                 |
+| AI news                         | `apps/web/src/features/news/components/news-feed.tsx` + `news-page.tsx`                |
+| MDX article components          | `apps/web/src/shared/components/mdx/` + `src/styles/mdx.css`                           |
+| Article figures                 | `apps/web/src/shared/components/mdx/article-figures/` + `article-figures.css`          |
+| About                           | `apps/web/src/features/about/components/about-page.tsx`                                |
+| Taste                           | `apps/web/src/features/taste/components/` + `src/styles/instrument-pages.css`          |
+| Round Table                     | `apps/web/src/features/chat/components/chat-interface.tsx`                             |
+| Compact page head               | `apps/web/src/styles/instrument-pages.css` + page components                           |
+| 404                             | `apps/web/src/shared/components/not-found.tsx`                                         |
 
 ### Rules for changes
 

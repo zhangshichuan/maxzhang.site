@@ -24,10 +24,15 @@ export const Route = createFileRoute('/_en/taste/$slug')({
         ? (getMessage('en', work.format === 'series' ? 'TastePage.format.series' : 'TastePage.format.film') ??
           (work.format === 'series' ? 'Series' : 'Film'))
         : ''
-    const section = work.kind === 'music' ? tr(work.artist) : `${formatLabel} · ${work.year}`
+    const section =
+      work.kind === 'music' ? tr(work.artist) : work.kind === 'book' ? tr(work.author) : `${formatLabel} · ${work.year}`
     const keywords = [
       title,
-      ...(work.kind === 'music' ? [tr(work.artist), tr(work.album)] : [work.originalTitle, tr(work.creator)]),
+      ...(work.kind === 'music'
+        ? [tr(work.artist), ...work.tracks.map((track) => tr(track.title))]
+        : work.kind === 'book'
+          ? [tr(work.author), ...(work.originalTitle ? [work.originalTitle] : [])]
+          : [work.originalTitle, tr(work.creator)]),
       ...work.tags.map((tag) => tr(tag)),
     ]
     return buildSeoHead({

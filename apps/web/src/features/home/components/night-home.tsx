@@ -144,7 +144,7 @@ export function NightHome() {
 
       <aside className="ni-personnel" aria-label={personnel.name}>
         <div className="ni-personnel-photo">
-          <img src={Avatar} alt={personnel.name} width={952} height={952} />
+          <img src={Avatar} alt={personnel.name} width={800} height={800} />
           <div className="ni-personnel-top ni-mono">
             <span>
               <b aria-hidden="true">●</b> {personnel.live}

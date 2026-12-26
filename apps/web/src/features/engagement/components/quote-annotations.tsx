@@ -16,6 +16,8 @@ import { QuotePopover } from './quote-popover'
 interface QuoteAnnotationsProps {
   slug: string
   locale: string
+  /** Container whose text carries quote annotations; defaults to article prose. */
+  rootSelector?: string
 }
 
 interface AnnotationRange {
@@ -97,7 +99,7 @@ function pointToProseOffset(index: ProseIndex, x: number, y: number): number | n
   return start === undefined ? null : start + offset
 }
 
-export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
+export function QuoteAnnotations({ slug, locale, rootSelector = '.ni-prose' }: QuoteAnnotationsProps) {
   const [comments, setComments] = useState<CommentWithReplies[]>([])
   const [active, setActive] = useState<ActiveAnnotation | null>(null)
   const rangesRef = useRef<AnnotationRange[]>([])
@@ -205,7 +207,7 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
   }, [active])
 
   const rebuildRanges = useCallback(() => {
-    const prose = document.querySelector<HTMLElement>('.ni-prose')
+    const prose = document.querySelector<HTMLElement>(rootSelector)
     if (!prose) {
       rangesRef.current = []
       indexRef.current = null
@@ -234,14 +236,14 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
       activeRef.current = null
       setActive(null)
     }
-  }, [comments])
+  }, [comments, rootSelector])
 
   useEffect(() => {
     rebuildRanges()
   }, [rebuildRanges])
 
   useEffect(() => {
-    const prose = document.querySelector<HTMLElement>('.ni-prose')
+    const prose = document.querySelector<HTMLElement>(rootSelector)
     if (!prose) return
 
     let frame = 0
@@ -266,7 +268,7 @@ export function QuoteAnnotations({ slug, locale }: QuoteAnnotationsProps) {
       window.removeEventListener('resize', onResize)
       highlightRegistry()?.delete(HIGHLIGHT_NAME)
     }
-  }, [close, isEngaged, rebuildRanges])
+  }, [close, isEngaged, rebuildRanges, rootSelector])
 
   const findHit = useCallback((x: number, y: number): { annotation: AnnotationRange; rect: DOMRect } | null => {
     const index = indexRef.current

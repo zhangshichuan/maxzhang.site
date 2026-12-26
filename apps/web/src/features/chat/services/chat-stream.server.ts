@@ -1,21 +1,21 @@
 /**
- * 夜宴流式传输服务
+ * 圆桌流式传输服务
  *
- * 处理群聊消息的流式传输，包括频率限制、额度、并发、指纹验证、宾客校验
- * 和上游调用。上游（apps/services/chat）返回的是夜宴事件流
+ * 处理圆桌消息的流式传输，包括频率限制、额度、并发、指纹验证和上游调用。
+ * 上游（apps/services/chat）负责自动选人并返回事件流
  * （guest_start / delta / guest_end / done / error），这里在服务端解析
  * data: 行并逐条转发。
  *
  * 安全分层：
  * 1. 指纹必须来自一次真实访问（viewLog）。
  * 2. 同一指纹同时只能有一条流；同一 IP 最多三条并发流。
- * 3. 每小时最多 30 次请求；每天额度按「宾客数」扣点（单聊 1 点、三人桌 3 点）。
+ * 3. 每小时最多 30 次请求；每天 100 点额度，每轮固定扣 1 点。
  * 4. 消息长度与历史总长度有上限，避免用超长上下文抬高成本。
  */
 
 import { prisma } from '@/src/server/db'
 import { getRequestIP } from '@tanstack/react-start/server'
-import { isGuestId, MAX_TABLE_GUESTS, type GuestId } from '@/src/features/chat/model/guests'
+import { isGuestId } from '@/src/features/chat/model/guests'
 import type { ChatWireMessage } from '@/src/features/chat/model/message'
 
 // 小时请求限制内存存储：指纹 -> { 计数, 重置时间 }
@@ -34,7 +34,7 @@ const inFlightIps = new Map<string, number>()
 const RATE_LIMIT = 30
 // 频率限制时间窗口：1小时（毫秒）
 const RATE_WINDOW = 60 * 60 * 1000
-// 每日额度：每个指纹/每个 IP 每天 100 点；单聊 1 点，群聊按宾客数扣点
+// 每日额度：每个指纹/每个 IP 每天 100 点；每轮固定扣 1 点
 const configuredDailyCredits = Number(process.env.CHAT_DAILY_CREDITS ?? 100)
 let dailyCreditLimit =
   Number.isFinite(configuredDailyCredits) && configuredDailyCredits > 0 ? configuredDailyCredits : 100
@@ -43,13 +43,12 @@ const MAX_IN_FLIGHT_PER_FINGERPRINT = 1
 const MAX_IN_FLIGHT_PER_IP = 3
 // 最大用户消息长度：2000 字符
 const MAX_MESSAGE_LENGTH = 2000
-// 历史条数上限：200 条；真正卡成本的是下面的总字符数
-const MAX_HISTORY_LENGTH = 200
-// 单条 assistant 消息上限：20k 字符
-const MAX_ASSISTANT_LENGTH = 20_000
-// 历史总长度上限：60k 字符。群聊每位宾客都会收到同一份历史，
-// 再长就会让一轮的输入成本迅速放大。
-const MAX_TOTAL_LENGTH = 60_000
+// 历史条数上限：120 条，与 Go 服务保持一致；真正卡成本的是下面的总字符数
+const MAX_HISTORY_LENGTH = 120
+// 单条 assistant 消息上限：4000 字符
+const MAX_ASSISTANT_LENGTH = 4000
+// 历史总长度上限：30k 字符；再长主持人路由和宾客回复的输入成本都会放大。
+const MAX_TOTAL_LENGTH = 30_000
 // 上游聊天服务地址：容器内由 docker-compose 注入，本地开发默认 localhost
 const CHAT_BASE_URL = process.env.CHAT_BASE_URL ?? 'http://localhost:9000'
 
@@ -129,16 +128,6 @@ const getClientIp = () => {
   }
 }
 
-function validGuests(guests: unknown): guests is GuestId[] {
-  if (!Array.isArray(guests) || guests.length === 0 || guests.length > MAX_TABLE_GUESTS) return false
-  const seen = new Set<string>()
-  for (const id of guests) {
-    if (typeof id !== 'string' || !isGuestId(id) || seen.has(id)) return false
-    seen.add(id)
-  }
-  return true
-}
-
 function acquireInFlight(fingerprint: string, ip: string): boolean {
   const fingerprintCount = inFlightFingerprints.get(fingerprint) ?? 0
   if (fingerprintCount >= MAX_IN_FLIGHT_PER_FINGERPRINT) return false
@@ -162,16 +151,14 @@ function releaseInFlight(fingerprint: string, ip: string) {
 /**
  * 流式聊天处理函数
  *
- * @param messages - 完整消息历史（用户 + 桌边宾客）
+ * @param messages - 完整消息历史（用户 + 任意圆桌宾客）
  * @param fingerprint - 浏览器指纹，用于识别、限流和额度
- * @param guests - 本桌宾客，顺序即发言顺序（1–3 位）
  * @param clientIp - 测试可注入的客户端 IP
- * @returns 夜宴事件块异步生成器（每块是一行 JSON）或包含错误码的错误对象
+ * @returns 圆桌事件块异步生成器（每块是一行 JSON）或包含错误码的错误对象
  */
 export async function streamChat(
   messages: ChatWireMessage[],
   fingerprint: string,
-  guests: GuestId[],
   clientIp?: string,
 ): Promise<AsyncGenerator<string> | { error: ChatErrorCode }> {
   cleanupExpired()
@@ -179,10 +166,6 @@ export async function streamChat(
 
   if (!fingerprint) {
     return { error: 'INVALID_FINGERPRINT' }
-  }
-
-  if (!validGuests(guests)) {
-    return { error: 'INVALID_GUEST' }
   }
 
   const viewLog = await prisma.viewLog.findFirst({
@@ -228,11 +211,11 @@ export async function streamChat(
     const today = localDateKey()
     const dailyRecord = dailyLimitMap.get(fingerprint)
     const usedCredits = dailyRecord && dailyRecord.date === today ? dailyRecord.count : 0
-    if (usedCredits + guests.length > dailyCreditLimit) return fail('DAILY_LIMIT')
+    if (usedCredits + 1 > dailyCreditLimit) return fail('DAILY_LIMIT')
 
     const ipDailyRecord = ipDailyLimitMap.get(ip)
     const ipUsedCredits = ipDailyRecord && ipDailyRecord.date === today ? ipDailyRecord.count : 0
-    if (ipUsedCredits + guests.length > dailyCreditLimit) return fail('DAILY_LIMIT')
+    if (ipUsedCredits + 1 > dailyCreditLimit) return fail('DAILY_LIMIT')
 
     if (!Array.isArray(messages) || messages.length === 0 || messages.length > MAX_HISTORY_LENGTH) {
       return fail('INVALID_MESSAGE')
@@ -251,7 +234,7 @@ export async function streamChat(
         return fail('INVALID_MESSAGE')
       }
       if (message.role === 'assistant') {
-        if (typeof message.guest !== 'string' || !isGuestId(message.guest) || !guests.includes(message.guest)) {
+        if (typeof message.guest !== 'string' || !isGuestId(message.guest)) {
           return fail('INVALID_MESSAGE')
         }
         if (message.content.length > MAX_ASSISTANT_LENGTH) {
@@ -276,7 +259,6 @@ export async function streamChat(
           content: message.content.trim(),
           ...(message.role === 'assistant' ? { guest: message.guest } : {}),
         })),
-        guests,
       }),
       signal: AbortSignal.timeout(180 * 1000),
     })
@@ -304,16 +286,16 @@ export async function streamChat(
       return fail('UPSTREAM_ERROR')
     }
 
-    // 上游真正接受后才扣点：单聊 1 点，群聊每位宾客 1 点。
+    // 上游真正接受后才扣点：每轮固定 1 点，不论这一轮几位宾客接话。
     // 这样 SERVICE_BUSY / 上游故障不会白吃用户的每日额度。
     // 用当前 map 值而不是请求开始时的快照，避免同 IP 并发时互相覆盖。
     const currentDaily = dailyLimitMap.get(fingerprint)
     const currentDailyCount = currentDaily?.date === today ? currentDaily.count : 0
-    dailyLimitMap.set(fingerprint, { count: currentDailyCount + guests.length, date: today })
+    dailyLimitMap.set(fingerprint, { count: currentDailyCount + 1, date: today })
 
     const currentIpDaily = ipDailyLimitMap.get(ip)
     const currentIpDailyCount = currentIpDaily?.date === today ? currentIpDaily.count : 0
-    ipDailyLimitMap.set(ip, { count: currentIpDailyCount + guests.length, date: today })
+    ipDailyLimitMap.set(ip, { count: currentIpDailyCount + 1, date: today })
 
     return (async function* () {
       const reader = body.getReader()

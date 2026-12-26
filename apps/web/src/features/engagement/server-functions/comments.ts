@@ -8,6 +8,7 @@ import {
 import { engagementRules, type QuoteAnchorInput } from '@/src/features/engagement/services/comment-validation'
 import { addComment as addCommentService } from '@/src/features/engagement/services/comments.server'
 import type { AddCommentResult } from '@/src/features/engagement/services/comments.server'
+import { scheduleModerationProcessing } from '@/src/features/engagement/services/moderation.server'
 
 /**
  * 评论相关 Server Actions
@@ -23,7 +24,12 @@ export const getCommentCount = createServerFn({ method: 'GET' })
 
 export const getComments = createServerFn({ method: 'GET' })
   .validator((data: { slug: string }) => data)
-  .handler(async ({ data }): Promise<CommentWithReplies[]> => getCommentsQuery(data.slug))
+  .handler(async ({ data }): Promise<CommentWithReplies[]> => {
+    const comments = await getCommentsQuery(data.slug)
+    // 打开评论区时顺手唤醒审核队列，进程重启后遗留的任务也能继续处理。
+    scheduleModerationProcessing()
+    return comments
+  })
 
 /**
  * 返回当前用户针对某篇文章剩余的评论配额。

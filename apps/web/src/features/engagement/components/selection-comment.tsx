@@ -15,6 +15,10 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties } from 're
 interface SelectionCommentProps {
   slug: string
   locale: string
+  /** Container whose text can be selected for quotes; defaults to article prose. */
+  rootSelector?: string
+  /** Whether posted quotes trigger an AI reply (off for the taste archive). */
+  aiReplies?: boolean
 }
 
 interface SelectionAnchor {
@@ -37,7 +41,12 @@ function boundQuote(value: string) {
   return trimmed.length > MAX_QUOTE_LENGTH ? `${trimmed.slice(0, MAX_QUOTE_LENGTH - 1)}…` : trimmed
 }
 
-export function SelectionComment({ slug, locale }: SelectionCommentProps) {
+export function SelectionComment({
+  slug,
+  locale,
+  rootSelector = '.ni-prose',
+  aiReplies = true,
+}: SelectionCommentProps) {
   const t = useTranslations('Comment')
   const [selected, setSelected] = useState<SelectionAnchor | null>(null)
   const [isComposing, setIsComposing] = useState(false)
@@ -60,7 +69,7 @@ export function SelectionComment({ slug, locale }: SelectionCommentProps) {
       }
 
       const range = selection.getRangeAt(0)
-      const prose = document.querySelector<HTMLElement>('.ni-prose')
+      const prose = document.querySelector<HTMLElement>(rootSelector)
       if (!prose || !prose.contains(range.commonAncestorContainer)) {
         setSelected(null)
         return
@@ -97,7 +106,7 @@ export function SelectionComment({ slug, locale }: SelectionCommentProps) {
         panelStyle: quotePanelStyle(rect, true),
       })
     })
-  }, [isComposing])
+  }, [isComposing, rootSelector])
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -254,7 +263,7 @@ export function SelectionComment({ slug, locale }: SelectionCommentProps) {
             <blockquote className="selection-comment-quote">
               <span className="selection-comment-quote-text">{selected.text.replace(/\s*\n+\s*/g, ' ')}</span>
             </blockquote>
-            <p className="selection-comment-hint">{t('aiHint')}</p>
+            {aiReplies && <p className="selection-comment-hint">{t('aiHint')}</p>}
           </div>
 
           <div className="selection-comment-editor">

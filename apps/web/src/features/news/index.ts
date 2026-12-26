@@ -1,5 +1,5 @@
 export { NewsFeed, NewsPage } from './components'
 export type { NewsFeedProps } from './components'
 export type { NewsCategory, NewsFeed as NewsFeedData, NewsItem, NewsLocale } from './model'
-export { NEWS_CATEGORIES, emptyNewsFeed, isNewsCategory, normalizeNewsFeed } from './model'
+export { NEWS_CATEGORIES, emptyNewsFeed, formatNewsTimestamp, isNewsCategory, normalizeNewsFeed } from './model'
 export { getHomeNewsFn } from './server-functions'

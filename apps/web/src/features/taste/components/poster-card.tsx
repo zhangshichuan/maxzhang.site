@@ -15,6 +15,8 @@ export function PosterCard({ work, label, commentCount }: PosterCardProps) {
   const country = localized(work.country, locale)
   const formatLabel = t(work.format === 'series' ? 'format.series' : 'format.film')
   const castNames = work.cast.slice(0, 3).map((member) => localized(member.name, locale))
+  const hasCast = work.cast.length > 0
+  const genreNames = work.genres.slice(0, 3).map((genre) => localized(genre, locale))
 
   return (
     <Link href={tasteHref(work.slug)} className="ni-poster">
@@ -25,8 +27,8 @@ export function PosterCard({ work, label, commentCount }: PosterCardProps) {
           {label}
         </span>
         <span className="ni-poster-veil" aria-hidden="true">
-          <span className="ni-poster-cast ni-mono">{castNames.join(' / ')}</span>
-          <span className="ni-poster-cta ni-mono">{t('castCue')} →</span>
+          <span className="ni-poster-cast ni-mono">{(hasCast ? castNames : genreNames).join(' / ')}</span>
+          <span className="ni-poster-cta ni-mono">{hasCast ? t('castCue') : t('detailCue')} →</span>
         </span>
       </span>
       <span className="ni-poster-title">{title}</span>
@@ -36,7 +38,7 @@ export function PosterCard({ work, label, commentCount }: PosterCardProps) {
       </span>
       <span className="ni-poster-foot ni-mono">
         <span>{formatLabel}</span>
-        <span>{t('commentsCount', { count: commentCount })}</span>
+        <span>{t(commentCount === 1 ? 'commentsCountOne' : 'commentsCount', { count: commentCount })}</span>
       </span>
     </Link>
   )

@@ -1,10 +1,26 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { FingerprintRegistrar } from '@/src/features/engagement'
-import { FeaturedNotes, NightHome, getFeaturedPostsFn } from '@/src/features/home'
+import {
+  FeaturedNotes,
+  HomeCollection,
+  HomeNews,
+  HomeRoundTable,
+  NightHome,
+  getFeaturedPostsFn,
+} from '@/src/features/home'
+import { getHomeNewsFn } from '@/src/features/news'
+import { getCollectionPreviewFn } from '@/src/features/taste'
 import { pageSeoHead, personJsonLd, websiteJsonLd } from '@/src/i18n/seo'
 
 export const Route = createFileRoute('/zh/')({
-  loader: ({ context }) => getFeaturedPostsFn({ data: { locale: context.locale } }),
+  loader: ({ context }) => {
+    const locale = context.locale
+    return Promise.all([
+      getFeaturedPostsFn({ data: { locale } }),
+      getHomeNewsFn({ data: { locale } }),
+      getCollectionPreviewFn({ data: { locale } }),
+    ]).then(([posts, feed, collection]) => ({ posts, news: feed.items, collection }))
+  },
   head: () =>
     pageSeoHead({
       locale: 'zh',
@@ -17,12 +33,15 @@ export const Route = createFileRoute('/zh/')({
 })
 
 function HomeComponent() {
-  const featured = Route.useLoaderData()
+  const { posts, news, collection } = Route.useLoaderData()
   return (
     <>
       <FingerprintRegistrar />
       <NightHome />
-      <FeaturedNotes posts={featured} />
+      <FeaturedNotes posts={posts} />
+      <HomeNews items={news} />
+      <HomeCollection items={collection} />
+      <HomeRoundTable />
     </>
   )
 }

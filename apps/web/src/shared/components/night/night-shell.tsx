@@ -9,7 +9,7 @@ import { NightFooter } from './night-footer'
 import { NightMeta } from './night-meta'
 import { NightRail } from './night-rail'
 
-type ShellVariant = 'page' | 'chat' | 'auth'
+type ShellVariant = 'page' | 'auth'
 
 /**
  * Night Instrument page frame: fixed rail, meta row, content column.
@@ -31,15 +31,17 @@ export function NightShell({ children, variant = 'page' }: { children: ReactNode
   }, [pathname])
 
   useEffect(() => {
-    const narrow = window.matchMedia('(max-width: 1120px)')
-    const closeOnNarrow = () => {
-      if (narrow.matches) setRailOpen(false)
+    // The drawer exists only between 1121px and 1679px on article pages; close
+    // it when the viewport leaves that range so the article never stays inert.
+    const compact = window.matchMedia('(max-width: 1120px), (min-width: 1680px)')
+    const closeOnCompact = () => {
+      if (compact.matches) setRailOpen(false)
     }
-    narrow.addEventListener('change', closeOnNarrow)
-    window.addEventListener('resize', closeOnNarrow)
+    compact.addEventListener('change', closeOnCompact)
+    window.addEventListener('resize', closeOnCompact)
     return () => {
-      narrow.removeEventListener('change', closeOnNarrow)
-      window.removeEventListener('resize', closeOnNarrow)
+      compact.removeEventListener('change', closeOnCompact)
+      window.removeEventListener('resize', closeOnCompact)
     }
   }, [])
 
@@ -105,15 +107,8 @@ export function NightShell({ children, variant = 'page' }: { children: ReactNode
           onClick={closeRail}
         />
         <NightRail onNavigate={() => setRailOpen(false)} onClose={closeRail} />
-        <main
-          className={cn('ni-main', variant === 'chat' && 'ni-main--chat')}
-          id="ni-content"
-          tabIndex={-1}
-          inert={railOpen}
-        >
-          <div
-            className={cn('ni-inner', variant === 'chat' && 'ni-inner--chat', variant === 'auth' && 'ni-inner--auth')}
-          >
+        <main className="ni-main" id="ni-content" tabIndex={-1} inert={railOpen}>
+          <div className={cn('ni-inner', variant === 'auth' && 'ni-inner--auth')}>
             <NightMeta />
             {children}
             {variant === 'page' ? <NightFooter /> : null}

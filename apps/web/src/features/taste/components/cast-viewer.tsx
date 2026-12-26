@@ -1,17 +1,19 @@
+import { Comment } from '@/src/features/engagement'
 import { ChevronLeft, ChevronRight, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useLocale, useTranslations } from '@/src/i18n/client'
 import { cn } from '@/src/shared/utils'
-import { localized, padTwo, type TasteCastMember } from '../model'
+import { localized, padTwo, tasteCastCommentSlug, type TasteCastMember } from '../model'
 
 interface CastViewerProps {
   member: TasteCastMember
+  workSlug: string
   onClose: () => void
 }
 
-/** Plate viewer for one cast member: arrow keys flip plates, Esc closes. */
-export function CastViewer({ member, onClose }: CastViewerProps) {
+/** Plate viewer for one cast member: arrow keys flip plates, Esc closes, comments stay with the member. */
+export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
   const locale = useLocale()
   const t = useTranslations('TasteDetail')
   const [index, setIndex] = useState(0)
@@ -58,6 +60,17 @@ export function CastViewer({ member, onClose }: CastViewerProps) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      // 输入评论时不抢键：Esc 不关弹窗，← → 不翻图版。
+      const target = event.target
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT')
+      ) {
+        return
+      }
       if (event.key === 'Escape') {
         onClose()
       } else if (event.key === 'ArrowLeft') {
@@ -133,6 +146,10 @@ export function CastViewer({ member, onClose }: CastViewerProps) {
 
           <p className="ni-cv-credit ni-mono">{t('photoCredit', { credit: photo.credit })}</p>
           <p className="ni-cv-hint ni-mono">{t('viewer.hint')}</p>
+
+          <div className="ni-comments ni-cv-comments">
+            <Comment slug={tasteCastCommentSlug(workSlug, member.id)} locale={locale} />
+          </div>
         </aside>
       </div>
     </div>

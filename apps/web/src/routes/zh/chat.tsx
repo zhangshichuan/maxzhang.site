@@ -6,7 +6,7 @@ import { pageSeoHead, webPageJsonLd } from '@/src/i18n/seo'
 export const Route = createFileRoute('/zh/chat')({
   component: ChatComponent,
   head: () => {
-    const title = getMessage('zh', 'Chat.meta.title') ?? 'The Long Table — Max Zhang'
+    const title = getMessage('zh', 'Chat.meta.title') ?? '圆桌 — Max Zhang'
     const description = getMessage('zh', 'Chat.meta.description') ?? ''
     return pageSeoHead({
       locale: 'zh',

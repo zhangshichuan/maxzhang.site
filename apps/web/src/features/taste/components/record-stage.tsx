@@ -1,5 +1,4 @@
 import { Pause, Play } from 'lucide-react'
-import { useCallback, useRef, useState } from 'react'
 import { useTranslations } from '@/src/i18n/client'
 import { cn } from '@/src/shared/utils'
 import { formatClock } from '../model'
@@ -7,34 +6,35 @@ import { formatClock } from '../model'
 interface RecordStageProps {
   cover: string
   coverAlt: string
-  previewSrc?: string
   coverCredit: string
+  /** Title of the track the audio strip is cued to. */
+  trackTitle?: string
+  hasPreview: boolean
+  playing: boolean
+  current: number
+  duration: number
+  failed: boolean
+  onToggle: () => void
 }
 
 /**
- * Album sleeve with the vinyl half exposed. The 30-second preview clip drives
+ * Album sleeve with the vinyl half exposed. The active track's preview drives
  * both the progress hairline and the disc rotation: playing spins the record,
  * pausing freezes it at its current angle.
  */
-export function RecordStage({ cover, coverAlt, previewSrc, coverCredit }: RecordStageProps) {
+export function RecordStage({
+  cover,
+  coverAlt,
+  coverCredit,
+  trackTitle,
+  hasPreview,
+  playing,
+  current,
+  duration,
+  failed,
+  onToggle,
+}: RecordStageProps) {
   const t = useTranslations('TasteDetail')
-  const audioRef = useRef<HTMLAudioElement | null>(null)
-  const [playing, setPlaying] = useState(false)
-  const [current, setCurrent] = useState(0)
-  const [duration, setDuration] = useState(30)
-  const [failed, setFailed] = useState(false)
-
-  const toggle = useCallback(() => {
-    const audio = audioRef.current
-    if (!audio) return
-    if (audio.paused) {
-      setFailed(false)
-      void audio.play().catch(() => setFailed(true))
-    } else {
-      audio.pause()
-    }
-  }, [])
-
   const progress = duration > 0 ? Math.min(100, (current / duration) * 100) : 0
 
   return (
@@ -48,37 +48,18 @@ export function RecordStage({ cover, coverAlt, previewSrc, coverCredit }: Record
         </span>
       </div>
 
-      {previewSrc && (
+      {hasPreview && (
         <div className="ni-record-audio">
-          <audio
-            ref={audioRef}
-            src={previewSrc}
-            preload="metadata"
-            onPlay={() => setPlaying(true)}
-            onPause={() => setPlaying(false)}
-            onEnded={() => {
-              setPlaying(false)
-              setCurrent(0)
-            }}
-            onTimeUpdate={(event) => setCurrent(event.currentTarget.currentTime)}
-            onLoadedMetadata={(event) => {
-              const value = event.currentTarget.duration
-              if (Number.isFinite(value) && value > 0) setDuration(value)
-            }}
-            onError={() => {
-              setFailed(true)
-              setPlaying(false)
-            }}
-          />
           <button
             type="button"
             className="ni-record-play"
-            onClick={toggle}
+            onClick={onToggle}
             aria-label={playing ? t('record.pause') : t('record.play')}
           >
             {playing ? <Pause className="size-4" aria-hidden="true" /> : <Play className="size-4" aria-hidden="true" />}
           </button>
           <div className="ni-record-track">
+            {trackTitle && <span className="ni-record-track-title ni-mono">{trackTitle}</span>}
             <div className="ni-record-bar" aria-hidden="true">
               <span style={{ width: progress + '%' }} />
             </div>

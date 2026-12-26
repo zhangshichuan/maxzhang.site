@@ -53,50 +53,35 @@ export function PostsClient({ posts, initialSearch }: PostsClientProps) {
       if (trimmed) params.set('q', trimmed)
       else params.delete('q')
       const queryString = params.toString()
-      const newUrl = queryString ? `${window.location.pathname}?${queryString}` : window.location.pathname
+      const newUrl = queryString ? window.location.pathname + '?' + queryString : window.location.pathname
       window.history.replaceState(null, '', newUrl)
     }, 300)
     return () => clearTimeout(timer)
   }, [trimmed])
 
   return (
-    <div className="ni-page">
-      <header className="ni-page-head">
-        <p className="ni-kicker ni-mono ni-page-kicker">{t('kicker')}</p>
-        <div className="ni-page-head-grid ni-page-head-grid--solo">
-          <h1 className="ni-page-title">{t('title')}</h1>
+    <div className="ni-page ni-page--compact ni-notes-page">
+      <header className="ni-page-head ni-page-head--compact">
+        <div className="ni-page-head-lead">
+          <span className="ni-kicker">{t('kicker')}</span>
+          <h1 className="ni-compact-title">{t('title')}</h1>
         </div>
-        <CategoryNav counts={categoryCounts} />
+        <div className="ni-page-head-meta">
+          <div className="ni-head-stats">
+            <div className="ni-head-stat">
+              <span>{t('metrics.entries')}</span>
+              <b>{t('countLabel', { count: pad(posts.length) })}</b>
+            </div>
+            <div className="ni-head-stat">
+              <span>{t('metrics.latest')}</span>
+              <b>{latest}</b>
+            </div>
+          </div>
+        </div>
       </header>
 
-      <section className="ni-metrics ni-metrics--pair" aria-label={t('metrics.entries')}>
-        <div className="ni-metric">
-          <div className="ni-metric-label ni-mono">
-            <span>{t('metrics.entries')}</span>
-            <i aria-hidden="true">01</i>
-          </div>
-          <span className="ni-metric-value">{pad(posts.length)}</span>
-          <span className="ni-metric-note">{t('metrics.entriesNote')}</span>
-        </div>
-        <div className="ni-metric">
-          <div className="ni-metric-label ni-mono">
-            <span>{t('metrics.latest')}</span>
-            <i aria-hidden="true">02</i>
-          </div>
-          <span className="ni-metric-value ni-metric-value--date">{latest}</span>
-          <span className="ni-metric-note">{t('metrics.latestNote')}</span>
-        </div>
-      </section>
-
-      <section className="ni-section" aria-labelledby="ni-notes-index">
-        <header className="ni-section-head">
-          <span className="ni-index ni-mono">01</span>
-          <h2 id="ni-notes-index">{t('indexTitle')}</h2>
-          <span className="ni-section-link" aria-hidden="true">
-            {t('countLabel', { count: pad(posts.length) })}
-          </span>
-        </header>
-
+      <div className="ni-notes-toolbar">
+        <CategoryNav counts={categoryCounts} />
         <form className="ni-search-form" role="search" onSubmit={(event) => event.preventDefault()}>
           <Search className="ni-search-icon" aria-hidden="true" />
           <input
@@ -120,37 +105,37 @@ export function PostsClient({ posts, initialSearch }: PostsClientProps) {
             </button>
           )}
         </form>
+      </div>
 
-        {trimmed && (
-          <div className="ni-status">
-            <p className="ni-status-count" aria-live="polite">
-              {t('searchFound', { count: filteredPosts.length })}
-            </p>
-            <button type="button" onClick={() => setQuery('')} className="ni-clear">
+      {trimmed && (
+        <div className="ni-status">
+          <p className="ni-status-count" aria-live="polite">
+            {t('searchFound', { count: filteredPosts.length })}
+          </p>
+          <button type="button" onClick={() => setQuery('')} className="ni-clear">
+            {t('searchClearFilters')}
+          </button>
+        </div>
+      )}
+
+      <div className="ni-list">
+        {filteredPosts.length > 0 ? (
+          filteredPosts.map((post, idx) => <PostItem key={post.slug} post={post} idx={idx} />)
+        ) : trimmed ? (
+          <div className="ni-empty">
+            <span className="ni-empty-code">{t('searchNoMatchCode')}</span>
+            <p className="ni-empty-title">{t('searchNoResults')}</p>
+            <button type="button" onClick={() => setQuery('')} className="ni-btn">
               {t('searchClearFilters')}
             </button>
           </div>
+        ) : (
+          <div className="ni-empty">
+            <span className="ni-empty-code">{t('emptyCode')}</span>
+            <p className="ni-empty-title">{t('noPosts')}</p>
+          </div>
         )}
-
-        <div className="ni-list">
-          {filteredPosts.length > 0 ? (
-            filteredPosts.map((post, idx) => <PostItem key={post.slug} post={post} idx={idx} />)
-          ) : trimmed ? (
-            <div className="ni-empty">
-              <span className="ni-empty-code">{t('searchNoMatchCode')}</span>
-              <p className="ni-empty-title">{t('searchNoResults')}</p>
-              <button type="button" onClick={() => setQuery('')} className="ni-btn">
-                {t('searchClearFilters')}
-              </button>
-            </div>
-          ) : (
-            <div className="ni-empty">
-              <span className="ni-empty-code">{t('emptyCode')}</span>
-              <p className="ni-empty-title">{t('noPosts')}</p>
-            </div>
-          )}
-        </div>
-      </section>
+      </div>
     </div>
   )
 }

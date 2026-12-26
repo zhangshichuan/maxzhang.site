@@ -9,6 +9,7 @@ interface WorkNavProps {
 
 function kindLabel(neighbor: TasteNeighbor, t: Translator): string {
   if (neighbor.kind === 'music') return t('kind.music')
+  if (neighbor.kind === 'book') return t('kind.book')
   return t(neighbor.format === 'film' ? 'kind.film' : 'kind.series')
 }
 

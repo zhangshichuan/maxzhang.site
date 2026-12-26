@@ -1,1 +1,1 @@
-export { loadTasteIndexFn, loadTasteWorkFn } from './taste'
+export { getCollectionPreviewFn, loadTasteIndexFn, loadTasteWorkFn } from './taste'
