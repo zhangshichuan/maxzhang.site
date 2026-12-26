@@ -15,7 +15,7 @@ Production is one Tencent Cloud Lighthouse instance (Ubuntu 22.04) running host 
 | `docker-compose.yml`                                   | `$DEPLOY_PATH/docker-compose.yml`                                                                | pull, migrate with rollback, `up -d --remove-orphans`                     |
 | `deploy/server/apply-server-config.sh`                 | `$DEPLOY_PATH/deploy/server/apply-server-config.sh`                                              | run by the deploy job with `sudo -n bash`                                 |
 
-Secrets stay out of the repository: the deploy job writes `.env` from GitHub Actions secrets, and the config sync never touches it.
+Secrets stay out of the repository: the deploy job writes `.env` from GitHub Actions secrets, restricts it to mode `600`, and the config sync never touches it.
 
 ## Deploy flow
 
