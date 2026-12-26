@@ -24,7 +24,7 @@
 ## 1. Product Context
 
 - **What this is:** Max Zhang's personal site, a TanStack Start monolith with
-  writing (`/posts`), AI news with guest perspectives (`/news`), the collection
+  writing (`/posts`), AI news with one-click guest takes (`/news`), the collection
   (`/taste`), and about.
 - **Who it is for:** hiring teams, AI product peers, readers of product writing,
   and photography/design peers.
@@ -246,8 +246,10 @@ html[data-theme='light'] {
 - **Floating controls:** the article TOC trigger and back-to-top sit 14px above
   the tab bar on the left and right edges. TOC sheets, selection comments, quote
   popovers, and dialogs keep their z-index above the tab bar (z-index 50).
-- **News perspectives:** the preview grid stacks to one column at 620px and
-  below; the whole preview row stays a 44px+ button above the tab bar.
+- **News takes:** the static two-column take block stacks to one column at
+  620px and below; the one-click trigger is a 44px+ button and the title is the
+  only outbound link. Tapping a title jumps to the source; summaries and takes
+  never do.
 - **Horizontal strips:** at 700px and below the homepage collection shelf becomes
   a full-bleed scroll-snap row of cards sized `min(42vw, 156px)`. Hub tabs and
   news filters are full-bleed single-row scroll strips on the app shell, with
@@ -559,43 +561,53 @@ separate visual systems.
 ### News (`/news`)
 
 1. Compact page head: kicker `News 003 / Daily sweep`, H1 `News` (zh `资讯`),
-   and the mono update/status label on the right; when any item has perspectives
-   it appends ` · N with perspectives` / ` · N 条有视角`.
+   and the mono update/status label on the right. No perspective count is
+   appended; takes are generated only on demand.
 2. `NewsFeed` renders directly below with no second heading: category filters
    (`All`, `Models`, `Tools`, `Embodied AI`, `Industry`) with counts and a
    hairline-divided list.
 3. Each item wraps its original content in `.ni-news-body`: category tag,
    source, timestamp, external title link with a mint arrow
    (`rel="nofollow noopener noreferrer"`), and optional summary. Empty and
-   unavailable states render inside the same section frame. On touch and
-   ≤1120px the title's stretched hit area (`.ni-news-title::after`) stays inside
-   `.ni-news-body`, so the perspectives toggle below is never covered.
-4. Optional perspectives block (`.ni-news-takes`) sits below the summary after a
-   `--ni-line-2` hairline. Its single native `<button>`
-   (`.ni-news-take-toggle`, at least 44px tall) contains the header row—mono
-   `Perspectives 02` / `视角 02` at left and `Expand` / `Collapse`
-   (zh `展开` / `收起`) plus a 10px chevron at right—and the collapsed preview
-   grid. Desktop uses two equal columns separated by a 1px `--ni-line-2` divider;
-   ≤620px stacks to one column with a top divider. Each cell shows a 22px
-   circular hairline monogram, guest short name, 8.5px mono field, and a 13.5px /
-   500 judgement line (≤18 Chinese characters). No card border, pill, or fill.
-5. The expanded panel (`role="region"`, labelled by the toggle and targeted by
-   its `aria-controls`) reuses the same grid: two columns of 12.5px muted
-   reasoning (60–110 Chinese characters) plus a muted-2 `Change if` /
-   `改口条件` line (≤40 characters). A hairline footer row carries the fixed
-   disclaimer `AI-generated from headline and summary · Not the person` /
-   `AI 依据标题与摘要生成 · 不代表本人` and the mint `Read original ↗` /
-   `读原文 ↗` link. Several items can be open at once; the open set survives
-   filter switches. `#news-<id>` deep links open and scroll to the item.
-6. Motion: the chevron rotates 180deg and the panel rises 8px and fades in over
-   180–220ms ease-out; `prefers-reduced-motion: reduce` switches instantly.
-   Focus uses the standard 2px mint outline; touch adds a pressed state on the
-   toggle.
-7. Eligibility: only items whose localized summaries reach the threshold
-   (Chinese at least 40 characters, English at least 100 characters) and that
-   carry two valid server-generated takes from distinct guest fields show the
-   block. Missing or failed takes leave the row unchanged; there is no “no
-   perspectives” placeholder.
+   unavailable states render inside the same section frame. The title is the
+   only outbound link: the summary is plain text, and on the app shell the title
+   itself holds a 44px touch height instead of stretching a hit area over
+   `.ni-news-body`, so tapping the summary or takes never leaves the site.
+4. Below the summary sits `.ni-news-take-cta` with one native `<button>`
+   (`.ni-news-take-trigger`, at least 44px tall, hairline mint border and mint
+   label) that reads `One-click takes` / `一键点评`; when that item already has
+   cached takes it reads `View takes` / `查看点评`. The button is the only
+   interactive element near a take. Nothing is generated or shown on load.
+5. Clicking a cached item reveals the take block immediately. Clicking an
+   uncached item disables the button and shows `Reading the article and asking
+   two guests…` / `正在读原文并请两位嘉宾点评…`; the server fetches the original
+   article, extracts its body text, and asks two guests to write one declarative
+   sentence each. On failure the row keeps the button, shows `Could not
+   generate takes. Please try again.` / `点评生成失败，请稍后再试。` plus
+   `Try again` / `重试点评`, and the next click retries. The result is cached
+   per item, so later clicks open it without another model call.
+6. The static result block (`.ni-news-takes`, `role="region"` labelled
+   `Guest takes` / `嘉宾点评`) replaces the button in place. It is an inset
+   card with a subtle `--ni-panel-2` fill, a 2px mint left rule, and 12–14px
+   inset padding, clearly separate from the news body. One small mono label
+   `Guest takes` / `嘉宾点评` sits above a two-column grid (one column at 620px
+   and below with a hairline divider). Each cell shows a 22px circular hairline
+   monogram, guest short name, 8.5px mono field, and one declarative sentence
+   in 13px ink (Chinese 12–60 characters, English 30–240 characters). The block
+   has no button, link, chevron, expand/collapse state, reasoning, change
+   condition, disclaimer, or animation, and never looks clickable.
+7. Deep links `#news-<id>` scroll to the item only; they never open or generate
+   takes. Motion is limited to the trigger's hover, focus, and pressed states;
+   `prefers-reduced-motion: reduce` leaves all states static. Focus uses the
+   standard 2px mint outline.
+8. Backend contract: refresh and scheduler never pre-generate takes. The
+   on-demand endpoint fetches the item URL, extracts body text, and caps it at
+   about 6000 Latin or 3000 Chinese characters; when the article cannot be read
+   it falls back to the title and summary. Two guests from distinct fields
+   write the takes from the article facts. Each item stores at most one cached
+   pair with `takesVersion: 2`; older takes are ignored. A configurable daily
+   limit (default 30 items) bounds cost, and each generation logs prompt and
+   completion tokens.
 
 ### Collection (`/taste`)
 
@@ -795,9 +807,9 @@ moderation.
   dragging the sheet drag bar moves the sheet 1:1, and release eases back over
   0.24s or dismisses over 0.2s. Category tabs switch panels with an 8px rise
   and fade over 0.25s; reduced motion shows the new panel instantly.
-- News perspectives: the preview and expanded panel share one grid; the chevron
-  rotates 180deg and the panel rises 8px and fades in over 180–220ms ease-out.
-  Under `prefers-reduced-motion: reduce` both switch instantly.
+- News takes appear in place with no motion; only the trigger's hover, focus,
+  and pressed states change color. `prefers-reduced-motion: reduce` keeps the
+  same static result.
 - Under `prefers-reduced-motion: reduce`, all transforms and reveals are
   disabled, hero spotlight/echo/sheen layers are hidden, taste discs stay
   hidden and still, and content is fully visible immediately.
@@ -820,13 +832,17 @@ moderation.
 - Theme toggle is a single real `<button>` with a destination label; it shares
   the locale switch's size and interaction.
 - Minimum 44px touch targets on the app shell, including top-bar controls,
-  bottom tabs, hub chips, news filters, news perspective toggles, track play
-  buttons, cast viewer controls, and the viewer close button. Small inline
-  targets (section links, the article category and comment links, the contact
-  email, footer links) keep their type size and grow a transparent hit area to
-  44px; each news body uses a stretched title link so the row can be tapped
-  without covering the perspectives toggle beside it. The audio speed select and
+  bottom tabs, hub chips, news filters, news take triggers, track play buttons,
+  cast viewer controls, and the viewer close button. Small inline targets
+  (section links, the article category and comment links, the contact email,
+  footer links) keep their type size and grow a transparent hit area to 44px;
+  each news title is the only outbound link and holds its own 44px touch height
+  without covering the summary or take trigger. The audio speed select and
   every text field use 16px type on touch so iOS never zooms.
+- News take triggers are real `<button>` elements with `aria-busy` while
+  loading and `aria-controls` pointing at the result; the static result is a
+  `role="region"` labelled `Guest takes` / `嘉宾点评`, and loading or error
+  copy sits in an `aria-live="polite"` status.
 - Hover is never the only way to reach an action: hover-only reveals are
   gated behind fine pointers, and touch gestures always keep button
   alternatives (thumbnail strip, close button, play buttons).
@@ -857,11 +873,11 @@ moderation.
   devices hide cast viewer arrows in favour of swipe, drag the sheet header to
   dismiss, and get pressed states where desktop gets hover; fine pointers keep
   arrows, hover reveals, and keyboard shortcuts.
-- News perspective previews stack to a single column at 620px and below; the
-  whole preview row is a 44px+ button, the expanded panel stays inside the
-  content column without horizontal overflow, and the perspectives block never
-  relies on hover. The existing horizontal category strip keeps its 44px
-  targets.
+- News take blocks stack to a single column at 620px and below inside the
+  content column without horizontal overflow; the trigger is a 44px+ button
+  and the block never relies on hover. Summaries and takes never trigger the
+  outbound link; only the title does. The existing horizontal category strip
+  keeps its 44px targets.
 - The text-selection quote trigger floats above the tab bar on phones, clear of
   the TOC trigger and back-to-top controls, instead of covering it; the
   annotation panel, quote sheet, and selection textarea follow the same 16px and
