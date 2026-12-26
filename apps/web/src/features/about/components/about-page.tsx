@@ -14,23 +14,9 @@ interface TimelineItem {
   note: string
 }
 
-interface EvalCell {
-  label: string
-  title: string
-  body: string
-}
-
-interface EvalStat {
-  label: string
-  value: string
-  note: string
-}
-
 export function AboutPage() {
   const t = useTranslations('AboutPage')
   const intro = t.raw<string[]>('intro') ?? []
-  const evalCells = t.raw<EvalCell[]>('evalCells') ?? []
-  const evalStats = t.raw<EvalStat[]>('evalStats') ?? []
   const facts = t.raw<Fact[]>('facts') ?? []
   const timeline = t.raw<TimelineItem[]>('timeline') ?? []
 
@@ -62,36 +48,9 @@ export function AboutPage() {
         </figure>
       </section>
 
-      <section className="ni-eval" aria-labelledby="ni-about-eval-label">
-        <p className="ni-kicker ni-mono" id="ni-about-eval-label">
-          <span className="ni-index">02</span> / {t('evalLabel')}
-        </p>
-        <p className="ni-eval-lede">{t('evalLede')}</p>
-
-        <div className="ni-eval-grid">
-          {evalCells.map((cell) => (
-            <div className="ni-eval-cell" key={cell.label}>
-              <span className="ni-eval-label">{cell.label}</span>
-              <h3>{cell.title}</h3>
-              <p>{cell.body}</p>
-            </div>
-          ))}
-        </div>
-
-        <div className="ni-eval-strip">
-          {evalStats.map((stat) => (
-            <div className="ni-eval-stat" key={stat.label}>
-              <span>{stat.label}</span>
-              <strong>{stat.value}</strong>
-              <small>{stat.note}</small>
-            </div>
-          ))}
-        </div>
-      </section>
-
       <section className="ni-section" aria-labelledby="ni-about-facts-title">
         <header className="ni-section-head">
-          <span className="ni-index ni-mono">03</span>
+          <span className="ni-index ni-mono">02</span>
           <h2 id="ni-about-facts-title">{t('factsTitle')}</h2>
           <span className="ni-section-link" aria-hidden="true">
             {t('factsCount', { facts: facts.length, entries: timeline.length })}
@@ -130,7 +89,7 @@ export function AboutPage() {
 
       <section className="ni-section" id="contact" aria-labelledby="ni-about-contact-title">
         <header className="ni-section-head">
-          <span className="ni-index ni-mono">04</span>
+          <span className="ni-index ni-mono">03</span>
           <h2 id="ni-about-contact-title">{t('contactLabel')}</h2>
           <span className="ni-section-link" aria-hidden="true">
             {t('contactEmail')}

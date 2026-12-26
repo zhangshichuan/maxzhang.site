@@ -505,17 +505,15 @@ separate visual systems.
    on the right with `Max Zhang` / `Plate 01` caption. The copy runs longer
    than a short bio: early years, the 2016 Shulian Yixin chapter with explicit
    ownership, the Ruisheng Tianhe AI advertising platform, and the current
-   Tencent Kaiwu work. Cost reductions are stated in percent, not unit prices.
-3. `02 Evaluation`: an evaluation section with a short lede and a hairline
-   three-column method grid (reviewers, protocol, decision), followed by a
-   four-cell metric strip summarising the double-blind review: 10 reviewers
-   (5 designers + 5 video producers), hidden model and parameters, randomized
-   order, and the ship-rate and cost-per-usable-video outcomes. No charts or
-   decorative illustrations.
-4. `03 Record`: facts list on the left (mono labels, ink values), experience
+   Tencent Kaiwu work. The Qimi double-blind model review (10 reviewers: 5
+   designers and 5 video producers; 200 game-ad briefs; hidden model names and
+   parameters; randomized order; 62%→84% ship rate; 35% lower cost per usable
+   video) lives inside the Ruisheng Tianhe paragraph instead of a separate
+   numbered section. Cost reductions are stated in percent, not unit prices.
+3. `02 Record`: facts list on the left (mono labels, ink values), experience
    timeline on the right (period, role, company, note). Hairline rows. The
    Shulian Yixin entry states ownership explicitly.
-5. `04 Contact`: the site's contact panel — large statement, underlined email,
+4. `03 Contact`: the site's contact panel — large statement, underlined email,
    status and short body on the right, with a GitHub link. Contact lives here
    and in the homepage hero CTA, not in a separate page.
 
