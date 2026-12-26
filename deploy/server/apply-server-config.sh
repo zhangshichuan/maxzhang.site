@@ -165,13 +165,21 @@ if ! cmp -s "$DEPLOY_ROOT/ssh/99-maxzhang.conf" "$SSHD_DROPIN" 2>/dev/null; then
         echo "sshd effective configuration check failed; previous configuration restored" >&2
         exit 1
     fi
-    for expected in "permitrootlogin prohibit-password" "passwordauthentication no" "pubkeyauthentication yes"; do
+    sshd_ok=1
+    for expected in "passwordauthentication no" "pubkeyauthentication yes"; do
         if ! grep -qx "$expected" <<< "$effective"; then
-            restore_sshd
-            echo "sshd effective configuration mismatch ($expected); previous configuration restored" >&2
-            exit 1
+            sshd_ok=0
         fi
     done
+    # OpenSSH normalizes PermitRootLogin prohibit-password to without-password in sshd -T.
+    if ! grep -qE '^permitrootlogin (prohibit-password|without-password)$' <<< "$effective"; then
+        sshd_ok=0
+    fi
+    if [ "$sshd_ok" -ne 1 ]; then
+        restore_sshd
+        echo "sshd effective configuration mismatch; previous configuration restored" >&2
+        exit 1
+    fi
 else
     log "sshd configuration already in sync"
 fi
