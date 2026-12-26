@@ -24,8 +24,8 @@
 ## 1. Product Context
 
 - **What this is:** Max Zhang's personal site, a TanStack Start monolith with
-  writing (`/posts`), AI news (`/news`), the collection (`/taste`),
-  about, and the Round Table (`/chat`).
+  writing (`/posts`), AI news with guest perspectives (`/news`), the collection
+  (`/taste`), and about.
 - **Who it is for:** hiring teams, AI product peers, readers of product writing,
   and photography/design peers.
 - **Brand position:** Product-minded AI builder in Chengdu. Turning model
@@ -184,7 +184,7 @@ html[data-theme='light'] {
 | Hero H1            | `clamp(42px, 5.45vw, 80px)` | 450 / 340 | `-0.038em` | Two-line uppercase slogan; line 2 mint and 340; line-height 0.97; mobile `clamp(34px, 10.8vw, 54px)` |
 | Hero H1 (zh pages) | same                        | same      | same       | Slogan stays Latin with `lang="en"`; Chinese chrome never shrinks the hero                           |
 | Page H1            | `clamp(42px, 5.4vw, 70px)`  | 470       | `-0.055em` | Detail pages, max 16ch, line-height 1.02; zh `clamp(32px, 4.2vw, 54px)`                              |
-| Compact page H1    | `clamp(26px, 2.6vw, 34px)`  | 470       | `-0.045em` | Notes, News, Collection, About, Round Table mastheads; zh `clamp(22px, 2.2vw, 28px)`                 |
+| Compact page H1    | `clamp(26px, 2.6vw, 34px)`  | 470       | `-0.045em` | Notes, News, Collection, About mastheads; zh `clamp(22px, 2.2vw, 28px)`                              |
 | Section title      | `clamp(22px, 2.3vw, 29px)`  | 470       | `-0.035em` | Section header, line-height 1.1                                                                      |
 | Case H3            | `clamp(34px, 3.8vw, 50px)`  | 450       | `-0.055em` | Max 10ch                                                                                             |
 | Metric value       | `clamp(34px, 3.3vw, 50px)`  | 430       | `-0.06em`  | Tabular numerals                                                                                     |
@@ -233,11 +233,11 @@ html[data-theme='light'] {
   There is no hamburger menu and no meta breadcrumb row on app-shell pages.
 - **Bottom tab bar:** fixed to the bottom, 58px tall plus
   `env(safe-area-inset-bottom)`, `--ni-panel-2` surface, hairline top border,
-  five equal destinations: `Overview → /`, `Notes → /posts`,
-  `News → /news`, `Collection → /taste`, `Round Table → /chat`. Each tab
+  four equal destinations: `Overview → /`, `Notes → /posts`,
+  `Feed → /news` (`信息流` in Chinese), `Collection → /taste`. Each tab
   shows a 19px line icon above a mono label. The active tab uses `--ni-mint`,
-  an inset 2px top rule, and `aria-current="page"`. About is the sixth primary
-  destination and lives in the top-bar avatar instead of a sixth tab. The
+  an inset 2px top rule, and `aria-current="page"`. About is the fifth primary
+  destination and lives in the top-bar avatar instead of a fifth tab. The
   `/login` auth variant renders no tab bar.
 - **Content plate:** `.ni-inner` uses `clamp(16px, 4vw, 32px)` gutters, 20px
   top padding, and bottom padding of `tab bar + safe-area + 32px`. The meta row
@@ -246,17 +246,16 @@ html[data-theme='light'] {
 - **Floating controls:** the article TOC trigger and back-to-top sit 14px above
   the tab bar on the left and right edges. TOC sheets, selection comments, quote
   popovers, and dialogs keep their z-index above the tab bar (z-index 50).
-- **Round Table:** the layout stacks to one column. The composer dock sticks
-  above the tab bar; while the composer field has focus the tab bar slides away
-  and the dock pins to the bottom so typing is not obstructed.
+- **News perspectives:** the preview grid stacks to one column at 620px and
+  below; the whole preview row stays a 44px+ button above the tab bar.
 - **Horizontal strips:** at 700px and below the homepage collection shelf becomes
   a full-bleed scroll-snap row of cards sized `min(42vw, 156px)`. Hub tabs and
   news filters are full-bleed single-row scroll strips on the app shell, with
   44px touch targets.
 - **Footer:** the app shell tightens footer spacing into a single line and drops
-  what the shell already shows: the brand line (app bar), the nav links and the
-  chat link (tab bar), and the location (home hero). The row keeps only the
-  GitHub and email links plus the copyright, so it never wraps on phones.
+  what the shell already shows: the brand line (app bar), the nav links (tab
+  bar), and the location (home hero). The row keeps only the GitHub and email
+  links plus the copyright, so it never wraps on phones.
 - **PWA:** `manifest.webmanifest` declares standalone display, theme and
   background `#000000`, and 192/512/maskable icons; the root document adds
   apple/mobile web-app meta tags, a 180px apple-touch-icon, and updates
@@ -270,12 +269,12 @@ html[data-theme='light'] {
 ### Rail contents (top to bottom)
 
 1. `MZ®` wordmark.
-2. Primary navigation, each row numbered `01–06` and separated by hairlines:
-   `01 Overview → /`, `02 Notes → /posts`, `03 News → /news`,
-   `04 Collection → /taste`, `05 Round Table → /chat`,
-   `06 About → /about`. The active destination uses `--ni-mint`, a 2px mint left
-   rule, and `aria-current="page"`. Hover and focus are color-only—no
-   translation, scale, or floating.
+2. Primary navigation, each row numbered `01–05` and separated by hairlines:
+   `01 Overview → /`, `02 Notes → /posts`, `03 Feed → /news`
+   (`信息流` in Chinese), `04 Collection → /taste`, `05 About → /about`.
+   The active destination uses `--ni-mint`, a 2px mint left rule, and
+   `aria-current="page"`. Hover and focus are color-only—no translation, scale,
+   or floating.
 3. Bottom preferences: locale switch and Day/Night toggle (`ni-rail-prefs`), and
    `N°01` at the end.
 4. On app-shell devices (see above): the rail is replaced by the sticky top app
@@ -283,18 +282,17 @@ html[data-theme='light'] {
 
 ### Meta row copy
 
-| Page        | Left label                     |
-| ----------- | ------------------------------ |
-| Home        | `Chengdu / 2026`               |
-| Notes       | `Notes / 2026 / Index`         |
-| News        | `News / 2026 / Index`          |
-| Article     | `Notes / 2026 / Article`       |
-| About       | `Profile / 2026 / About`       |
-| Collection  | `Archive / 2026 / Collection`  |
-| Round Table | `Channel / 2026 / Round Table` |
-| Admin       | `Private / 2026 / Admin`       |
-| Login       | `Private / 2026 / Access`      |
-| MDX gallery | `Lab / 2026 / MDX components`  |
+| Page        | Left label                    |
+| ----------- | ----------------------------- |
+| Home        | `Chengdu / 2026`              |
+| Notes       | `Notes / 2026 / Index`        |
+| News        | `News / 2026 / Index`         |
+| Article     | `Notes / 2026 / Article`      |
+| About       | `Profile / 2026 / About`      |
+| Collection  | `Archive / 2026 / Collection` |
+| Admin       | `Private / 2026 / Admin`      |
+| Login       | `Private / 2026 / Access`     |
+| MDX gallery | `Lab / 2026 / MDX components` |
 
 Chinese pages mirror these labels through `Common.meta.labels` in
 `apps/web/messages/zh.json`. The path label starts with a mint dot; no right-side
@@ -304,7 +302,7 @@ status text is shown.
 
 ## 6. Homepage Anatomy (reference implementation)
 
-Homepage renders five numbered blocks inside the shell, then the shared footer:
+Homepage renders four numbered blocks inside the shell, then the shared footer:
 
 1. **Hero** — two-column cover, `minmax(0, 1fr) clamp(280px, 33%, 356px)`,
    vertically centered, gap `clamp(24px, 3.2vw, 48px)`, padding
@@ -347,11 +345,6 @@ Homepage renders five numbered blocks inside the shell, then the shared footer:
    evenly sized 4 / 5 mats holding each uncropped cover, with title and one
    muted meta line underneath. Covers stay full color; hover turns the mat
    border and title mint.
-5. **Round Table (`#round-table`)** — section index `05`; a single hairline
-   panel split into copy on the left (title, one short line, mint text link
-   `Join the table →` to `/chat`) and a decorative ellipse of twenty mono
-   monograms on the right. The monograms are typographic markers, not portraits.
-   On narrow screens the ellipse sits above the copy and scales down.
 
 No metrics, case panel, principles, method, writing list, or contact block live
 on the homepage; the contact CTA stays in the hero.
@@ -367,8 +360,8 @@ page and major section intro.
 
 ### Compact masthead
 
-List and utility pages (`/posts`, `/news`, `/taste`, `/about`, `/chat`
-and category pages) use `.ni-page--compact` and `.ni-page-head--compact`:
+List and utility pages (`/posts`, `/news`, `/taste`, `/about` and category
+pages) use `.ni-page--compact` and `.ni-page-head--compact`:
 page top padding drops to `clamp(16px, 1.8vw, 26px)`, the head has a single row
 with the kicker and compact H1 on the left and optional mono metadata or counts
 on the right, and its bottom padding is `clamp(14px, 1.6vw, 20px)`. The default
@@ -386,8 +379,8 @@ head stays reserved for article and collection detail pages.
 ### Panel
 
 1px hairline border, `--ni-panel` background, square corners. Used for the
-personnel card, case panel, contact block, lightbox rail, chat shell, and admin
-surfaces. Padding is 20px unless the contents are a table or image.
+personnel card, case panel, contact block, lightbox rail, and admin surfaces.
+Padding is 20px unless the contents are a table or image.
 
 ### Index
 
@@ -409,7 +402,7 @@ hairline for inactive. On light mode the active chip may use `--ni-mint-dim`.
 ### Status dot
 
 6px circle in mint with a 4px `--ni-mint-dim` halo. Availability rows use a
-static dot; streaming chat uses a pulse that is disabled under reduced motion.
+static dot.
 
 ### MDX article components
 
@@ -565,14 +558,44 @@ separate visual systems.
 
 ### News (`/news`)
 
-1. Compact page head: kicker `News 003 / Daily sweep`, H1 `News`, and the mono
-   update/status label on the right.
+1. Compact page head: kicker `News 003 / Daily sweep`, H1 `News` (zh `资讯`),
+   and the mono update/status label on the right; when any item has perspectives
+   it appends ` · N with perspectives` / ` · N 条有视角`.
 2. `NewsFeed` renders directly below with no second heading: category filters
    (`All`, `Models`, `Tools`, `Embodied AI`, `Industry`) with counts and a
    hairline-divided list.
-3. Each item: category tag, source, timestamp, external title link with a mint
-   arrow (`rel="nofollow noopener noreferrer"`), and optional summary. Empty and
-   unavailable states render inside the same section frame.
+3. Each item wraps its original content in `.ni-news-body`: category tag,
+   source, timestamp, external title link with a mint arrow
+   (`rel="nofollow noopener noreferrer"`), and optional summary. Empty and
+   unavailable states render inside the same section frame. On touch and
+   ≤1120px the title's stretched hit area (`.ni-news-title::after`) stays inside
+   `.ni-news-body`, so the perspectives toggle below is never covered.
+4. Optional perspectives block (`.ni-news-takes`) sits below the summary after a
+   `--ni-line-2` hairline. Its single native `<button>`
+   (`.ni-news-take-toggle`, at least 44px tall) contains the header row—mono
+   `Perspectives 02` / `视角 02` at left and `Expand` / `Collapse`
+   (zh `展开` / `收起`) plus a 10px chevron at right—and the collapsed preview
+   grid. Desktop uses two equal columns separated by a 1px `--ni-line-2` divider;
+   ≤620px stacks to one column with a top divider. Each cell shows a 22px
+   circular hairline monogram, guest short name, 8.5px mono field, and a 13.5px /
+   500 judgement line (≤18 Chinese characters). No card border, pill, or fill.
+5. The expanded panel (`role="region"`, labelled by the toggle and targeted by
+   its `aria-controls`) reuses the same grid: two columns of 12.5px muted
+   reasoning (60–110 Chinese characters) plus a muted-2 `Change if` /
+   `改口条件` line (≤40 characters). A hairline footer row carries the fixed
+   disclaimer `AI-generated from headline and summary · Not the person` /
+   `AI 依据标题与摘要生成 · 不代表本人` and the mint `Read original ↗` /
+   `读原文 ↗` link. Several items can be open at once; the open set survives
+   filter switches. `#news-<id>` deep links open and scroll to the item.
+6. Motion: the chevron rotates 180deg and the panel rises 8px and fades in over
+   180–220ms ease-out; `prefers-reduced-motion: reduce` switches instantly.
+   Focus uses the standard 2px mint outline; touch adds a pressed state on the
+   toggle.
+7. Eligibility: only items whose localized summaries reach the threshold
+   (Chinese at least 40 characters, English at least 100 characters) and that
+   carry two valid server-generated takes from distinct guest fields show the
+   block. Missing or failed takes leave the row unchanged; there is no “no
+   perspectives” placeholder.
 
 ### Collection (`/taste`)
 
@@ -735,77 +758,9 @@ clicking a highlight opens the annotation popover.
 Legacy `/photos` and `/photos/<slug>` URLs 302 to `/taste`. The photo upload
 admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
 
-### Round Table (`/chat`)
-
-- A normal shell page; no lobby and no guest picking. All twenty guests are
-  seated from the start and the page is opened directly. On the app shell the
-  footer is hidden so the conversation fills the screen above the tab bar.
-- Compact page head: kicker `Channel 005 / Round Table`, H1 `Round Table`,
-  right-side meta with `20 at the table`, quota `used / 100`, status dot, and a
-  small clear-conversation menu. A round costs one credit regardless of how
-  many guests reply.
-- Layout: on desktop a two-column grid `minmax(0, 0.95fr) minmax(0, 1.05fr)`;
-  the left stage is sticky at `top: 24px` with a maximum height of `68vh`; the
-  right talk column is `calc(100dvh - 220px)` (min 520px) with an internally
-  scrolling thread and the composer docked at its bottom. At 1120px and below
-  the columns stack, the stage is centered at up to 500px wide, and the
-  composer stays sticky to the bottom of the viewport.
-- Stage (orbital round table): a framed observation plate in the Night
-  Instrument language, drawn entirely with DOM, CSS, and SVG (no WebGL chunk).
-  A hairline outer ellipse (rx 41%, ry 28.5%, centered at 50% / 43%) and a
-  fixed twenty-tick bezel read as the table rim, with a fainter inner ellipse
-  marking the well and ticks sitting between the seat stations. A matte signal
-  dial (21% of the stage width) sits at the center: a flat ink disc with a
-  hairline rim, a concentric hairline ring, twelve index ticks, a hairline
-  label ring, and a small mint lamp; no gloss, gradient shading, or drop
-  shadow. The twenty guests are circular monogram tokens riding the ellipse;
-  depth scales them from 0.67 at the back to 1.17 at the front and fades them
-  from 0.38 to 1, with z-index following depth. The
-  front position is the focused seat, and a readout inside the bottom of the
-  plate shows `NN / 20`, the guest's short name, and their field. In dark mode
-  the plate is obsidian with an ink-black dial, pale hairlines, and a mint
-  lamp; in light mode it is warm paper with a paper-white dial, dark hairlines,
-  and an emerald lamp.
-- Stage interaction: dragging horizontally rotates the orbit with pointer
-  capture and inertia, then snaps to the nearest seat (about 2.2 stage widths
-  per revolution); `touch-action: pan-y` keeps vertical page scrolling native.
-  The strip shows a small mono hint at its right edge (`Drag to orbit · Tap a
-  seat` / `拖动旋转 · 点按聚焦`, hidden from assistive tech).
-  Clicking or tapping a token turns it to the front; non-drag movement above a
-  small threshold cancels the click. Hover lifts and brightens a token on fine
-  pointers. When the active speaker changes, the orbit turns that guest to the
-  front with a 420–650ms ease-out tween; the dial lamp breathes, hairline
-  ripples expand from the dial rim, and a mint hairline beam runs from the dial
-  to the active token, tracked on the orbit even if the reader drags away.
-  Pointer movement on fine pointers shifts the dial plate and its outer wash by
-  a couple of pixels. Idle orbit drift and autoplay are off. The stage is
-  decorative (`aria-hidden`), while the strip under it stays the accessible
-  readout: `Round · Name, Field` while someone speaks and the roster count when
-  idle, inside `aria-live="polite"`.
-- Stage motion and fallback: seat positions render deterministically on the
-  server from the first focused seat (the active guest when present, otherwise
-  seat 01), so SSR and hydration match. The client controller updates left, top,
-  transform, opacity, z-index, and the beam with rAF only while dragging or
-  settling; it idles when still. Under
-  `prefers-reduced-motion: reduce` drag, inertia, parallax, dial ripples, and
-  lamp breathing stop, and the beam holds still; clicking or a speaker change
-  jumps to the target instantly. Without JavaScript the static orbital plate
-  and the readout still render.
-- Thread: local-only messages. User messages align right with a mint-dim
-  surface; guest messages align left with a panel surface and a mono name/field
-  header; the streaming guest uses typing dots or a mint caret. While the host
-  picks a speaker the pending bubble reads `Taking the question…`.
-- Empty state: one short line, three starter questions that span product,
-  evaluation and leverage, and privacy labels.
-- Composer: textarea, mint send button, keyboard hint, character count.
-- Every guest is an AI perspective distilled from public material, not the
-  person. The host picks one responder on the first round (or a random guest
-  when the topic is unclear) and at most two on later rounds; a second
-  responder sees the first reply and is instructed to add or disagree, not
-  repeat. Named guests take priority.
-- Security/limits stay visible: the masthead shows quota `used / 100`;
-  `BUSY`, `SERVICE_BUSY`, `DAILY_LIMIT`, and `SERVICE_DAILY_LIMIT` use the
-  existing amber notice or the red limit state.
+The retired Round Table pages `/chat` and `/zh/chat` 301 to `/news` and
+`/zh/news`. The chat Go service stays for article comment replies and
+moderation.
 
 ### 404
 
@@ -840,15 +795,9 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   dragging the sheet drag bar moves the sheet 1:1, and release eases back over
   0.24s or dismisses over 0.2s. Category tabs switch panels with an 8px rise
   and fade over 0.25s; reduced motion shows the new panel instantly.
-- Round Table stage: dragging rotates the orbit one-to-one, release carries
-  velocity with friction and eases into the nearest seat; clicking a token or a
-  speaker change turns it to the front with a 420–650ms ease-out tween. The dial
-  holds still at idle; a speaking guest starts the lamp breathing, expanding
-  hairline ripples from the dial rim, and the flowing dashed beam to the active
-  token. Fine pointers shift the dial plate and its outer wash by a couple of
-  pixels; the animation loop runs only while dragging or settling. Under
-  `prefers-reduced-motion: reduce` the orbit is static, and focus and speaker
-  changes jump without motion or ripples.
+- News perspectives: the preview and expanded panel share one grid; the chevron
+  rotates 180deg and the panel rises 8px and fades in over 180–220ms ease-out.
+  Under `prefers-reduced-motion: reduce` both switch instantly.
 - Under `prefers-reduced-motion: reduce`, all transforms and reveals are
   disabled, hero spotlight/echo/sheen layers are hidden, taste discs stay
   hidden and still, and content is fully visible immediately.
@@ -871,13 +820,13 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
 - Theme toggle is a single real `<button>` with a destination label; it shares
   the locale switch's size and interaction.
 - Minimum 44px touch targets on the app shell, including top-bar controls,
-  bottom tabs, hub chips, news filters, composer actions, track play buttons,
-  cast viewer controls, and the viewer close button. Small inline targets
-  (section links, the article category and comment links, the contact email,
-  footer links) keep their type size and grow a transparent hit area to 44px;
-  news rows use a stretched title link so the whole item can be tapped. The
-  audio speed select and every text field use 16px type on touch so iOS never
-  zooms.
+  bottom tabs, hub chips, news filters, news perspective toggles, track play
+  buttons, cast viewer controls, and the viewer close button. Small inline
+  targets (section links, the article category and comment links, the contact
+  email, footer links) keep their type size and grow a transparent hit area to
+  44px; each news body uses a stretched title link so the row can be tapped
+  without covering the perspectives toggle beside it. The audio speed select and
+  every text field use 16px type on touch so iOS never zooms.
 - Hover is never the only way to reach an action: hover-only reveals are
   gated behind fine pointers, and touch gestures always keep button
   alternatives (thumbnail strip, close button, play buttons).
@@ -893,9 +842,9 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
 
 - The app shell replaces the desktop rail with a sticky 56px top app bar
   (wordmark, Day/Night, locale, About avatar) and a fixed 58px bottom tab bar
-  with five destinations. There is no hamburger menu or collapsed nav list.
+  with four destinations. There is no hamburger menu or collapsed nav list.
 - Both bars add their own `env(safe-area-inset-top/bottom)`; content, TOC
-  trigger, back-to-top, and the chat composer sit clear of the tab bar.
+  trigger, and back-to-top sit clear of the tab bar.
 - Article TOC opens as a bottom sheet above the tab bar with 44px rows; the tab
   bar stays below every modal overlay in z-index so scrims and dialogs cover it
   cleanly. Code copy buttons on the app shell grow to a 44px row above the
@@ -908,23 +857,11 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
   devices hide cast viewer arrows in favour of swipe, drag the sheet header to
   dismiss, and get pressed states where desktop gets hover; fine pointers keep
   arrows, hover reveals, and keyboard shortcuts.
-- On the Round Table page the stage stacks above the thread (at most 280px tall,
-  226–280px at phone widths, and collapsed entirely at 760px height or less so
-  the starters keep priority); horizontal drags rotate the orbit while vertical
-  drags scroll the page, and the composer dock sticks above the tab bar;
-  the app shell drops the footer so the dock rests just above the tab bar at the
-  end of the scroll. On a 390×844 screen the empty state keeps all three starters
-  and the dock visible together, laid out as 44px rows with the index inline;
-  the short privacy row in the dock is hidden on the app shell because the empty
-  state already carries it, and the desktop keyboard hint
-  (`ENTER 发送 · SHIFT+ENTER 换行`) is hidden
-  on coarse pointers in favour of the send button and a right-aligned character
-  count. On short phones (640px tall
-  or less) the intro line and character counter step aside and the starter list
-  runs gutter to gutter, so the three starters, the privacy labels and the
-  composer still fit on one screen down to 320×568. When the composer field has
-  focus the tab bar slides away and the dock pins to the bottom edge, including
-  its safe-area padding.
+- News perspective previews stack to a single column at 620px and below; the
+  whole preview row is a 44px+ button, the expanded panel stays inside the
+  content column without horizontal overflow, and the perspectives block never
+  relies on hover. The existing horizontal category strip keeps its 44px
+  targets.
 - The text-selection quote trigger floats above the tab bar on phones, clear of
   the TOC trigger and back-to-top controls, instead of covering it; the
   annotation panel, quote sheet, and selection textarea follow the same 16px and
@@ -954,15 +891,15 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
 | Homepage hero                   | `apps/web/src/features/home/components/night-home.tsx`                                          |
 | Homepage selected notes         | `apps/web/src/features/home/components/featured-notes.tsx`                                      |
 | Homepage news/collection/invite | `apps/web/src/features/home/components/`                                                        |
-| Round Table stage               | `apps/web/src/features/chat/components/round-table-stage.tsx` + `round-table-orbit.ts`          |
 | Notes index                     | `apps/web/src/features/posts/components/posts-client.tsx`                                       |
 | Article                         | `apps/web/src/features/posts/components/post-page.tsx`                                          |
-| AI news                         | `apps/web/src/features/news/components/news-feed.tsx` + `news-page.tsx`                         |
+| AI news                         | `apps/web/src/features/news/components/news-feed.tsx` + `news-take.tsx` + `news-page.tsx`       |
+| Guest roster                    | `apps/web/src/shared/guests.ts`                                                                 |
+| Guest mark                      | `apps/web/src/shared/components/night/guest-mark.tsx`                                           |
 | MDX article components          | `apps/web/src/shared/components/mdx/` + `src/styles/mdx.css`                                    |
 | Article figures                 | `apps/web/src/shared/components/mdx/article-figures/` + `article-figures.css`                   |
 | About                           | `apps/web/src/features/about/components/about-page.tsx`                                         |
 | Taste                           | `apps/web/src/features/taste/components/` + `src/styles/instrument-pages.css`                   |
-| Round Table                     | `apps/web/src/features/chat/components/chat-interface.tsx`                                      |
 | Compact page head               | `apps/web/src/styles/instrument-pages.css` + page components                                    |
 | 404                             | `apps/web/src/shared/components/not-found.tsx`                                                  |
 
