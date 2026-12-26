@@ -595,23 +595,27 @@ around it.
    sleeve: a square stage (`aspect-ratio: 1 / 1`, `--ni-panel-2` mat, 1px
    hairline) holding the uncropped album cover with `object-fit: contain`;
    behind the sleeve, a black vinyl disc with hairline grooves and a mint
-   centre label slides out `34%` to the right on hover/focus-visible. Below:
-   album title (16–17px), artist · year in muted, and a mono footer with track
-   count and comment count. Songs live inside the album page, not on the shelf.
+   centre label slides out `34%` to the right on hover/focus-visible on fine
+   pointers. On touch the disc stays tucked and a press gives the frame a mint
+   hairline. Below: album title (16–17px), artist · year in muted, and a mono
+   footer with track count and comment count. Songs live inside the album page,
+   not on the shelf.
 4. `B — Screen`: section header index `B`, title `Screen`, right label
    `n titles`. Poster grid `repeat(auto-fill, minmax(210px, 1fr))`. Each poster
    is a 2 / 3 hairline frame with a mono format chip (`Film` / `Series`) top
-   left and index (`B-01`) top right. On hover/focus a dark caption veil
-   (always black, white mono text, mint cue) rises from the bottom listing the
-   first cast names and `View cast plates →`. A title without cast plates (an
-   animated film, for example) lists its genres and uses `View details →`
-   instead. Below: title, original title, year · creator, comment count.
+   left and index (`B-01`) top right. On fine pointers, hover/focus lifts a
+   dark caption veil (always black, white mono text, mint cue) from the bottom
+   listing the first cast names and `View cast plates →`. A title without cast
+   plates (an animated film, for example) lists its genres and uses
+   `View details →` instead. Touch devices skip the veil and keep the poster
+   clean; the pressed frame turns mint and the plates wait on the detail page.
+   Below: title, original title, year · creator, comment count.
 5. `C — Books`: section header index `C`, title `Books`, right label
    `n books`. Grid `repeat(auto-fill, minmax(190px, 1fr))`. Each tile is a
    2 / 3 hairline mat (`--ni-panel-2`) holding the uncropped cover centred,
    with index (`C-01`) top left. Below: title, author · year, and a mono
    footer with page count and comment count. Hover/focus turns the frame and
-   title mint.
+   title mint on fine pointers; touch uses the pressed frame.
 6. Empty state: `000 / Archive empty` panel with a short line.
 7. Footer line: curator credit and the artwork credit (record covers from
    Apple Music, screen posters from TMDB, book covers and cast portraits from
@@ -635,9 +639,10 @@ clicking a highlight opens the annotation popover.
 
 1. Left stage: the album sleeve at up to 460px with a vinyl disc half exposed at
    rest to its right; an audio strip below holds a 44px square play/pause
-   button, the cued track title, a 2px progress track (`--ni-mint` fill,
-   `--ni-line-2` track), and mono `0:00 / 0:30` time. Preview clips are stored
-   locally, one per track.
+   button (mint fill on hover for fine pointers and on press for touch), the
+   cued track title, a 2px progress track (`--ni-mint` fill, `--ni-line-2`
+   track), and mono `0:00 / 0:30` time. Preview clips are stored locally, one
+   per track.
 2. While audio plays the disc turns at 12s per revolution and the sleeve stays
    still; pausing stops the disc at its current angle.
 3. Right column: kicker `Album / 2007`, H1 album title (page-title scale),
@@ -645,9 +650,10 @@ clicking a highlight opens the annotation popover.
    (artist, year, track count, genre) and tag chips.
 4. `01 Tracks`: section title `Tracks`, right label `n tracks`. Each row is a
    4-column grid: track number (mono), title with optional lyric excerpt
-   (2px mint left rule) and note, mono duration, and a 36px play button. A row
-   with a preview toggles its own clip in the stage player; the active row's
-   number and title turn mint. Rows without a preview keep an empty slot.
+   (2px mint left rule) and note, mono duration, and a 36px play button (44px
+   on the app shell and touch pointers, with a mint pressed fill). A row with
+   a preview toggles its own clip in the stage player; the active row's number
+   and title turn mint. Rows without a preview keep an empty slot.
 
 **Screen (`kind: screen`)**
 
@@ -672,6 +678,23 @@ clicking a highlight opens the annotation popover.
    move through the actor's photos, body scroll locks, and focus returns to the
    triggering plate. At 700px and below it becomes a bottom sheet (photo on top,
    rail below).
+   Desktop and touch are two interaction models. Fine pointers keep visible
+   prev/next arrows, the `Esc to close · ← → to switch` hint, and the
+   thumbnail buttons. On touch pointers the arrows are not rendered at all: the
+   photo becomes a three-slide wrap-around track that follows the finger,
+   snaps to the next or previous plate on a 48–96px drag or a quick flick
+   (`transform 0.26s cubic-bezier(0.22, 0.61, 0.36, 1)`), and shows a mono
+   `01 / 02` counter chip on the stage. In the phone sheet a 48px drag bar with
+   a centred grip sits above the photo; dragging it down moves the sheet with
+   the finger and dismisses it on a 72–140px pull or a fast flick, while the
+   backdrop fades in step. The thumbnail strip stays as the
+   single-pointer alternative for WCAG 2.5.1. The touch hint reads
+   `Swipe to switch · Pull down to close`, dropping the half that does not
+   apply. On touch the close button is 44px, comment textareas inside the
+   portalled viewer stay at 16px so iOS never zooms, `touch-action: pan-y`
+   keeps vertical sheet scrolling native, and image drag and callout are
+   disabled. `prefers-reduced-motion` swaps plates instantly and closes
+   without the slide animation.
 5. Prev/next rows at the bottom stay inside the same category: albums wrap
    through albums, screen works wrap through screen works and books wrap
    through books; a category with a single work shows no rows.
@@ -755,12 +778,17 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
 - Bars draw from 0 to their width once on first paint, 500ms, ease-out.
 - No scroll parallax, scroll-jacking, particles, or looping background
   animation. The portrait offset is pointer-reactive only.
-- Collection: on hover/focus a sleeve's vinyl disc slides out `34%` to the
-  right over 0.7s `cubic-bezier(0.16, 1, 0.3, 1)`; while a 30-second preview
-  plays, the disc turns at 12s per revolution and stops on pause. Poster
-  caption veils rise 8px and fade in over 0.35s; cast portraits scale 1.02 and
-  turn their hairline mint over 0.45s. Detail spreads enter once with a 10px
-  rise and fade, cast plates staggered 40ms apart.
+- Collection: on fine-pointer hover/focus a sleeve's vinyl disc slides out
+  `34%` to the right over 0.7s `cubic-bezier(0.16, 1, 0.3, 1)`; while a
+  30-second preview plays, the disc turns at 12s per revolution and stops on
+  pause. Poster caption veils rise 8px and fade in over 0.35s; cast portraits
+  scale 1.02 and turn their hairline mint over 0.45s. Touch pointers skip the
+  hover reveals and answer with pressed mint borders and fills instead. Detail
+  spreads enter once with a 10px rise and fade, cast plates staggered 40ms
+  apart. In the cast viewer a finger drag moves the plate track 1:1 and a
+  committed swipe settles over 0.26s `cubic-bezier(0.22, 0.61, 0.36, 1)`;
+  dragging the sheet drag bar moves the sheet 1:1, and release eases back over
+  0.24s or dismisses over 0.2s.
 - Round Table stage: the camera follows the pointer within a ±0.35 x / ±0.2 y
   range with easing; the active seat lifts its plate and turns its rim mint
   over 0.35s. Rendering stops when the stage leaves the viewport or the tab is
@@ -788,7 +816,11 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
 - Theme toggle is a single real `<button>` with a destination label; it shares
   the locale switch's size and interaction.
 - Minimum 44px touch targets on the app shell, including top-bar controls,
-  bottom tabs, hub chips, news filters, and composer actions.
+  bottom tabs, hub chips, news filters, composer actions, track play buttons,
+  cast viewer controls, and the viewer close button.
+- Hover is never the only way to reach an action: hover-only reveals are
+  gated behind fine pointers, and touch gestures always keep button
+  alternatives (thumbnail strip, close button, play buttons).
 - Color is never the only signal: active states also use weight, border, an
   inset rule, or `aria-current`.
 - Focus rings stay visible inside fixed bars by using an inset outline on tab
@@ -807,7 +839,12 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
 - Article TOC opens as a bottom sheet above the tab bar; the tab bar stays below
   every modal overlay in z-index so scrims and dialogs cover it cleanly.
 - Every primary control is at least 44×44px; text inputs and textareas are at
-  least 16px to prevent iOS zoom.
+  least 16px to prevent iOS zoom, including the comment form inside the
+  portalled cast viewer.
+- Pointer type decides the interaction model, not only the width: touch-first
+  devices hide cast viewer arrows in favour of swipe, drag the sheet header to
+  dismiss, and get pressed states where desktop gets hover; fine pointers keep
+  arrows, hover reveals, and keyboard shortcuts.
 - On the Round Table page the stage stacks above the thread (at most 320px tall,
   280px at 700px and below) and the composer dock sticks above the tab bar. When
   the composer field has focus the tab bar slides away and the dock pins to the

@@ -1,10 +1,19 @@
 import { Comment } from '@/src/features/engagement'
 import { ChevronLeft, ChevronRight, X } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useLocale, useTranslations } from '@/src/i18n/client'
+import { useMediaQuery } from '@/src/shared/hooks/use-media-query'
 import { cn } from '@/src/shared/utils'
-import { localized, padTwo, tasteCastCommentSlug, type TasteCastMember } from '../model'
+import {
+  localized,
+  padTwo,
+  resolvePlateSwipe,
+  resolveSheetDismiss,
+  tasteCastCommentSlug,
+  type PlateSwipeDirection,
+  type TasteCastMember,
+} from '../model'
 
 interface CastViewerProps {
   member: TasteCastMember
@@ -12,16 +21,66 @@ interface CastViewerProps {
   onClose: () => void
 }
 
-/** Plate viewer for one cast member: arrow keys flip plates, Esc closes, comments stay with the member. */
+const SWIPE_SETTLE_MS = 260
+const SNAP_BACK_MS = 240
+const SHEET_DISMISS_MS = 200
+const SWIPE_EASE = 'cubic-bezier(0.22, 0.61, 0.36, 1)'
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
+}
+
+interface PlateDrag {
+  pointerId: number
+  startX: number
+  startY: number
+  lastDx: number
+  lastTime: number
+  velocityX: number
+  width: number
+  mode: 'pending' | 'horizontal' | 'skip'
+}
+
+interface SheetDrag {
+  pointerId: number
+  startY: number
+  lastDy: number
+  lastTime: number
+  velocityY: number
+}
+
+/**
+ * Plate viewer for one cast member. Desktop keeps arrows, ←/→ and Esc; touch
+ * pointers get a swipeable wrap-around photo track, a stage counter, and a
+ * bottom sheet that dismisses by dragging its header. Thumbnails remain the
+ * single-pointer alternative in both models. Comments stay with the member.
+ */
 export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
   const locale = useLocale()
   const t = useTranslations('TasteDetail')
+  const touch = useMediaQuery('(hover: none) and (pointer: coarse)')
+  const sheet = useMediaQuery('(max-width: 700px)')
   const [index, setIndex] = useState(0)
   const [portalReady, setPortalReady] = useState(false)
   const closeRef = useRef<HTMLButtonElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const backdropRef = useRef<HTMLButtonElement>(null)
+  const trackRef = useRef<HTMLDivElement>(null)
   const previousFocus = useRef<HTMLElement | null>(null)
+  const plateDragRef = useRef<PlateDrag | null>(null)
+  const sheetDragRef = useRef<SheetDrag | null>(null)
+  const pendingDirRef = useRef<PlateSwipeDirection>(0)
+  const closingRef = useRef(false)
+  const commitTimerRef = useRef<number | null>(null)
+  const sheetTimerRef = useRef<number | null>(null)
   const count = member.photos.length
   const safeIndex = count > 0 ? Math.min(index, count - 1) : 0
+  const swipe = touch && count > 1
+  const sheetDrag = touch && sheet
 
   // Portal into <body> so the viewer escapes the page stacking context.
   useEffect(() => {
@@ -36,9 +95,13 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
     setIndex(0)
   }, [member.id])
 
+  // Touch gets focus on the panel itself so the close button never shows a
+  // focus ring after a swipe; keyboard users land on close.
   useEffect(() => {
-    if (portalReady) closeRef.current?.focus()
-  }, [portalReady])
+    if (!portalReady) return
+    if (touch) panelRef.current?.focus({ preventScroll: true })
+    else closeRef.current?.focus({ preventScroll: true })
+  }, [portalReady, touch])
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow
@@ -47,6 +110,51 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
       document.body.style.overflow = previousOverflow
     }
   }, [])
+
+  // Warm every plate of this member so the neighbour slides appear instantly.
+  useEffect(() => {
+    if (!portalReady) return
+    for (const item of member.photos) {
+      const image = new window.Image()
+      image.src = item.src
+    }
+  }, [member.photos, portalReady])
+
+  useEffect(
+    () => () => {
+      if (commitTimerRef.current !== null) window.clearTimeout(commitTimerRef.current)
+      if (sheetTimerRef.current !== null) window.clearTimeout(sheetTimerRef.current)
+    },
+    [],
+  )
+
+  // Centre the three-slide window whenever the plate changes or the viewport
+  // switches between the desktop single image and the touch track.
+  useLayoutEffect(() => {
+    pendingDirRef.current = 0
+    if (commitTimerRef.current !== null) {
+      window.clearTimeout(commitTimerRef.current)
+      commitTimerRef.current = null
+    }
+    const track = trackRef.current
+    if (!track) return
+    track.style.transition = 'none'
+    track.style.transform = swipe ? `translate3d(${-track.clientWidth}px, 0, 0)` : 'translate3d(0, 0, 0)'
+    track.style.transition = ''
+  }, [member.id, portalReady, safeIndex, swipe, count])
+
+  useEffect(() => {
+    if (!swipe) return
+    const onResize = () => {
+      const track = trackRef.current
+      if (!track || plateDragRef.current) return
+      track.style.transition = 'none'
+      track.style.transform = `translate3d(${-track.clientWidth}px, 0, 0)`
+      track.style.transition = ''
+    }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [swipe])
 
   const step = useCallback(
     (delta: number) => {
@@ -83,22 +191,251 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
     return () => document.removeEventListener('keydown', onKeyDown)
   }, [onClose, step])
 
+  function finishPlateCommit() {
+    if (commitTimerRef.current !== null) {
+      window.clearTimeout(commitTimerRef.current)
+      commitTimerRef.current = null
+    }
+    const direction = pendingDirRef.current
+    if (direction === 0) return
+    pendingDirRef.current = 0
+    setIndex((current) => (current + direction + count) % count)
+  }
+
+  function onTrackTransitionEnd(event: React.TransitionEvent<HTMLDivElement>) {
+    if (event.target !== trackRef.current || event.propertyName !== 'transform') return
+    if (pendingDirRef.current !== 0) finishPlateCommit()
+  }
+
+  function snapTrackBack(track: HTMLDivElement, width: number) {
+    track.style.transition = prefersReducedMotion() ? 'none' : `transform ${SNAP_BACK_MS}ms ${SWIPE_EASE}`
+    track.style.transform = `translate3d(${-width}px, 0, 0)`
+  }
+
+  function onStagePointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    if (!swipe || event.pointerType === 'mouse' || closingRef.current) return
+    if (pendingDirRef.current !== 0) return
+    const track = trackRef.current
+    if (!track) return
+    plateDragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastDx: 0,
+      lastTime: performance.now(),
+      velocityX: 0,
+      width: track.clientWidth,
+      mode: 'pending',
+    }
+  }
+
+  function onStagePointerMove(event: React.PointerEvent<HTMLDivElement>) {
+    const drag = plateDragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    const dx = event.clientX - drag.startX
+    const dy = event.clientY - drag.startY
+    if (drag.mode === 'pending') {
+      if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return
+      if (Math.abs(dx) <= Math.abs(dy)) {
+        // Vertical intent: let the sheet scroll natively.
+        drag.mode = 'skip'
+        return
+      }
+      drag.mode = 'horizontal'
+      event.currentTarget.setPointerCapture?.(event.pointerId)
+      const track = trackRef.current
+      if (track) track.style.transition = 'none'
+    }
+    if (drag.mode !== 'horizontal') return
+    const track = trackRef.current
+    if (!track) return
+    const clamped = Math.max(-drag.width, Math.min(drag.width, dx))
+    const now = performance.now()
+    const elapsed = Math.max(1, now - drag.lastTime)
+    drag.velocityX = (clamped - drag.lastDx) / elapsed
+    drag.lastDx = clamped
+    drag.lastTime = now
+    track.style.transform = `translate3d(${-drag.width + clamped}px, 0, 0)`
+  }
+
+  function finishPlateDrag(event: React.PointerEvent<HTMLDivElement>) {
+    const drag = plateDragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    plateDragRef.current = null
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+    if (drag.mode !== 'horizontal') return
+    const track = trackRef.current
+    if (!track) return
+    if (event.type === 'pointercancel') {
+      snapTrackBack(track, drag.width)
+      return
+    }
+    const dx = Math.max(-drag.width, Math.min(drag.width, event.clientX - drag.startX))
+    const dy = event.clientY - drag.startY
+    const direction = resolvePlateSwipe({ dx, dy, velocityX: drag.velocityX, width: drag.width })
+    if (direction === 0) {
+      snapTrackBack(track, drag.width)
+      return
+    }
+    if (prefersReducedMotion()) {
+      track.style.transition = 'none'
+      track.style.transform = `translate3d(${-drag.width}px, 0, 0)`
+      track.style.transition = ''
+      setIndex((current) => (current + direction + count) % count)
+      return
+    }
+    pendingDirRef.current = direction
+    track.style.transition = `transform ${SWIPE_SETTLE_MS}ms ${SWIPE_EASE}`
+    track.style.transform = `translate3d(${-drag.width + direction * drag.width}px, 0, 0)`
+    commitTimerRef.current = window.setTimeout(finishPlateCommit, SWIPE_SETTLE_MS + 90)
+  }
+
+  function onGrabPointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    if (!sheetDrag || event.pointerType === 'mouse' || closingRef.current) return
+    const panel = panelRef.current
+    if (!panel) return
+    sheetDragRef.current = {
+      pointerId: event.pointerId,
+      startY: event.clientY,
+      lastDy: 0,
+      lastTime: performance.now(),
+      velocityY: 0,
+    }
+    event.currentTarget.setPointerCapture?.(event.pointerId)
+    panel.style.transition = 'none'
+    if (backdropRef.current) backdropRef.current.style.transition = 'none'
+  }
+
+  function onGrabPointerMove(event: React.PointerEvent<HTMLDivElement>) {
+    const drag = sheetDragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    const panel = panelRef.current
+    if (!panel) return
+    const dy = Math.max(0, event.clientY - drag.startY)
+    const now = performance.now()
+    const elapsed = Math.max(1, now - drag.lastTime)
+    drag.velocityY = (dy - drag.lastDy) / elapsed
+    drag.lastDy = dy
+    drag.lastTime = now
+    panel.style.transform = `translate3d(0, ${dy}px, 0)`
+    if (backdropRef.current) {
+      const height = window.innerHeight || 1
+      backdropRef.current.style.opacity = String(Math.max(0, 1 - dy / (height * 0.6)))
+    }
+  }
+
+  function finishSheetDrag(event: React.PointerEvent<HTMLDivElement>) {
+    const drag = sheetDragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    sheetDragRef.current = null
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+    const panel = panelRef.current
+    if (!panel) return
+    const backdrop = backdropRef.current
+    const height = window.innerHeight || 1
+    const dy = event.type === 'pointercancel' ? 0 : Math.max(0, event.clientY - drag.startY)
+    const dismiss = event.type !== 'pointercancel' && resolveSheetDismiss({ dy, velocityY: drag.velocityY, height })
+    const reduced = prefersReducedMotion()
+
+    if (dismiss) {
+      closingRef.current = true
+      if (reduced) {
+        onClose()
+        return
+      }
+      panel.style.transition = `transform ${SHEET_DISMISS_MS}ms ease-in`
+      panel.style.transform = 'translate3d(0, 100%, 0)'
+      if (backdrop) {
+        backdrop.style.transition = `opacity ${SHEET_DISMISS_MS}ms ease-in`
+        backdrop.style.opacity = '0'
+      }
+      sheetTimerRef.current = window.setTimeout(onClose, SHEET_DISMISS_MS + 20)
+      return
+    }
+
+    panel.style.transition = reduced ? 'none' : `transform ${SNAP_BACK_MS}ms ${SWIPE_EASE}`
+    panel.style.transform = 'translate3d(0, 0, 0)'
+    if (backdrop) {
+      backdrop.style.transition = reduced ? 'none' : `opacity ${SNAP_BACK_MS}ms ease`
+      backdrop.style.opacity = '1'
+    }
+    if (sheetTimerRef.current !== null) window.clearTimeout(sheetTimerRef.current)
+    sheetTimerRef.current = window.setTimeout(
+      () => {
+        panel.style.transition = ''
+        panel.style.transform = ''
+        if (backdropRef.current) {
+          backdropRef.current.style.transition = ''
+          backdropRef.current.style.opacity = ''
+        }
+      },
+      reduced ? 0 : SNAP_BACK_MS + 40,
+    )
+  }
+
   if (!portalReady || count === 0) return null
 
   const photo = member.photos[safeIndex]
   const name = localized(member.name, locale)
+  const slides = swipe
+    ? [member.photos[(safeIndex - 1 + count) % count], member.photos[safeIndex], member.photos[(safeIndex + 1) % count]]
+    : [member.photos[safeIndex]]
+  const touchHints = [count > 1 ? t('viewer.hintSwipe') : null, sheetDrag ? t('viewer.hintPull') : null].filter(Boolean)
+  const hint = touch ? touchHints.join(' · ') : count > 1 ? t('viewer.hint') : t('viewer.hintClose')
 
   const viewer = (
-    <div className="ni-cv" role="dialog" aria-modal="true" aria-label={t('viewer.label', { name })}>
-      <button type="button" className="ni-cv-backdrop" aria-label={t('close')} onClick={onClose} tabIndex={-1} />
-      <div className="ni-cv-panel">
+    <div
+      className={cn('ni-cv', touch && 'is-touch')}
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('viewer.label', { name })}
+    >
+      <button
+        ref={backdropRef}
+        type="button"
+        className="ni-cv-backdrop"
+        aria-label={t('close')}
+        onClick={() => {
+          if (!closingRef.current) onClose()
+        }}
+        tabIndex={-1}
+      />
+      <div ref={panelRef} className="ni-cv-panel" tabIndex={-1}>
+        {sheetDrag && (
+          <div
+            className="ni-cv-grab"
+            aria-hidden="true"
+            onPointerDown={onGrabPointerDown}
+            onPointerMove={onGrabPointerMove}
+            onPointerUp={finishSheetDrag}
+            onPointerCancel={finishSheetDrag}
+          >
+            <span className="ni-cv-grip" />
+          </div>
+        )}
         <button ref={closeRef} type="button" className="ni-cv-close" onClick={onClose} aria-label={t('close')}>
           <X className="size-4" aria-hidden="true" />
         </button>
 
-        <div className="ni-cv-stage">
-          <img className="ni-cv-photo" src={photo.src} alt={localized(photo.alt, locale)} />
-          {count > 1 && (
+        <div
+          className={cn('ni-cv-stage', swipe && 'is-swipe')}
+          onPointerDown={onStagePointerDown}
+          onPointerMove={onStagePointerMove}
+          onPointerUp={finishPlateDrag}
+          onPointerCancel={finishPlateDrag}
+        >
+          <div className="ni-cv-track" ref={trackRef} onTransitionEnd={onTrackTransitionEnd}>
+            {slides.map((item, slot) => (
+              <div className="ni-cv-slide" key={slot}>
+                <img className="ni-cv-photo" src={item.src} alt={localized(item.alt, locale)} draggable={false} />
+              </div>
+            ))}
+          </div>
+          {!touch && count > 1 && (
             <>
               <button
                 type="button"
@@ -118,10 +455,15 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
               </button>
             </>
           )}
+          {swipe && (
+            <span className="ni-cv-count ni-mono" aria-hidden="true">
+              {padTwo(safeIndex + 1)} / {padTwo(count)}
+            </span>
+          )}
         </div>
 
         <aside className="ni-cv-rail">
-          <p className="ni-kicker ni-mono">
+          <p className="ni-kicker ni-mono" aria-live="polite">
             {t('viewer.plate', { index: padTwo(safeIndex + 1), total: padTwo(count) })}
           </p>
           <p className="ni-cv-name">{name}</p>
@@ -145,7 +487,7 @@ export function CastViewer({ member, workSlug, onClose }: CastViewerProps) {
           </div>
 
           <p className="ni-cv-credit ni-mono">{t('photoCredit', { credit: photo.credit })}</p>
-          <p className="ni-cv-hint ni-mono">{t('viewer.hint')}</p>
+          {hint && <p className="ni-cv-hint ni-mono">{hint}</p>}
 
           <div className="ni-comments ni-cv-comments">
             <Comment slug={tasteCastCommentSlug(workSlug, member.id)} locale={locale} />
