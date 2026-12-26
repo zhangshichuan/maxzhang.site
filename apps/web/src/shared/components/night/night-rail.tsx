@@ -1,46 +1,25 @@
 'use client'
 
 import { useRouterState } from '@tanstack/react-router'
-import { Menu, X } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { X } from 'lucide-react'
 import { stripLocale } from '@/i18n/routing'
 import { Link, useLocale, useTranslations } from '@/src/i18n/client'
 import { HTML_LANG } from '@/src/i18n/seo'
-import { cn } from '@/src/shared/utils/cn'
 import { LOCALE_STORAGE_KEY } from './locale'
+import { NAV_ITEMS, activeKey } from './nav'
 import { ThemeToggle } from './theme-toggle'
 
-const NAV_ITEMS = [
-  { index: '01', key: 'home', href: '/' },
-  { index: '02', key: 'posts', href: '/posts' },
-  { index: '03', key: 'news', href: '/news' },
-  { index: '04', key: 'taste', href: '/taste' },
-  { index: '05', key: 'chat', href: '/chat' },
-  { index: '06', key: 'about', href: '/about' },
-] as const
-
-function activeKey(internalPath: string): string {
-  if (internalPath === '/') return 'home'
-  if (internalPath.startsWith('/posts')) return 'posts'
-  if (internalPath.startsWith('/news')) return 'news'
-  if (internalPath.startsWith('/taste')) return 'taste'
-  if (internalPath.startsWith('/photos')) return 'taste'
-  if (internalPath.startsWith('/about')) return 'about'
-  if (internalPath.startsWith('/search')) return 'posts'
-  if (internalPath.startsWith('/chat')) return 'chat'
-  return ''
-}
-
-export function NightRail({ onNavigate, onClose }: { onNavigate?: () => void; onClose?: () => void } = {}) {
+/**
+ * Desktop rail and mobile/tablet top app bar share this element. On the app
+ * shell the CSS turns it into a sticky bar with brand, theme, locale, and the
+ * About avatar link; primary destinations live in NightTabBar.
+ */
+export function NightRail({ onClose }: { onClose?: () => void } = {}) {
   const locale = useLocale()
   const tn = useTranslations('Common.nav')
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const internalPath = stripLocale(pathname)
   const active = activeKey(internalPath)
-  const [menuOpen, setMenuOpen] = useState(false)
-  useEffect(() => {
-    setMenuOpen(false)
-  }, [internalPath])
 
   const nextLocale = locale === 'zh' ? 'en' : 'zh'
   const nextLocaleLabel = tn('switchLanguage')
@@ -55,7 +34,7 @@ export function NightRail({ onNavigate, onClose }: { onNavigate?: () => void; on
   return (
     <aside className="ni-rail">
       <div className="ni-rail-top">
-        <Link className="ni-brand" href="/" aria-label={tn('brandHome')}>
+        <Link className="ni-brand" href="/" activeOptions={{ exact: true }} aria-label={tn('brandHome')}>
           MZ<span>®</span>
         </Link>
         <div className="ni-mobile-actions">
@@ -72,34 +51,32 @@ export function NightRail({ onNavigate, onClose }: { onNavigate?: () => void; on
           >
             {tn('switchLanguageShort')}
           </Link>
-          <button
-            type="button"
-            className="ni-menu-toggle"
-            onClick={() => setMenuOpen((open) => !open)}
-            aria-expanded={menuOpen}
-            aria-controls="ni-rail-nav"
-            aria-label={menuOpen ? tn('closeMenu') : tn('openMenu')}
+          <Link
+            className={active === 'about' ? 'ni-profile-link is-active' : 'ni-profile-link'}
+            href="/about"
+            activeOptions={{ exact: true }}
+            aria-label={tn('profile')}
+            title={tn('about')}
+            aria-current={active === 'about' ? 'page' : undefined}
           >
-            {menuOpen ? <X size={17} aria-hidden="true" /> : <Menu size={17} aria-hidden="true" />}
-          </button>
+            <img src="/media/avatar-nav.jpg" alt="" width={30} height={30} />
+          </Link>
         </div>
         <button type="button" className="ni-rail-close" onClick={() => onClose?.()} aria-label={tn('closeNav')}>
           <X size={17} aria-hidden="true" />
         </button>
       </div>
-      <nav id="ni-rail-nav" className={cn('ni-rail-nav', menuOpen && 'is-open')} aria-label={tn('primary')}>
+      <nav id="ni-rail-nav" className="ni-rail-nav" aria-label={tn('primary')}>
         {NAV_ITEMS.map((item) => {
           const isActive = active === item.key
           return (
             <Link
               href={item.href}
+              activeOptions={{ exact: true }}
               key={item.href}
               className={isActive ? 'is-active' : undefined}
               aria-current={isActive ? 'page' : undefined}
-              onClick={() => {
-                setMenuOpen(false)
-                onNavigate?.()
-              }}
+              onClick={() => onClose?.()}
             >
               <span aria-hidden="true">{item.index}</span>
               <span className="ni-rail-label">{tn(item.key)}</span>

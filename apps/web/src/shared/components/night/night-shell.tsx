@@ -8,12 +8,13 @@ import { cn } from '@/src/shared/utils/cn'
 import { NightFooter } from './night-footer'
 import { NightMeta } from './night-meta'
 import { NightRail } from './night-rail'
+import { NightTabBar } from './night-tabbar'
 
 type ShellVariant = 'page' | 'auth'
 
 /**
- * Night Instrument page frame: fixed rail, meta row, content column.
- * Every page renders inside this shell; the old navbar/footer are retired.
+ * Night Instrument page frame: desktop rail, app-shell bars, meta row, content
+ * column. Every page renders inside this shell; the old navbar/footer are retired.
  */
 export function NightShell({ children, variant = 'page' }: { children: ReactNode; variant?: ShellVariant }) {
   const t = useTranslations('Common.nav')
@@ -31,9 +32,10 @@ export function NightShell({ children, variant = 'page' }: { children: ReactNode
   }, [pathname])
 
   useEffect(() => {
-    // The drawer exists only between 1121px and 1679px on article pages; close
-    // it when the viewport leaves that range so the article never stays inert.
-    const compact = window.matchMedia('(max-width: 1120px), (min-width: 1680px)')
+    // The drawer exists only between 1121px and 1679px on article pages with a
+    // fine pointer; close it when the viewport enters the app shell or the wide
+    // rail range so the article never stays inert.
+    const compact = window.matchMedia('(max-width: 1120px), (min-width: 1680px), (hover: none) and (pointer: coarse)')
     const closeOnCompact = () => {
       if (compact.matches) setRailOpen(false)
     }
@@ -60,28 +62,6 @@ export function NightShell({ children, variant = 'page' }: { children: ReactNode
     }
   }, [railOpen])
 
-  useEffect(() => {
-    const rail = document.querySelector<HTMLElement>('.ni-rail')
-    if (!rail) return
-    const root = document.documentElement
-    const update = () => {
-      if (window.matchMedia('(max-width: 1120px)').matches) {
-        root.style.setProperty('--ni-rail-height', `${rail.offsetHeight}px`)
-      } else {
-        root.style.removeProperty('--ni-rail-height')
-      }
-    }
-    update()
-    const observer = new ResizeObserver(update)
-    observer.observe(rail)
-    window.addEventListener('resize', update)
-    return () => {
-      observer.disconnect()
-      window.removeEventListener('resize', update)
-      root.style.removeProperty('--ni-rail-height')
-    }
-  }, [])
-
   return (
     <>
       <a className="ni-skip" href="#ni-content">
@@ -106,7 +86,7 @@ export function NightShell({ children, variant = 'page' }: { children: ReactNode
           aria-label={t('closeNav')}
           onClick={closeRail}
         />
-        <NightRail onNavigate={() => setRailOpen(false)} onClose={closeRail} />
+        <NightRail onClose={closeRail} />
         <main className="ni-main" id="ni-content" tabIndex={-1} inert={railOpen}>
           <div className={cn('ni-inner', variant === 'auth' && 'ni-inner--auth')}>
             <NightMeta />
@@ -114,6 +94,7 @@ export function NightShell({ children, variant = 'page' }: { children: ReactNode
             {variant === 'page' ? <NightFooter /> : null}
           </div>
         </main>
+        {variant === 'page' ? <NightTabBar /> : null}
       </div>
     </>
   )

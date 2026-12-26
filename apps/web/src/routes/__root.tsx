@@ -47,10 +47,17 @@ export const Route = createRootRoute({
       },
       { name: 'theme-color', content: '#000000' },
       { name: 'color-scheme', content: 'dark light' },
+      { name: 'application-name', content: 'Max Zhang' },
+      { name: 'apple-mobile-web-app-capable', content: 'yes' },
+      { name: 'mobile-web-app-capable', content: 'yes' },
+      { name: 'apple-mobile-web-app-status-bar-style', content: 'black-translucent' },
+      { name: 'apple-mobile-web-app-title', content: 'MZ' },
       { name: 'robots', content: 'noindex, nofollow' },
     ],
     links: [
+      { rel: 'manifest', href: '/manifest.webmanifest' },
       { rel: 'icon', href: '/favicon.ico' },
+      { rel: 'icon', href: '/icon-192.png', type: 'image/png', sizes: '192x192' },
       { rel: 'apple-touch-icon', href: '/apple-touch-icon.png', sizes: '180x180' },
     ],
   }),
@@ -80,10 +87,11 @@ function RootDocument({ children }: { children: React.ReactNode }) {
   const locale = getLocaleFromPathname(pathname)
 
   React.useEffect(() => {
-    const meta = document.querySelector('meta[name="theme-color"]')
-    if (!meta) return
     const theme = document.documentElement.dataset.theme
-    meta.setAttribute('content', theme === 'light' ? '#ffffff' : '#000000')
+    const meta = document.querySelector('meta[name="theme-color"]')
+    meta?.setAttribute('content', theme === 'light' ? '#ffffff' : '#000000')
+    const statusBar = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')
+    statusBar?.setAttribute('content', theme === 'light' ? 'default' : 'black-translucent')
   }, [locale])
 
   return (

@@ -36,9 +36,11 @@ export interface I18nLinkProps extends Omit<React.ComponentProps<'a'>, 'href'> {
   locale?: Locale
   /** 兼容旧代码的 prefetch 语义，映射为 TanStack 的 preload */
   prefetch?: boolean
+  /** Limit router-driven active matching; callers may still pass `aria-current` explicitly. */
+  activeOptions?: React.ComponentProps<typeof RouterLink>['activeOptions']
 }
 
-export function Link({ href, locale, prefetch = true, ...props }: I18nLinkProps) {
+export function Link({ href, locale, prefetch = true, activeOptions, ...props }: I18nLinkProps) {
   const activeLocale = useLocale()
   const currentLocale = locale ?? activeLocale
 
@@ -59,6 +61,7 @@ export function Link({ href, locale, prefetch = true, ...props }: I18nLinkProps)
       search={search}
       hash={hash || undefined}
       preload={prefetch ? 'intent' : false}
+      activeOptions={activeOptions}
       activeProps={{ className: undefined }}
       {...props}
     />

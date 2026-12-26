@@ -21,6 +21,9 @@ export function systemPrefersLight(): boolean {
 export function applyTheme(theme: Theme) {
   document.documentElement.dataset.theme = theme
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'light' ? '#ffffff' : '#000000')
+  document
+    .querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')
+    ?.setAttribute('content', theme === 'light' ? 'default' : 'black-translucent')
 }
 
 export const THEME_BOOT_SCRIPT = `(function(){try{
@@ -35,4 +38,6 @@ export const THEME_BOOT_SCRIPT = `(function(){try{
   root.dataset.theme=theme;
   var meta=document.querySelector('meta[name="theme-color"]');
   if(meta){meta.setAttribute('content',theme==='light'?'#ffffff':'#000000')}
+  var statusBar=document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+  if(statusBar){statusBar.setAttribute('content',theme==='light'?'default':'black-translucent')}
 }catch(e){document.documentElement.dataset.theme='dark'}})()`

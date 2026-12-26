@@ -215,10 +215,55 @@ html[data-theme='light'] {
   a mint dot on the left. There is no status or action cluster in the meta row;
   the Day/Night and locale controls live in the rail.
 - **Footer:** hairline top, mono links, always at the end of the content column.
-- **Breakpoints:** `1120px` rail collapses to a top bar and the rail end hides;
-  `900px` legacy two-column blocks stack; `700px` hero stacks to one column and
-  the rail nav collapses behind a 44px menu button that expands the full
-  navigation as a vertical hairline list.
+- **Breakpoints:** `900px` legacy two-column blocks stack; `700px` hero stacks to
+  one column. Below `1120px` or on touch-first tablets the desktop rail is
+  replaced by the app shell described below.
+
+### App shell (phone and tablet)
+
+- **Trigger:** `(max-width: 1120px), (hover: none) and (pointer: coarse)`, so
+  phones and iPads in portrait or landscape (including 1180–1366px landscape
+  widths) get the app shell. Desktop screens wider than 1120px with a fine
+  pointer keep the fixed left rail unchanged.
+- **Top app bar:** replaces the rail; sticky at the top, 56px tall plus
+  `env(safe-area-inset-top)`, `--ni-panel-2` surface, hairline bottom border.
+  Left: `MZ®` wordmark. Right: 44px Day/Night toggle, 44px locale switch, and a
+  44px square avatar link to `/about`. The avatar carries
+  `aria-current="page"` and a mint border and underline when About is active.
+  There is no hamburger menu and no meta breadcrumb row on app-shell pages.
+- **Bottom tab bar:** fixed to the bottom, 58px tall plus
+  `env(safe-area-inset-bottom)`, `--ni-panel-2` surface, hairline top border,
+  five equal destinations: `Overview → /`, `Notes → /posts`,
+  `News → /news`, `Collection → /taste`, `Round Table → /chat`. Each tab
+  shows a 19px line icon above a mono label. The active tab uses `--ni-mint`,
+  an inset 2px top rule, and `aria-current="page"`. About is the sixth primary
+  destination and lives in the top-bar avatar instead of a sixth tab. The
+  `/login` auth variant renders no tab bar.
+- **Content plate:** `.ni-inner` uses `clamp(16px, 4vw, 32px)` gutters, 20px
+  top padding, and bottom padding of `tab bar + safe-area + 32px`. The meta row
+  is hidden. Scroll padding accounts for both bars so anchors clear the app bar
+  and the final comments clear the tab bar.
+- **Floating controls:** the article TOC trigger and back-to-top sit 14px above
+  the tab bar on the left and right edges. TOC sheets, selection comments, quote
+  popovers, and dialogs keep their z-index above the tab bar (z-index 50).
+- **Round Table:** the layout stacks to one column. The composer dock sticks
+  above the tab bar; while the composer field has focus the tab bar slides away
+  and the dock pins to the bottom so typing is not obstructed.
+- **Horizontal strips:** at 700px and below the homepage collection shelf becomes
+  a full-bleed scroll-snap row of cards sized `min(42vw, 156px)`. Hub tabs and
+  news filters are full-bleed single-row scroll strips on the app shell, with
+  44px touch targets.
+- **Footer:** the app shell tightens footer spacing and hides the duplicated
+  footer nav links, since the tab bar already carries the primary destinations.
+- **PWA:** `manifest.webmanifest` declares standalone display, theme and
+  background `#000000`, and 192/512/maskable icons; the root document adds
+  apple/mobile web-app meta tags, a 180px apple-touch-icon, and updates
+  theme-color and iOS status-bar style with the active theme. No service worker
+  is shipped, so pages are never served from a stale app cache.
+- **Accessibility and touch:** all controls keep 44×44px targets, inputs stay at
+  least 16px to prevent iOS zoom, and active states never rely on color alone.
+  Under `prefers-reduced-motion: reduce` the tab bar and controls do not
+  animate.
 
 ### Rail contents (top to bottom)
 
@@ -231,9 +276,8 @@ html[data-theme='light'] {
    translation, scale, or floating.
 3. Bottom preferences: locale switch and Day/Night toggle (`ni-rail-prefs`), and
    `N°01` at the end.
-4. At `1120px` and below: brand, nav row, and compact controls live in a top bar.
-   At `700px` and below: brand, Day/Night, locale, and a 44px menu button; the
-   same six links expand below the bar as a vertical hairline list.
+4. On app-shell devices (see above): the rail is replaced by the sticky top app
+   bar, and primary navigation moves to the fixed bottom tab bar.
 
 ### Meta row copy
 
@@ -736,55 +780,72 @@ admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
 ## 10. Accessibility
 
 - Skip link to `#ni-content` on every page.
-- Rail nav is a real `<nav>` with `aria-label`; active page uses
-  `aria-current="page"`.
+- Rail nav and the bottom tab bar are real `<nav>` elements with `aria-label`;
+  the active destination uses `aria-current="page"`. The top-bar avatar link
+  to `/about` also sets `aria-current="page"` when About is active.
 - Theme toggle is a single real `<button>` with a destination label; it shares
   the locale switch's size and interaction.
-- Minimum 44px touch targets on mobile.
-- Color is never the only signal: active states also use weight, border, or
-  `aria-current`.
+- Minimum 44px touch targets on the app shell, including top-bar controls,
+  bottom tabs, hub chips, news filters, and composer actions.
+- Color is never the only signal: active states also use weight, border, an
+  inset rule, or `aria-current`.
+- Focus rings stay visible inside fixed bars by using an inset outline on tab
+  items.
 - Text contrast targets WCAG AA in both modes.
-- Images always carry meaningful `alt`; decorative rules are `aria-hidden`.
+- Images always carry meaningful `alt`; the decorative nav avatar is
+  `alt=""` inside a labelled link, and decorative rules are `aria-hidden`.
 
 ### Mobile interaction
 
-- The rail becomes a top bar: brand, Day/Night toggle, locale, and a 44px menu
-  button. The menu expands the same six links as a vertical hairline list.
+- The app shell replaces the desktop rail with a sticky 56px top app bar
+  (wordmark, Day/Night, locale, About avatar) and a fixed 58px bottom tab bar
+  with five destinations. There is no hamburger menu or collapsed nav list.
+- Both bars add their own `env(safe-area-inset-top/bottom)`; content, TOC
+  trigger, back-to-top, and the chat composer sit clear of the tab bar.
+- Article TOC opens as a bottom sheet above the tab bar; the tab bar stays below
+  every modal overlay in z-index so scrims and dialogs cover it cleanly.
 - Every primary control is at least 44×44px; text inputs and textareas are at
   least 16px to prevent iOS zoom.
-- Composer, menu, and back-to-top respect `env(safe-area-inset-bottom/top)`.
-- The Round Table page stacks its stage above the thread, keeps the stage
-  band at most 320px tall, and pins the composer to the bottom with
-  `env(safe-area-inset-bottom)` while the thread scrolls with the page.
+- On the Round Table page the stage stacks above the thread (at most 320px tall,
+  280px at 700px and below) and the composer dock sticks above the tab bar. When
+  the composer field has focus the tab bar slides away and the dock pins to the
+  bottom edge, including its safe-area padding.
+- The homepage collection shelf, hub tabs, and news filters become horizontal
+  scroll strips on narrow screens instead of wrapping into tall grids.
 - Wide-screen back-to-top aligns to the content column, not the viewport edge.
 
 ---
 
 ## 11. Implementation Map
 
-| Concern                         | File                                                                                   |
-| ------------------------------- | -------------------------------------------------------------------------------------- |
-| Tokens, shell, homepage         | `apps/web/src/styles/instrument.css`                                                   |
-| Inner-page primitives           | `apps/web/src/styles/instrument-pages.css`                                             |
-| Theme boot + toggle             | `apps/web/src/shared/components/night/theme.ts`                                        |
-| Language boot + choice          | `apps/web/src/shared/components/night/locale.ts`                                       |
-| Rail                            | `apps/web/src/shared/components/night/night-rail.tsx`                                  |
-| Meta row                        | `apps/web/src/shared/components/night/night-meta.tsx`                                  |
-| Shell + footer                  | `apps/web/src/shared/components/night/night-shell.tsx`                                 |
-| Homepage hero                   | `apps/web/src/features/home/components/night-home.tsx`                                 |
-| Homepage selected notes         | `apps/web/src/features/home/components/featured-notes.tsx`                             |
-| Homepage news/collection/invite | `apps/web/src/features/home/components/`                                               |
-| Round Table stage               | `apps/web/src/features/chat/components/round-table-stage.tsx` + `round-table-scene.ts` |
-| Notes index                     | `apps/web/src/features/posts/components/posts-client.tsx`                              |
-| Article                         | `apps/web/src/features/posts/components/post-page.tsx`                                 |
-| AI news                         | `apps/web/src/features/news/components/news-feed.tsx` + `news-page.tsx`                |
-| MDX article components          | `apps/web/src/shared/components/mdx/` + `src/styles/mdx.css`                           |
-| Article figures                 | `apps/web/src/shared/components/mdx/article-figures/` + `article-figures.css`          |
-| About                           | `apps/web/src/features/about/components/about-page.tsx`                                |
-| Taste                           | `apps/web/src/features/taste/components/` + `src/styles/instrument-pages.css`          |
-| Round Table                     | `apps/web/src/features/chat/components/chat-interface.tsx`                             |
-| Compact page head               | `apps/web/src/styles/instrument-pages.css` + page components                           |
-| 404                             | `apps/web/src/shared/components/not-found.tsx`                                         |
+| Concern                         | File                                                                                            |
+| ------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Tokens, shell, homepage         | `apps/web/src/styles/instrument.css`                                                            |
+| Inner-page primitives           | `apps/web/src/styles/instrument-pages.css`                                                      |
+| Theme boot + toggle             | `apps/web/src/shared/components/night/theme.ts`                                                 |
+| Language boot + choice          | `apps/web/src/shared/components/night/locale.ts`                                                |
+| Rail + top app bar              | `apps/web/src/shared/components/night/night-rail.tsx`                                           |
+| Navigation model + active key   | `apps/web/src/shared/components/night/nav.ts`                                                   |
+| Bottom tab bar                  | `apps/web/src/shared/components/night/night-tabbar.tsx`                                         |
+| Meta row                        | `apps/web/src/shared/components/night/night-meta.tsx`                                           |
+| Shell + footer                  | `apps/web/src/shared/components/night/night-shell.tsx`                                          |
+| App shell CSS                   | `apps/web/src/styles/instrument-pages.css` (App shell section)                                  |
+| PWA manifest + icons            | `apps/web/public/manifest.webmanifest`, `icon-192.png`, `icon-512.png`, `icon-maskable-512.png` |
+| Nav avatar                      | `apps/web/public/media/avatar-nav.jpg`                                                          |
+| Homepage hero                   | `apps/web/src/features/home/components/night-home.tsx`                                          |
+| Homepage selected notes         | `apps/web/src/features/home/components/featured-notes.tsx`                                      |
+| Homepage news/collection/invite | `apps/web/src/features/home/components/`                                                        |
+| Round Table stage               | `apps/web/src/features/chat/components/round-table-stage.tsx` + `round-table-scene.ts`          |
+| Notes index                     | `apps/web/src/features/posts/components/posts-client.tsx`                                       |
+| Article                         | `apps/web/src/features/posts/components/post-page.tsx`                                          |
+| AI news                         | `apps/web/src/features/news/components/news-feed.tsx` + `news-page.tsx`                         |
+| MDX article components          | `apps/web/src/shared/components/mdx/` + `src/styles/mdx.css`                                    |
+| Article figures                 | `apps/web/src/shared/components/mdx/article-figures/` + `article-figures.css`                   |
+| About                           | `apps/web/src/features/about/components/about-page.tsx`                                         |
+| Taste                           | `apps/web/src/features/taste/components/` + `src/styles/instrument-pages.css`                   |
+| Round Table                     | `apps/web/src/features/chat/components/chat-interface.tsx`                                      |
+| Compact page head               | `apps/web/src/styles/instrument-pages.css` + page components                                    |
+| 404                             | `apps/web/src/shared/components/not-found.tsx`                                                  |
 
 ### Rules for changes
 
