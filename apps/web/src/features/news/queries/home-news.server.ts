@@ -1,8 +1,17 @@
-import { emptyNewsFeed, normalizeNewsFeed, type NewsFeed, type NewsLocale } from '@/src/features/news/model'
+import {
+  emptyNewsFeed,
+  normalizeNewsFeed,
+  normalizeTakesResponse,
+  type NewsFeed,
+  type NewsLocale,
+  type NewsTake,
+} from '@/src/features/news/model'
 
 export const HOME_NEWS_LIMIT = 30
 export const HOME_NEWS_TIMEOUT_MS = 4500
 export const HOME_NEWS_MAX_BYTES = 512 * 1024
+export const NEWS_TAKES_TIMEOUT_MS = 70_000
+export const NEWS_TAKES_MAX_BYTES = 256 * 1024
 const DEFAULT_NEWS_BASE_URL = 'http://localhost:9002'
 
 async function readLimitedText(response: Response, maxBytes: number): Promise<string | null> {
@@ -56,6 +65,37 @@ export async function getHomeNews(locale: NewsLocale = 'en'): Promise<NewsFeed> 
     return normalizeNewsFeed(payload, HOME_NEWS_LIMIT, locale)
   } catch {
     return emptyNewsFeed()
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * 按需请资讯服务读原文并生成两位嘉宾的单句点评。
+ *
+ * 生成需要抓取原文并调用模型，耗时明显长于列表请求；这里给足超时并限制响应体上限，
+ * 任何失败都返回空数组，由界面保留按钮并提示重试。
+ */
+export async function requestNewsTakes(id: string, locale: NewsLocale = 'en'): Promise<NewsTake[]> {
+  const itemId = id.trim()
+  if (!itemId || itemId.length > 200) return []
+  const baseUrl = (process.env.NEWS_BASE_URL ?? DEFAULT_NEWS_BASE_URL).trim().replace(/\/+$/, '')
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), NEWS_TAKES_TIMEOUT_MS)
+  try {
+    const response = await fetch(`${baseUrl}/api/news/takes`, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: itemId }),
+      signal: controller.signal,
+      cache: 'no-store',
+    })
+    if (!response.ok) return []
+    const text = await readLimitedText(response, NEWS_TAKES_MAX_BYTES)
+    if (text === null) return []
+    return normalizeTakesResponse(JSON.parse(text), locale)
+  } catch {
+    return []
   } finally {
     clearTimeout(timer)
   }

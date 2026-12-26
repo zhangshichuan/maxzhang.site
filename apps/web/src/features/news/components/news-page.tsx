@@ -9,10 +9,7 @@ export function NewsPage({ feed }: { feed: NewsFeedData }) {
   const tFeed = useTranslations('NewsFeed')
   const locale = useLocale()
   const updatedLabel = feed.lastUpdated ? formatNewsTimestamp(feed.lastUpdated, locale) : ''
-  const baseStatus = updatedLabel ? tFeed('updated', { date: updatedLabel }) : tFeed('cadence')
-  const withPerspectives = feed.items.filter((item) => item.takes.length === 2).length
-  const statusLabel =
-    withPerspectives > 0 ? `${baseStatus} · ${t('withPerspectives', { count: withPerspectives })}` : baseStatus
+  const statusLabel = updatedLabel ? tFeed('updated', { date: updatedLabel }) : tFeed('cadence')
 
   return (
     <div className="ni-page ni-page--compact">

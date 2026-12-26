@@ -106,4 +106,81 @@ describe('首页资讯查询', () => {
     const feed = await getHomeNews()
     expect(feed).toEqual({ items: [], lastUpdated: null, available: false })
   })
+
+  it('按需点评通过 POST 请求内网接口并返回单句点评', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          takesVersion: 2,
+          cached: false,
+          takes: [
+            {
+              guestId: 'charlie-munger',
+              thesisZh: '先看成本结构和激励机制是否真的改变',
+              thesisEn: 'Look at whether the cost structure and incentives actually change.',
+            },
+            {
+              guestId: 'nassim-taleb',
+              thesisZh: '先看下行风险和脆弱环节藏在哪里',
+              thesisEn: 'Look at where the downside risk and fragile parts are hiding first.',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    )
+    const { requestNewsTakes } = await import('@/src/features/news/queries/home-news.server')
+    const takes = await requestNewsTakes('item-1', 'en')
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0]).toBe('http://news.test:9002/api/news/takes')
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'item-1' }),
+    })
+    expect(takes).toEqual([
+      {
+        guestId: 'charlie-munger',
+        thesis: 'Look at whether the cost structure and incentives actually change.',
+      },
+      {
+        guestId: 'nassim-taleb',
+        thesis: 'Look at where the downside risk and fragile parts are hiding first.',
+      },
+    ])
+  })
+
+  it('点评接口失败、旧版本或参数非法时返回空数组', async () => {
+    const { requestNewsTakes } = await import('@/src/features/news/queries/home-news.server')
+    expect(await requestNewsTakes('   ')).toEqual([])
+    expect(await requestNewsTakes('x'.repeat(201))).toEqual([])
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    fetchMock.mockResolvedValue(new Response('busy', { status: 429 }))
+    expect(await requestNewsTakes('item-1')).toEqual([])
+
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          takesVersion: 1,
+          takes: [
+            {
+              guestId: 'charlie-munger',
+              thesisEn: 'Look at whether the cost structure and incentives actually change.',
+            },
+            {
+              guestId: 'nassim-taleb',
+              thesisEn: 'Look at where the downside risk and fragile parts are hiding first.',
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+    )
+    expect(await requestNewsTakes('item-1')).toEqual([])
+
+    fetchMock.mockRejectedValue(new DOMException('The operation was aborted', 'AbortError'))
+    expect(await requestNewsTakes('item-1')).toEqual([])
+  })
 })

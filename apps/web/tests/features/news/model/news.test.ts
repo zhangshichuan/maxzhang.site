@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { emptyNewsFeed, isNewsCategory, normalizeNewsFeed } from '@/src/features/news/model'
+import {
+  emptyNewsFeed,
+  isNewsCategory,
+  normalizeNewsFeed,
+  normalizeTakes,
+  normalizeTakesResponse,
+} from '@/src/features/news/model'
 
 const bilingualPayload = {
   lastUpdated: '2026-12-18T01:00:00Z',
@@ -155,7 +161,7 @@ describe('资讯响应归一化', () => {
   })
 })
 
-const takeItem = (takes: unknown) => ({
+const takeItem = (takes: unknown, takesVersion = 2) => ({
   id: 'with-takes',
   title: 'OpenAI ships model',
   summary: 'English summary',
@@ -167,46 +173,52 @@ const takeItem = (takes: unknown) => ({
   publishedAt: '2026-12-18T00:30:00Z',
   language: 'en',
   takes,
+  takesVersion,
 })
 
 const validTakes = [
   {
     guestId: 'charlie-munger',
-    thesisZh: '  先看机制  ',
-    thesisEn: '  Mechanisms first  ',
-    bodyZh: '先把成本结构算清楚',
-    bodyEn: 'Check the cost structure first.',
-    changeZh: '如果成本明显下降',
-    changeEn: 'If costs fall clearly.',
+    thesisZh: '  先看成本结构和激励机制是否真的改变  ',
+    thesisEn: '  Look at whether the cost structure and incentives actually change.  ',
   },
   {
     guestId: 'nassim-taleb',
-    thesisZh: '先看风险',
-    thesisEn: 'Risk first',
-    bodyZh: '先看下行风险再说',
-    bodyEn: 'Look at the downside first.',
-    changeZh: '如果风险消失',
-    changeEn: 'If the risk is gone.',
+    thesisZh: '先看下行风险和脆弱环节藏在哪里',
+    thesisEn: 'Look at where the downside risk and fragile parts are hiding first.',
   },
 ]
 
-describe('资讯嘉宾视角归一化', () => {
-  it('按语言选取字段并清洗空白', () => {
+describe('资讯嘉宾点评归一化', () => {
+  it('按语言选取单句并清洗空白', () => {
     const zh = normalizeNewsFeed({ items: [takeItem(validTakes)] }, 10, 'zh')
     expect(zh.items[0].takes).toEqual([
-      { guestId: 'charlie-munger', thesis: '先看机制', body: '先把成本结构算清楚', change: '如果成本明显下降' },
-      { guestId: 'nassim-taleb', thesis: '先看风险', body: '先看下行风险再说', change: '如果风险消失' },
+      { guestId: 'charlie-munger', thesis: '先看成本结构和激励机制是否真的改变' },
+      { guestId: 'nassim-taleb', thesis: '先看下行风险和脆弱环节藏在哪里' },
     ])
     const en = normalizeNewsFeed({ items: [takeItem(validTakes)] }, 10, 'en')
-    expect(en.items[0].takes[0]).toEqual({
-      guestId: 'charlie-munger',
-      thesis: 'Mechanisms first',
-      body: 'Check the cost structure first.',
-      change: 'If costs fall clearly.',
-    })
+    expect(en.items[0].takes).toEqual([
+      {
+        guestId: 'charlie-munger',
+        thesis: 'Look at whether the cost structure and incentives actually change.',
+      },
+      {
+        guestId: 'nassim-taleb',
+        thesis: 'Look at where the downside risk and fragile parts are hiding first.',
+      },
+    ])
   })
 
-  it('丢弃未知嘉宾、重复嘉宾与缺字段的视角', () => {
+  it('只接受 takesVersion 2，忽略旧版本与缺失版本', () => {
+    expect(normalizeNewsFeed({ items: [takeItem(validTakes, 1)] }, 10, 'en').items[0].takes).toEqual([])
+    expect(normalizeNewsFeed({ items: [takeItem(validTakes, 0)] }, 10, 'en').items[0].takes).toEqual([])
+    expect(normalizeTakes(validTakes, undefined, 'en')).toEqual([])
+    expect(normalizeTakesResponse({ takes: validTakes, takesVersion: 2 }, 'en')).toHaveLength(2)
+    expect(normalizeTakesResponse({ takes: validTakes, takesVersion: 1 }, 'en')).toEqual([])
+    expect(normalizeTakesResponse(null, 'en')).toEqual([])
+  })
+
+  it('丢弃未知嘉宾、重复嘉宾与缺句子的点评', () => {
     const unknown = normalizeNewsFeed(
       { items: [takeItem([validTakes[0], { ...validTakes[1], guestId: 'nobody' }])] },
       10,
@@ -221,22 +233,43 @@ describe('资讯嘉宾视角归一化', () => {
       'en',
     )
     expect(missing.items[0].takes).toEqual([])
+    const sameLine = normalizeNewsFeed(
+      { items: [takeItem([validTakes[0], { ...validTakes[1], thesisEn: validTakes[0].thesisEn }])] },
+      10,
+      'en',
+    )
+    expect(sameLine.items[0].takes).toEqual([])
   })
 
-  it('拒绝超长文本并过滤非法字符，最多保留两位', () => {
-    const longTake = { ...validTakes[1], thesisZh: '长'.repeat(19) }
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], longTake])] }, 10, 'zh').items[0].takes).toEqual([])
-    const longBody = { ...validTakes[1], bodyEn: 'a'.repeat(321) }
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], longBody])] }, 10, 'en').items[0].takes).toEqual([])
-    const dirty = { ...validTakes[0], thesisZh: '先\u202e看机制' }
+  it('拒绝多句、过短、超长文本并过滤非法字符', () => {
+    const twoSentencesZh = { ...validTakes[1], thesisZh: '先看成本结构。再看激励是否真的改变' }
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], twoSentencesZh])] }, 10, 'zh').items[0].takes).toEqual(
+      [],
+    )
+    const twoSentencesEn = {
+      ...validTakes[1],
+      thesisEn: 'Look at the cost structure first. Then check the incentives behind it.',
+    }
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], twoSentencesEn])] }, 10, 'en').items[0].takes).toEqual(
+      [],
+    )
+    const shortZh = { ...validTakes[1], thesisZh: '先看机制' }
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], shortZh])] }, 10, 'zh').items[0].takes).toEqual([])
+    const shortEn = { ...validTakes[1], thesisEn: 'Risk first.' }
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], shortEn])] }, 10, 'en').items[0].takes).toEqual([])
+    const longZh = { ...validTakes[1], thesisZh: '长'.repeat(61) }
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], longZh])] }, 10, 'zh').items[0].takes).toEqual([])
+    const longEn = { ...validTakes[1], thesisEn: `Look at cost ${'x'.repeat(240)}.` }
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], longEn])] }, 10, 'en').items[0].takes).toEqual([])
+    const dirty = { ...validTakes[0], thesisZh: '先\u202e看机制和成本结构是否改变' }
     const cleaned = normalizeNewsFeed({ items: [takeItem([dirty, validTakes[1]])] }, 10, 'zh')
-    expect(cleaned.items[0].takes[0].thesis).toBe('先 看机制')
+    expect(cleaned.items[0].takes[0].thesis).toBe('先 看机制和成本结构是否改变')
     const third = { ...validTakes[1], guestId: 'paul-graham' }
     const three = normalizeNewsFeed({ items: [takeItem([validTakes[0], validTakes[1], third])] }, 10, 'zh')
     expect(three.items[0].takes.map((take) => take.guestId)).toEqual(['charlie-munger', 'nassim-taleb'])
   })
 
-  it('没有视角或结构异常时返回空数组', () => {
+  it('没有点评或结构异常时返回空数组', () => {
     expect(normalizeNewsFeed({ items: [takeItem(undefined)] }, 10).items[0].takes).toEqual([])
     expect(normalizeNewsFeed({ items: [takeItem('nope')] }, 10).items[0].takes).toEqual([])
     const plain = {

@@ -25,10 +25,9 @@ export function NewsFeed({ feed, label }: NewsFeedProps) {
   const t = useTranslations('NewsFeed')
   const locale = useLocale()
   const [active, setActive] = useState<FilterCategory>('all')
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
 
   useEffect(() => {
-    const openFromHash = () => {
+    const scrollFromHash = () => {
       const hash = window.location.hash
       if (!hash.startsWith('#news-')) return
       const rawId = hash.slice('#news-'.length)
@@ -39,27 +38,12 @@ export function NewsFeed({ feed, label }: NewsFeedProps) {
         id = rawId
       }
       if (!feed.items.some((item) => item.id === id)) return
-      setExpanded((current) => {
-        if (current.has(id)) return current
-        const next = new Set(current)
-        next.add(id)
-        return next
-      })
       document.getElementById('news-' + id)?.scrollIntoView({ block: 'start' })
     }
-    openFromHash()
-    window.addEventListener('hashchange', openFromHash)
-    return () => window.removeEventListener('hashchange', openFromHash)
+    scrollFromHash()
+    window.addEventListener('hashchange', scrollFromHash)
+    return () => window.removeEventListener('hashchange', scrollFromHash)
   }, [feed.items])
-
-  const toggleExpanded = (id: string) => {
-    setExpanded((current) => {
-      const next = new Set(current)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
 
   const counts = useMemo(() => {
     const result: Record<FilterCategory, number> = {
@@ -115,9 +99,7 @@ export function NewsFeed({ feed, label }: NewsFeedProps) {
                 </a>
                 {item.summary ? <p className="ni-news-summary">{item.summary}</p> : null}
               </div>
-              {item.takes.length === 2 ? (
-                <NewsTake item={item} expanded={expanded.has(item.id)} onToggle={() => toggleExpanded(item.id)} />
-              ) : null}
+              <NewsTake item={item} />
             </li>
           ))}
         </ol>

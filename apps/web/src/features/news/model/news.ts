@@ -6,11 +6,11 @@ export type NewsCategory = (typeof NEWS_CATEGORIES)[number]
 
 export type NewsLocale = 'en' | 'zh'
 
+export const NEWS_TAKES_VERSION = 2
+
 export interface NewsTake {
   guestId: GuestId
   thesis: string
-  body: string
-  change: string
 }
 
 export interface NewsItem {
@@ -111,16 +111,29 @@ function safeIsoString(value: unknown): string | null {
 }
 
 const TAKE_LIMITS = {
-  zh: { thesis: 18, body: 110, change: 40 },
-  en: { thesis: 80, body: 320, change: 120 },
+  zh: { min: 12, max: 60 },
+  en: { min: 30, max: 240 },
 } as const
 
-function normalizeTakes(value: unknown, locale: NewsLocale): NewsTake[] {
-  if (!Array.isArray(value)) return []
+function runeLength(value: string): number {
+  return Array.from(value).length
+}
+
+function isSingleSentence(value: string, locale: NewsLocale): boolean {
+  if (locale === 'zh') {
+    const trimmed = value.replace(/[。！？.!?]+$/u, '')
+    return trimmed.length > 0 && !/[。！？\n\r]/u.test(trimmed)
+  }
+  if (/[\n\r]/.test(value)) return false
+  const endings = value.match(/[.!?](?:\s|$)/g)
+  return (endings?.length ?? 0) <= 1
+}
+
+/** 归一化两位嘉宾的单句点评；只接受 takesVersion 2 的完整结果。 */
+export function normalizeTakes(value: unknown, version: unknown, locale: NewsLocale): NewsTake[] {
+  if (version !== NEWS_TAKES_VERSION || !Array.isArray(value)) return []
   const limits = TAKE_LIMITS[locale]
   const thesisKey = locale === 'zh' ? 'thesisZh' : 'thesisEn'
-  const bodyKey = locale === 'zh' ? 'bodyZh' : 'bodyEn'
-  const changeKey = locale === 'zh' ? 'changeZh' : 'changeEn'
   const seen = new Set<GuestId>()
   const takes: NewsTake[] = []
   for (const raw of value) {
@@ -129,16 +142,22 @@ function normalizeTakes(value: unknown, locale: NewsLocale): NewsTake[] {
     const guestId = typeof raw.guestId === 'string' ? raw.guestId.trim() : ''
     if (!isGuestId(guestId) || seen.has(guestId)) continue
     const thesis = cleanString(raw[thesisKey])
-    const body = cleanString(raw[bodyKey])
-    const change = cleanString(raw[changeKey])
-    if (!thesis || !body || !change) continue
-    if (thesis.length > limits.thesis || body.length > limits.body || change.length > limits.change) continue
+    if (!thesis || !isSingleSentence(thesis, locale)) continue
+    const length = runeLength(thesis)
+    if (length < limits.min || length > limits.max) continue
     seen.add(guestId)
-    takes.push({ guestId, thesis, body, change })
+    takes.push({ guestId, thesis })
   }
   if (takes.length !== 2) return []
   if (getGuest(takes[0].guestId).field.en === getGuest(takes[1].guestId).field.en) return []
+  if (takes[0].thesis === takes[1].thesis) return []
   return takes
+}
+
+/** 归一化按需点评接口响应；旧版本或结构异常返回空数组。 */
+export function normalizeTakesResponse(payload: unknown, locale: NewsLocale): NewsTake[] {
+  if (!isRecord(payload)) return []
+  return normalizeTakes(payload.takes, payload.takesVersion, locale)
 }
 
 /**
@@ -190,7 +209,7 @@ export function normalizeNewsFeed(payload: unknown, limit = 48, locale: NewsLoca
       summary,
       publishedAt,
       language,
-      takes: normalizeTakes(raw.takes, locale),
+      takes: normalizeTakes(raw.takes, raw.takesVersion, locale),
     })
   }
 
