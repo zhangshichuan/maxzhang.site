@@ -1,42 +1,30 @@
 # Repository Guidelines
 
-Contributor guide for the Max Zhang personal-site monorepo. Deeper references: `README.md`, `apps/web/ARCHITECTURE.md`, `docs/tech-stack.md` (stack standard), `DESIGN.md`, `docs/article-style-guide.md`, `docs/daily-brief-guide.md`, and the MDX authoring references in `docs/mdx-*.md`.
+Contributor guide for the Max Zhang personal-site monorepo. Deeper references: `README.md`, `docs/issue-workflow.md` (issue workflow contract), `apps/web/ARCHITECTURE.md`, `docs/tech-stack.md` (stack standard), `DESIGN.md`, `docs/article-style-guide.md`, `docs/daily-brief-guide.md`, and the MDX authoring references in `docs/mdx-*.md`.
 
 ## Issue-Driven Workflow
 
-GitHub Issues are the durable task queue. Do not keep a multi-part plan only in chat or model memory: when the user sends one long request with several independent changes, split it into issues before editing, then finish and close them one by one.
+Every repository modification — feature work or any other change — starts with a GitHub issue tree. The conversation is disposable; GitHub issues are the durable source of truth. The normative contract (roles, body schemas, definition of ready and done, delegation protocol, workflow CLI, compaction recovery, and enforcement layers) is [docs/issue-workflow.md](docs/issue-workflow.md); the hard rules below are the enforced short form.
 
-### When to create issues
-
-- Create issues for a multi-part request, work spanning more than one commit or session, or work that needs research first.
-- A single quick fix, a question, or an explanation needs no issue.
-
-### Splitting and granularity
-
-- Create one parent tracking issue for the request batch. Its body lists the goal and a checklist of the child issues; close it when every child is closed.
-- Each child issue is one vertical slice sized by INVEST: one observable outcome, independently verifiable, shippable in one commit or a narrow PR. If the title needs "and", or the change cannot be verified on its own, split it.
-- Put the boundary in the body: context/goal, scope (in and out), acceptance criteria as testable checkboxes, and verification commands or visual checks. Use the default labels (`enhancement`, `documentation`, `bug`) and keep the issue updated when scope or decisions change.
-- Order children by dependency. Research spikes must state a timebox and the decision or document they deliver.
-
-### Creating and running issues
-
-Use the GitHub CLI (already authenticated) with a body file in gitignored `tmp/`, or start from `.github/ISSUE_TEMPLATE/task.md`:
+1. **Create the issue tree first.** Before editing anything, create a parent tracking issue (`--label tracking`) carrying the user's verbatim request in `## Original request`, plus `## Goal`, `## Non-goals`, `## Acceptance criteria`, and a `## Child issues` checklist. Create each child with `gh issue create ... --parent <parent>` so GitHub links it as a real sub-issue. A child states `## Context`, `## Scope` with `In:`, `Out:`, and `Write set:`, `## Acceptance criteria`, and `## Verification` (at least one `- [ ]` in each criteria section). Questions, pure explanations, and scratch files in `tmp/` are exempt. Split by INVEST: one independently verifiable outcome per child.
+2. **Claim before editing.** Run `node scripts/issue.mjs claim <parent-or-single-issue>` before any repository write; `check <N>`, `status`, and `release [N]` manage it. The claim lives in gitignored `tmp/issue-workflow/state.json`. MiniMax Code hooks block repository source mutations and git integration (`git add`/`commit`/`push`) without an active claim, while allowing verification commands, `gh` issue commands, `node scripts/issue.mjs ...`, and `tmp/` scratch.
+3. **Delegate multi-child work with `task`.** A claimed parent with two or more open children is `orchestrated`: spawn one `task` worker (`agent_name: "worker"`) per child issue and do not edit repository source directly (the PreToolUse hook blocks the orchestrator's direct edits). Each worker prompt is self-contained: it names the child issue number, the parent, and the write set, and tells the worker to run `gh issue view <N>` first, stay in scope, run verification, comment evidence on the issue, and never commit, push, or close.
+4. **Verify independently, then commit.** The orchestrator reviews the diff, runs the child's verification commands (or uses a fresh `verifier` sub-agent for risky or multi-file changes), stages only that child's files, and commits `type(scope): summary` with `Closes #<child>` in the body. Every commit message must carry a `Closes #<n>`, `Fixes #<n>`, `Resolves #<n>`, or `Refs #<n>` reference (whitespace before `#` is required, e.g. `Closes: #5` also works, `Closes#5` does not); `.husky/commit-msg` rejects it otherwise.
+5. **Push, watch CI, and close with evidence.** Push `main` and wait for the `verify` job: CI rejects any non-exempt commit whose issue reference is missing or whose issue was created after the commit, and blocks deploy. Close the child issue with an evidence comment naming the commit and the commands run. Close the parent only after every child is closed, then run `node scripts/issue.mjs release`.
+6. **Recover from the issue tree, not chat memory.** After compaction, run `node scripts/issue.mjs status` and `gh issue view <N>` for the active issue and its children before continuing.
 
 ```bash
-gh issue create --title "..." --body-file tmp/issue-parent.md --label enhancement
-gh issue create --title "..." --body-file tmp/issue-child.md --label documentation --parent <parent-number>
-gh issue list --state open
-gh issue view <number>
-gh issue comment <number> --body "Decision or blocker"
+# Parent tracking issue + linked child issues
+gh issue create --title "..." --body-file tmp/issue-workflow/parent.md --label tracking
+gh issue create --title "..." --body-file tmp/issue-workflow/child.md --label enhancement --parent <parent>
+# Validate, claim, inspect, release
+node scripts/issue.mjs check <N>
+node scripts/issue.mjs claim <N>
+node scripts/issue.mjs status
+node scripts/issue.mjs release
 ```
 
-Workflow per issue:
-
-1. Create the parent and children before changing code. Mirror them in the session todo if useful, but the issue is the source of truth.
-2. Work in dependency order; disjoint issues may proceed in parallel, but never edit the same files concurrently. Record decisions, blockers, and scope changes on the issue.
-3. Verify against the acceptance criteria before committing: `pnpm lint`, `pnpm test`, `pnpm build`, `node scripts/check-ai-style.mjs`, relevant Go `go test ./...` / `go vet ./...`, and desktop/mobile, dark/light screenshots for visual work. Update `DESIGN.md` before visual code.
-4. Commit under the repository identity with a Conventional Commit. Add `Closes #<number>` in the commit body when the commit fully resolves the issue, or `Refs #<number>` for partial work. Keep body lines at 100 characters or less and never add AI co-author trailers.
-5. Push `main`, watch CI and deploy, then close any issue that was not auto-closed: `gh issue close <number> --comment "Verified in <sha> (CI <run-id>)."` Reopen or fix if verification fails. Close the parent issue once all children are closed.
+Start from [.github/ISSUE_TEMPLATE/tracking.md](.github/ISSUE_TEMPLATE/tracking.md) (parent) and [.github/ISSUE_TEMPLATE/task.md](.github/ISSUE_TEMPLATE/task.md) (child). Per-change verification commands (lint, test, build, Go checks, style and figure checkers, `DESIGN.md` first for visual work) stay as listed in `Commands` and `Conventions & Gotchas` below.
 
 ## Project Structure
 

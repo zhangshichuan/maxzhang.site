@@ -18,7 +18,7 @@ Live site: <https://maxzhang.site>
 apps/
   web/               TanStack Start site (routes, features, shared, server, styles, articles, messages)
   services/          Go 1.27 services: chat, tts, news, storage
-docs/                normative guides: tech stack, article style, figures, MDX, server config
+docs/                normative guides: issue workflow, tech stack, article style, figures, MDX, server config
 deploy/              host configuration as code (Nginx, journald, sshd, Docker, apply script)
 scripts/             dev launcher, article style/figure checkers, helpers
 DESIGN.md            Night Instrument design system
@@ -59,11 +59,16 @@ For Go services, run `go test ./...`, `go vet ./...`, and `go build ./...` insid
 
 ## Contributing Workflow
 
-Large or multi-part requests become GitHub issues before any editing, then each issue is completed, verified, and closed. The full contract (when to create issues, splitting and granularity, body template, commands, and closing rules) lives in [AGENTS.md](AGENTS.md#issue-driven-workflow). Use [.github/ISSUE_TEMPLATE/task.md](.github/ISSUE_TEMPLATE/task.md) as the starting body.
+Every repository modification — feature work or any other change — starts with a GitHub issue tree: a parent tracking issue holding the user's verbatim request, goal, non-goals, acceptance criteria, and a checklist of real GitHub sub-issues, then one scoped child issue per unit of work. Questions, pure explanations, and scratch files in `tmp/` are exempt.
+
+Work is claimed before editing (`node scripts/issue.mjs claim <N>`), delegated to one `task` worker per child issue when the claimed parent has two or more open children, independently verified, committed with `Closes #<N>`, pushed to `main`, and closed with evidence. Three layers enforce it: MiniMax Code hooks, the `.husky/commit-msg` git hook, and the CI `verify` job's issue-reference check.
+
+The normative contract — roles, issue body schema, definition of ready and done, delegation protocol, workflow CLI, compaction recovery, and enforcement layers — is [docs/issue-workflow.md](docs/issue-workflow.md). Start new issues from [.github/ISSUE_TEMPLATE/tracking.md](.github/ISSUE_TEMPLATE/tracking.md) (parent) and [.github/ISSUE_TEMPLATE/task.md](.github/ISSUE_TEMPLATE/task.md) (child); the short hard-rule summary and commands live in [AGENTS.md](AGENTS.md#issue-driven-workflow).
 
 ## Documentation
 
 - [AGENTS.md](AGENTS.md) — contributor rules, commands, conventions, issue workflow
+- [docs/issue-workflow.md](docs/issue-workflow.md) — issue-first multi-agent workflow contract
 - [DESIGN.md](DESIGN.md) — Night Instrument design system (dark + light)
 - [docs/tech-stack.md](docs/tech-stack.md) — stack and architecture standard
 - [docs/article-style-guide.md](docs/article-style-guide.md) — article sentence patterns and figure rules
