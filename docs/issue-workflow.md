@@ -58,15 +58,16 @@ The main (root) session. It owns the workflow from request to close:
    prompt.
 5. Review each returned diff, independently verify it, commit and push only the
    child's files, watch CI, and close the child with evidence.
-6. Close the parent after every child is closed, release the claim, and report
+6. Close the parent after every child is closed, release its claim, and report
    to the user.
 
-When the active claim is `orchestrated` (a parent with two or more open linked
-children), the orchestrator must not edit repository files directly: the
-PreToolUse hook blocks its direct source edits. It stays allowed to delegate via
-`task`, run git commands (`git add`, `git commit`, `git push`), run `gh` issue
-commands, run `node scripts/issue.mjs ...`, run verification commands, and write
-scratch files under `tmp/`.
+Claims are per session. When this session's claim is `orchestrated` (a parent
+with two or more open linked children), the orchestrator must not edit
+repository files directly: the PreToolUse hook blocks its direct source edits.
+It stays allowed to delegate via `task`, run git commands (`git add`,
+`git commit`, `git push`), run `gh` issue commands, run
+`node scripts/issue.mjs ...`, run verification commands, and write scratch
+files under `tmp/`. Each owner session is gated only by its own claim.
 
 ### 3.2 Worker sub-agent
 
@@ -181,7 +182,7 @@ A child issue is done only when all of the following hold:
 
 The parent tracking issue is done only when every child issue is closed and its
 own acceptance criteria are checked; it is closed with a summary comment, after
-which `node scripts/issue.mjs release` clears the claim.
+which `node scripts/issue.mjs release` clears the session's claim.
 
 ## 7. Multi-agent execution protocol
 
@@ -198,12 +199,14 @@ which `node scripts/issue.mjs release` clears the claim.
 3. **Claim.** Run `node scripts/issue.mjs claim <parent-or-single-issue>`.
    `claim` verifies the structure with `check`, validates every open linked
    child of a parent with the child rules, refuses closed or malformed issues,
-   replaces any previous claim, and writes `tmp/issue-workflow/state.json`. A
-   claimed parent with two or more open linked children runs in `orchestrated`
-   mode; a single issue, a directly claimed child, or a parent with fewer than
-   two open children runs in `solo` mode. The session id is resolved from
-   `--session <id>`, then `MINIMAX_SESSION_ID`, then `PWD`/`OLDPWD` (or the
-   working directory) matching `/sessions/<mvs_id>/workspace`.
+   and upserts this session's claim in `tmp/issue-workflow/state.json`,
+   replacing only this session's previous claim and keeping other sessions'
+   claims. A claimed parent with two or more open linked children runs in
+   `orchestrated` mode; a single issue, a directly claimed child, or a parent
+   with fewer than two open children runs in `solo` mode. The session id is
+   resolved from `--session <id>`, then `MINIMAX_SESSION_ID`, then
+   `PWD`/`OLDPWD` (or the working directory) matching
+   `/sessions/<mvs_id>/workspace`.
 4. **Delegate one `task` worker per child issue.** In `orchestrated` mode the
    orchestrator spawns one worker per child using the `task` tool with
    `agent_name: "worker"`. The prompt must be self-contained: the worker has a
@@ -211,7 +214,11 @@ which `node scripts/issue.mjs release` clears the claim.
    prompt names the child issue number, the parent issue number, and the child's
    write set, and instructs the worker to read `gh issue view <N>`, stay inside
    the write set, run the verification commands, comment evidence on the issue,
-   and not commit, push, or close. Use the template in Section 7.1.
+   and not commit, push, or close. The hook requires the prompt's `#<number>`
+   reference to be the caller's claimed issue or one of its linked children
+   (when the caller owns no claim, any issue referenced by an active claim or
+   its children); an unrelated `#<number>` is rejected. Use the template in
+   Section 7.1.
 5. **Respect dependencies and parallelism.** Parallel workers are allowed only
    when their write sets are disjoint and they share no generated artifact (for
    example `apps/web/src/routeTree.gen.ts`,
@@ -244,8 +251,9 @@ which `node scripts/issue.mjs release` clears the claim.
 
 8. **Close the parent and release.** Only after every child is closed, tick the
    parent's `## Child issues` and acceptance criteria, close the parent with a
-   summary evidence comment, run `node scripts/issue.mjs release`, and report to
-   the user with issue numbers, commit SHAs, and CI results.
+   summary evidence comment, run `node scripts/issue.mjs release` to clear this
+   session's claim, and report to the user with issue numbers, commit SHAs, and
+   CI results.
 
 A `solo` claim follows the same steps without delegation: the orchestrator
 implements the single issue directly, then verifies, commits, pushes, closes
@@ -270,19 +278,22 @@ The GitHub issue is the source of truth; this prompt only points you at it.
 
 Spawn it with the `task` tool using `agent_name: "worker"` and the prompt above
 filled in. The prompt includes the `#<child>` reference the PreToolUse hook
-requires for `worker` tasks.
+requires for `worker` tasks: it must be the caller's claimed issue or one of its
+children, so replace `#<child>` (and `#<parent>`) with the real numbers from the
+issue tree.
 
 ## 8. Recovery after compaction
 
-- Durable state is the GitHub issue tree plus the active claim in
+- Durable state is the GitHub issue tree plus the active claims in
   `tmp/issue-workflow/state.json`. Chat history, summaries, and model memory are
   not requirements.
 - After a context compaction or in a new session, before continuing:
-  1. Run `node scripts/issue.mjs status` to see the active claim, its issue,
-     parent, mode, and owning session; if there is no claim, run
+  1. Run `node scripts/issue.mjs status` to list all active claims (issue,
+     parent, mode, owner session, owner cwd, children, timestamps) and find the
+     one owned by this session; if there is no claim for this session, run
      `gh issue list --state open`.
   2. Run `gh issue view <active-issue>` to re-read the parent or single issue
-     body.
+     body of this session's claim.
   3. Run `gh issue view <child>` for the active child and every remaining child
      issue; the requirements and acceptance criteria come from these bodies.
   4. Run `git status` and `git diff` to see what uncommitted work exists.
@@ -290,24 +301,28 @@ requires for `worker` tasks.
   seems missing or altered, re-read `## Original request` on the parent issue.
 - A worker resumed after compaction re-reads its child and parent issues first
   with `gh issue view` before editing anything.
-- If the active claim belongs to another session, do not take over its work;
-  check the issue for progress or wait for it to be released.
+- Claims from other sessions are kept independently: do not take over or
+  release another session's claim; check its issue for progress or leave it
+  alone.
 
 ## 9. Workflow CLI
 
 `scripts/issue.mjs` is a dependency-free Node 24 ESM CLI that reads GitHub
-through the authenticated `gh` CLI and keeps the active claim in gitignored
-scratch state.
+through the authenticated `gh` CLI and keeps active claims in gitignored
+scratch state, one claim per owning session so concurrent sessions do not
+overwrite each other.
 
-| Command                              | Behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `node scripts/issue.mjs check <N>`   | Lints issue `<N>`'s body. A parent needs `## Original request` (at least 40 characters), `## Goal`, `## Non-goals`, `## Acceptance criteria` (at least one `- [ ]`), and `## Child issues` (at least one `#<number>`). A child needs `## Context`, `## Scope` (containing `In:`, `Out:`, and `Write set:`), `## Acceptance criteria` (at least one `- [ ]`), and `## Verification` (at least one `- [ ]`). Exits non-zero and lists the missing requirements on failure.                                                                                                                                                                                                                                                                                                         |
-| `node scripts/issue.mjs claim <N>`   | Refuses closed issues and runs `check <N>`. For a parent, requires at least one real linked GitHub sub-issue, validates every open child with the child rules, and sets mode `orchestrated` when there are two or more open linked children, otherwise `solo`. A standalone issue or a child claimed directly is `solo`. Replaces any previous claim. Writes state atomically on success; on failure exits non-zero with actionable messages and leaves state untouched. Session id comes from `--session <id>`, then `MINIMAX_SESSION_ID`, then `PWD`/`OLDPWD` matching `/sessions/<mvs_id>/workspace`. `ownerCwd` is stored as the session workspace `/Users/max/.minimax/sessions/<mvs_id>/workspace` when the session id was auto-detected, otherwise the current directory. |
-| `node scripts/issue.mjs release [N]` | Clears the active claim (matching `<N>` when given).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `node scripts/issue.mjs status`      | Prints the active claim (issue, parent, mode, owner session, timestamps), or says there is no active claim.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `node scripts/issue.mjs help`        | Prints usage.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Command                              | Behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `node scripts/issue.mjs check <N>`   | Lints issue `<N>`'s body. A parent needs `## Original request` (at least 40 characters), `## Goal`, `## Non-goals`, `## Acceptance criteria` (at least one `- [ ]`), and `## Child issues` (at least one `#<number>`). A child needs `## Context`, `## Scope` (containing `In:`, `Out:`, and `Write set:`), `## Acceptance criteria` (at least one `- [ ]`), and `## Verification` (at least one `- [ ]`). Exits non-zero and lists the missing requirements on failure.                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `node scripts/issue.mjs claim <N>`   | Refuses closed issues and runs `check <N>`. For a parent, requires at least one real linked GitHub sub-issue, validates every open child with the child rules, and sets mode `orchestrated` when there are two or more open linked children, otherwise `solo`. A standalone issue or a child claimed directly is `solo`. Upserts only the calling session's claim, replacing that session's previous claim and keeping other sessions' claims. Writes state atomically on success; on failure exits non-zero with actionable messages and leaves state untouched. Session id comes from `--session <id>`, then `MINIMAX_SESSION_ID`, then `PWD`/`OLDPWD` matching `/sessions/<mvs_id>/workspace`. `ownerCwd` is stored as the session workspace `/Users/max/.minimax/sessions/<mvs_id>/workspace` when the session id was auto-detected, otherwise the current directory. |
+| `node scripts/issue.mjs release [N]` | Releases the calling session's claim, or the claim matching `<N>` when given; other sessions' claims are kept. With no argument it releases the caller's own claim.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `node scripts/issue.mjs status`      | Lists all active claims (issue, parent, mode, owner session, owner cwd, children, timestamps) plus a working-tree summary, or says there is no active claim.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `node scripts/issue.mjs help`        | Prints usage.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 
-State lives in `tmp/issue-workflow/state.json`. It is gitignored scratch: do not
+State lives in `tmp/issue-workflow/state.json`. It holds a list of claims keyed
+per owning session plus per-session mutation records; a legacy single-claim
+file is migrated automatically when read. It is gitignored scratch: do not
 commit it and do not edit it by hand. Use the CLI so claim, release, and status
 stay consistent.
 
@@ -341,40 +356,68 @@ The guard is active only for `/Users/max/github/maxzhang.site` and fails open on
 malformed hook input. It reads one JSON payload from stdin and dispatches on
 `hook_event_name`:
 
-| Event              | Matcher                                     | Behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| ------------------ | ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SessionStart`     | —                                           | Always prints the short workflow reminder on stdout as plain text (exit 0; the runtime injects it as model context), plus the active claim summary when a claim exists.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `UserPromptSubmit` | —                                           | Emits only the active claim summary (issue, title, mode, session, children) on stdout as plain text (exit 0; injected as model context) when a claim exists; stays silent when there is no claim.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `PreToolUse`       | `run_code`, `bash`, `write`, `edit`, `task` | Without a claim, blocks repository source mutations and git integration (`git add`/`commit`/`push`), but allows read-only commands, `gh` issue/PR operations, `node scripts/issue.mjs ...`, verification commands (`pnpm lint`/`test`/`build`, `node --test`, `node scripts/check-*.mjs`, `node scripts/generate-mdx.mjs`, `go test`/`vet`/`build`, `bash -n`), and scratch writes under `tmp/`. With a claim in `orchestrated` mode, blocks the claiming orchestrator's direct source edits, forcing `task` delegation, while allowing `task` delegation, git integration, `gh` issue commands, `node scripts/issue.mjs ...`, and verification commands. Requires a `#<number>` reference in the prompt of `task` calls with `agent_name: "worker"`. Treats only writes and commands touching `tmp/` or the session scratch workspace as free. |
-| `PostToolUse`      | `run_code`, `bash`, `write`, `edit`         | Records which session performed an allowed repository mutation, so `Stop` can detect unfinished work.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `SubagentStart`    | `worker`                                    | When a claim is active, emits JSON `{"hookSpecificOutput":{"hookEventName":"SubagentStart","additionalContext":"..."}}` carrying the worker contract reminder.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `Stop`             | —                                           | Nudges once (blocks the stop with an explanatory message; never when `stop_hook_active` is `true`) if this session mutated the repository under an unfinished claim and the working tree is dirty or the claim was not released.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Event              | Matcher                                     | Behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ------------------ | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SessionStart`     | —                                           | Always prints the short workflow reminder on stdout as plain text (exit 0; the runtime injects it as model context), plus the active claims summary when any claim exists.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `UserPromptSubmit` | —                                           | Emits only the active claims summary (issue, title, mode, owner session, children) on stdout as plain text (exit 0; injected as model context) when at least one claim exists; stays silent when there is no active claim.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `PreToolUse`       | `run_code`, `bash`, `write`, `edit`, `task` | With no active claim, blocks repository source mutations and git integration (`git add`/`commit`/`push`), but allows read-only commands, `gh` issue/PR operations, `node scripts/issue.mjs ...`, verification commands (`pnpm lint`/`test`/`build`, `node --test` on repo test files, `node scripts/check-*.mjs`, `node apps/web/scripts/generate-mdx.mjs`, `go test`/`vet`/`build`, `bash -n`, and safe `pnpm exec` forms), and scratch writes under `tmp/`. With at least one active claim, a non-owner worker session may edit repository files; an owner session is governed by its own claim, so an `orchestrated` owner's direct source edits are blocked (forcing `task` delegation) while `task` delegation, git integration, `gh` issue commands, `node scripts/issue.mjs ...`, and verification commands stay allowed. A `task` call with `agent_name: "worker"` requires a `#<number>` reference in its prompt naming the caller's claimed issue or one of its children (any active claim's issue or child when the caller owns none), and delegation is blocked when there is no active claim. Treats only writes and commands touching `tmp/` or the session scratch workspace as free. |
+| `PostToolUse`      | `run_code`, `bash`, `write`, `edit`         | Records which session performed an allowed repository mutation, so `Stop` can detect unfinished work.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `SubagentStart`    | `worker`                                    | When at least one claim is active, emits JSON `{"hookSpecificOutput":{"hookEventName":"SubagentStart","additionalContext":"..."}}` carrying the worker contract reminder.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `Stop`             | —                                           | Nudges once (blocks the stop with an explanatory message; never when `stop_hook_active` is `true`) if this session mutated the repository under its own unfinished claim and the working tree is dirty or that claim was not released.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 Output contract: `SessionStart` and `UserPromptSubmit` print plain text to
 stdout and exit 0; the runtime injects that text as model context. Only
 `SubagentStart` emits JSON, in the form
 `{"hookSpecificOutput":{"hookEventName":"SubagentStart","additionalContext":"..."}}`.
 The reminder and claim text is short Chinese, like other agent-facing hook
-messages, while repository documentation stays English.
+messages, while repository documentation stays English. Hook context and
+denial messages list all active claims.
 
 PreToolUse classification details:
 
 - Native `write` and `edit` calls are classified by path fields (`path`,
   `file_path`).
-- Native `bash` calls are classified by command text.
+- Native `bash` calls are classified by command text: commands are split into
+  segments, and command substitution `$(...)` plus process substitution `<(...)`
+  are inspected recursively, so a hidden mutating command inside either is
+  classified as a mutation.
 - `run_code` (PTC) is inspected for `tools.write` and `tools.edit` path
   arguments and `tools.bash` command strings; unresolved writes are treated as
   mutations.
-- Read-only commands (`ls`, `cat`, `rg`, `git status`, `git log`, `git diff`,
-  `git show`, `git branch`, `gh issue view`/`list`/`search`,
+- `node --test` counts as verification only with at least one explicit non-flag
+  argument, and every such argument must be a repo test file: a path ending in
+  `.test.mjs`, `.test.js`, or `.test.ts`, with no `tmp/` segment, no `..`, and
+  not an absolute path outside the repository. Zero-argument default discovery
+  (`node --test`) and any other target (for example `tmp/evil.test.mjs`) are a
+  source mutation. `--test-reporter-destination` is allowed only with the value
+  `stdout` or `stderr`; any other destination is a source mutation.
+- `pnpm exec` (including `pnpm --filter ... exec`) counts as verification only
+  for an explicit safe allowlist, such as `oxlint` without `--fix`,
+  `oxfmt --check` without `--write`, `tsc --noEmit`, `vitest run` without
+  update flags, `prisma format --check`, or `prisma validate`; every other
+  `pnpm exec` form and every `pnpm dlx` form is a source mutation.
+- The `pnpm` script forms `test`, `lint`, `build`, `typecheck`, and their
+  `:`-suffixed variants (with or without `--filter`) count as verification only
+  when no trailing arguments follow the script name. Trailing arguments such as
+  `pnpm lint:oxlint --fix`, `pnpm lint:oxfmt --write`, or `pnpm test -u` make
+  the command a source mutation.
+- Git read-only commands (`git status`, `git log`, `git diff`, `git show`,
+  `git branch`, and similar) are never blocked, with two exceptions:
+  `git diff`, `git log`, and `git show` with `--output` or `-o` are source
+  mutations, and `git branch` is read-only only for pure listing forms — a
+  positional branch name or a mutating flag such as `-d`, `-D`, `-m`, or `-f`
+  makes it a source mutation.
+- Other read-only commands (`ls`, `cat`, `rg`, `gh issue view`/`list`/`search`,
   `node scripts/issue.mjs ...`, and similar) are never blocked, with or without
   a claim.
-- Owner matching: `session_id` is compared first and takes precedence; the
-  `ownerCwd` fallback applies only when either side lacks a real session id.
-  PreToolUse payloads carrying `agent_id` or `agent_type` are sub-agent calls
-  and are never the claiming owner. `ownerCwd` is the session workspace
+- Owner matching: each claim is owned by the session that created it.
+  `session_id` is compared first and takes precedence; the `ownerCwd` fallback
+  applies only when either side lacks a real session id. PreToolUse payloads
+  carrying `agent_id` or `agent_type` are sub-agent calls and are never an
+  owner. `ownerCwd` is the session workspace
   (`/Users/max/.minimax/sessions/<mvs_id>/workspace`) when the session id was
-  auto-detected at claim time, otherwise the directory `claim` ran from.
+  auto-detected at claim time, otherwise the directory `claim` ran from. A
+  session that owns no claim is a non-owner worker session.
 
 A blocked tool call exits with status 2 and explains the fix on stderr (usually:
 claim the issue, narrow the edit to the write set, or delegate to a worker).
