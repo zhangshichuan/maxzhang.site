@@ -40,7 +40,7 @@ web  (TanStack Start on Node 24, the only published service, loopback only)
   |- chat    (Go, :9000, internal)  --> DeepSeek (SSE relay, budget, comment replies and moderation; chat_data)
   |- news    (Go, :9002, internal)  --> RSS/Atom feeds + DeepSeek translation and guest perspectives (news_data)
   |- storage (Go, :9001, internal)  --> local disk (photos_data) or Qiniu (Lanczos resize, WebP, EXIF)
-  '- tts     (Go, :8001, internal)  --> Edge TTS (content-hash cache on tts_data, Range, chunked MP3 stream)
+  '- tts     (Go, :8001, internal)  --> Edge TTS (content-hash cache on tts_cache, Range, chunked MP3 stream)
 
 migrate  (one-shot Prisma migrate deploy image, compose profile `migrate`, not a long-running service)
 ```
@@ -79,7 +79,7 @@ Go is the default and only backend language. It covers HTTP APIs, SSE relays, cr
 - **Single public surface.** Only `web` publishes a port, bound to `127.0.0.1:3000` on the host behind Nginx. `chat`, `news`, `storage`, and `tts` stay on the internal Docker network; local dev uses `:8001`, `:9000`, `:9001`, and `:9002` and must not be exposed on an untrusted network.
 - **Contracts.** Service-to-service calls are HTTP + JSON or SSE. Validate every input at the receiving boundary, set timeouts on every outbound call, and keep wire types in one place per direction.
 - **Single owner for normalization and hashing.** Compute a content hash where the canonical text lives; downstream services must not re-normalize.
-- **State ownership.** SQLite belongs to `web` only. Each service owns its state file and volume (`chat_data`, `news_data`, `tts_data`; `photos_data` holds display copies written by `storage` and served by `web`). No cross-service database access.
+- **State ownership.** SQLite belongs to `web` only. Each service owns its state file and volume (`chat_data`, `news_data`, `tts_cache`; `photos_data` holds display copies written by `storage` and served by `web`). No cross-service database access.
 - **Fail-closed service auth.** If a shared secret is configured in the environment, reject requests without it; if production is missing the secret, refuse requests. Storage returns `503` when `STORAGE_API_KEY` is empty.
 - **Secrets only via environment.** Never in client bundles or logs. Keep the redaction behavior in chat and news.
 - **Containers.** Non-root user, pinned base image tags (never `:latest`), healthcheck, minimal runtime image, lockfile installs (`pnpm --frozen-lockfile`, Go modules verified by `go.sum`).
