@@ -218,6 +218,11 @@ write_env
 log "updated .env (tag $IMAGE_TAG)"
 
 if [ "$NEEDS_DOCKER" = true ]; then
+  NEWS_HEALTH=""
+  if docker compose ps --status running --services 2>/dev/null | grep -qx news; then
+    NEWS_HEALTH="$(docker compose exec -T news wget -qO- http://127.0.0.1:9002/healthz 2>/dev/null || true)"
+  fi
+  log "news health before deploy: ${NEWS_HEALTH:-unavailable}"
   [ -n "$GHCR_TOKEN" ] || fail "GHCR_TOKEN is required for container updates"
   [ -n "$GITHUB_ACTOR" ] || fail "GITHUB_ACTOR is required for container updates"
   DOCKER_CONFIG_DIR="$(mktemp -d)"

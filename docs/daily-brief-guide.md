@@ -185,9 +185,12 @@ those rules and adds rules specific to the brief; see Section 6.
   feeds and public article pages only, never authenticated or restricted
   networks.
 - The feed refresh timeout scales with the number of configured feeds.
+- A changed configured feed registry triggers a refresh on the next scheduler
+  pass instead of waiting for the regular interval; the stored registry
+  signature is updated when a refresh succeeds.
 - Production refreshes feeds every 6 hours (`NEWS_REFRESH_HOURS`, default 24 in
   the process) so today's brief fills as the day's news arrives; the digest
-  timeout defaults to 120 seconds (`NEWS_DIGEST_TIMEOUT_SECONDS`).
+  timeout defaults to 300 seconds (`NEWS_DIGEST_TIMEOUT_SECONDS`, maximum 300).
 
 ## 8. Output contract
 
@@ -258,8 +261,9 @@ The server stores and returns `version: 2`:
   brief. Without `DEEPSEEK_API_KEY`, no brief is generated and the feed keeps
   working.
 - Production refreshes feeds every 6 hours (`NEWS_REFRESH_HOURS`, default 24
-  in the process) and scales the refresh timeout with feed count; the digest
-  timeout defaults to 120 seconds (`NEWS_DIGEST_TIMEOUT_SECONDS`).
+  in the process) and scales the refresh timeout with feed count; a changed
+  feed registry refreshes on the next pass; the digest timeout defaults to 300
+  seconds (`NEWS_DIGEST_TIMEOUT_SECONDS`, maximum 300).
 
 ## 9. Review checklist
 

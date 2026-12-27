@@ -268,6 +268,9 @@ func TestRefreshPersistsAndKeepsItemsOnFailure(t *testing.T) {
 	if snap.LastError != "" {
 		t.Fatalf("unexpected refresh error: %s", snap.LastError)
 	}
+	if snap.FeedSignature == "" || snap.FeedSignature != feedRegistrySignature(cfg.Feeds) {
+		t.Fatalf("refresh should store feed signature: %q", snap.FeedSignature)
+	}
 	if _, err := os.Stat(cfg.DataFile); err != nil {
 		t.Fatalf("state file not persisted: %v", err)
 	}
@@ -295,6 +298,9 @@ func TestRefreshPersistsAndKeepsItemsOnFailure(t *testing.T) {
 	}
 	if failed.LastError == "" {
 		t.Fatal("expected last error to be recorded")
+	}
+	if failed.FeedSignature != feedRegistrySignature(cfg.Feeds) {
+		t.Fatalf("failed refresh should keep previous feed signature: %q", failed.FeedSignature)
 	}
 }
 
@@ -537,9 +543,19 @@ func TestNeedsRefresh(t *testing.T) {
 		t.Fatal("empty service should need refresh")
 	}
 	svc.state.LastSuccessAt = timePtr(fixedNow)
+	svc.state.FeedSignature = feedRegistrySignature(svc.cfg.Feeds)
 	if svc.needsRefresh(fixedNow.Add(12 * time.Hour)) {
 		t.Fatal("fresh state should not need refresh")
 	}
+	svc.state.FeedSignature = feedRegistrySignature([]Feed{{ID: "new", Name: "New Feed", URL: "https://example.com/feed.xml", Language: "en"}})
+	if !svc.needsRefresh(fixedNow.Add(12 * time.Hour)) {
+		t.Fatal("changed feed registry should need refresh")
+	}
+	svc.state.FeedSignature = ""
+	if !svc.needsRefresh(fixedNow.Add(12 * time.Hour)) {
+		t.Fatal("missing feed signature should need refresh")
+	}
+	svc.state.FeedSignature = feedRegistrySignature(svc.cfg.Feeds)
 	lastAttempt := fixedNow.Add(25 * time.Hour)
 	svc.state.LastAttemptAt = &lastAttempt
 	if svc.needsRefresh(fixedNow.Add(25*time.Hour + 5*time.Minute)) {

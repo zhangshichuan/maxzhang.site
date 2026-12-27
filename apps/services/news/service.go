@@ -28,7 +28,7 @@ const (
 	defaultFetchTimeout     = 15 * time.Second
 	minRetryInterval        = 15 * time.Minute
 	defaultTranslateTimeout = 30 * time.Second
-	defaultDigestTimeout    = 120 * time.Second
+	defaultDigestTimeout    = 300 * time.Second
 	defaultDeepSeekBaseURL  = "https://api.deepseek.com"
 	defaultDeepSeekModel    = "deepseek-v4-flash"
 )
@@ -85,6 +85,7 @@ type state struct {
 	LastAttemptAt          *time.Time                  `json:"lastAttemptAt,omitempty"`
 	LastSuccessAt          *time.Time                  `json:"lastSuccessAt,omitempty"`
 	LastError              string                      `json:"lastError,omitempty"`
+	FeedSignature          string                      `json:"feedSignature,omitempty"`
 	LastTranslateAttemptAt *time.Time                  `json:"lastTranslateAttemptAt,omitempty"`
 	TranslateFailures      int                         `json:"translateFailures,omitempty"`
 	LastTranslateError     string                      `json:"lastTranslateError,omitempty"`
@@ -170,10 +171,30 @@ func (s *service) snapshot() state {
 	return current
 }
 
+// feedRegistrySignature returns a stable fingerprint of the configured feed
+// registry so changing feeds triggers a refresh without waiting for the normal
+// interval.
+func feedRegistrySignature(feeds []Feed) string {
+	parts := make([]string, 0, len(feeds))
+	for _, feed := range feeds {
+		parts = append(parts, strings.Join([]string{
+			feed.ID,
+			feed.Name,
+			feed.URL,
+			feed.Language,
+			strconv.FormatBool(feed.RequireTopic),
+		}, "\x1f"))
+	}
+	sort.Strings(parts)
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x1e")))
+	return fmt.Sprintf("%x", sum[:8])
+}
+
 func (s *service) needsRefresh(now time.Time) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.state.LastSuccessAt != nil && now.Sub(*s.state.LastSuccessAt) < s.cfg.RefreshInterval {
+	feedChanged := s.state.FeedSignature != feedRegistrySignature(s.cfg.Feeds)
+	if !feedChanged && s.state.LastSuccessAt != nil && now.Sub(*s.state.LastSuccessAt) < s.cfg.RefreshInterval {
 		return false
 	}
 	if s.state.LastAttemptAt != nil && now.Sub(*s.state.LastAttemptAt) < minRetryInterval {
@@ -242,6 +263,7 @@ func (s *service) refreshLocked(ctx context.Context) error {
 	if len(incoming) > 0 {
 		next.Items = mergeItems(previous.Items, incoming, attempt, s.cfg.Retention, s.cfg.MaxItems)
 		next.LastSuccessAt = &attempt
+		next.FeedSignature = feedRegistrySignature(feeds)
 		next.LastError = summarizeFailures(failures, len(feeds))
 	} else {
 		next.Items = mergeItems(previous.Items, nil, attempt, s.cfg.Retention, s.cfg.MaxItems)

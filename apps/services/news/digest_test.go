@@ -1378,7 +1378,7 @@ func TestDigestConfigEnv(t *testing.T) {
 	t.Setenv("NEWS_DIGEST_TIMEOUT_SECONDS", "")
 	t.Setenv("NEWS_MAX_ITEMS", "")
 	cfg := loadConfig()
-	if cfg.DigestTimeout != defaultDigestTimeout || defaultDigestTimeout != 120*time.Second {
+	if cfg.DigestTimeout != defaultDigestTimeout || defaultDigestTimeout != 300*time.Second {
 		t.Fatalf("unexpected default digest timeout: %s", cfg.DigestTimeout)
 	}
 	if cfg.MaxItems != defaultMaxItems || defaultMaxItems != 400 {
