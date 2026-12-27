@@ -1,0 +1,2090 @@
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+
+import {
+  ISSUE_REF_PATTERN,
+  ROOT,
+  classifyBashCommand,
+  classifyRunCode,
+  classifyToolInput,
+  clearClaim,
+  defaultState,
+  detectSession,
+  detectSessionId,
+  hasIssueRef,
+  isExemptCommit,
+  isInsideRepo,
+  isOwnerSession,
+  isParentIssue,
+  isRepoScratch,
+  lintChildIssue,
+  lintParentIssue,
+  mentionsRepo,
+  parseIssueRefs,
+  parseSections,
+  readState,
+  stateFilePath,
+  stripCommitComments,
+  validateCommitMessage,
+  writeState,
+} from './issue-workflow.mjs'
+import { checkIssue, claimIssue, releaseIssue, validateIssue } from './issue.mjs'
+import {
+  evaluateHookEvent,
+  evaluatePostToolUse,
+  evaluatePreToolUse,
+  evaluateSessionStart,
+  evaluateStop,
+  evaluateSubagentStart,
+  evaluateUserPromptSubmit,
+} from './issue-guard.mjs'
+import { checkMessageFile, resolveRepoSlug, validateCommitRange } from './check-issue-commits.mjs'
+
+const ISSUE_CLI = path.join(ROOT, 'scripts', 'issue.mjs')
+const GUARD_CLI = path.join(ROOT, 'scripts', 'issue-guard.mjs')
+const CHECK_CLI = path.join(ROOT, 'scripts', 'check-issue-commits.mjs')
+
+const CHILD_BODY = `## Context
+
+Part of #58. Needed for the workflow tooling.
+
+## Scope
+
+- In:
+  - add the helper
+- Out:
+  - unrelated refactors
+- Write set:
+  - scripts/a.mjs
+
+## Acceptance criteria
+
+- [ ] helper exists and is tested
+
+## Verification
+
+- [ ] \`node --test scripts/a.test.mjs\`
+`
+
+const PARENT_BODY = `## Original request
+
+> 我需要你去帮我干一件事情，把个人网站的工作流做成一套只要涉及修改就必须执行的流程，并且能够强制执行，不跳过不忽略。
+
+## Goal
+
+Deliver the enforced workflow.
+
+## Non-goals
+
+- No site behavior changes.
+
+## Acceptance criteria
+
+- [ ] workflow enforced end to end
+
+## Child issues
+
+- [ ] #60 child one
+- [ ] #61 child two
+`
+
+function withEnv(vars, fn) {
+  const previous = new Map()
+  for (const [key, value] of Object.entries(vars)) {
+    previous.set(key, Object.prototype.hasOwnProperty.call(process.env, key) ? process.env[key] : undefined)
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+  try {
+    return fn()
+  } finally {
+    for (const [key, value] of previous.entries()) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
+function makeClaim(overrides = {}) {
+  return {
+    issue: 60,
+    parent: 58,
+    title: 'child issue',
+    mode: 'solo',
+    ownerSession: 'mvs_owner',
+    ownerCwd: '/tmp/owner-workspace',
+    claimedAt: '2026-01-01T00:00:00.000Z',
+    children: [],
+    ...overrides,
+  }
+}
+
+function writer() {
+  return {
+    text: '',
+    write(chunk) {
+      this.text += String(chunk)
+      return true
+    },
+  }
+}
+
+function tempDir(prefix) {
+  return mkdtempSync(path.join(tmpdir(), prefix))
+}
+
+function git(cwd, args) {
+  return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+}
+
+function initTempRepo() {
+  const dir = tempDir('issue-workflow-git-')
+  git(dir, ['init', '-q', '-b', 'main'])
+  git(dir, ['config', 'user.email', 'test@example.com'])
+  git(dir, ['config', 'user.name', 'Test User'])
+  git(dir, ['config', 'commit.gpgsign', 'false'])
+  writeFileSync(path.join(dir, 'README.md'), 'base\n')
+  git(dir, ['add', 'README.md'])
+  git(dir, ['commit', '-q', '-m', 'chore: initial commit'])
+  return dir
+}
+
+let commitCounter = 0
+
+function commit(dir, message, { name, email } = {}) {
+  commitCounter += 1
+  writeFileSync(path.join(dir, 'file.txt'), `${commitCounter}\n`)
+  git(dir, ['add', 'file.txt'])
+  const args = []
+  if (name) args.push('-c', `user.name=${name}`)
+  if (email) args.push('-c', `user.email=${email}`)
+  args.push('commit', '-q', '-m', message)
+  git(dir, args)
+  return git(dir, ['rev-parse', 'HEAD'])
+}
+
+// ---------------------------------------------------------------------------
+// Issue body parsing and lint
+// ---------------------------------------------------------------------------
+
+test('parseSections accepts ## and ### headings, case-insensitively, and strips trailing hashes', () => {
+  const sections = parseSections(
+    ['intro', '## Context', 'hello', '### Scope', 'In: a', 'out: b', '## ACCEPTANCE CRITERIA ##', '- [ ] x', ''].join(
+      '\n',
+    ),
+  )
+  assert.equal(sections.get('context'), 'hello')
+  assert.equal(sections.get('scope'), 'In: a\nout: b')
+  assert.equal(sections.get('acceptance criteria'), '- [ ] x')
+  assert.equal(sections.size, 3)
+})
+
+test('lintChildIssue accepts a complete child body', () => {
+  assert.deepEqual(lintChildIssue(CHILD_BODY), [])
+  assert.deepEqual(lintChildIssue({ body: CHILD_BODY }), [])
+  assert.deepEqual(
+    lintChildIssue(CHILD_BODY.replace('## Context', '### context').replace('## Verification', '### verification')),
+    [],
+  )
+})
+
+test('lintChildIssue reports every missing child requirement', () => {
+  const missingContext = CHILD_BODY.replace('## Context\n\nPart of #58. Needed for the workflow tooling.\n', '')
+  const problemsContext = lintChildIssue(missingContext)
+  assert.ok(problemsContext.some((problem) => problem.includes('Context')))
+
+  const missingOut = CHILD_BODY.replace('- Out:\n  - unrelated refactors\n', '')
+  const problemsOut = lintChildIssue(missingOut)
+  assert.ok(problemsOut.some((problem) => problem.includes('"Out:"')))
+
+  const missingWriteSet = CHILD_BODY.replace('- Write set:\n  - scripts/a.mjs\n', '')
+  const problemsWriteSet = lintChildIssue(missingWriteSet)
+  assert.ok(problemsWriteSet.some((problem) => problem.includes('"Write set:"')))
+
+  const missingScope = CHILD_BODY.replace(/## Scope[\s\S]*?## Acceptance criteria/, '## Acceptance criteria')
+  const problemsScope = lintChildIssue(missingScope)
+  assert.ok(problemsScope.some((problem) => problem.includes('## Scope')))
+
+  const missingCheckbox = CHILD_BODY.replace('- [ ] helper exists and is tested', '- helper exists and is tested')
+  const problemsAcceptance = lintChildIssue(missingCheckbox)
+  assert.ok(problemsAcceptance.some((problem) => problem.includes('Acceptance criteria')))
+
+  const missingVerification = CHILD_BODY.replace('## Verification\n\n- [ ] `node --test scripts/a.test.mjs`\n', '')
+  const problemsVerification = lintChildIssue(missingVerification)
+  assert.ok(problemsVerification.some((problem) => problem.includes('Verification')))
+
+  const emptyVerification = CHILD_BODY.replace('- [ ] `node --test scripts/a.test.mjs`', 'run the tests')
+  const problemsNoCheckbox = lintChildIssue(emptyVerification)
+  assert.ok(problemsNoCheckbox.some((problem) => problem.includes('Verification')))
+})
+
+test('lintParentIssue accepts a complete parent body and reports each missing requirement', () => {
+  assert.deepEqual(lintParentIssue(PARENT_BODY), [])
+
+  const shortRequestFixed = PARENT_BODY.replace(
+    /## Original request[\s\S]*?## Goal/,
+    '## Original request\n\n> too short\n\n## Goal',
+  )
+  assert.ok(lintParentIssue(shortRequestFixed).some((problem) => problem.includes('40 characters')))
+
+  const missingRequest = PARENT_BODY.replace(/## Original request[\s\S]*?## Goal/, '## Goal')
+  assert.ok(lintParentIssue(missingRequest).some((problem) => problem.includes('Original request')))
+
+  const missingGoal = PARENT_BODY.replace('## Goal\n\nDeliver the enforced workflow.\n', '')
+  assert.ok(lintParentIssue(missingGoal).some((problem) => problem.includes('Goal')))
+
+  const missingNonGoals = PARENT_BODY.replace('## Non-goals\n\n- No site behavior changes.\n', '')
+  assert.ok(lintParentIssue(missingNonGoals).some((problem) => problem.includes('Non-goals')))
+
+  const missingAcceptance = PARENT_BODY.replace('## Acceptance criteria\n\n- [ ] workflow enforced end to end\n', '')
+  assert.ok(lintParentIssue(missingAcceptance).some((problem) => problem.includes('Acceptance criteria')))
+
+  const noChildRefs = PARENT_BODY.replace('- [ ] #60 child one\n- [ ] #61 child two', '- child one\n- child two')
+  assert.ok(lintParentIssue(noChildRefs).some((problem) => problem.includes('Child issues')))
+})
+
+test('isParentIssue checks linked sub-issues and the tracking label', () => {
+  assert.equal(isParentIssue({ subIssues: { totalCount: 2, nodes: [] } }), true)
+  assert.equal(isParentIssue({ labels: [{ name: 'tracking' }] }), true)
+  assert.equal(isParentIssue({ labels: ['tracking'] }), true)
+  assert.equal(isParentIssue({ labels: [{ name: 'enhancement' }], subIssues: { totalCount: 0, nodes: [] } }), false)
+  assert.equal(isParentIssue(null), false)
+})
+
+// ---------------------------------------------------------------------------
+// Issue references and commit messages
+// ---------------------------------------------------------------------------
+
+test('parseIssueRefs finds Closes/Fixes/Resolves/Refs references case-insensitively and uniquely', () => {
+  assert.equal(ISSUE_REF_PATTERN instanceof RegExp, true)
+  assert.deepEqual(parseIssueRefs('Closes #12, fixes #13; Refs: #12, RESOLVES #14, close #15'), [12, 13, 14, 15])
+  assert.deepEqual(parseIssueRefs('Fixed #3 and resolved: #4 and ref #3'), [3, 4])
+  assert.deepEqual(parseIssueRefs('Closes: #5, refs: #6'), [5, 6])
+  assert.deepEqual(parseIssueRefs('Closes#5 and Closes:#6 and Refs#7'), [])
+  assert.deepEqual(parseIssueRefs('no references here'), [])
+  assert.equal(hasIssueRef('feat: something\n\nCloses #60'), true)
+  assert.equal(hasIssueRef('feat: something\n\nCloses#60'), false)
+  assert.equal(hasIssueRef('feat: something'), false)
+})
+
+test('validateCommitMessage requires an issue reference unless the commit is exempt', () => {
+  const missing = validateCommitMessage('feat: add thing\n\nBody without a reference.')
+  assert.equal(missing.ok, false)
+  assert.match(missing.error, /Closes #/)
+  assert.deepEqual(missing.issues, [])
+
+  const closes = validateCommitMessage('feat(scripts): add thing\n\nCloses #12')
+  assert.equal(closes.ok, true)
+  assert.deepEqual(closes.issues, [12])
+
+  const refs = validateCommitMessage('feat: thing\n\nRefs #7')
+  assert.equal(refs.ok, true)
+  assert.deepEqual(refs.issues, [7])
+
+  const colon = validateCommitMessage('feat: thing\n\nCloses: #8')
+  assert.equal(colon.ok, true)
+  assert.deepEqual(colon.issues, [8])
+
+  const noSpace = validateCommitMessage('feat: thing\n\nCloses#9')
+  assert.equal(noSpace.ok, false)
+  assert.deepEqual(noSpace.issues, [])
+
+  assert.equal(validateCommitMessage('Merge branch "main"').ok, true)
+  assert.equal(validateCommitMessage('Merge pull request #3 from x/y').ok, true)
+  assert.equal(validateCommitMessage('Revert "feat: add thing"\n\nThis reverts commit abc.').ok, true)
+
+  const commentsOnly = validateCommitMessage('feat: thing\n# Closes #99\n')
+  assert.equal(commentsOnly.ok, false)
+  assert.deepEqual(commentsOnly.issues, [])
+  assert.equal(stripCommitComments('a\n# b\nc'), 'a\nc')
+
+  assert.equal(validateCommitMessage('chore(deps): bump', { authorName: 'dependabot[bot]' }).ok, true)
+  assert.equal(
+    validateCommitMessage('chore: bot work', { authorEmail: 'renovate[bot]@users.noreply.github.com' }).ok,
+    true,
+  )
+})
+
+test('isExemptCommit recognises merges, reverts, and bot authors', () => {
+  assert.equal(isExemptCommit({ subject: 'Merge branch main' }), true)
+  assert.equal(isExemptCommit({ subject: 'Revert "feat: x"' }), true)
+  assert.equal(isExemptCommit({ subject: 'feat: x', authorName: 'dependabot[bot]' }), true)
+  assert.equal(isExemptCommit({ subject: 'feat: x', authorName: 'GitHub', authorEmail: 'noreply@github.com' }), false)
+  assert.equal(isExemptCommit({ subject: 'feat: x', authorName: 'Dependabot' }), true)
+})
+
+test('validateCommitRange fails unmarked commits and passes marked ones (temporary git repo)', () => {
+  const dir = initTempRepo()
+  try {
+    const base = git(dir, ['rev-parse', 'HEAD'])
+    const bad = commit(dir, 'feat: no reference')
+    const failed = validateCommitRange({ base, head: bad, skipApi: true, cwd: dir })
+    assert.equal(failed.ok, false)
+    assert.equal(failed.checked, 1)
+    assert.equal(failed.failures.length, 1)
+    assert.equal(failed.failures[0].sha, bad)
+    assert.equal(failed.failures[0].subject, 'feat: no reference')
+    assert.match(failed.failures[0].reason, /Closes #/)
+
+    const good = commit(dir, 'feat: with reference\n\nCloses #1')
+    const passed = validateCommitRange({ base: bad, head: good, skipApi: true, cwd: dir })
+    assert.equal(passed.ok, true)
+    assert.equal(passed.failures.length, 0)
+    assert.equal(passed.checked, 1)
+
+    const cliFail = spawnSync(process.execPath, [CHECK_CLI, '--base', base, '--head', bad, '--skip-api'], {
+      cwd: dir,
+      encoding: 'utf8',
+    })
+    assert.equal(cliFail.status, 1)
+    assert.match(cliFail.stderr, /Closes #/)
+    assert.match(cliFail.stderr, new RegExp(bad.slice(0, 12)))
+
+    const cliPass = spawnSync(process.execPath, [CHECK_CLI, '--base', bad, '--head', good, '--skip-api'], {
+      cwd: dir,
+      encoding: 'utf8',
+    })
+    assert.equal(cliPass.status, 0, cliPass.stderr)
+    assert.match(cliPass.stdout, /passed: 1 commit\(s\) checked, 0 exempt/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('validateCommitRange skips bot authors, revert subjects, and merge commits', () => {
+  const dir = initTempRepo()
+  try {
+    const base = git(dir, ['rev-parse', 'HEAD'])
+    const bot = commit(dir, 'chore(deps): bump dependency', {
+      name: 'dependabot[bot]',
+      email: '49699333+dependabot[bot]@users.noreply.github.com',
+    })
+    const botResult = validateCommitRange({ base, head: bot, skipApi: true, cwd: dir })
+    assert.equal(botResult.ok, true)
+    assert.equal(botResult.checked, 0)
+    assert.equal(botResult.exempt, 1)
+
+    const revert = commit(dir, 'Revert "feat: something"\n\nThis reverts commit abc.')
+    const revertResult = validateCommitRange({ base: bot, head: revert, skipApi: true, cwd: dir })
+    assert.equal(revertResult.ok, true)
+    assert.equal(revertResult.exempt, 1)
+
+    git(dir, ['checkout', '-q', '-b', 'feature'])
+    const feature = commit(dir, 'feat: feature work\n\nRefs #7')
+    git(dir, ['checkout', '-q', 'main'])
+    writeFileSync(path.join(dir, 'main-only.txt'), 'main\n')
+    git(dir, ['add', 'main-only.txt'])
+    git(dir, ['commit', '-q', '-m', 'docs: main only\n\nCloses #1'])
+    const mainCommit = git(dir, ['rev-parse', 'HEAD'])
+    // A merge commit whose subject is not exempt by text: it must be skipped by its second parent.
+    git(dir, ['merge', '-q', '--no-ff', 'feature', '-m', 'integration: combine feature'])
+    const mergeSha = git(dir, ['rev-parse', 'HEAD'])
+    assert.notEqual(feature, mainCommit)
+    const merged = validateCommitRange({ base: mainCommit, head: mergeSha, skipApi: true, cwd: dir })
+    assert.equal(merged.ok, true, JSON.stringify(merged.failures))
+    assert.equal(merged.checked, 1)
+    assert.equal(merged.exempt, 1)
+    assert.equal(merged.commits.length, 2)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('validateCommitRange skips zero/empty bases and fails for an unknown non-zero base', () => {
+  const dir = initTempRepo()
+  try {
+    const bad = commit(dir, 'feat: no reference')
+    for (const zero of ['', null, '0'.repeat(40)]) {
+      const result = validateCommitRange({ base: zero ?? '', head: bad, cwd: dir })
+      assert.equal(result.ok, true)
+      assert.equal(result.failures.length, 0)
+      assert.equal(result.notices.length, 1)
+      assert.equal(result.checked, 0)
+    }
+
+    const unknownBase = 'deadbeef'.repeat(5)
+    const missingBase = validateCommitRange({ base: unknownBase, head: bad, skipApi: true, cwd: dir })
+    assert.equal(missingBase.ok, false)
+    assert.equal(missingBase.checked, 0)
+    assert.equal(missingBase.failures.length, 1)
+    assert.equal(missingBase.failures[0].sha, unknownBase)
+    assert.match(missingBase.failures[0].reason, /fetch-depth: 0/)
+    assert.match(missingBase.failures[0].reason, /full history/)
+    assert.equal(
+      missingBase.notices.some((notice) => /checking only/.test(notice)),
+      false,
+    )
+
+    const cliMissingBase = spawnSync(
+      process.execPath,
+      [CHECK_CLI, '--base', unknownBase, '--head', bad, '--skip-api'],
+      { cwd: dir, encoding: 'utf8' },
+    )
+    assert.equal(cliMissingBase.status, 1)
+    assert.match(cliMissingBase.stderr, /fetch-depth: 0/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('validateCommitRange API checks enforce existence, non-PR, and issue-first order', () => {
+  const dir = initTempRepo()
+  try {
+    const base = git(dir, ['rev-parse', 'HEAD'])
+    const sha = commit(dir, 'feat: reference issue\n\nCloses #5')
+
+    const seen = []
+    const before = validateCommitRange({
+      base,
+      head: sha,
+      cwd: dir,
+      slug: 'owner/repo',
+      lookup: ({ slug, number }) => {
+        seen.push(`${slug}#${number}`)
+        return { ok: true, issue: { number, created_at: '2020-01-01T00:00:00Z' } }
+      },
+    })
+    assert.equal(before.ok, true)
+    assert.deepEqual(seen, ['owner/repo#5'])
+
+    const createdAfter = validateCommitRange({
+      base,
+      head: sha,
+      cwd: dir,
+      slug: 'owner/repo',
+      lookup: () => ({
+        ok: true,
+        issue: { number: 5, created_at: new Date(Date.now() + 86_400_000).toISOString() },
+      }),
+    })
+    assert.equal(createdAfter.ok, false)
+    assert.match(createdAfter.failures[0].reason, /issue #5 was created after commit .* \(issue-first rule\)/)
+
+    const pullRequest = validateCommitRange({
+      base,
+      head: sha,
+      cwd: dir,
+      slug: 'owner/repo',
+      lookup: () => ({
+        ok: true,
+        issue: { number: 5, pull_request: { url: 'https://example.test/pr/5' }, created_at: '2020-01-01T00:00:00Z' },
+      }),
+    })
+    assert.equal(pullRequest.ok, false)
+    assert.match(pullRequest.failures[0].reason, /references a pull request, not an issue/)
+
+    const missing = validateCommitRange({
+      base,
+      head: sha,
+      cwd: dir,
+      slug: 'owner/repo',
+      lookup: () => ({ ok: false, error: 'HTTP 404' }),
+    })
+    assert.equal(missing.ok, false)
+    assert.match(missing.failures[0].reason, /issue #5 could not be fetched from GitHub \(HTTP 404\)/)
+
+    let calls = 0
+    const sha2 = commit(dir, 'fix: follow up\n\nRefs #5')
+    const cached = validateCommitRange({
+      base,
+      head: sha2,
+      cwd: dir,
+      slug: 'owner/repo',
+      lookup: () => {
+        calls += 1
+        return { ok: true, issue: { created_at: '2020-01-01T00:00:00Z' } }
+      },
+    })
+    assert.equal(cached.ok, true)
+    assert.equal(cached.checked, 2)
+    assert.equal(calls, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('resolveRepoSlug reads GITHUB_REPOSITORY or the origin remote URL', () => {
+  const dir = initTempRepo()
+  try {
+    git(dir, ['remote', 'add', 'origin', 'git@github.com:example/site.git'])
+    assert.equal(resolveRepoSlug({ cwd: dir, env: {} }), 'example/site')
+    git(dir, ['remote', 'set-url', 'origin', 'https://github.com/example/site2.git'])
+    assert.equal(resolveRepoSlug({ cwd: dir, env: {} }), 'example/site2')
+    assert.equal(resolveRepoSlug({ cwd: dir, env: { GITHUB_REPOSITORY: 'envowner/envrepo' } }), 'envowner/envrepo')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('--message-file validates messages through the CLI and via checkMessageFile', () => {
+  const dir = tempDir('issue-workflow-msg-')
+  try {
+    const file = path.join(dir, 'COMMIT_EDITMSG')
+    writeFileSync(file, 'feat: no ref\n# Please enter the commit message for your changes\n')
+    const bad = spawnSync(process.execPath, [CHECK_CLI, '--message-file', file], { encoding: 'utf8' })
+    assert.equal(bad.status, 1)
+    assert.match(bad.stderr, /Closes #/)
+    assert.equal(checkMessageFile(file).ok, false)
+
+    writeFileSync(file, 'feat: with ref\n\nCloses #12\n')
+    const good = spawnSync(process.execPath, [CHECK_CLI, '--message-file', file], { encoding: 'utf8' })
+    assert.equal(good.status, 0, good.stderr)
+    assert.equal(checkMessageFile(file).ok, true)
+    assert.deepEqual(checkMessageFile(file).issues, [12])
+
+    writeFileSync(file, 'Merge branch "main"\n')
+    assert.equal(spawnSync(process.execPath, [CHECK_CLI, '--message-file', file], { encoding: 'utf8' }).status, 0)
+
+    writeFileSync(file, 'Revert "feat: with ref"\n')
+    assert.equal(spawnSync(process.execPath, [CHECK_CLI, '--message-file', file], { encoding: 'utf8' }).status, 0)
+
+    const help = spawnSync(process.execPath, [CHECK_CLI, '--help'], { encoding: 'utf8' })
+    assert.equal(help.status, 0)
+    assert.match(help.stdout, /Usage:/)
+    assert.equal(checkMessageFile(path.join(dir, 'missing')).ok, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Path helpers and bash classification
+// ---------------------------------------------------------------------------
+
+test('path helpers recognise repository paths, tmp scratch, and home expansion', () => {
+  assert.equal(mentionsRepo(`${ROOT}/README.md`), true)
+  assert.equal(mentionsRepo('~/github/maxzhang.site/x'), true)
+  assert.equal(mentionsRepo('$HOME/github/maxzhang.site/x'), true)
+  assert.equal(mentionsRepo('${HOME}/github/maxzhang.site/x'), true)
+  assert.equal(mentionsRepo('https://maxzhang.site/docs'), false)
+  assert.equal(isInsideRepo(`${ROOT}/apps/web/x.ts`), true)
+  assert.equal(isInsideRepo(`${ROOT}/tmp/x.md`), true)
+  assert.equal(isInsideRepo('/Users/max/other/x.ts'), false)
+  assert.equal(isRepoScratch(`${ROOT}/tmp/x.md`), true)
+  assert.equal(isRepoScratch(`${ROOT}/tmpfoo/x.md`), false)
+  assert.equal(isRepoScratch(`${ROOT}/tmp/../README.md`), false)
+  assert.equal(isRepoScratch(path.join(ROOT, 'tmp', 'x.md')), true)
+  assert.equal(isRepoScratch('docs/x.md', ROOT), false)
+  assert.equal(isInsideRepo('docs/x.md', ROOT), true)
+  assert.equal(isInsideRepo('docs/x.md', '/tmp'), false)
+})
+
+test('classifyBashCommand separates read-only, verify, integration, and source commands', () => {
+  const repo = ROOT
+  assert.deepEqual(pick(classifyBashCommand('ls /tmp', { cwd: '/tmp' })), { related: false, mutation: 'none' })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && git log --oneline -5`)), {
+    related: true,
+    mutation: 'none',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && ls && git status && git diff`)), {
+    related: true,
+    mutation: 'none',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cat ${repo}/README.md > /dev/null`)), {
+    related: true,
+    mutation: 'none',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`git -C ${repo} commit -m "Closes #1"`)), {
+    related: true,
+    mutation: 'integration',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && git push origin main`)), {
+    related: true,
+    mutation: 'integration',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`rm -rf ${repo}/apps/web`)), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand(`mkdir -p ${repo}/tmp/x`)), { related: true, mutation: 'none' })
+  assert.deepEqual(pick(classifyBashCommand(`rm -rf ${repo}/tmp/x`)), { related: true, mutation: 'none' })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && rm README.md`)), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && node scripts/issue.mjs claim 1`)), {
+    related: true,
+    mutation: 'integration',
+  })
+  assert.equal(classifyBashCommand(`cd ${repo} && node scripts/issue.mjs claim 1`).allowPreClaim, true)
+  assert.equal(classifyBashCommand(`node ${repo}/scripts/issue.mjs status`).allowPreClaim, true)
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && pnpm test`)), { related: true, mutation: 'verify' })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && pnpm lint`)), { related: true, mutation: 'verify' })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && pnpm --filter web lint:tsc`)), {
+    related: true,
+    mutation: 'verify',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && pnpm install`)), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && node --test scripts/issue-workflow.test.mjs`)), {
+    related: true,
+    mutation: 'verify',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && node scripts/check-ai-style.mjs`)), {
+    related: true,
+    mutation: 'verify',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && node scripts/generate-mdx.mjs`)), {
+    related: true,
+    mutation: 'verify',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo}/apps/services/chat && go test ./...`)), {
+    related: true,
+    mutation: 'verify',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`bash -n ${repo}/scripts/issue.mjs`)), {
+    related: true,
+    mutation: 'verify',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`echo hi > ${repo}/README.md`)), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand(`sed -i '' 's/a/b/' ${repo}/README.md`)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`sed -n '1,5p' ${repo}/README.md`)), {
+    related: true,
+    mutation: 'none',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && gh issue view 60`)), {
+    related: true,
+    mutation: 'integration',
+  })
+  assert.equal(classifyBashCommand(`cd ${repo} && gh issue view 60`).allowPreClaim, true)
+  assert.equal(classifyBashCommand(`cd ${repo} && gh api repos/a/b/issues/1`).allowPreClaim, true)
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && gh api repos/a/b/issues/1 -X POST`)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && gh api repos/a/b/issues/1 -f title=x`)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(
+    pick(classifyBashCommand(`gh issue comment 60 --body "$(cat <<'EOF'\nsee ${repo}/docs/issue-workflow.md\nEOF\n)"`)),
+    { related: true, mutation: 'integration' },
+  )
+  assert.deepEqual(pick(classifyBashCommand(`cat > ${repo}/tmp/note.md <<'EOF'\nsee ${repo}/docs/x\nEOF`)), {
+    related: true,
+    mutation: 'none',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && node scripts/issue-guard.mjs < /tmp/hook.json`)), {
+    related: true,
+    mutation: 'verify',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`git -C ${repo} branch --show-current`)), {
+    related: true,
+    mutation: 'none',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`git -C ${repo} branch -D old`)), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand(`git -C ${repo} tag v1`)), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand(`git -C ${repo} tag -l`)), { related: true, mutation: 'none' })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && python3 tool.py`)), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && echo $(rm -rf README.md)`)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && mkdir -p tmp/issue-workflow`)), {
+    related: true,
+    mutation: 'none',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo}/tmp && rm -rf issue-workflow/x && echo hi > note.md`)), {
+    related: true,
+    mutation: 'none',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo}/tmp && rm -rf ../apps/web`)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && mkdir -p apps/web/new-dir`)), {
+    related: true,
+    mutation: 'source',
+  })
+  // Executing a script or command never becomes free because its path or cwd is under repo/tmp.
+  assert.deepEqual(pick(classifyBashCommand(`node ${repo}/tmp/update.mjs`)), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo}/tmp && node update.mjs`)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`sh ${repo}/tmp/x.sh`)), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand(`bash ${repo}/tmp/x.sh`)), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand(`python3 ${repo}/tmp/x.py`)), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand(`source ${repo}/tmp/x.sh`)), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand(`. ${repo}/tmp/x.sh`)), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo}/tmp && ./run.sh`)), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo}/tmp && git commit -m x`)), {
+    related: true,
+    mutation: 'integration',
+  })
+  assert.equal(classifyBashCommand(`cd ${repo}/tmp && git commit -m x`).allowPreClaim, undefined)
+
+  // Scratch freedom still applies to file mutations whose targets resolve under repo/tmp.
+  assert.deepEqual(pick(classifyBashCommand(`echo hi > ${repo}/tmp/a.txt`)), { related: true, mutation: 'none' })
+  assert.deepEqual(pick(classifyBashCommand(`touch ${repo}/tmp/a.txt`)), { related: true, mutation: 'none' })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo}/tmp && mkdir -p x && touch y && cp y z && mv z w && rm w`)), {
+    related: true,
+    mutation: 'none',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cp ${repo}/README.md ${repo}/tmp/copy.md`)), {
+    related: true,
+    mutation: 'none',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo}/tmp && echo $(rm -rf x)`)), {
+    related: true,
+    mutation: 'none',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo}/tmp && rm -rf ../apps/web`)), {
+    related: true,
+    mutation: 'source',
+  })
+
+  // cwd inside the repository makes relative commands repository-related.
+  assert.deepEqual(pick(classifyBashCommand('rm README.md', { cwd: '/tmp' })), { related: false, mutation: 'none' })
+  assert.deepEqual(pick(classifyBashCommand('rm README.md', { cwd: repo })), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand('git commit -m x', { cwd: repo })), {
+    related: true,
+    mutation: 'integration',
+  })
+  assert.deepEqual(pick(classifyBashCommand('pnpm lint', { cwd: repo })), { related: true, mutation: 'verify' })
+  assert.deepEqual(pick(classifyBashCommand('mkdir -p tmp/x', { cwd: repo })), { related: true, mutation: 'none' })
+  assert.deepEqual(pick(classifyBashCommand('rm tmp/x', { cwd: repo })), { related: true, mutation: 'none' })
+
+  // gh pr writes stay integration and are allowed before a claim.
+  for (const action of ['create', 'edit', 'merge', 'comment', 'view', 'list', 'diff', 'checks']) {
+    const pr = classifyBashCommand(`cd ${repo} && gh pr ${action} 60`)
+    assert.deepEqual(pick(pr), { related: true, mutation: 'integration' })
+    assert.equal(pr.allowPreClaim, true)
+  }
+})
+
+// ---------------------------------------------------------------------------
+// run_code classification and native tool inputs
+// ---------------------------------------------------------------------------
+
+test('classifyRunCode treats read-only programs as none and repository writes as source', () => {
+  const readProgram = `const README = '${ROOT}/README.md'
+const result = await tools.read({ path: README })
+return result.output`
+  assert.deepEqual(pick(classifyRunCode(readProgram, '/tmp')), { related: true, mutation: 'none' })
+
+  const concatWrite = `const R = '${ROOT}'
+await tools.write({ path: R + '/docs/x.md', content: '' })`
+  assert.deepEqual(pick(classifyRunCode(concatWrite, '/tmp')), { related: true, mutation: 'source' })
+
+  const templateWrite = `const R = '${ROOT}'
+await tools.write({ path: \`${'${R}'}/apps/web/x.ts\`, content: 'x' })`
+  assert.deepEqual(pick(classifyRunCode(templateWrite, '/tmp')), { related: true, mutation: 'source' })
+
+  const literalWrite = `await tools.write({ file_path: '${ROOT}/README.md', content: 'x' })`
+  assert.deepEqual(pick(classifyRunCode(literalWrite, '/tmp')), { related: true, mutation: 'source' })
+
+  const editSource = `await tools.edit({ path: '${ROOT}/scripts/issue-workflow.mjs', old_string: 'a', new_string: 'b' })`
+  assert.deepEqual(pick(classifyRunCode(editSource, '/tmp')), { related: true, mutation: 'source' })
+
+  const bracketWrite = `await tools["write"]({ path: '${ROOT}/docs/x.md', content: '' })`
+  assert.deepEqual(pick(classifyRunCode(bracketWrite, '/tmp')), { related: true, mutation: 'source' })
+
+  const tmpWrite = `const R = '${ROOT}'
+await tools.write({ path: R + '/tmp/x.md', content: '' })`
+  assert.deepEqual(pick(classifyRunCode(tmpWrite, '/tmp')), { related: true, mutation: 'none' })
+
+  const tmpTemplate = `const R = '${ROOT}'
+await tools.write({ path: \`${'${R}'}/tmp/issue-workflow/note.md\`, content: '' })`
+  assert.deepEqual(pick(classifyRunCode(tmpTemplate, '/tmp')), { related: true, mutation: 'none' })
+
+  const unrelatedWrite = `await tools.write({ path: '/tmp/scratch/note.md', content: '' })`
+  assert.deepEqual(pick(classifyRunCode(unrelatedWrite, '/tmp')), { related: false, mutation: 'none' })
+
+  assert.deepEqual(pick(classifyRunCode(null, '/tmp')), { related: false, mutation: 'none' })
+
+  const unresolved = `const R = '${ROOT}'
+await tools.write({ path: helper(R), content: '' })`
+  assert.deepEqual(pick(classifyRunCode(unresolved, '/tmp')), { related: true, mutation: 'source' })
+
+  const pathJoin = `const R = '${ROOT}'
+const P = path.join(R, 'docs', 'y.md')
+await tools.write({ path: P, content: '' })`
+  assert.deepEqual(pick(classifyRunCode(pathJoin, '/tmp')), { related: true, mutation: 'source' })
+
+  const pathJoinTmp = `const R = '${ROOT}'
+const P = path.join(R, 'tmp', 'y.md')
+await tools.write({ path: P, content: '' })`
+  assert.deepEqual(pick(classifyRunCode(pathJoinTmp, '/tmp')), { related: true, mutation: 'none' })
+  // Non-literal repository paths are resolved before deciding relatedness.
+  const rootParts = ROOT.split('/').filter(Boolean)
+  const arrayParts = rootParts.map((part) => `'${part}'`).join(', ')
+  const joinParts = rootParts.map((part, index) => (index === 0 ? `'/${part}'` : `'${part}'`)).join(', ')
+  const parentDir = path.dirname(ROOT)
+  const baseName = path.basename(ROOT)
+  const joinLiteral = `await tools.write({ path: path.join(${joinParts}, 'README.md'), content: '' })`
+  assert.deepEqual(pick(classifyRunCode(joinLiteral, '/tmp')), { related: true, mutation: 'source' })
+  const resolveLiteral = `await tools.write({ path: path.resolve(${joinParts}, 'README.md'), content: '' })`
+  assert.deepEqual(pick(classifyRunCode(resolveLiteral, '/tmp')), { related: true, mutation: 'source' })
+  const concatLiteral = `await tools.write({ path: '${parentDir}/' + '${baseName}/README.md', content: '' })`
+  assert.deepEqual(pick(classifyRunCode(concatLiteral, '/tmp')), { related: true, mutation: 'source' })
+  const arrayJoin = `await tools.write({ path: ['', ${arrayParts}, 'README.md'].join('/'), content: '' })`
+  assert.deepEqual(pick(classifyRunCode(arrayJoin, '/tmp')), { related: true, mutation: 'source' })
+  const fragmentSignal = `const base = 'maxzhang.site'
+await tools.write({ path: helper(base), content: '' })`
+  assert.deepEqual(pick(classifyRunCode(fragmentSignal, '/tmp')), { related: true, mutation: 'source' })
+  const noSignalUnresolved = `await tools.write({ path: helper(), content: '' })`
+  assert.deepEqual(pick(classifyRunCode(noSignalUnresolved, '/tmp')), { related: false, mutation: 'none' })
+  const repoCwdWrite = `await tools.write({ path: 'README.md', content: '' })`
+  assert.deepEqual(pick(classifyRunCode(repoCwdWrite, ROOT)), { related: true, mutation: 'source' })
+  const repoCwdUnresolved = `await tools.write({ path: helper(), content: '' })`
+  assert.deepEqual(pick(classifyRunCode(repoCwdUnresolved, ROOT)), { related: true, mutation: 'source' })
+})
+
+test('classifyRunCode classifies tools.bash commands and unresolved repository commands', () => {
+  const commitProgram = `await tools.bash({ command: 'git -C ${ROOT} commit -m x' })`
+  const commit = classifyRunCode(commitProgram, '/tmp')
+  assert.deepEqual(pick(commit), { related: true, mutation: 'integration' })
+  assert.equal(commit.allowPreClaim, undefined)
+
+  const issueProgram = `await tools.bash({ command: 'cd ${ROOT} && node scripts/issue.mjs claim 60' })`
+  const issue = classifyRunCode(issueProgram, '/tmp')
+  assert.deepEqual(pick(issue), { related: true, mutation: 'integration' })
+  assert.equal(issue.allowPreClaim, true)
+
+  const rmProgram = `await tools.bash({ command: 'rm -rf ${ROOT}/apps/web' })`
+  assert.deepEqual(pick(classifyRunCode(rmProgram, '/tmp')), { related: true, mutation: 'source' })
+
+  const verifyProgram = `const R = '${ROOT}'
+const cmd = \`cd ${'${R}'} && pnpm lint\`
+await tools.bash({ command: cmd })`
+  assert.deepEqual(pick(classifyRunCode(verifyProgram, '/tmp')), { related: true, mutation: 'verify' })
+
+  const positionalProgram = `await tools.bash('cat ${ROOT}/README.md')`
+  assert.deepEqual(pick(classifyRunCode(positionalProgram, '/tmp')), { related: true, mutation: 'none' })
+
+  const tmpProgram = `await tools.bash({ command: 'mkdir -p ${ROOT}/tmp/x' })`
+  assert.deepEqual(pick(classifyRunCode(tmpProgram, '/tmp')), { related: true, mutation: 'none' })
+
+  const unresolvedBash = `const R = '${ROOT}'
+const cmd = getCommand(R)
+await tools.bash({ command: cmd })`
+  assert.deepEqual(pick(classifyRunCode(unresolvedBash, '/tmp')), { related: true, mutation: 'source' })
+
+  const unrelatedBash = `await tools.bash({ command: 'ls /tmp' })`
+  assert.deepEqual(pick(classifyRunCode(unrelatedBash, '/tmp')), { related: false, mutation: 'none' })
+
+  const mixed = `const R = '${ROOT}'
+await tools.bash({ command: 'pnpm lint' })
+await tools.write({ path: R + '/scripts/x.mjs', content: '' })`
+  assert.deepEqual(pick(classifyRunCode(mixed, '/tmp')), { related: true, mutation: 'source' })
+  // cwd inside the repository makes relative bash commands repository-related.
+  const repoCwdBash = `await tools.bash({ command: 'rm README.md' })`
+  assert.deepEqual(pick(classifyRunCode(repoCwdBash, ROOT)), { related: true, mutation: 'source' })
+  const repoCwdCommit = `await tools.bash({ command: 'git commit -m x' })`
+  assert.deepEqual(pick(classifyRunCode(repoCwdCommit, ROOT)), { related: true, mutation: 'integration' })
+  const repoCwdLint = `await tools.bash({ command: 'pnpm lint' })`
+  assert.deepEqual(pick(classifyRunCode(repoCwdLint, ROOT)), { related: true, mutation: 'verify' })
+  const outsideRepoSame = `await tools.bash({ command: 'rm README.md' })`
+  assert.deepEqual(pick(classifyRunCode(outsideRepoSame, '/tmp')), { related: false, mutation: 'none' })
+
+  // Executing a script under repo/tmp is never scratch-free, even from a run_code tmp write.
+  const tmpPatchProgram = `const R = '${ROOT}'
+await tools.write({ path: R + '/tmp/patch.mjs', content: 'console.log(1)' })
+await tools.bash({ command: 'node ' + R + '/tmp/patch.mjs' })`
+  assert.deepEqual(pick(classifyRunCode(tmpPatchProgram, '/tmp')), { related: true, mutation: 'source' })
+  const tmpCdExec = `await tools.bash({ command: 'cd ${ROOT}/tmp && node patch.mjs' })`
+  assert.deepEqual(pick(classifyRunCode(tmpCdExec, '/tmp')), { related: true, mutation: 'source' })
+  const tmpMkdirBash = `await tools.bash({ command: 'mkdir -p ${ROOT}/tmp/x' })`
+  assert.deepEqual(pick(classifyRunCode(tmpMkdirBash, '/tmp')), { related: true, mutation: 'none' })
+
+  // Indirect or aliased write/edit/bash access in a repository-related program is unresolved.
+  const destructuredWrite = `const { write } = tools
+await write({ path: '${ROOT}/README.md', content: '' })`
+  assert.deepEqual(pick(classifyRunCode(destructuredWrite, '/tmp')), { related: true, mutation: 'source' })
+  const aliasedWrite = `const w = tools.write
+await w({ path: '${ROOT}/README.md', content: '' })`
+  assert.deepEqual(pick(classifyRunCode(aliasedWrite, '/tmp')), { related: true, mutation: 'source' })
+  const optionalWrite = `await tools?.write({ path: '${ROOT}/README.md', content: '' })`
+  assert.deepEqual(pick(classifyRunCode(optionalWrite, '/tmp')), { related: true, mutation: 'source' })
+  const computedWrite = `await tools['wr' + 'ite']({ path: '${ROOT}/README.md', content: '' })`
+  assert.deepEqual(pick(classifyRunCode(computedWrite, '/tmp')), { related: true, mutation: 'source' })
+  const destructuredBash = `const { bash } = tools
+await bash({ command: 'rm ${ROOT}/README.md' })`
+  assert.deepEqual(pick(classifyRunCode(destructuredBash, '/tmp')), { related: true, mutation: 'source' })
+  const readOnlyDestructure = `const { read, grep, glob } = tools
+const R = '${ROOT}'
+await read({ path: R + '/README.md' })`
+  assert.deepEqual(pick(classifyRunCode(readOnlyDestructure, '/tmp')), { related: true, mutation: 'none' })
+  const indirectOutsideRepo = `const { write } = tools
+await write({ path: '/tmp/scratch/note.md', content: '' })`
+  assert.deepEqual(pick(classifyRunCode(indirectOutsideRepo, '/tmp')), { related: false, mutation: 'none' })
+})
+
+test('classifyToolInput handles write, edit, bash, run_code, and other tools', () => {
+  assert.deepEqual(pick(classifyToolInput('write', { path: `${ROOT}/README.md` }, '/tmp')), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyToolInput('edit', { file_path: `${ROOT}/tmp/x.md` }, '/tmp')), {
+    related: true,
+    mutation: 'none',
+  })
+  assert.deepEqual(pick(classifyToolInput('write', { file_path: '/tmp/elsewhere/x.md' }, '/tmp')), {
+    related: false,
+    mutation: 'none',
+  })
+  assert.deepEqual(pick(classifyToolInput('write', { path: 'README.md' }, ROOT)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyToolInput('write', {}, '/tmp')), { related: false, mutation: 'none' })
+  assert.deepEqual(pick(classifyToolInput('bash', { command: `rm -rf ${ROOT}/apps/web` }, '/tmp')), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyToolInput('bash', { command: 'ls /tmp' }, '/tmp')), {
+    related: false,
+    mutation: 'none',
+  })
+  assert.deepEqual(
+    pick(
+      classifyToolInput('run_code', { code: `await tools.write({ path: '${ROOT}/docs/x.md', content: '' })` }, '/tmp'),
+    ),
+    { related: true, mutation: 'source' },
+  )
+  assert.deepEqual(pick(classifyToolInput('read', { path: `${ROOT}/README.md` }, '/tmp')), {
+    related: false,
+    mutation: 'none',
+  })
+
+  assert.deepEqual(pick(classifyToolInput('bash', { command: 'rm README.md' }, ROOT)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyToolInput('bash', { command: 'git commit -m x' }, ROOT)), {
+    related: true,
+    mutation: 'integration',
+  })
+  assert.deepEqual(pick(classifyToolInput('bash', { command: 'rm README.md' }, '/tmp')), {
+    related: false,
+    mutation: 'none',
+  })
+})
+
+// ---------------------------------------------------------------------------
+// State and session detection
+// ---------------------------------------------------------------------------
+
+test('workflow state round-trips through temp state paths and clears claims', () => {
+  const dir = tempDir('issue-workflow-state-')
+  try {
+    const statePath = path.join(dir, 'nested', 'state.json')
+    assert.deepEqual(readState(statePath), defaultState())
+
+    const claim = makeClaim({ children: [60, 61], mode: 'orchestrated' })
+    const written = writeState({ claim, mutations: {} }, statePath)
+    assert.equal(written.version, 1)
+    assert.ok(written.updatedAt)
+
+    const loaded = readState(statePath)
+    assert.deepEqual(loaded.claim, claim)
+    assert.equal(loaded.version, 1)
+    assert.deepEqual(loaded.mutations, {})
+
+    writeState({ claim, mutations: { mvs_owner: '2026-01-01T00:00:01.000Z' } }, statePath)
+    assert.equal(readState(statePath).mutations.mvs_owner, '2026-01-01T00:00:01.000Z')
+
+    const cleared = clearClaim(statePath)
+    assert.equal(cleared.claim, null)
+    assert.equal(readState(statePath).claim, null)
+    assert.deepEqual(readState(statePath).mutations, {})
+
+    writeFileSync(statePath, '{not valid json')
+    assert.deepEqual(readState(statePath), defaultState())
+    writeFileSync(statePath, '[]')
+    assert.deepEqual(readState(statePath), defaultState())
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('ISSUE_WORKFLOW_STATE overrides the state path at call time', () => {
+  const dir = tempDir('issue-workflow-state-env-')
+  const statePath = path.join(dir, 'state.json')
+  try {
+    withEnv({ ISSUE_WORKFLOW_STATE: statePath }, () => {
+      assert.equal(stateFilePath(), statePath)
+      writeState({ claim: makeClaim(), mutations: {} })
+      assert.equal(readState().claim.issue, 60)
+      clearClaim()
+      assert.equal(readState().claim, null)
+    })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('detectSessionId prefers explicit, then env, then the session workspace path and OLDPWD', () => {
+  withEnv({ MINIMAX_SESSION_ID: undefined, OLDPWD: undefined, PWD: undefined }, () => {
+    assert.equal(detectSessionId({ explicit: 'mvs_explicit', cwd: '/tmp' }), 'mvs_explicit')
+    assert.equal(detectSessionId({ cwd: '/Users/max/.minimax/sessions/mvs_abc123/workspace' }), 'mvs_abc123')
+    assert.equal(detectSessionId({ cwd: '/Users/max/.minimax/sessions/mvs_abc123/workspace/' }), 'mvs_abc123')
+    assert.equal(detectSessionId({ cwd: '/tmp/other' }), 'unknown')
+
+    withEnv({ MINIMAX_SESSION_ID: 'mvs_env' }, () => {
+      assert.equal(detectSessionId({ cwd: '/Users/max/.minimax/sessions/mvs_abc123/workspace' }), 'mvs_env')
+    })
+    withEnv({ OLDPWD: '/Users/max/.minimax/sessions/mvs_old/workspace' }, () => {
+      assert.equal(detectSessionId({ cwd: '/Users/max/github/maxzhang.site' }), 'mvs_old')
+    })
+  })
+})
+
+test('detectSession reports where the session id came from and the matched workspace', () => {
+  withEnv({ MINIMAX_SESSION_ID: undefined, OLDPWD: undefined, PWD: undefined }, () => {
+    assert.deepEqual(detectSession({ explicit: 'mvs_explicit', cwd: '/tmp' }), {
+      sessionId: 'mvs_explicit',
+      source: 'explicit',
+      workspace: '',
+    })
+    assert.deepEqual(detectSession({ cwd: '/Users/max/.minimax/sessions/mvs_abc123/workspace/' }), {
+      sessionId: 'mvs_abc123',
+      source: 'path',
+      workspace: '/Users/max/.minimax/sessions/mvs_abc123/workspace',
+    })
+    assert.deepEqual(detectSession({ cwd: '/tmp' }), { sessionId: 'unknown', source: 'unknown', workspace: '' })
+    withEnv({ MINIMAX_SESSION_ID: 'mvs_env' }, () => {
+      assert.deepEqual(detectSession({ cwd: '/tmp' }), { sessionId: 'mvs_env', source: 'env', workspace: '' })
+    })
+  })
+})
+
+test('isOwnerSession prefers session_id, falls back to cwd, and only rejects present agent markers', () => {
+  const claim = makeClaim({ ownerSession: 'mvs_owner', ownerCwd: '/tmp/owner-workspace' })
+  assert.equal(isOwnerSession(claim, { sessionId: 'mvs_owner', cwd: '/tmp/other' }), true)
+  assert.equal(isOwnerSession(claim, { sessionId: 'mvs_other', cwd: '/tmp/owner-workspace' }), false)
+  assert.equal(isOwnerSession(claim, { sessionId: 'mvs_owner', cwd: '/tmp/other', agentId: undefined }), true)
+  assert.equal(isOwnerSession(claim, { sessionId: 'mvs_owner', cwd: '/tmp/other', agentId: null }), true)
+  assert.equal(isOwnerSession(claim, { sessionId: 'mvs_owner', cwd: '/tmp/other', agentId: '', agentType: '' }), true)
+  assert.equal(isOwnerSession(claim, { sessionId: 'mvs_owner', cwd: '/tmp/other', agentId: 'agent-1' }), false)
+  assert.equal(isOwnerSession(claim, { sessionId: 'mvs_owner', cwd: '/tmp/other', agentType: 'worker' }), false)
+  const unknownOwner = makeClaim({ ownerSession: 'unknown', ownerCwd: '/tmp/owner-workspace' })
+  assert.equal(isOwnerSession(unknownOwner, { sessionId: 'mvs_any', cwd: '/tmp/owner-workspace' }), true)
+  assert.equal(isOwnerSession(unknownOwner, { sessionId: 'mvs_any', cwd: '/tmp/other' }), false)
+  assert.equal(isOwnerSession(claim, { sessionId: 'unknown', cwd: '/tmp/owner-workspace' }), true)
+  assert.equal(isOwnerSession(null, { sessionId: 'mvs_owner', cwd: '/tmp/owner-workspace' }), false)
+})
+
+// ---------------------------------------------------------------------------
+// issue.mjs validation and claim/release
+// ---------------------------------------------------------------------------
+
+function parentIssue(overrides = {}) {
+  return {
+    number: 58,
+    title: 'parent tracking issue',
+    state: 'OPEN',
+    body: PARENT_BODY,
+    labels: [{ name: 'tracking' }],
+    parent: null,
+    subIssues: {
+      totalCount: 2,
+      nodes: [
+        { number: 60, state: 'OPEN', title: 'child one' },
+        { number: 61, state: 'OPEN', title: 'child two' },
+      ],
+    },
+    ...overrides,
+  }
+}
+
+function childIssue(overrides = {}) {
+  return {
+    number: 60,
+    title: 'child one',
+    state: 'OPEN',
+    body: CHILD_BODY,
+    labels: [],
+    parent: { number: 58 },
+    subIssues: { totalCount: 0, nodes: [] },
+    ...overrides,
+  }
+}
+
+test('validateIssue accepts valid parents, children, and standalone issues', () => {
+  const fetch = (number) => childIssue({ number, title: `child ${number}` })
+
+  const parent = validateIssue(parentIssue(), { fetch })
+  assert.equal(parent.kind, 'parent')
+  assert.deepEqual(parent.problems, [])
+  assert.deepEqual(parent.openChildren, [60, 61])
+  assert.equal(parent.mode, 'orchestrated')
+
+  const soloParent = validateIssue(
+    parentIssue({
+      subIssues: {
+        totalCount: 2,
+        nodes: [
+          { number: 60, state: 'OPEN', title: 'child one' },
+          { number: 61, state: 'CLOSED', title: 'child two' },
+        ],
+      },
+    }),
+    {
+      fetch: (number) =>
+        number === 61 ? childIssue({ number, state: 'CLOSED', body: 'closed body' }) : childIssue({ number }),
+    },
+  )
+  assert.deepEqual(soloParent.problems, [])
+  assert.deepEqual(soloParent.openChildren, [60])
+  assert.equal(soloParent.mode, 'solo')
+
+  const child = validateIssue(childIssue(), { fetch })
+  assert.equal(child.kind, 'child')
+  assert.deepEqual(child.problems, [])
+  assert.equal(child.mode, 'solo')
+
+  const standalone = validateIssue(childIssue({ parent: null }), { fetch })
+  assert.equal(standalone.kind, 'standalone')
+  assert.deepEqual(standalone.problems, [])
+  assert.equal(standalone.mode, 'solo')
+})
+
+test('validateIssue reports malformed parents, missing links, and invalid open children', () => {
+  const fetch = (number) => childIssue({ number })
+
+  const trackingOnly = validateIssue(parentIssue({ subIssues: { totalCount: 0, nodes: [] } }), { fetch })
+  assert.equal(trackingOnly.kind, 'parent')
+  assert.ok(trackingOnly.problems.some((problem) => problem.includes('no linked sub-issues')))
+
+  const badGoal = validateIssue(
+    parentIssue({ body: PARENT_BODY.replace('## Goal\n\nDeliver the enforced workflow.\n', '') }),
+    {
+      fetch,
+    },
+  )
+  assert.ok(badGoal.problems.some((problem) => problem.includes('Goal')))
+
+  const badChild = validateIssue(parentIssue(), {
+    fetch: (number) =>
+      number === 61 ? childIssue({ number, body: '## Context\nonly context\n' }) : childIssue({ number }),
+  })
+  assert.ok(badChild.problems.some((problem) => problem.startsWith('Child #61:')))
+  assert.ok(badChild.problems.some((problem) => problem.includes('Scope')))
+
+  const fetchThrows = validateIssue(parentIssue(), {
+    fetch: (number) => {
+      if (number === 61) throw new Error('gh failed')
+      return childIssue({ number })
+    },
+  })
+  assert.ok(fetchThrows.problems.some((problem) => problem.includes('Child #61: could not be fetched')))
+})
+
+test('checkIssue prints OK for valid issues and lists every problem for invalid ones', () => {
+  const out = writer()
+  const err = writer()
+  const parentCode = checkIssue(58, {
+    fetch: (number) => (number === 58 ? parentIssue() : childIssue({ number })),
+    stdout: out,
+    stderr: err,
+  })
+  assert.equal(parentCode, 0)
+  assert.match(out.text, /OK #58 \(parent\): valid/)
+  assert.match(out.text, /2 linked child issue\(s\), 2 open, 0 closed, claim mode: orchestrated/)
+  assert.equal(err.text, '')
+
+  const childOut = writer()
+  const childCode = checkIssue(60, { fetch: () => childIssue(), stdout: childOut, stderr: writer() })
+  assert.equal(childCode, 0)
+  assert.match(childOut.text, /OK #60 \(child\): valid/)
+
+  const badOut = writer()
+  const badErr = writer()
+  const badCode = checkIssue(60, {
+    fetch: () => childIssue({ body: '## Context\nonly context\n' }),
+    stdout: badOut,
+    stderr: badErr,
+  })
+  assert.equal(badCode, 1)
+  assert.equal(badOut.text, '')
+  assert.match(badErr.text, /not ready/)
+  assert.match(badErr.text, /Scope/)
+  assert.match(badErr.text, /Acceptance criteria/)
+  assert.match(badErr.text, /Verification/)
+  assert.match(badErr.text, /docs\/issue-workflow\.md/)
+
+  const fetchErr = writer()
+  const fetchCode = checkIssue(58, {
+    fetch: () => {
+      throw new Error('gh: not found')
+    },
+    stdout: writer(),
+    stderr: fetchErr,
+  })
+  assert.equal(fetchCode, 1)
+  assert.match(fetchErr.text, /Failed to read issue #58/)
+})
+
+test('claimIssue refuses closed or invalid issues and leaves the existing state untouched', () => {
+  const dir = tempDir('issue-workflow-claim-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    writeState({ claim: makeClaim({ issue: 58, title: 'old claim' }), mutations: { mvs_old: 'x' } }, statePath)
+    const before = readState(statePath)
+
+    const closedOut = writer()
+    const closedErr = writer()
+    const closedCode = claimIssue(58, {
+      session: 'mvs_owner',
+      statePath,
+      fetch: () => parentIssue({ state: 'CLOSED' }),
+      stdout: closedOut,
+      stderr: closedErr,
+    })
+    assert.equal(closedCode, 1)
+    assert.match(closedErr.text, /CLOSED/)
+    assert.deepEqual(readState(statePath).claim, before.claim)
+    assert.deepEqual(readState(statePath).mutations, before.mutations)
+
+    const invalidErr = writer()
+    const invalidCode = claimIssue(58, {
+      session: 'mvs_owner',
+      statePath,
+      fetch: (number) =>
+        number === 58
+          ? parentIssue({
+              subIssues: { totalCount: 1, nodes: [{ number: 60, state: 'OPEN', title: 'child' }] },
+            })
+          : childIssue({ number }),
+      stdout: writer(),
+      stderr: invalidErr,
+    })
+    assert.equal(invalidCode, 0)
+
+    const brokenErr = writer()
+    const brokenCode = claimIssue(58, {
+      session: 'mvs_owner',
+      statePath,
+      fetch: (number) => (number === 58 ? parentIssue() : childIssue({ number, body: 'broken' })),
+      stdout: writer(),
+      stderr: brokenErr,
+    })
+    assert.equal(brokenCode, 1)
+    assert.match(brokenErr.text, /not ready to claim/)
+    assert.equal(readState(statePath).claim.issue, 58)
+    assert.equal(readState(statePath).claim.mode, 'solo')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('claimIssue writes orchestrated/solo claims, replaces previous state, and resets mutations', () => {
+  const dir = tempDir('issue-workflow-claim-ok-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    writeState({ claim: makeClaim({ issue: 99 }), mutations: { mvs_old: '2026-01-01T00:00:00.000Z' } }, statePath)
+
+    const out = writer()
+    const code = claimIssue(58, {
+      session: 'mvs_owner',
+      cwd: '/tmp/owner-workspace',
+      statePath,
+      fetch: (number) => (number === 58 ? parentIssue() : childIssue({ number })),
+      stdout: out,
+      stderr: writer(),
+    })
+    assert.equal(code, 0)
+    const state = readState(statePath)
+    assert.equal(state.claim.issue, 58)
+    assert.equal(state.claim.parent, null)
+    assert.equal(state.claim.mode, 'orchestrated')
+    assert.equal(state.claim.ownerSession, 'mvs_owner')
+    assert.equal(state.claim.ownerCwd, '/tmp/owner-workspace')
+    assert.deepEqual(state.claim.children, [60, 61])
+    assert.deepEqual(state.mutations, {})
+    assert.ok(Date.parse(state.claim.claimedAt) > 0)
+    assert.match(out.text, /orchestrated/)
+    assert.match(out.text, /task tool/)
+
+    const soloOut = writer()
+    const soloCode = claimIssue(60, {
+      session: 'mvs_worker',
+      cwd: '/tmp/worker-workspace',
+      statePath,
+      fetch: () => childIssue(),
+      stdout: soloOut,
+      stderr: writer(),
+    })
+    assert.equal(soloCode, 0)
+    const soloState = readState(statePath)
+    assert.equal(soloState.claim.issue, 60)
+    assert.equal(soloState.claim.parent, 58)
+    assert.equal(soloState.claim.mode, 'solo')
+    assert.deepEqual(soloState.claim.children, [])
+    assert.match(soloOut.text, /mode: solo/)
+
+    // Session id falls back to the workspace path when --session is omitted.
+    const detected = claimIssue(60, {
+      cwd: '/Users/max/.minimax/sessions/mvs_detect1/workspace',
+      statePath,
+      fetch: () => childIssue(),
+      stdout: writer(),
+      stderr: writer(),
+    })
+    assert.equal(detected, 0)
+    assert.equal(readState(statePath).claim.ownerSession, 'mvs_detect1')
+    assert.equal(readState(statePath).claim.ownerCwd, '/Users/max/.minimax/sessions/mvs_detect1/workspace')
+
+    // Auto-detection via OLDPWD stores the session workspace, not the repository cwd.
+    withEnv({ MINIMAX_SESSION_ID: undefined, OLDPWD: '/Users/max/.minimax/sessions/mvs_old/workspace' }, () => {
+      const oldpwdClaim = claimIssue(60, {
+        cwd: ROOT,
+        statePath,
+        fetch: () => childIssue(),
+        stdout: writer(),
+        stderr: writer(),
+      })
+      assert.equal(oldpwdClaim, 0)
+      assert.equal(readState(statePath).claim.ownerSession, 'mvs_old')
+      assert.equal(readState(statePath).claim.ownerCwd, '/Users/max/.minimax/sessions/mvs_old/workspace')
+    })
+
+    // An environment session id is not a path match, so ownerCwd stays the working directory.
+    withEnv({ MINIMAX_SESSION_ID: 'mvs_env', OLDPWD: undefined }, () => {
+      const envClaim = claimIssue(60, {
+        cwd: '/tmp/env-cwd',
+        statePath,
+        fetch: () => childIssue(),
+        stdout: writer(),
+        stderr: writer(),
+      })
+      assert.equal(envClaim, 0)
+      assert.equal(readState(statePath).claim.ownerSession, 'mvs_env')
+      assert.equal(readState(statePath).claim.ownerCwd, '/tmp/env-cwd')
+    })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('releaseIssue clears the claim only when the number matches', () => {
+  const dir = tempDir('issue-workflow-release-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const emptyOut = writer()
+    assert.equal(releaseIssue(undefined, { statePath, stdout: emptyOut }), 0)
+    assert.match(emptyOut.text, /No active issue claim/)
+
+    writeState({ claim: makeClaim({ issue: 60 }), mutations: { mvs_owner: 'x' } }, statePath)
+    const mismatchOut = writer()
+    assert.equal(releaseIssue(58, { statePath, stdout: mismatchOut }), 0)
+    assert.match(mismatchOut.text, /left unchanged/)
+    assert.equal(readState(statePath).claim.issue, 60)
+
+    const matchOut = writer()
+    assert.equal(releaseIssue(60, { statePath, stdout: matchOut }), 0)
+    assert.match(matchOut.text, /Released claim #60/)
+    assert.equal(readState(statePath).claim, null)
+    assert.deepEqual(readState(statePath).mutations, {})
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('issue.mjs CLI prints help, status, and release output with a temp state override', () => {
+  const dir = tempDir('issue-workflow-cli-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const env = { ...process.env, ISSUE_WORKFLOW_STATE: statePath }
+
+    const help = spawnSync(process.execPath, [ISSUE_CLI, 'help'], { encoding: 'utf8', env })
+    assert.equal(help.status, 0)
+    assert.match(help.stdout, /Usage:/)
+
+    const unknown = spawnSync(process.execPath, [ISSUE_CLI, 'bogus'], { encoding: 'utf8', env })
+    assert.equal(unknown.status, 1)
+    assert.match(unknown.stderr, /Unknown command/)
+
+    const emptyStatus = spawnSync(process.execPath, [ISSUE_CLI, 'status'], { encoding: 'utf8', env })
+    assert.equal(emptyStatus.status, 0)
+    assert.match(emptyStatus.stdout, /No active issue claim/)
+
+    writeState(
+      { claim: makeClaim({ issue: 60, title: 'my issue' }), mutations: { mvs_owner: '2026-01-01T00:00:00.000Z' } },
+      statePath,
+    )
+    const status = spawnSync(process.execPath, [ISSUE_CLI, 'status'], { encoding: 'utf8', env })
+    assert.equal(status.status, 0)
+    assert.match(status.stdout, /Active claim: #60 my issue/)
+    assert.match(status.stdout, /mode: solo/)
+    assert.match(status.stdout, /mutations: mvs_owner/)
+    assert.match(status.stdout, /working tree:/)
+
+    const release = spawnSync(process.execPath, [ISSUE_CLI, 'release', '60'], { encoding: 'utf8', env })
+    assert.equal(release.status, 0)
+    assert.match(release.stdout, /Released claim #60/)
+    assert.equal(readState(statePath).claim, null)
+
+    const badClaim = spawnSync(process.execPath, [ISSUE_CLI, 'claim'], { encoding: 'utf8', env })
+    assert.equal(badClaim.status, 1)
+    assert.match(badClaim.stderr, /Usage:/)
+
+    const badSession = spawnSync(process.execPath, [ISSUE_CLI, 'claim', '60', '--session'], { encoding: 'utf8', env })
+    assert.equal(badSession.status, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Hook guard evaluation
+// ---------------------------------------------------------------------------
+
+function preToolUseEvent(sessionId, toolName, toolInput, cwd = '/tmp/session-workspace') {
+  return {
+    hook_event_name: 'PreToolUse',
+    session_id: sessionId,
+    cwd,
+    tool_name: toolName,
+    tool_input: toolInput,
+  }
+}
+
+function guardState(statePath, claim, mutations = {}) {
+  writeState({ claim, mutations }, statePath)
+}
+
+test('PreToolUse denies repository mutations without a claim and allows free scratch and workflow control', () => {
+  const dir = tempDir('issue-workflow-guard-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+
+    const repoWrite = evaluatePreToolUse(preToolUseEvent('mvs_test', 'write', { path: `${ROOT}/README.md` }), {
+      statePath,
+    })
+    assert.equal(repoWrite.exitCode, 2)
+    assert.match(repoWrite.stderr, /issue claim/)
+    assert.match(repoWrite.stderr, /node scripts\/issue\.mjs claim <N> --session mvs_test/)
+    assert.match(repoWrite.stderr, /docs\/issue-workflow\.md/)
+    assert.equal(repoWrite.stdout, '')
+
+    const tmpWrite = evaluatePreToolUse(preToolUseEvent('mvs_test', 'write', { path: `${ROOT}/tmp/x.md` }), {
+      statePath,
+    })
+    assert.equal(tmpWrite.exitCode, 0)
+
+    const workspaceWrite = evaluatePreToolUse(
+      preToolUseEvent('mvs_test', 'write', { path: '/tmp/session-workspace/notes.md' }),
+      { statePath },
+    )
+    assert.equal(workspaceWrite.exitCode, 0)
+
+    const readOnlyBash = evaluatePreToolUse(
+      preToolUseEvent('mvs_test', 'bash', { command: `cd ${ROOT} && git log --oneline -5` }),
+      { statePath },
+    )
+    assert.equal(readOnlyBash.exitCode, 0)
+
+    const claimCommand = evaluatePreToolUse(
+      preToolUseEvent('mvs_test', 'bash', {
+        command: `cd ${ROOT} && node scripts/issue.mjs claim 60 --session mvs_test`,
+      }),
+      { statePath },
+    )
+    assert.equal(claimCommand.exitCode, 0)
+
+    const ghCommand = evaluatePreToolUse(
+      preToolUseEvent('mvs_test', 'bash', { command: `cd ${ROOT} && gh issue view 60` }),
+      { statePath },
+    )
+    assert.equal(ghCommand.exitCode, 0)
+
+    const gitCommit = evaluatePreToolUse(
+      preToolUseEvent('mvs_test', 'bash', { command: `cd ${ROOT} && git commit -m "x"` }),
+      { statePath },
+    )
+    assert.equal(gitCommit.exitCode, 2)
+
+    const gitAdd = evaluatePreToolUse(
+      preToolUseEvent('mvs_test', 'bash', { command: `cd ${ROOT} && git add README.md` }),
+      { statePath },
+    )
+    assert.equal(gitAdd.exitCode, 2)
+
+    const gitPush = evaluatePreToolUse(
+      preToolUseEvent('mvs_test', 'bash', { command: `cd ${ROOT} && git push origin main` }),
+      { statePath },
+    )
+    assert.equal(gitPush.exitCode, 2)
+
+    // Verification commands are check-only and allowed before a claim.
+    for (const command of [
+      `cd ${ROOT} && pnpm test`,
+      `cd ${ROOT} && pnpm lint`,
+      `cd ${ROOT} && pnpm build`,
+      `cd ${ROOT} && node --test scripts/issue-workflow.test.mjs`,
+      `cd ${ROOT} && node scripts/check-ai-style.mjs`,
+      `cd ${ROOT} && node scripts/generate-mdx.mjs`,
+      `cd ${ROOT}/apps/services/chat && go test ./...`,
+      `bash -n ${ROOT}/scripts/issue.mjs`,
+    ]) {
+      const verify = evaluatePreToolUse(preToolUseEvent('mvs_test', 'bash', { command }), { statePath })
+      assert.equal(verify.exitCode, 0, command + ' -> ' + verify.stderr)
+    }
+
+    const ghPrCreate = evaluatePreToolUse(
+      preToolUseEvent('mvs_test', 'bash', { command: `cd ${ROOT} && gh pr create --fill` }),
+      { statePath },
+    )
+    assert.equal(ghPrCreate.exitCode, 0)
+
+    const runCodeWrite = evaluatePreToolUse(
+      preToolUseEvent('mvs_test', 'run_code', {
+        code: `const R = '${ROOT}'\nawait tools.write({ path: R + '/docs/x.md', content: '' })`,
+      }),
+      { statePath },
+    )
+    assert.equal(runCodeWrite.exitCode, 2)
+
+    const tmpExecRunCode = evaluatePreToolUse(
+      preToolUseEvent('mvs_test', 'run_code', {
+        code: `const R = '${ROOT}'\nawait tools.write({ path: R + '/tmp/patch.mjs', content: '' })\nawait tools.bash({ command: 'node ' + R + '/tmp/patch.mjs' })`,
+      }),
+      { statePath },
+    )
+    assert.equal(tmpExecRunCode.exitCode, 2)
+
+    const aliasRunCode = evaluatePreToolUse(
+      preToolUseEvent('mvs_test', 'run_code', {
+        code: `const { write } = tools\nawait write({ path: '${ROOT}/README.md', content: '' })`,
+      }),
+      { statePath },
+    )
+    assert.equal(aliasRunCode.exitCode, 2)
+
+    const readTool = evaluatePreToolUse(preToolUseEvent('mvs_test', 'read', { path: `${ROOT}/README.md` }), {
+      statePath,
+    })
+    assert.equal(readTool.exitCode, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('PreToolUse honours solo and orchestrated claims for owners and workers', () => {
+  const dir = tempDir('issue-workflow-guard-claims-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const writeEvent = (sessionId, cwd) => preToolUseEvent(sessionId, 'write', { path: `${ROOT}/scripts/x.mjs` }, cwd)
+
+    guardState(statePath, makeClaim({ mode: 'solo' }))
+    assert.equal(evaluatePreToolUse(writeEvent('mvs_owner', '/tmp/owner-workspace'), { statePath }).exitCode, 0)
+    assert.equal(
+      evaluatePreToolUse(
+        preToolUseEvent('mvs_owner', 'bash', { command: `rm -rf ${ROOT}/apps/web` }, '/tmp/owner-workspace'),
+        {
+          statePath,
+        },
+      ).exitCode,
+      0,
+    )
+
+    guardState(statePath, makeClaim({ issue: 58, parent: null, mode: 'orchestrated', children: [59, 60] }))
+    const ownerWrite = evaluatePreToolUse(writeEvent('mvs_owner', '/tmp/owner-workspace'), { statePath })
+    assert.equal(ownerWrite.exitCode, 2)
+    assert.match(ownerWrite.stderr, /orchestrated/)
+    assert.match(ownerWrite.stderr, /task/)
+    assert.match(ownerWrite.stderr, /#59/)
+    assert.match(ownerWrite.stderr, /docs\/issue-workflow\.md/)
+
+    // A worker session is allowed even when it shares the orchestrator workspace cwd.
+    assert.equal(evaluatePreToolUse(writeEvent('mvs_worker', '/tmp/worker-workspace'), { statePath }).exitCode, 0)
+    assert.equal(evaluatePreToolUse(writeEvent('mvs_worker', '/tmp/owner-workspace'), { statePath }).exitCode, 0)
+
+    // The owner may still integrate, verify, and use workflow/GitHub commands.
+    assert.equal(
+      evaluatePreToolUse(
+        preToolUseEvent(
+          'mvs_owner',
+          'bash',
+          { command: `cd ${ROOT} && git commit -m "x" -m "Closes #58"` },
+          '/tmp/owner-workspace',
+        ),
+        { statePath },
+      ).exitCode,
+      0,
+    )
+    assert.equal(
+      evaluatePreToolUse(
+        preToolUseEvent('mvs_owner', 'bash', { command: `cd ${ROOT} && git push origin main` }, '/tmp/owner-workspace'),
+        { statePath },
+      ).exitCode,
+      0,
+    )
+    assert.equal(
+      evaluatePreToolUse(
+        preToolUseEvent('mvs_owner', 'bash', { command: `cd ${ROOT} && pnpm lint` }, '/tmp/owner-workspace'),
+        { statePath },
+      ).exitCode,
+      0,
+    )
+    assert.equal(
+      evaluatePreToolUse(
+        preToolUseEvent(
+          'mvs_owner',
+          'bash',
+          { command: `cd ${ROOT} && gh issue close 60 --comment ok` },
+          '/tmp/owner-workspace',
+        ),
+        { statePath },
+      ).exitCode,
+      0,
+    )
+    assert.equal(
+      evaluatePreToolUse(
+        preToolUseEvent(
+          'mvs_owner',
+          'bash',
+          { command: `cd ${ROOT} && node scripts/issue.mjs status` },
+          '/tmp/owner-workspace',
+        ),
+        { statePath },
+      ).exitCode,
+      0,
+    )
+    assert.equal(
+      evaluatePreToolUse(
+        preToolUseEvent('mvs_owner', 'bash', { command: `cd ${ROOT} && gh pr create --fill` }, '/tmp/owner-workspace'),
+        { statePath },
+      ).exitCode,
+      0,
+    )
+
+    assert.equal(
+      evaluatePreToolUse(
+        preToolUseEvent('mvs_owner', 'write', { path: `${ROOT}/tmp/scratch.md` }, '/tmp/owner-workspace'),
+        { statePath },
+      ).exitCode,
+      0,
+    )
+    assert.equal(
+      evaluatePreToolUse(
+        preToolUseEvent('mvs_owner', 'bash', { command: `rm -rf ${ROOT}/apps/web` }, '/tmp/owner-workspace'),
+        { statePath },
+      ).exitCode,
+      2,
+    )
+    assert.equal(
+      evaluatePreToolUse(
+        preToolUseEvent(
+          'mvs_owner',
+          'run_code',
+          { code: `await tools.write({ path: '${ROOT}/docs/x.md', content: '' })` },
+          '/tmp/owner-workspace',
+        ),
+        { statePath },
+      ).exitCode,
+      2,
+    )
+    assert.equal(
+      evaluatePreToolUse(
+        preToolUseEvent(
+          'mvs_worker',
+          'run_code',
+          { code: `await tools.write({ path: '${ROOT}/docs/x.md', content: '' })` },
+          '/tmp/worker-workspace',
+        ),
+        { statePath },
+      ).exitCode,
+      0,
+    )
+
+    // A sub-agent hook payload (agent_id present) is never treated as the owner.
+    const subagentOwnerCwd = evaluatePreToolUse(
+      { ...writeEvent('mvs_owner', '/tmp/owner-workspace'), agent_id: 'agent-1', agent_type: 'worker' },
+      { statePath },
+    )
+    assert.equal(subagentOwnerCwd.exitCode, 0)
+
+    // When session ids are unknown on either side, cwd equality still identifies the owner.
+    guardState(
+      statePath,
+      makeClaim({
+        mode: 'orchestrated',
+        ownerSession: 'unknown',
+        ownerCwd: '/tmp/owner-workspace',
+        children: [59, 60],
+      }),
+    )
+    assert.equal(evaluatePreToolUse(writeEvent('unknown', '/tmp/owner-workspace'), { statePath }).exitCode, 2)
+    assert.equal(evaluatePreToolUse(writeEvent('mvs_worker', '/tmp/worker-workspace'), { statePath }).exitCode, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('PreToolUse task gate requires a claim and a #<number> reference for worker tasks', () => {
+  const dir = tempDir('issue-workflow-guard-task-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const taskEvent = (agentName, prompt) => preToolUseEvent('mvs_owner', 'task', { agent_name: agentName, prompt })
+
+    const noClaimWorker = evaluatePreToolUse(taskEvent('worker', 'handle #60'), { statePath })
+    assert.equal(noClaimWorker.exitCode, 2)
+    assert.match(noClaimWorker.stderr, /claim/)
+    assert.match(noClaimWorker.stderr, /docs\/issue-workflow\.md/)
+
+    assert.equal(evaluatePreToolUse(taskEvent('explore', 'look around'), { statePath }).exitCode, 0)
+    assert.equal(evaluatePreToolUse(taskEvent('verifier', 'verify #60'), { statePath }).exitCode, 0)
+
+    guardState(statePath, makeClaim({ issue: 58, mode: 'orchestrated', children: [59, 60] }))
+
+    const missingRef = evaluatePreToolUse(taskEvent('worker', 'please implement the changes'), { statePath })
+    assert.equal(missingRef.exitCode, 2)
+    assert.match(missingRef.stderr, /#59/)
+    assert.match(missingRef.stderr, /gh issue view 59/)
+
+    assert.equal(
+      evaluatePreToolUse(taskEvent('worker', 'handle #60: run gh issue view 60 first'), { statePath }).exitCode,
+      0,
+    )
+    assert.equal(evaluatePreToolUse(taskEvent('explore', 'look around'), { statePath }).exitCode, 0)
+    assert.equal(evaluatePreToolUse(taskEvent('verifier', 'verify'), { statePath }).exitCode, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('PostToolUse records allowed repository mutations per session only', () => {
+  const dir = tempDir('issue-workflow-guard-post-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+
+    const noClaim = evaluatePostToolUse(
+      { ...preToolUseEvent('mvs_owner', 'write', { path: `${ROOT}/scripts/x.mjs` }), hook_event_name: 'PostToolUse' },
+      { statePath },
+    )
+    assert.equal(noClaim.exitCode, 0)
+    assert.equal(readState(statePath).claim, null)
+
+    guardState(statePath, makeClaim({ mode: 'solo' }))
+    evaluatePostToolUse(
+      { ...preToolUseEvent('mvs_worker', 'write', { path: `${ROOT}/tmp/scratch.md` }), hook_event_name: 'PostToolUse' },
+      { statePath },
+    )
+    assert.deepEqual(readState(statePath).mutations, {})
+
+    evaluatePostToolUse(
+      { ...preToolUseEvent('mvs_worker', 'write', { path: `${ROOT}/scripts/x.mjs` }), hook_event_name: 'PostToolUse' },
+      { statePath },
+    )
+    const oneshot = readState(statePath).mutations
+    assert.ok(oneshot.mvs_worker)
+    assert.equal(Number.isNaN(Date.parse(oneshot.mvs_worker)), false)
+
+    evaluatePostToolUse(
+      {
+        ...preToolUseEvent('mvs_worker', 'bash', { command: `cd ${ROOT} && git log` }),
+        hook_event_name: 'PostToolUse',
+      },
+      { statePath },
+    )
+    assert.equal(readState(statePath).claim.mode, 'solo')
+    assert.deepEqual(Object.keys(readState(statePath).mutations), ['mvs_worker'])
+
+    // Orchestrated owner source edits would have been denied, so they are not recorded.
+    guardState(statePath, makeClaim({ issue: 58, mode: 'orchestrated', children: [59, 60] }))
+    evaluatePostToolUse(
+      {
+        ...preToolUseEvent('mvs_owner', 'write', { path: `${ROOT}/scripts/x.mjs` }, '/tmp/owner-workspace'),
+        hook_event_name: 'PostToolUse',
+      },
+      { statePath },
+    )
+    assert.deepEqual(readState(statePath).mutations, {})
+
+    evaluatePostToolUse(
+      {
+        ...preToolUseEvent('mvs_owner', 'bash', { command: `cd ${ROOT} && git commit -m "x"` }, '/tmp/owner-workspace'),
+        hook_event_name: 'PostToolUse',
+      },
+      { statePath },
+    )
+    assert.ok(readState(statePath).mutations.mvs_owner)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('PostToolUse does not resurrect a released or replaced claim after evaluating stale state', () => {
+  const dir = tempDir('issue-workflow-guard-race-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const event = {
+      ...preToolUseEvent('mvs_worker', 'write', { path: `${ROOT}/scripts/x.mjs` }, '/tmp/worker-workspace'),
+      hook_event_name: 'PostToolUse',
+    }
+    const claimA = makeClaim({ issue: 60, ownerSession: 'mvs_owner', claimedAt: '2026-01-01T00:00:00.000Z' })
+    const claimB = makeClaim({ issue: 61, ownerSession: 'mvs_owner2', claimedAt: '2026-01-02T00:00:00.000Z' })
+
+    // The state file holds a different claim than the state used for the gate: no write happens.
+    guardState(statePath, claimB, {})
+    evaluatePostToolUse(event, { statePath, state: { claim: claimA, mutations: {} } })
+    assert.deepEqual(readState(statePath).claim, claimB)
+    assert.deepEqual(readState(statePath).mutations, {})
+
+    // The claim was released while the tool ran: it must not be resurrected.
+    clearClaim(statePath)
+    evaluatePostToolUse(event, { statePath, state: { claim: claimA, mutations: {} } })
+    assert.equal(readState(statePath).claim, null)
+    assert.deepEqual(readState(statePath).mutations, {})
+
+    // A matching fresh claim merges the mutation with entries already in the file.
+    guardState(statePath, claimA, { mvs_prev: '2026-01-01T00:00:05.000Z' })
+    evaluatePostToolUse(event, { statePath, state: { claim: claimA, mutations: {} } })
+    const merged = readState(statePath)
+    assert.deepEqual(merged.claim, claimA)
+    assert.equal(merged.mutations.mvs_prev, '2026-01-01T00:00:05.000Z')
+    assert.ok(merged.mutations.mvs_worker)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Stop blocks once for the owner with recorded mutations until the claim is released', () => {
+  const dir = tempDir('issue-workflow-guard-stop-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const stopEvent = (overrides = {}) => ({
+      hook_event_name: 'Stop',
+      session_id: 'mvs_owner',
+      cwd: '/tmp/owner-workspace',
+      ...overrides,
+    })
+    const statusProvider = () => ' M README.md\n M scripts/issue.mjs\n'
+
+    guardState(statePath, makeClaim({ issue: 60, mode: 'solo' }), {
+      mvs_owner: '2026-01-01T00:00:01.000Z',
+    })
+
+    const blocked = evaluateStop(stopEvent({ stop_hook_active: false }), { statePath, statusProvider })
+    assert.equal(blocked.exitCode, 2)
+    assert.match(blocked.stderr, /issue #60/)
+    assert.match(blocked.stderr, /M README\.md/)
+    assert.match(blocked.stderr, /Closes #60/)
+    assert.match(blocked.stderr, /git push/)
+    assert.match(blocked.stderr, /gh issue close 60/)
+    assert.match(blocked.stderr, /node scripts\/issue\.mjs release 60/)
+
+    const secondStop = evaluateStop(stopEvent({ stop_hook_active: true }), { statePath, statusProvider })
+    assert.equal(secondStop.exitCode, 0)
+
+    const otherSession = evaluateStop(stopEvent({ session_id: 'mvs_worker', cwd: '/tmp/worker' }), {
+      statePath,
+      statusProvider,
+    })
+    assert.equal(otherSession.exitCode, 0)
+
+    // A different session id and cwd is not the owner -> no nudge.
+    const clean = evaluateStop(stopEvent({ session_id: 'mvs_owner2' }), { statePath, statusProvider })
+    assert.equal(clean.exitCode, 0)
+
+    // Unreleased claim with no dirty files still blocks once.
+    const emptyTree = evaluateStop(stopEvent({ stop_hook_active: false }), {
+      statePath,
+      statusProvider: () => '',
+    })
+    assert.equal(emptyTree.exitCode, 2)
+    assert.doesNotMatch(emptyTree.stderr, /未提交改动/)
+
+    // Clean tree with no recorded mutations -> allow.
+    guardState(statePath, makeClaim({ issue: 60, mode: 'solo' }), {})
+    const cleanTree = evaluateStop(stopEvent({ stop_hook_active: false }), {
+      statePath,
+      statusProvider: () => '',
+    })
+    assert.equal(cleanTree.exitCode, 0)
+
+    // Dirty tree with no recorded mutations -> block.
+    const dirtyNoMutation = evaluateStop(stopEvent({ stop_hook_active: false }), { statePath, statusProvider })
+    assert.equal(dirtyNoMutation.exitCode, 2)
+    assert.match(dirtyNoMutation.stderr, /M README\.md/)
+
+    // Only a worker session mutation recorded, clean tree -> owner still blocks.
+    guardState(statePath, makeClaim({ issue: 60, mode: 'solo' }), {
+      mvs_worker: '2026-01-01T00:00:02.000Z',
+    })
+    const workerMutation = evaluateStop(stopEvent({ stop_hook_active: false }), {
+      statePath,
+      statusProvider: () => '',
+    })
+    assert.equal(workerMutation.exitCode, 2)
+    assert.match(workerMutation.stderr, /issue #60/)
+
+    // A sub-agent Stop payload and a SubagentStop event are never blocked.
+    const subagentStop = evaluateStop(
+      stopEvent({ stop_hook_active: false, agent_id: 'agent-1', agent_type: 'worker' }),
+      { statePath, statusProvider },
+    )
+    assert.equal(subagentStop.exitCode, 0)
+    const subagentStopEvent = evaluateHookEvent(
+      { hook_event_name: 'SubagentStop', session_id: 'mvs_owner', cwd: '/tmp/owner-workspace' },
+      { statePath, statusProvider },
+    )
+    assert.equal(subagentStopEvent.exitCode, 0)
+
+    clearClaim(statePath)
+    const released = evaluateStop(stopEvent({ stop_hook_active: false }), { statePath, statusProvider })
+    assert.equal(released.exitCode, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('SessionStart, UserPromptSubmit, SubagentStart, and unknown events emit the right output', () => {
+  const dir = tempDir('issue-workflow-guard-context-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+
+    const startNoClaim = evaluateSessionStart({ hook_event_name: 'SessionStart' }, { statePath })
+    assert.equal(startNoClaim.exitCode, 0)
+    assert.match(startNoClaim.stdout, /docs\/issue-workflow\.md/)
+    assert.match(startNoClaim.stdout, /node scripts\/issue\.mjs claim <N>/)
+    assert.doesNotMatch(startNoClaim.stdout, /当前生效 claim/)
+
+    assert.equal(evaluateUserPromptSubmit({ hook_event_name: 'UserPromptSubmit' }, { statePath }).stdout, '')
+    assert.equal(evaluateSubagentStart({ hook_event_name: 'SubagentStart' }, { statePath }).stdout, '')
+
+    guardState(statePath, makeClaim({ issue: 58, title: 'parent', mode: 'orchestrated', children: [59, 60] }))
+
+    const start = evaluateSessionStart({ hook_event_name: 'SessionStart' }, { statePath })
+    assert.match(start.stdout, /当前生效 claim：#58/)
+    assert.match(start.stdout, /gh issue view 58/)
+
+    const prompt = evaluateUserPromptSubmit({ hook_event_name: 'UserPromptSubmit' }, { statePath })
+    assert.equal(prompt.exitCode, 0)
+    assert.match(prompt.stdout, /#58/)
+    assert.match(prompt.stdout, /gh issue view 58/)
+    assert.match(prompt.stdout, /release/)
+
+    const subagent = evaluateSubagentStart(
+      { hook_event_name: 'SubagentStart', agent_id: 'a1', agent_type: 'worker' },
+      { statePath },
+    )
+    assert.equal(subagent.exitCode, 0)
+    const payload = JSON.parse(subagent.stdout)
+    assert.equal(payload.hookSpecificOutput.hookEventName, 'SubagentStart')
+    assert.match(payload.hookSpecificOutput.additionalContext, /gh issue view/)
+    assert.match(payload.hookSpecificOutput.additionalContext, /Write set/)
+    assert.match(payload.hookSpecificOutput.additionalContext, /Verification/)
+    assert.match(payload.hookSpecificOutput.additionalContext, /gh issue comment/)
+    assert.match(payload.hookSpecificOutput.additionalContext, /git commit/)
+    assert.match(payload.hookSpecificOutput.additionalContext, /docs\/issue-workflow\.md/)
+
+    const unknown = evaluateHookEvent({ hook_event_name: 'PreCompact' }, { statePath })
+    assert.deepEqual(unknown, { exitCode: 0, stdout: '', stderr: '' })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('issue-guard CLI fails open on malformed input and exits 2 for denied calls', () => {
+  const dir = tempDir('issue-workflow-guard-cli-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const env = { ...process.env, ISSUE_WORKFLOW_STATE: statePath }
+
+    const malformed = spawnSync(process.execPath, [GUARD_CLI], { input: '{not json', encoding: 'utf8', env })
+    assert.equal(malformed.status, 0)
+    assert.equal(malformed.stdout, '')
+    assert.equal(malformed.stderr, '')
+
+    const empty = spawnSync(process.execPath, [GUARD_CLI], { input: '', encoding: 'utf8', env })
+    assert.equal(empty.status, 0)
+
+    const denied = spawnSync(process.execPath, [GUARD_CLI], {
+      input: JSON.stringify(preToolUseEvent('mvs_test', 'write', { path: `${ROOT}/README.md` })),
+      encoding: 'utf8',
+      env,
+    })
+    assert.equal(denied.status, 2)
+    assert.match(denied.stderr, /issue claim/)
+
+    const allowed = spawnSync(process.execPath, [GUARD_CLI], {
+      input: JSON.stringify(preToolUseEvent('mvs_test', 'write', { path: `${ROOT}/tmp/x.md` })),
+      encoding: 'utf8',
+      env,
+    })
+    assert.equal(allowed.status, 0)
+    assert.equal(allowed.stdout, '')
+    assert.equal(allowed.stderr, '')
+
+    const sessionStart = spawnSync(process.execPath, [GUARD_CLI], {
+      input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'mvs_test', cwd: '/tmp' }),
+      encoding: 'utf8',
+      env,
+    })
+    assert.equal(sessionStart.status, 0)
+    assert.match(sessionStart.stdout, /docs\/issue-workflow\.md/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('issue-guard CLI appends one audit line per invocation when ISSUE_GUARD_AUDIT is set', () => {
+  const dir = tempDir('issue-workflow-guard-audit-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const auditDir = path.join(dir, 'hooks-data')
+    const env = {
+      ...process.env,
+      ISSUE_WORKFLOW_STATE: statePath,
+      ISSUE_GUARD_AUDIT: '1',
+      MINIMAX_HOOKS_DATA: auditDir,
+    }
+
+    const denied = spawnSync(process.execPath, [GUARD_CLI], {
+      input: JSON.stringify(preToolUseEvent('mvs_test', 'write', { path: `${ROOT}/README.md` })),
+      encoding: 'utf8',
+      env,
+    })
+    assert.equal(denied.status, 2)
+
+    const allowed = spawnSync(process.execPath, [GUARD_CLI], {
+      input: JSON.stringify(preToolUseEvent('mvs_test', 'bash', { command: `cd ${ROOT} && pnpm lint` })),
+      encoding: 'utf8',
+      env,
+    })
+    assert.equal(allowed.status, 0)
+
+    const auditFile = path.join(auditDir, 'issue-guard-audit.jsonl')
+    assert.equal(existsSync(auditFile), true)
+    const rows = readFileSync(auditFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    assert.equal(rows.length, 2)
+    assert.equal(rows[0].event, 'PreToolUse')
+    assert.equal(rows[0].session_id, 'mvs_test')
+    assert.equal(rows[0].tool_name, 'write')
+    assert.equal(rows[0].decision, 'block')
+    assert.match(rows[0].reason, /issue claim/)
+    assert.equal(Number.isNaN(Date.parse(rows[0].ts)), false)
+    assert.equal(rows[1].tool_name, 'bash')
+    assert.equal(rows[1].decision, 'allow')
+    assert.equal(rows[1].reason, '')
+
+    // Without the audit flag no audit file is written.
+    const quietDir = path.join(dir, 'quiet-data')
+    const quietEnv = {
+      ...process.env,
+      ISSUE_WORKFLOW_STATE: statePath,
+      ISSUE_GUARD_AUDIT: '',
+      MINIMAX_HOOKS_DATA: quietDir,
+    }
+    spawnSync(process.execPath, [GUARD_CLI], {
+      input: JSON.stringify(preToolUseEvent('mvs_test', 'write', { path: `${ROOT}/tmp/x.md` })),
+      encoding: 'utf8',
+      env: quietEnv,
+    })
+    assert.equal(existsSync(path.join(quietDir, 'issue-guard-audit.jsonl')), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function pick(result) {
+  return { related: result.related, mutation: result.mutation }
+}

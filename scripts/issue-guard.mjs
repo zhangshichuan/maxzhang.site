@@ -1,0 +1,379 @@
+#!/usr/bin/env node
+/**
+ * MiniMax Code hook handler for the issue-first multi-agent workflow.
+ *
+ * Reads ONE JSON object from stdin and dispatches on `hook_event_name`:
+ *   SessionStart, UserPromptSubmit, SubagentStart, PreToolUse, PostToolUse, Stop
+ *
+ * Exit 0 allows. Exit 2 blocks and stderr becomes the reason (PreToolUse denies
+ * the call, Stop continues the agent once with the message). Malformed input
+ * fails open. SessionStart/UserPromptSubmit print plain text to stdout;
+ * SubagentStart prints `hookSpecificOutput.additionalContext` JSON.
+ */
+import { execFileSync } from 'node:child_process'
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+import { ROOT, classifyToolInput, isOwnerSession, readState, writeState } from './issue-workflow.mjs'
+
+export const WORKFLOW_DOC = `${ROOT}/docs/issue-workflow.md`
+
+const GUARDED_TOOLS = new Set(['write', 'edit', 'bash', 'run_code'])
+const FREE_AGENTS = new Set(['explore', 'verifier'])
+
+function allow() {
+  return { exitCode: 0, stdout: '', stderr: '' }
+}
+
+function block(stderr) {
+  const text = String(stderr ?? '')
+  return { exitCode: 2, stdout: '', stderr: text.endsWith('\n') ? text : `${text}\n` }
+}
+
+/** One-line summary of the active claim used in hook messages. */
+export function claimSummary(claim) {
+  const children =
+    Array.isArray(claim.children) && claim.children.length > 0 ? claim.children.map((n) => `#${n}`).join(', ') : '无'
+  return `#${claim.issue}「${claim.title ?? ''}」mode=${claim.mode} session=${claim.ownerSession} children=${children}`
+}
+
+/** `SessionStart`: short workflow reminder plus the active claim when present. */
+export function evaluateSessionStart(event = {}, options = {}) {
+  const state = options.state ?? readState(options.statePath)
+  const lines = [
+    `maxzhang.site（${ROOT}）工作流提醒：任何修改都必须按 ${WORKFLOW_DOC} 执行——先建父 issue 和关联子 issue（gh issue create --parent <N>），再运行 \`node scripts/issue.mjs claim <N>\`；多子 issue 用 task 工具委派 worker。`,
+    '未 claim 的仓库修改会被 issue-guard 拦截；tmp/ 和会话 workspace 里的临时文件不受限。',
+  ]
+  if (state.claim) {
+    lines.push(
+      `当前生效 claim：${claimSummary(state.claim)}；先运行 gh issue view ${state.claim.issue} 读需求；完成后 node scripts/issue.mjs release ${state.claim.issue}。`,
+    )
+  }
+  return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
+}
+
+/** `UserPromptSubmit`: inject the active claim summary, or stay quiet. */
+export function evaluateUserPromptSubmit(event = {}, options = {}) {
+  const state = options.state ?? readState(options.statePath)
+  const claim = state.claim
+  if (!claim) return allow()
+  const text = [
+    `当前生效 issue claim：${claimSummary(claim)}。`,
+    `先 gh issue view ${claim.issue} 读需求；完成后 release：node scripts/issue.mjs release ${claim.issue}`,
+  ].join('\n')
+  return { exitCode: 0, stdout: `${text}\n`, stderr: '' }
+}
+
+/** `SubagentStart`: add the worker contract when a claim is active. */
+export function evaluateSubagentStart(event = {}, options = {}) {
+  const state = options.state ?? readState(options.statePath)
+  const claim = state.claim
+  if (!claim) return allow()
+  const children =
+    Array.isArray(claim.children) && claim.children.length > 0
+      ? claim.children.map((n) => `#${n}`).join(', ')
+      : '#<child>'
+  const exampleChild = Array.isArray(claim.children) && claim.children.length > 0 ? claim.children[0] : claim.issue
+  const agent = event.agent_type ?? event.agent_id ?? 'worker'
+  const context = [
+    `当前生效 claim：${claimSummary(claim)}。`,
+    `你是本 claim 下的 worker 子代理（agent=${agent}）：`,
+    `1. 先运行 \`gh issue view <child>\` 和 \`gh issue view ${claim.issue}\`，子 issue 正文是唯一契约（候选子 issue：${children}，例如 gh issue view ${exampleChild}）。`,
+    '2. 只修改子 issue "Write set" 列出的文件；需要越界就停下并在报告里说明，不要改其他 worker 的文件。',
+    '3. 完成前运行子 issue "Verification" 里的全部命令，并记录真实输出。',
+    '4. 完成后用 `gh issue comment <child> --body "..."` 留下证据（改动文件、验证命令与结果、假设、阻塞）。',
+    '5. 绝对不要 git add / git commit / git push，不要 gh issue close 或 reopen，不要委派其他子代理。',
+    `工作流文档：${WORKFLOW_DOC}`,
+  ].join('\n')
+  const payload = { hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: context } }
+  return { exitCode: 0, stdout: `${JSON.stringify(payload)}\n`, stderr: '' }
+}
+
+function noClaimMessage({ sessionId, toolName, classification }) {
+  return [
+    `当前没有生效中的 issue claim，已拦截对 ${ROOT} 的修改（${toolName}: ${classification.reason}）。`,
+    '请按 docs/issue-workflow.md 操作：',
+    '1. 先创建/确认父 issue 和关联子 issue（gh issue view <N> / gh issue create --parent <N>）；',
+    `2. 运行：node scripts/issue.mjs claim <N> --session ${sessionId}`,
+    '3. 再重试当前操作。',
+    `提示：只写 ${ROOT}/tmp/ 或会话 workspace 的临时文件不受限。文档：${WORKFLOW_DOC}`,
+  ].join('\n')
+}
+
+function orchestratedMessage({ claim, toolName }) {
+  const children =
+    Array.isArray(claim.children) && claim.children.length > 0
+      ? claim.children.map((n) => `#${n}`).join(', ')
+      : '子 issue'
+  const example = Array.isArray(claim.children) && claim.children.length > 0 ? claim.children[0] : claim.issue
+  return [
+    `当前 claim 的父 issue #${claim.issue} 是 orchestrated 模式（${(claim.children ?? []).length} 个未关闭子 issue：${children}），orchestrator 不能直接改仓库源码（${toolName}）。`,
+    '请用 task 工具把每个子 issue 委派给 worker：agent_name 设为 "worker"，prompt 写明子 issue 编号并包含 `gh issue view <child>`，例如：',
+    `  处理 #${example}：先运行 gh issue view ${example} 读需求，只改 Write set，跑 Verification，评论证据后返回报告。`,
+    'orchestrator 只负责整合（git add / git commit / git push）、验证、关闭 issue 和 release；临时文件写到 tmp/。',
+    `参考 ${WORKFLOW_DOC}`,
+  ].join('\n')
+}
+
+function evaluateTaskGate({ claim, sessionId, toolInput }) {
+  const agent = String(toolInput.agent_name ?? toolInput.agent_type ?? toolInput.subagent_type ?? '')
+    .trim()
+    .toLowerCase()
+  if (FREE_AGENTS.has(agent)) return allow()
+  const prompt = typeof toolInput.prompt === 'string' ? toolInput.prompt : ''
+
+  if (!claim) {
+    return block(
+      [
+        `当前没有生效中的 issue claim，不能发起 task(${agent || 'worker'}) 委派。`,
+        '请先运行 gh issue view <N> 确认子 issue，然后 claim：',
+        `  node scripts/issue.mjs claim <N> --session ${sessionId}`,
+        `参考 ${WORKFLOW_DOC}`,
+      ].join('\n'),
+    )
+  }
+
+  if (!/#\d+/.test(prompt)) {
+    const example = Array.isArray(claim.children) && claim.children.length > 0 ? claim.children[0] : claim.issue
+    return block(
+      [
+        `task(agent_name: ${agent || 'worker'}) 的 prompt 必须写明子 issue 编号（例如 #${example}）。`,
+        `请先运行 gh issue view ${example} 确认子 issue，并在 prompt 里要求 worker 先 \`gh issue view ${example}\` 读需求。`,
+        `参考 ${WORKFLOW_DOC}`,
+      ].join('\n'),
+    )
+  }
+  return allow()
+}
+
+/** `PreToolUse`: gate task delegation and repository-mutating tool calls. */
+export function evaluatePreToolUse(event = {}, options = {}) {
+  const state = options.state ?? readState(options.statePath)
+  const claim = state.claim
+  const sessionId = String(event.session_id ?? 'unknown')
+  const cwd = event.cwd ?? process.cwd()
+  const toolName = String(event.tool_name ?? '')
+    .trim()
+    .toLowerCase()
+  const toolInput = event.tool_input && typeof event.tool_input === 'object' ? event.tool_input : {}
+
+  if (toolName === 'task') return evaluateTaskGate({ claim, sessionId, toolInput })
+  if (!GUARDED_TOOLS.has(toolName)) return allow()
+
+  const classification = classifyToolInput(toolName, toolInput, cwd)
+  if (!classification.related || classification.mutation === 'none') return allow()
+
+  if (!claim) {
+    // Verification commands (lint/test/build/check scripts) are read-only checks and stay allowed.
+    if (classification.mutation === 'verify') return allow()
+    // Workflow control (node scripts/issue.mjs ...) and GitHub operations are allowed before a claim.
+    if (classification.mutation === 'integration' && classification.allowPreClaim === true) return allow()
+    return block(noClaimMessage({ sessionId, toolName, classification }))
+  }
+
+  const owner = isOwnerSession(claim, {
+    sessionId,
+    cwd,
+    agentId: event.agent_id,
+    agentType: event.agent_type,
+  })
+  if (owner && claim.mode === 'orchestrated' && classification.mutation === 'source') {
+    return block(orchestratedMessage({ claim, toolName }))
+  }
+  return allow()
+}
+
+/** `PostToolUse`: record allowed repository mutations per session so Stop can nudge. */
+function sameClaim(left, right) {
+  if (!left || !right) return false
+  return (
+    Number(left.issue) === Number(right.issue) &&
+    String(left.ownerSession ?? '') === String(right.ownerSession ?? '') &&
+    String(left.claimedAt ?? '') === String(right.claimedAt ?? '')
+  )
+}
+
+export function evaluatePostToolUse(event = {}, options = {}) {
+  try {
+    const state = options.state ?? readState(options.statePath)
+    if (!state.claim) return allow()
+    const toolName = String(event.tool_name ?? '')
+      .trim()
+      .toLowerCase()
+    if (!GUARDED_TOOLS.has(toolName)) return allow()
+    const toolInput = event.tool_input && typeof event.tool_input === 'object' ? event.tool_input : {}
+    const classification = classifyToolInput(toolName, toolInput, event.cwd ?? process.cwd())
+    if (!classification.related || classification.mutation === 'none') return allow()
+
+    const gate = evaluatePreToolUse(event, { ...options, state })
+    if (gate.exitCode !== 0) return allow()
+
+    const sessionId = String(event.session_id ?? 'unknown')
+    const fresh = readState(options.statePath)
+    if (!sameClaim(fresh.claim, state.claim)) return allow()
+    writeState(
+      {
+        claim: fresh.claim,
+        mutations: { ...(fresh.mutations ?? {}), [sessionId]: new Date().toISOString() },
+      },
+      options.statePath,
+    )
+  } catch {
+    // Fail open: a broken state file must never break the turn.
+  }
+  return allow()
+}
+
+function defaultGitStatus() {
+  return execFileSync('git', ['-C', ROOT, 'status', '--porcelain'], {
+    encoding: 'utf8',
+    timeout: 1500,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  })
+}
+
+/** `Stop`: nudge once when this session mutated the repo under an unfinished claim. */
+export function evaluateStop(event = {}, options = {}) {
+  if (event.stop_hook_active === true) return allow()
+  let state
+  try {
+    state = options.state ?? readState(options.statePath)
+  } catch {
+    return allow()
+  }
+  const claim = state.claim
+  if (!claim) return allow()
+
+  const sessionId = String(event.session_id ?? 'unknown')
+  const cwd = event.cwd ?? process.cwd()
+  const owner = isOwnerSession(claim, {
+    sessionId,
+    cwd,
+    agentId: event.agent_id,
+    agentType: event.agent_type,
+  })
+  if (!owner) return allow()
+
+  const mutations = state.mutations ?? {}
+  const recordedMutation = Object.values(mutations).some((value) => Boolean(value))
+
+  let status = ''
+  try {
+    const provider = options.statusProvider ?? defaultGitStatus
+    status = String(provider() ?? '')
+  } catch {
+    status = ''
+  }
+  const dirty = status
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .filter(Boolean)
+
+  if (dirty.length === 0 && !recordedMutation) return allow()
+
+  const lines = [
+    `issue #${claim.issue}「${claim.title ?? ''}」仍处于 claim 中（mode=${claim.mode}，session=${claim.ownerSession}），本轮对仓库的修改还没有收尾。`,
+  ]
+  if (dirty.length > 0) {
+    lines.push('工作区有未提交改动：')
+    for (const line of dirty.slice(0, 8)) lines.push(`  ${line}`)
+    if (dirty.length > 8) lines.push(`  … 还有 ${dirty.length - 8} 个文件`)
+  }
+  lines.push('请按以下步骤收尾：')
+  lines.push('1. 核对验收标准并运行 Verification 命令；')
+  lines.push(`2. git add/commit（提交信息带 "Closes #${claim.issue}" 或 "Refs #${claim.issue}"）；`)
+  lines.push('3. git push；')
+  lines.push(`4. gh issue close ${claim.issue} --comment "证据：..."；`)
+  lines.push(`5. node scripts/issue.mjs release ${claim.issue}`)
+  lines.push(`工作流文档：${WORKFLOW_DOC}`)
+  return block(lines.join('\n'))
+}
+
+function normalizeEvent(event) {
+  return event && typeof event === 'object' && !Array.isArray(event) ? event : {}
+}
+
+/** Dispatch a hook payload to the matching evaluator. Unknown events allow. */
+export function evaluateHookEvent(rawEvent, options = {}) {
+  const event = normalizeEvent(rawEvent)
+  const name = String(event.hook_event_name ?? '')
+  switch (name) {
+    case 'SessionStart':
+      return evaluateSessionStart(event, options)
+    case 'UserPromptSubmit':
+      return evaluateUserPromptSubmit(event, options)
+    case 'SubagentStart':
+      return evaluateSubagentStart(event, options)
+    case 'PreToolUse':
+      return evaluatePreToolUse(event, options)
+    case 'PostToolUse':
+      return evaluatePostToolUse(event, options)
+    case 'Stop':
+      return evaluateStop(event, options)
+    default:
+      return allow()
+  }
+}
+
+function auditEnabled() {
+  const value = String(process.env.ISSUE_GUARD_AUDIT ?? '')
+    .trim()
+    .toLowerCase()
+  return value !== '' && !['0', 'false', 'off', 'no'].includes(value)
+}
+
+function firstLine(text) {
+  return String(text ?? '').split(/\r?\n/)[0] ?? ''
+}
+
+function recordAudit(event, result) {
+  if (!auditEnabled()) return
+  try {
+    const dir = (process.env.MINIMAX_HOOKS_DATA ?? '').trim() || tmpdir()
+    mkdirSync(dir, { recursive: true })
+    const row = {
+      ts: new Date().toISOString(),
+      event: String(event?.hook_event_name ?? ''),
+      session_id: String(event?.session_id ?? ''),
+      tool_name: String(event?.tool_name ?? ''),
+      decision: result.exitCode === 2 ? 'block' : 'allow',
+      reason: firstLine(result.stderr).trimEnd(),
+    }
+    appendFileSync(path.join(dir, 'issue-guard-audit.jsonl'), JSON.stringify(row) + '\n')
+  } catch {
+    // Best-effort audit logging must never break the hook.
+  }
+}
+
+function main() {
+  let event = null
+  let parsed = false
+  try {
+    if (process.stdin.isTTY) return
+    const raw = readFileSync(0, 'utf8')
+    if (!raw.trim()) return
+    event = JSON.parse(raw)
+    parsed = Boolean(event && typeof event === 'object' && !Array.isArray(event))
+  } catch {
+    parsed = false
+  }
+  if (!parsed) {
+    recordAudit({}, allow())
+    return
+  }
+  let result
+  try {
+    result = evaluateHookEvent(event)
+  } catch {
+    result = allow()
+  }
+  recordAudit(event, result)
+  if (result.stdout) process.stdout.write(result.stdout)
+  if (result.stderr) process.stderr.write(result.stderr)
+  process.exitCode = result.exitCode ?? 0
+}
+
+const entry = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : ''
+if (import.meta.url === entry) main()
