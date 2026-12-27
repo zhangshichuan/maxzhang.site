@@ -31,7 +31,7 @@ const MIGRATE_FILES = new Set([
   'apps/web/Dockerfile.prisma',
   'apps/web/.dockerignore',
 ])
-const HOST_CONFIG_FILES = new Set(['deploy/server/apply-server-config.sh'])
+const HOST_CONFIG_FILES = new Set(['deploy/server/apply-server-config.sh', 'deploy/server/cache-maintenance.sh'])
 const HOST_CONFIG_PREFIXES = ['deploy/nginx/', 'deploy/systemd/', 'deploy/ssh/', 'deploy/docker/']
 const DEPLOY_SERVER_PREFIX = 'deploy/server/'
 

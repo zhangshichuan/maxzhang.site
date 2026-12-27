@@ -143,9 +143,12 @@ test('host configuration changes request deploy without images or containers', (
     'deploy/nginx/nginx.conf',
     'deploy/nginx/sites/maxzhang.site',
     'deploy/systemd/99-maxzhang.conf',
+    'deploy/systemd/maxzhang-cache-maintenance.service',
+    'deploy/systemd/maxzhang-cache-maintenance.timer',
     'deploy/ssh/99-maxzhang.conf',
     'deploy/docker/daemon.json',
     'deploy/server/apply-server-config.sh',
+    'deploy/server/cache-maintenance.sh',
   ]) {
     const plan = classifyFiles([file])
     assert.deepEqual(imageNames(plan), [], file)

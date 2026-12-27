@@ -12,6 +12,9 @@ NGINX_ENABLED="/etc/nginx/sites-enabled/maxzhang.site"
 JOURNALD_DROPIN="/etc/systemd/journald.conf.d/99-maxzhang.conf"
 SSHD_DROPIN="/etc/ssh/sshd_config.d/99-maxzhang.conf"
 DOCKER_DAEMON_JSON="/etc/docker/daemon.json"
+MAINTENANCE_SCRIPT="/usr/local/sbin/maxzhang-cache-maintenance"
+MAINTENANCE_SERVICE="/etc/systemd/system/maxzhang-cache-maintenance.service"
+MAINTENANCE_TIMER="/etc/systemd/system/maxzhang-cache-maintenance.timer"
 
 log() {
     printf '[apply-config] %s\n' "$*"
@@ -28,14 +31,17 @@ for file in \
     "$DEPLOY_ROOT/nginx/snippets/maxzhang-security-headers.conf" \
     "$DEPLOY_ROOT/systemd/99-maxzhang.conf" \
     "$DEPLOY_ROOT/ssh/99-maxzhang.conf" \
-    "$DEPLOY_ROOT/docker/daemon.json"; do
+    "$DEPLOY_ROOT/docker/daemon.json" \
+    "$DEPLOY_ROOT/systemd/maxzhang-cache-maintenance.service" \
+    "$DEPLOY_ROOT/systemd/maxzhang-cache-maintenance.timer" \
+    "$DEPLOY_ROOT/server/cache-maintenance.sh"; do
     if [ ! -f "$file" ]; then
         echo "missing deploy file: $file" >&2
         exit 1
     fi
 done
 
-mkdir -p "$BACKUP_DIR/nginx" "$BACKUP_DIR/systemd" "$BACKUP_DIR/ssh" "$BACKUP_DIR/docker"
+mkdir -p "$BACKUP_DIR/nginx" "$BACKUP_DIR/systemd" "$BACKUP_DIR/ssh" "$BACKUP_DIR/docker" "$BACKUP_DIR/sbin"
 chmod 700 "$BACKUP_DIR"
 
 backup_file() {
@@ -194,5 +200,47 @@ if ! cmp -s "$DEPLOY_ROOT/docker/daemon.json" "$DOCKER_DAEMON_JSON" 2>/dev/null;
 else
     log "docker daemon.json already in sync"
 fi
+
+# --- cache maintenance timer ---------------------------------------------
+backup_file "$MAINTENANCE_SCRIPT" "$BACKUP_DIR/sbin/maxzhang-cache-maintenance"
+backup_file "$MAINTENANCE_SERVICE" "$BACKUP_DIR/systemd/maxzhang-cache-maintenance.service"
+backup_file "$MAINTENANCE_TIMER" "$BACKUP_DIR/systemd/maxzhang-cache-maintenance.timer"
+
+restore_maintenance() {
+    set +e
+    log "restoring previous cache maintenance configuration"
+    if [ -f "$BACKUP_DIR/sbin/maxzhang-cache-maintenance" ]; then
+        install -m 0755 -o root -g root "$BACKUP_DIR/sbin/maxzhang-cache-maintenance" "$MAINTENANCE_SCRIPT"
+    else
+        rm -f "$MAINTENANCE_SCRIPT"
+    fi
+    if [ -f "$BACKUP_DIR/systemd/maxzhang-cache-maintenance.service" ]; then
+        install -m 0644 -o root -g root "$BACKUP_DIR/systemd/maxzhang-cache-maintenance.service" "$MAINTENANCE_SERVICE"
+    else
+        rm -f "$MAINTENANCE_SERVICE"
+    fi
+    if [ -f "$BACKUP_DIR/systemd/maxzhang-cache-maintenance.timer" ]; then
+        install -m 0644 -o root -g root "$BACKUP_DIR/systemd/maxzhang-cache-maintenance.timer" "$MAINTENANCE_TIMER"
+        systemctl daemon-reload
+        systemctl enable --now maxzhang-cache-maintenance.timer
+    else
+        systemctl disable --now maxzhang-cache-maintenance.timer >/dev/null 2>&1 || true
+        rm -f "$MAINTENANCE_TIMER"
+        systemctl daemon-reload
+    fi
+    set -e
+}
+
+log "installing cache maintenance script and timer"
+mkdir -p /usr/local/sbin /etc/systemd/system
+install -m 0755 -o root -g root "$DEPLOY_ROOT/server/cache-maintenance.sh" "$MAINTENANCE_SCRIPT"
+install -m 0644 -o root -g root "$DEPLOY_ROOT/systemd/maxzhang-cache-maintenance.service" "$MAINTENANCE_SERVICE"
+install -m 0644 -o root -g root "$DEPLOY_ROOT/systemd/maxzhang-cache-maintenance.timer" "$MAINTENANCE_TIMER"
+if ! systemctl daemon-reload || ! systemctl enable --now maxzhang-cache-maintenance.timer; then
+    restore_maintenance
+    echo "cache maintenance timer installation failed; previous configuration restored" >&2
+    exit 1
+fi
+log "cache maintenance timer enabled"
 
 log "done; backup at $BACKUP_DIR"
