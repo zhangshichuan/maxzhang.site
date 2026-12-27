@@ -381,19 +381,28 @@ PreToolUse classification details:
   segments, and command substitution `$(...)` plus process substitution `<(...)`
   are inspected recursively, so a hidden mutating command inside either is
   classified as a mutation.
-- `run_code` (PTC) that is repository-related is inspected for `tools.write` /
-  `tools.edit` path arguments and `tools.bash` command strings. Direct
-  `tools.write(...)`, `tools.edit(...)`, and `tools.bash(...)` calls and safe
-  read-only destructuring of `tools` are recognized. Any non-direct access to
-  the tools object — `globalThis.tools.*`, `globalThis['tools']`,
-  `window`/`self` tools access, bracket or computed access, or aliases — is
-  treated as an unresolved mutation, as are unresolved write paths and
-  unparseable bash commands that reference the repository. Reflection and
-  dynamic-global access in repository-related `run_code` — `eval`, `Function`,
-  `Reflect`, `globalThis`/`window`/`self`/`global`, property descriptors such
-  as `getOwnPropertyDescriptor`, `getPrototypeOf`, `constructor`, `__proto__`,
-  and dynamic `import(` or `require(` — is conservatively treated as a source
-  mutation; mild fail-closed false positives are accepted.
+- `run_code` (PTC) enforcement is layered. **Static inspection of the
+  top-level program (defense in depth):** for repository-related `run_code`,
+  the program is inspected for direct `tools.write(...)`, `tools.edit(...)`,
+  and `tools.bash(...)` calls, which are classified by their path arguments
+  and command strings; safe read-only destructuring of `tools` is recognized.
+  Common non-direct, reflection, and dynamic forms are treated as source
+  mutations: global-object aliases (`globalThis`, `window`, `self`, `global`,
+  `this`), bracket or computed access (including unresolved access to `tools`),
+  Unicode-escaped identifiers (`\uXXXX` and `\u{XXXX}` are normalized before
+  analysis), `eval` / `Function` / `Reflect`, property descriptors and
+  prototype accessors such as `getOwnPropertyDescriptor` and `getPrototypeOf`,
+  `constructor` / `prototype` / `__proto__` property access including the
+  bracket-string form (for example `[...]['constructor']`), and dynamic
+  `import(` or `require(`. Unresolved write paths and unparseable bash commands
+  that reference the repository are unresolved mutations. General JavaScript
+  obfuscation can still evade static scanning, so this static layer is
+  defense-in-depth, not the sole gate. **Authoritative gate:** MiniMax Code
+  fires `PreToolUse` for every inner `tools.bash`, `tools.write`, and
+  `tools.edit` call made from `run_code`, and each inner call is classified
+  independently by the same bash, write, and edit rules above — blocked
+  without an active claim, or for an orchestrated owner. This inner-call hook
+  behavior is verified live in the current runtime.
 - `node --test` counts as verification only with at least one explicit non-flag
   argument, and every such argument must be a repo test file: a path ending in
   `.test.mjs`, `.test.js`, or `.test.ts`, with no `tmp/` segment, no `..`, and
