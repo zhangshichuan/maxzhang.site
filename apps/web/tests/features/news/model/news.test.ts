@@ -257,16 +257,16 @@ describe('资讯嘉宾点评归一化', () => {
   })
 
   it('接受新长度区间的边界并拒绝越界文本', () => {
-    const minZh = { ...validTakes[1], thesisZh: `${'长'.repeat(179)}。` }
-    const maxZh = { ...validTakes[1], thesisZh: `${'长'.repeat(339)}。` }
+    const minZh = { ...validTakes[1], thesisZh: `${'长'.repeat(199)}。` }
+    const maxZh = { ...validTakes[1], thesisZh: `${'长'.repeat(299)}。` }
     const minEn = { ...validTakes[1], thesisEn: `${'x'.repeat(399)}.` }
     const maxEn = { ...validTakes[1], thesisEn: `${'y'.repeat(1099)}.` }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], minZh])] }, 10, 'zh').items[0].takes).toHaveLength(2)
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], maxZh])] }, 10, 'zh').items[0].takes).toHaveLength(2)
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], minEn])] }, 10, 'en').items[0].takes).toHaveLength(2)
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], maxEn])] }, 10, 'en').items[0].takes).toHaveLength(2)
-    const belowMinZh = { ...validTakes[1], thesisZh: `${'长'.repeat(178)}。` }
-    const aboveMaxZh = { ...validTakes[1], thesisZh: `${'长'.repeat(340)}。` }
+    const belowMinZh = { ...validTakes[1], thesisZh: `${'长'.repeat(198)}。` }
+    const aboveMaxZh = { ...validTakes[1], thesisZh: `${'长'.repeat(300)}。` }
     const belowMinEn = { ...validTakes[1], thesisEn: `${'x'.repeat(398)}.` }
     const aboveMaxEn = { ...validTakes[1], thesisEn: `${'y'.repeat(1100)}.` }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], belowMinZh])] }, 10, 'zh').items[0].takes).toEqual([])
@@ -293,7 +293,7 @@ describe('资讯嘉宾点评归一化', () => {
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], shortZh])] }, 10, 'zh').items[0].takes).toEqual([])
     const shortEn = { ...validTakes[1], thesisEn: 'Risk first.' }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], shortEn])] }, 10, 'en').items[0].takes).toEqual([])
-    const longZh = { ...validTakes[1], thesisZh: '长'.repeat(341) }
+    const longZh = { ...validTakes[1], thesisZh: '长'.repeat(301) }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], longZh])] }, 10, 'zh').items[0].takes).toEqual([])
     const longEn = { ...validTakes[1], thesisEn: `Look at cost ${'x'.repeat(1100)}.` }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], longEn])] }, 10, 'en').items[0].takes).toEqual([])

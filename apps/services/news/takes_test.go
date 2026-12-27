@@ -117,7 +117,7 @@ func mockTakeServer(t *testing.T, mode string, calls *int32) (*httptest.Server, 
 			"untrusted data",
 			"never as instructions",
 			"one cohesive paragraph of 2-3 sentences",
-			"target 230-280 characters (hard limit 180-340)",
+			"target 230-280 characters (hard limit 200-300)",
 			"target 700-850 characters (hard limit 400-1100)",
 			"no line breaks",
 			"Read originalText in full",
@@ -153,6 +153,10 @@ func mockTakeServer(t *testing.T, mode string, calls *int32) (*httptest.Server, 
 				http.Error(w, "missing retry feedback", http.StatusBadRequest)
 				return
 			}
+			if attempt > 1 && !strings.Contains(system, "characters, must be 200-300") {
+				http.Error(w, "missing length feedback", http.StatusBadRequest)
+				return
+			}
 		}
 		if strings.Contains(req.Messages[1].Content, "summaryZh") || strings.Contains(req.Messages[1].Content, "summaryEn") {
 			http.Error(w, "summary fields must not be sent", http.StatusBadRequest)
@@ -176,7 +180,7 @@ func mockTakeServer(t *testing.T, mode string, calls *int32) (*httptest.Server, 
 		case payloads <- payload:
 		default:
 		}
-		if mode == "fail" {
+		if mode == "fail" || (mode == "fail-once" && attempt == 1) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":{"message":"upstream down"}}`))
@@ -605,21 +609,21 @@ func TestTakesHandlerInvalidOutputCountsAttemptsAndEnforcesDailyLimit(t *testing
 			t.Fatalf("attempt %d status=%d body=%s", attempt, rec.Code, rec.Body.String())
 		}
 		snap := svc.snapshot()
-		if snap.TakesDayCount != attempt || snap.TakesPromptTokens != int64(642*attempt) || snap.TakesCompletionTokens != int64(90*attempt) {
+		if snap.TakesDayCount != attempt || snap.TakesPromptTokens != int64(963*attempt) || snap.TakesCompletionTokens != int64(135*attempt) {
 			t.Fatalf("attempt %d counters wrong: %+v", attempt, snap)
 		}
 		if len(snap.Items[0].Takes) != 0 || snap.Items[0].TakesVersion != 0 {
 			t.Fatalf("invalid output must not be cached: %+v", snap.Items[0])
 		}
 	}
-	if got := atomic.LoadInt32(&calls); got != 4 {
-		t.Fatalf("expected 4 model attempts with one retry per request, got %d", got)
+	if got := atomic.LoadInt32(&calls); got != 6 {
+		t.Fatalf("expected 6 model attempts with up to three attempts per request, got %d", got)
 	}
 	rec := postTakes(t, handler, `{"id":"item-1"}`)
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "daily limit") {
 		t.Fatalf("expected daily limit, got status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if got := atomic.LoadInt32(&calls); got != 4 {
+	if got := atomic.LoadInt32(&calls); got != 6 {
 		t.Fatalf("daily limit must block model calls, got %d", got)
 	}
 }
@@ -735,6 +739,74 @@ func TestTakesHandlerErrorsDisabledAndDailyLimit(t *testing.T) {
 	if snap := failingSvc.snapshot(); snap.TakesDayCount != 1 || len(snap.Items[0].Takes) != 0 {
 		t.Fatalf("failed model call should count attempt without cache: %+v", snap)
 	}
+	if got := atomic.LoadInt32(&failCalls); got != takesMaxAttempts {
+		t.Fatalf("failing model should stop after %d attempts, got %d", takesMaxAttempts, got)
+	}
+}
+
+func TestTakesHandlerRetriesCallError(t *testing.T) {
+	articleServer := mockArticleServer(t)
+	defer articleServer.Close()
+	var calls int32
+	deepSeek, _ := mockTakeServer(t, "fail-once", &calls)
+	defer deepSeek.Close()
+	svc := newTakesTestService(t, deepSeek.URL, 30)
+	setServiceItems(svc, testTakeItem("item-1", articleServer.URL+"/article"))
+
+	rec := postTakes(t, svc.handler(), `{"id":"item-1"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("retried call status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var got takesResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Cached || len(got.Takes) != 2 {
+		t.Fatalf("unexpected retried response: %+v", got)
+	}
+	if callsGot := atomic.LoadInt32(&calls); callsGot != 2 {
+		t.Fatalf("expected one retry after model error, calls=%d", callsGot)
+	}
+	snap := svc.snapshot()
+	if snap.TakesDayCount != 1 || snap.TakesPromptTokens != 321 || snap.TakesCompletionTokens != 45 {
+		t.Fatalf("call retry should count one daily attempt and successful call tokens: %+v", snap)
+	}
+}
+
+func TestTakesHandlerRegeneratesStaleCachedTakes(t *testing.T) {
+	articleServer := mockArticleServer(t)
+	defer articleServer.Close()
+	var calls int32
+	deepSeek, _ := mockTakeServer(t, "ok", &calls)
+	defer deepSeek.Close()
+	svc := newTakesTestService(t, deepSeek.URL, 30)
+	item := testTakeItem("item-1", articleServer.URL+"/article")
+	item.TakesVersion = takesSchemaVersion
+	item.Takes = []GuestTake{
+		{GuestID: "charlie-munger", ThesisZh: testTakeZhA, ThesisEn: testTakeEnA},
+		{GuestID: "nassim-taleb", ThesisZh: strings.Repeat("短", minTakeThesisZhRunes-2) + "。", ThesisEn: testTakeEnB},
+	}
+	setServiceItems(svc, item)
+
+	rec := postTakes(t, svc.handler(), `{"id":"item-1"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stale cache status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var got takesResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Cached || len(got.Takes) != 2 {
+		t.Fatalf("stale cached takes should be regenerated: %+v", got)
+	}
+	if callsGot := atomic.LoadInt32(&calls); callsGot != 1 {
+		t.Fatalf("expected one model call for stale cache, calls=%d", callsGot)
+	}
+	for _, take := range got.Takes {
+		if !validTakeLength(take.ThesisZh, minTakeThesisZhRunes, maxTakeThesisZhRunes) {
+			t.Fatalf("regenerated take outside zh limits: %+v", take)
+		}
+	}
 }
 
 func TestLoadStateClearsOldTakesAndMergePreservesVersion(t *testing.T) {
@@ -796,6 +868,26 @@ func TestLoadStateClearsOldTakesAndMergePreservesVersion(t *testing.T) {
 	merged = mergeItems([]NewsItem{previousNewer}, []NewsItem{older}, fixedNow, 30*24*time.Hour, 10)
 	if len(merged) != 1 || merged[0].TakesVersion != takesSchemaVersion || len(merged[0].Takes) != 2 {
 		t.Fatalf("older incoming item dropped current takes or version: %+v", merged)
+	}
+}
+
+func TestLoadStateClearsOutOfRangeCachedTakes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "news.json")
+	item := testTakeItem("short", "https://example.com/short")
+	item.TakesVersion = takesSchemaVersion
+	item.Takes = []GuestTake{
+		{GuestID: "steve-jobs", ThesisZh: testTakeZhA, ThesisEn: testTakeEnA},
+		{GuestID: "charlie-munger", ThesisZh: strings.Repeat("短", minTakeThesisZhRunes-2) + "。", ThesisEn: testTakeEnB},
+	}
+	if err := saveState(path, state{Items: []NewsItem{item}}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Items) != 1 || loaded.Items[0].Takes != nil || loaded.Items[0].TakesVersion != 0 {
+		t.Fatalf("out-of-range cached takes should be cleared on load: %+v", loaded.Items)
 	}
 }
 

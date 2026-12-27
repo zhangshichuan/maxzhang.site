@@ -409,7 +409,7 @@ func loadState(path string) (state, error) {
 		loaded.Items = []NewsItem{}
 	}
 	for i := range loaded.Items {
-		if len(loaded.Items[i].Takes) == 2 && loaded.Items[i].TakesVersion == takesSchemaVersion {
+		if len(loaded.Items[i].Takes) == 2 && loaded.Items[i].TakesVersion == takesSchemaVersion && cachedTakesValid(loaded.Items[i].Takes) {
 			continue
 		}
 		loaded.Items[i].Takes = nil

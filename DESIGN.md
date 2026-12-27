@@ -599,8 +599,8 @@ separate visual systems.
    `Guest takes` / `嘉宾点评` sits above a two-column grid (one column at 620px
    and below with a hairline divider). Each cell shows a 22px circular hairline
    monogram, guest short name, 8.5px mono field, and one substantive take
-   paragraph in 13px ink (2–3 sentences; Chinese 180–340 characters with
-   target 200–300, English 400–1100 characters with target 600–900, grounded in
+   paragraph in 13px ink (2–3 sentences; Chinese 200–300 characters with
+   target 230–280, English 400–1100 characters with target 700–850, grounded in
    concrete facts from the fetched article and ending on a clear judgement
    rather than adjective padding). The block has no button, link, chevron,
    expand/collapse state, reasoning, change condition, disclaimer, or animation,
@@ -618,12 +618,13 @@ separate visual systems.
    the extracted `originalText`, titles for subject context, and two guests from
    distinct fields; summaries are not sent. Each guest writes one compact
    paragraph of 2–3 sentences from the article facts that names the mechanism,
-   number, incentive, or trade-off and its consequence. If the model output
-   fails validation (missing or duplicate guest ids, out-of-range lengths, or
-   identical takes), the service retries once with corrective feedback; both
-   calls are logged and counted in token totals, while the daily attempt count
-   increments once per reader request. Each item stores at most one cached pair
-   with `takesVersion: 4`; older takes are ignored. A configurable daily limit
+   number, incentive, or trade-off and its consequence. If a model call fails
+   or its output fails validation (missing or duplicate guest ids, out-of-range
+   lengths, or identical takes), the service retries up to twice and feeds the
+   observed problem back into the prompt; token totals accumulate every call,
+   while the daily attempt count increments once per reader request. Each item
+   stores at most one cached pair with `takesVersion: 4`; older or out-of-range
+   cached takes are ignored and regenerated. A configurable daily limit
    (default 30 items) bounds cost, and each generation logs prompt and
    completion tokens. The API request timeout is 85s (15s fetch + 60s model +
    10s margin) and the web server function waits 90s; nginx allows up to 120s

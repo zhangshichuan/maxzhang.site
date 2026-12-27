@@ -19,10 +19,10 @@ const (
 	takesMaxResponseBytes    = 1 << 20
 	takesMaxTokens           = 2400
 	maxTakesRequestBodyBytes = 4 << 10
-	takesMaxAttempts         = 2
+	takesMaxAttempts         = 3
 	maxGuestTakesPerDay      = 3
-	minTakeThesisZhRunes     = 180
-	maxTakeThesisZhRunes     = 340
+	minTakeThesisZhRunes     = 200
+	maxTakeThesisZhRunes     = 300
 	minTakeThesisEnRunes     = 400
 	maxTakeThesisEnRunes     = 1100
 )
@@ -258,7 +258,7 @@ func (s *service) takesToday(current state) int {
 func countItemsWithTakes(items []NewsItem) int {
 	count := 0
 	for _, item := range items {
-		if len(item.Takes) == 2 && item.TakesVersion == takesSchemaVersion {
+		if len(item.Takes) == 2 && item.TakesVersion == takesSchemaVersion && cachedTakesValid(item.Takes) {
 			count++
 		}
 	}
@@ -268,7 +268,7 @@ func countItemsWithTakes(items []NewsItem) int {
 func buildDailyUsage(items []NewsItem) dailyGuestUsage {
 	usage := dailyGuestUsage{}
 	for _, item := range items {
-		if item.TakesVersion != takesSchemaVersion {
+		if item.TakesVersion != takesSchemaVersion || !cachedTakesValid(item.Takes) {
 			continue
 		}
 		day := newsDayKey(item.PublishedAt)
@@ -365,6 +365,30 @@ func validTakeLength(value string, minRunes, maxRunes int) bool {
 	return count >= minRunes && count <= maxRunes
 }
 
+func cachedTakesValid(takes []GuestTake) bool {
+	if len(takes) != 2 {
+		return false
+	}
+	seen := make(map[string]bool, 2)
+	fields := make(map[string]bool, 2)
+	for _, take := range takes {
+		guest, ok := takeGuests[take.GuestID]
+		if !ok || seen[take.GuestID] {
+			return false
+		}
+		if !validTakeLength(take.ThesisZh, minTakeThesisZhRunes, maxTakeThesisZhRunes) ||
+			!validTakeLength(take.ThesisEn, minTakeThesisEnRunes, maxTakeThesisEnRunes) {
+			return false
+		}
+		if fields[guest.FieldEn] {
+			return false
+		}
+		seen[take.GuestID] = true
+		fields[guest.FieldEn] = true
+	}
+	return takes[0].ThesisZh != takes[1].ThesisZh && takes[0].ThesisEn != takes[1].ThesisEn
+}
+
 func normalizeGuestTake(raw GuestTake, guest takeGuest) (GuestTake, bool) {
 	thesisZh := cleanText(raw.ThesisZh, 0)
 	thesisEn := cleanText(raw.ThesisEn, 0)
@@ -423,7 +447,7 @@ Read originalText in full and ground both takes only in concrete facts from it: 
 
 For each take produce:
 - guestId: copy the guest id from the guest entry.
-- thesisZh: one cohesive paragraph of 2-3 sentences in Simplified Chinese, target 230-280 characters (hard limit 180-340), with no line breaks. Count the characters carefully: the paragraph must be 230-280 Chinese characters including punctuation, built from facts in originalText. Name the specific mechanism, number, incentive, trade-off, or cost in the article and carry it to a second-order consequence or clear judgement. Develop one argument with concrete details and reasoning instead of padding with adjectives, restating the title, repeating the same point, or piling up empty praise.
+- thesisZh: one cohesive paragraph of 2-3 sentences in Simplified Chinese, target 230-280 characters (hard limit 200-300), with no line breaks. Count the characters carefully: the paragraph must be 200-300 Chinese characters including punctuation, built from facts in originalText. Name the specific mechanism, number, incentive, trade-off, or cost in the article and carry it to a second-order consequence or clear judgement. Develop one argument with concrete details and reasoning instead of padding with adjectives, restating the title, repeating the same point, or piling up empty praise.
 - thesisEn: the same judgement as one cohesive paragraph of 2-3 sentences in natural English, target 700-850 characters (hard limit 400-1100), with no line breaks. Count the characters carefully: the paragraph must be 700-850 characters including spaces and punctuation. Meet the same factual and argumentative bar in natural English rather than a literal translation, and keep all details grounded in originalText.
 
 Style rules: first person when natural; keep each guest's bias and tone from the voice brief; concrete, direct, opinionated; no customer-service politeness, no emojis, no markdown, no name prefixes, no hashtags, no em dash. Avoid AI clichés and these patterns: "不是……而是……", "真正的", "值得注意的是", "综上所述", "首先/其次/最后", "核心在于", "不难发现", "这意味着", "not X but Y", "It's not just X, it's Y", "In today's fast-paced world". Do not write political advocacy, personal attacks, or claims that a real person endorsed this take. Critique ideas, incentives, companies and mechanisms.
@@ -431,7 +455,63 @@ Style rules: first person when natural; keep each guest's bias and tone from the
 Return ONLY a JSON object with this exact shape and no commentary, markdown, or code fences:
 {"takes":[{"guestId":"...","thesisZh":"...","thesisEn":"..."},{"guestId":"...","thesisZh":"...","thesisEn":"..."}]}`
 
-const takesRetryFeedback = `The previous JSON failed validation. Return the corrected JSON object only: exactly two takes matching the two guestId values, each with thesisZh as one cohesive paragraph of 2-3 sentences inside 180-340 characters (target 230-280) and thesisEn as one cohesive paragraph of 2-3 sentences inside 400-1100 characters (target 700-850), no line breaks, no markdown, all facts grounded in originalText.`
+const takesRetryFeedback = `The previous JSON failed validation. Return the corrected JSON object only: exactly two takes matching the two guestId values, each with thesisZh as one cohesive paragraph of 2-3 sentences inside 200-300 characters (target 230-280) and thesisEn as one cohesive paragraph of 2-3 sentences inside 400-1100 characters (target 700-850), no line breaks, no markdown, all facts grounded in originalText.`
+
+func buildTakeRetryFeedback(rawTakes []GuestTake, expected [2]takeGuest) string {
+	byID := make(map[string]GuestTake, len(rawTakes))
+	order := make([]string, 0, len(rawTakes))
+	for _, take := range rawTakes {
+		id := strings.TrimSpace(take.GuestID)
+		if id == "" {
+			continue
+		}
+		if _, exists := byID[id]; !exists {
+			order = append(order, id)
+		}
+		byID[id] = take
+	}
+	issues := make([]string, 0, 4)
+	if len(rawTakes) != 2 {
+		issues = append(issues, fmt.Sprintf("expected exactly 2 takes, got %d", len(rawTakes)))
+	}
+	if len(order) != len(rawTakes) {
+		issues = append(issues, "duplicate or empty guestId values")
+	}
+	for _, id := range order {
+		found := false
+		for _, guest := range expected {
+			if guest.ID == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			issues = append(issues, fmt.Sprintf("unexpected guestId %s", id))
+		}
+	}
+	for _, guest := range expected {
+		raw, ok := byID[guest.ID]
+		if !ok {
+			issues = append(issues, fmt.Sprintf("missing guestId %s", guest.ID))
+			continue
+		}
+		if zhLen := utf8.RuneCountInString(cleanText(raw.ThesisZh, 0)); zhLen < minTakeThesisZhRunes || zhLen > maxTakeThesisZhRunes {
+			issues = append(issues, fmt.Sprintf("thesisZh for %s was %d characters, must be %d-%d", guest.ID, zhLen, minTakeThesisZhRunes, maxTakeThesisZhRunes))
+		}
+		if enLen := utf8.RuneCountInString(cleanText(raw.ThesisEn, 0)); enLen < minTakeThesisEnRunes || enLen > maxTakeThesisEnRunes {
+			issues = append(issues, fmt.Sprintf("thesisEn for %s was %d characters, must be %d-%d", guest.ID, enLen, minTakeThesisEnRunes, maxTakeThesisEnRunes))
+		}
+	}
+	if len(issues) == 0 {
+		issues = append(issues, "the two takes must use different guest ids and different texts")
+	}
+	return fmt.Sprintf(
+		"The previous JSON failed validation: %s. Return the corrected JSON object only with exactly two takes for %s and %s, each thesisZh 200-300 characters (target 230-280) and thesisEn 400-1100 characters (target 700-850), one cohesive paragraph of 2-3 sentences with no line breaks, all facts grounded in originalText.",
+		strings.Join(issues, "; "),
+		expected[0].ID,
+		expected[1].ID,
+	)
+}
 
 type takesRequestGuest struct {
 	GuestID string `json:"guestId"`
@@ -554,7 +634,7 @@ func (s *service) callTakeWriter(ctx context.Context, item NewsItem, guests [2]t
 }
 
 // generateTakesForItem 按需抓取并读取原文后生成两位嘉宾的点评；已有当前版本缓存直接返回。
-// 原文抓取或正文抽取失败时直接返回错误，绝不回退到标题或摘要。模型输出未通过校验时携带纠正提示重试一次。
+// 原文抓取或正文抽取失败时直接返回错误，绝不回退到标题或摘要。模型调用失败或输出未通过校验时携带纠正提示重试，最多三次尝试。
 func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestTake, bool, error) {
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
@@ -571,7 +651,7 @@ func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestT
 		return nil, false, errTakesNotFound
 	}
 	item := current.Items[index]
-	if len(item.Takes) == 2 && item.TakesVersion == takesSchemaVersion {
+	if len(item.Takes) == 2 && item.TakesVersion == takesSchemaVersion && cachedTakesValid(item.Takes) {
 		return append([]GuestTake(nil), item.Takes...), true, nil
 	}
 	if !s.takesEnabled() {
@@ -620,13 +700,11 @@ func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestT
 	var (
 		normalized []GuestTake
 		tokens     takeUsage
+		feedback   string
 	)
+	expected := [2]takeGuest{first, second}
 	for attempt := 1; attempt <= takesMaxAttempts; attempt++ {
-		feedback := ""
-		if attempt > 1 {
-			feedback = takesRetryFeedback
-		}
-		rawTakes, attemptTokens, callErr := s.callTakeWriter(ctx, item, [2]takeGuest{first, second}, articleText, feedback)
+		rawTakes, attemptTokens, callErr := s.callTakeWriter(ctx, item, expected, articleText, feedback)
 		tokens.PromptTokens += attemptTokens.PromptTokens
 		tokens.CompletionTokens += attemptTokens.CompletionTokens
 		if callErr != nil {
@@ -639,9 +717,13 @@ func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestT
 				attemptTokens.CompletionTokens,
 				message,
 			)
-			break
+			if ctx.Err() != nil {
+				break
+			}
+			feedback = takesRetryFeedback
+			continue
 		}
-		candidate, valid := normalizeAndValidateTakes(rawTakes, [2]takeGuest{first, second})
+		candidate, valid := normalizeAndValidateTakes(rawTakes, expected)
 		if valid {
 			normalized = candidate
 			break
@@ -653,6 +735,7 @@ func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestT
 			attemptTokens.PromptTokens,
 			attemptTokens.CompletionTokens,
 		)
+		feedback = buildTakeRetryFeedback(rawTakes, expected)
 	}
 
 	nextState.TakesPromptTokens += int64(tokens.PromptTokens)

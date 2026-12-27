@@ -122,7 +122,7 @@ function safeIsoString(value: unknown): string | null {
 }
 
 const TAKE_LIMITS = {
-  zh: { min: 180, max: 340 },
+  zh: { min: 200, max: 300 },
   en: { min: 400, max: 1100 },
 } as const
 
