@@ -161,7 +161,7 @@ describe('资讯响应归一化', () => {
   })
 })
 
-const takeItem = (takes: unknown, takesVersion = 3) => ({
+const takeItem = (takes: unknown, takesVersion = 4) => ({
   id: 'with-takes',
   title: 'OpenAI ships model',
   summary: 'English summary',
@@ -177,13 +177,13 @@ const takeItem = (takes: unknown, takesVersion = 3) => ({
 })
 
 const takeZhJobs =
-  '冷启动时延降四成，直接压缩了每次强化学习实验的排队时间，让二十组工作负载能在同样预算下多跑几轮，瓶颈因此从机器调度转到评测质量，谁先补齐评测，谁就能把省下的算力换成更快的模型迭代。'
+  '冷启动时延降四成，把二十组强化学习实验的排队时间一起压短，同样预算下能多跑几轮，瓶颈于是从机器调度转到评测质量；如果团队仍按旧节奏增加实验却不补评测集，省下来的算力只会被更多重复训练吃光，账面成本更低、模型迭代更快，能拿去做上线决策的可靠结论却没有增加，更该先补齐的是评测覆盖、线上监控和可回滚的小流量发布，否则省下的时间只会变成更难发现的返工，下一次故障出现时也只能靠临时加机器掩盖，连成本究竟省在哪里都算不清。'
 const takeEnJobs =
-  'Cutting cold-start latency by 40 percent compresses the queue time for every reinforcement-learning experiment, letting twenty workloads run more rounds on the same budget, which shifts the bottleneck from machine scheduling to evaluation quality, and whoever fixes evaluation first turns the saved compute into faster model iterations.'
+  "Cutting sandbox cold-start latency by 40 percent shortens the queue for all twenty reinforcement-learning workloads and lets the same budget fund more training rounds, so the bottleneck moves from machine scheduling to evaluation quality; if the team keeps adding experiments without expanding its evaluation set, the saved compute will be absorbed by repeated runs, and a lower bill with faster iteration will not produce more reliable launch decisions unless evaluation coverage and rollback discipline improve first, because the next constraint becomes the team's ability to separate a real gain from noise before it reaches users."
 const takeZhTaleb =
-  '冷启动时延砍掉四成，省下的算力很快会被更多实验吃光，风险在于评测没跟上却让模型迭代加速，把原本可见的排队成本变成更难发现的质量漏洞。'
+  '把冷启动成本砍四成听着像工程胜利，可省下的算力很快会被更多实验吃掉，该追问的是新增实验有没有提高评测质量，否则这笔节省只是把浪费从排队时间搬到模型训练里；账面吞吐更好看，团队对模型真实能力的判断反而更模糊，下一次故障也更难定位，所以预算应该先投向评测、监控和可回滚的小流量发布，别让节省下来的时间变成更晚才暴露的返工，也不要让新增实验只是在旧评测集上重复刷分，否则省下的算力越多，离能拿去做上线决策的结论反而越远。'
 const takeEnTaleb =
-  'Cutting sandbox cold-start latency by 40 percent frees capacity that will quickly be absorbed by more experiments, and the risk is that evaluation quality lags while model iteration speeds up, turning a visible queue cost into a much harder-to-detect quality failure.'
+  "A 40 percent cut in sandbox cold-start cost looks like an engineering win, but the freed capacity will quickly be absorbed by more experiments, and the important question is whether those extra runs improve evaluation quality; otherwise the saving only moves waste from the queue into training, makes throughput look better while the team's picture of real model capability gets blurrier, and leaves the next failure harder to diagnose, so the budget should go first to evaluation, monitoring and small rollback-safe releases instead of turning saved time into hidden rework, deferred maintenance and a compute bill nobody can explain."
 
 const validTakes = [
   {
@@ -218,14 +218,16 @@ describe('资讯嘉宾点评归一化', () => {
     ])
   })
 
-  it('只接受 takesVersion 3，忽略旧版本与缺失版本', () => {
+  it('只接受 takesVersion 4，忽略旧版本与缺失版本', () => {
+    expect(normalizeNewsFeed({ items: [takeItem(validTakes, 3)] }, 10, 'en').items[0].takes).toEqual([])
     expect(normalizeNewsFeed({ items: [takeItem(validTakes, 2)] }, 10, 'en').items[0].takes).toEqual([])
     expect(normalizeNewsFeed({ items: [takeItem(validTakes, 1)] }, 10, 'en').items[0].takes).toEqual([])
     expect(normalizeNewsFeed({ items: [takeItem(validTakes, 0)] }, 10, 'en').items[0].takes).toEqual([])
     expect(normalizeTakes(validTakes, undefined, 'en')).toEqual([])
-    expect(normalizeTakes(validTakes, 2, 'en')).toEqual([])
-    expect(normalizeTakes(validTakes, 3, 'en')).toHaveLength(2)
-    expect(normalizeTakesResponse({ takes: validTakes, takesVersion: 3 }, 'en')).toHaveLength(2)
+    expect(normalizeTakes(validTakes, 3, 'en')).toEqual([])
+    expect(normalizeTakes(validTakes, 4, 'en')).toHaveLength(2)
+    expect(normalizeTakesResponse({ takes: validTakes, takesVersion: 4 }, 'en')).toHaveLength(2)
+    expect(normalizeTakesResponse({ takes: validTakes, takesVersion: 3 }, 'en')).toEqual([])
     expect(normalizeTakesResponse({ takes: validTakes, takesVersion: 2 }, 'en')).toEqual([])
     expect(normalizeTakesResponse({ takes: validTakes, takesVersion: 1 }, 'en')).toEqual([])
     expect(normalizeTakesResponse(null, 'en')).toEqual([])
@@ -255,18 +257,18 @@ describe('资讯嘉宾点评归一化', () => {
   })
 
   it('接受新长度区间的边界并拒绝越界文本', () => {
-    const minZh = { ...validTakes[1], thesisZh: `${'长'.repeat(35)}。` }
-    const maxZh = { ...validTakes[1], thesisZh: `${'长'.repeat(139)}。` }
-    const minEn = { ...validTakes[1], thesisEn: `${'x'.repeat(99)}.` }
-    const maxEn = { ...validTakes[1], thesisEn: `${'y'.repeat(479)}.` }
+    const minZh = { ...validTakes[1], thesisZh: `${'长'.repeat(179)}。` }
+    const maxZh = { ...validTakes[1], thesisZh: `${'长'.repeat(339)}。` }
+    const minEn = { ...validTakes[1], thesisEn: `${'x'.repeat(399)}.` }
+    const maxEn = { ...validTakes[1], thesisEn: `${'y'.repeat(1099)}.` }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], minZh])] }, 10, 'zh').items[0].takes).toHaveLength(2)
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], maxZh])] }, 10, 'zh').items[0].takes).toHaveLength(2)
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], minEn])] }, 10, 'en').items[0].takes).toHaveLength(2)
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], maxEn])] }, 10, 'en').items[0].takes).toHaveLength(2)
-    const belowMinZh = { ...validTakes[1], thesisZh: `${'长'.repeat(34)}。` }
-    const aboveMaxZh = { ...validTakes[1], thesisZh: `${'长'.repeat(140)}。` }
-    const belowMinEn = { ...validTakes[1], thesisEn: `${'x'.repeat(98)}.` }
-    const aboveMaxEn = { ...validTakes[1], thesisEn: `${'y'.repeat(480)}.` }
+    const belowMinZh = { ...validTakes[1], thesisZh: `${'长'.repeat(178)}。` }
+    const aboveMaxZh = { ...validTakes[1], thesisZh: `${'长'.repeat(340)}。` }
+    const belowMinEn = { ...validTakes[1], thesisEn: `${'x'.repeat(398)}.` }
+    const aboveMaxEn = { ...validTakes[1], thesisEn: `${'y'.repeat(1100)}.` }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], belowMinZh])] }, 10, 'zh').items[0].takes).toEqual([])
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], aboveMaxZh])] }, 10, 'zh').items[0].takes).toEqual([])
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], belowMinEn])] }, 10, 'en').items[0].takes).toEqual([])
@@ -274,13 +276,13 @@ describe('资讯嘉宾点评归一化', () => {
   })
 
   it('拒绝多句、过短、超长文本并过滤非法字符', () => {
-    const twoSentencesZh = { ...validTakes[1], thesisZh: takeZhTaleb.replace('，风险', '。风险') }
+    const twoSentencesZh = { ...validTakes[1], thesisZh: takeZhTaleb.replace('，该追问', '。该追问') }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], twoSentencesZh])] }, 10, 'zh').items[0].takes).toEqual(
       [],
     )
     const twoSentencesEn = {
       ...validTakes[1],
-      thesisEn: takeEnTaleb.replace(', and the risk', '. The risk'),
+      thesisEn: takeEnTaleb.replace(', and the important question', '. The important question'),
     }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], twoSentencesEn])] }, 10, 'en').items[0].takes).toEqual(
       [],
@@ -289,9 +291,9 @@ describe('资讯嘉宾点评归一化', () => {
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], shortZh])] }, 10, 'zh').items[0].takes).toEqual([])
     const shortEn = { ...validTakes[1], thesisEn: 'Risk first.' }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], shortEn])] }, 10, 'en').items[0].takes).toEqual([])
-    const longZh = { ...validTakes[1], thesisZh: '长'.repeat(141) }
+    const longZh = { ...validTakes[1], thesisZh: '长'.repeat(341) }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], longZh])] }, 10, 'zh').items[0].takes).toEqual([])
-    const longEn = { ...validTakes[1], thesisEn: `Look at cost ${'x'.repeat(480)}.` }
+    const longEn = { ...validTakes[1], thesisEn: `Look at cost ${'x'.repeat(1100)}.` }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], longEn])] }, 10, 'en').items[0].takes).toEqual([])
     const dirty = {
       ...validTakes[0],

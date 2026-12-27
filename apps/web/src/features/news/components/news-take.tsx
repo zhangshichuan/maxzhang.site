@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { GuestMark } from '@/src/shared/components/night/guest-mark'
 import { getGuest, guestName, localizedText } from '@/src/shared/guests'
 import { useLocale, useTranslations } from '@/src/i18n/client'
-import type { NewsItem, NewsTake as NewsTakeData } from '../model'
+import type { NewsItem, NewsTake as NewsTakeData, NewsTakesFailure } from '../model'
 import { generateNewsTakesFn } from '../server-functions'
 
 export interface NewsTakeProps {
@@ -22,6 +22,7 @@ export function NewsTake({ item }: NewsTakeProps) {
   const [takes, setTakes] = useState<NewsTakeData[]>(() => (hasCached ? item.takes : []))
   const [visible, setVisible] = useState(false)
   const [status, setStatus] = useState<TakeStatus>('idle')
+  const [failure, setFailure] = useState<NewsTakesFailure | null>(null)
   const requestRef = useRef(0)
   const resultId = `news-take-result-${item.id}`
   const labelId = `news-take-label-${item.id}`
@@ -42,20 +43,23 @@ export function NewsTake({ item }: NewsTakeProps) {
     setStatus('loading')
     const requestId = requestRef.current + 1
     requestRef.current = requestId
-    let generated: NewsTakeData[] = []
     try {
-      generated = await generateNewsTakesFn({ data: { id: item.id, locale } })
+      const result = await generateNewsTakesFn({ data: { id: item.id, locale } })
+      if (requestRef.current !== requestId) return
+      if (result.takes.length === 2) {
+        setTakes(result.takes)
+        setVisible(true)
+        setStatus('idle')
+        setFailure(null)
+        return
+      }
+      setFailure(result.failure ?? 'failed')
+      setStatus('error')
     } catch {
-      generated = []
+      if (requestRef.current !== requestId) return
+      setFailure('failed')
+      setStatus('error')
     }
-    if (requestRef.current !== requestId) return
-    if (generated.length === 2) {
-      setTakes(generated)
-      setVisible(true)
-      setStatus('idle')
-      return
-    }
-    setStatus('error')
   }
 
   const showBlock = visible && takes.length === 2
@@ -82,7 +86,7 @@ export function NewsTake({ item }: NewsTakeProps) {
               role="status"
               aria-live="polite"
             >
-              {error ? t('takesError') : t('takesLoading')}
+              {error ? (failure === 'article' ? t('takesArticleError') : t('takesError')) : t('takesLoading')}
             </p>
           ) : null}
         </div>

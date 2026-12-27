@@ -1,16 +1,17 @@
 import {
   emptyNewsFeed,
+  emptyNewsTakesResult,
   normalizeNewsFeed,
   normalizeTakesResponse,
   type NewsFeed,
   type NewsLocale,
-  type NewsTake,
+  type NewsTakesResult,
 } from '@/src/features/news/model'
 
 export const HOME_NEWS_LIMIT = 30
 export const HOME_NEWS_TIMEOUT_MS = 4500
 export const HOME_NEWS_MAX_BYTES = 512 * 1024
-export const NEWS_TAKES_TIMEOUT_MS = 70_000
+export const NEWS_TAKES_TIMEOUT_MS = 90_000
 export const NEWS_TAKES_MAX_BYTES = 256 * 1024
 const DEFAULT_NEWS_BASE_URL = 'http://localhost:9002'
 
@@ -73,12 +74,13 @@ export async function getHomeNews(locale: NewsLocale = 'en'): Promise<NewsFeed> 
 /**
  * 按需请资讯服务读原文并生成两位嘉宾的单句点评。
  *
- * 生成需要抓取原文并调用模型，耗时明显长于列表请求；这里给足超时并限制响应体上限，
- * 任何失败都返回空数组，由界面保留按钮并提示重试。
+ * 生成需要抓取原文并调用模型，耗时明显长于列表请求；这里给足超时并限制响应体上限。
+ * 原文不可用单独标记为 failure=article，其他失败标记为 failed；任何失败都不抛错，
+ * 由界面保留按钮并提示对应重试文案。
  */
-export async function requestNewsTakes(id: string, locale: NewsLocale = 'en'): Promise<NewsTake[]> {
+export async function requestNewsTakes(id: string, locale: NewsLocale = 'en'): Promise<NewsTakesResult> {
   const itemId = id.trim()
-  if (!itemId || itemId.length > 200) return []
+  if (!itemId || itemId.length > 200) return emptyNewsTakesResult('failed')
   const baseUrl = (process.env.NEWS_BASE_URL ?? DEFAULT_NEWS_BASE_URL).trim().replace(/\/+$/, '')
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), NEWS_TAKES_TIMEOUT_MS)
@@ -90,12 +92,28 @@ export async function requestNewsTakes(id: string, locale: NewsLocale = 'en'): P
       signal: controller.signal,
       cache: 'no-store',
     })
-    if (!response.ok) return []
+    if (!response.ok) {
+      const text = await readLimitedText(response, 4096)
+      let articleUnavailable = false
+      if (text !== null) {
+        try {
+          const payload: unknown = JSON.parse(text)
+          if (typeof payload === 'object' && payload !== null && !Array.isArray(payload)) {
+            articleUnavailable = (payload as { error?: unknown }).error === 'article unavailable'
+          }
+        } catch {
+          articleUnavailable = false
+        }
+      }
+      return emptyNewsTakesResult(articleUnavailable ? 'article' : 'failed')
+    }
     const text = await readLimitedText(response, NEWS_TAKES_MAX_BYTES)
-    if (text === null) return []
-    return normalizeTakesResponse(JSON.parse(text), locale)
+    if (text === null) return emptyNewsTakesResult('failed')
+    const takes = normalizeTakesResponse(JSON.parse(text), locale)
+    if (takes.length !== 2) return emptyNewsTakesResult('failed')
+    return { takes, failure: null }
   } catch {
-    return []
+    return emptyNewsTakesResult('failed')
   } finally {
     clearTimeout(timer)
   }

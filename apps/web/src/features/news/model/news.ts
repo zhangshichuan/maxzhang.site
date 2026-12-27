@@ -6,11 +6,18 @@ export type NewsCategory = (typeof NEWS_CATEGORIES)[number]
 
 export type NewsLocale = 'en' | 'zh'
 
-export const NEWS_TAKES_VERSION = 3
+export const NEWS_TAKES_VERSION = 4
 
 export interface NewsTake {
   guestId: GuestId
   thesis: string
+}
+
+export type NewsTakesFailure = 'article' | 'failed'
+
+export interface NewsTakesResult {
+  takes: NewsTake[]
+  failure: NewsTakesFailure | null
 }
 
 export interface NewsItem {
@@ -35,6 +42,10 @@ export interface NewsFeed {
 
 export function emptyNewsFeed(): NewsFeed {
   return { items: [], lastUpdated: null, available: false }
+}
+
+export function emptyNewsTakesResult(failure: NewsTakesFailure | null = null): NewsTakesResult {
+  return { takes: [], failure }
 }
 
 export function isNewsCategory(value: unknown): value is NewsCategory {
@@ -111,8 +122,8 @@ function safeIsoString(value: unknown): string | null {
 }
 
 const TAKE_LIMITS = {
-  zh: { min: 36, max: 140 },
-  en: { min: 100, max: 480 },
+  zh: { min: 180, max: 340 },
+  en: { min: 400, max: 1100 },
 } as const
 
 function runeLength(value: string): number {
@@ -129,7 +140,7 @@ function isSingleSentence(value: string, locale: NewsLocale): boolean {
   return (endings?.length ?? 0) <= 1
 }
 
-/** 归一化两位嘉宾的单句点评；只接受 takesVersion 3 的完整结果。 */
+/** 归一化两位嘉宾的单句点评；只接受 takesVersion 4 的完整结果。 */
 export function normalizeTakes(value: unknown, version: unknown, locale: NewsLocale): NewsTake[] {
   if (version !== NEWS_TAKES_VERSION || !Array.isArray(value)) return []
   const limits = TAKE_LIMITS[locale]

@@ -1,5 +1,5 @@
 import { createServerFn } from '@tanstack/react-start'
-import type { NewsFeed, NewsTake } from '@/src/features/news/model'
+import type { NewsFeed, NewsTakesResult } from '@/src/features/news/model'
 import { getHomeNews, requestNewsTakes } from '@/src/features/news/queries/home-news.server'
 
 /** 首页资讯信息流 Server Function；浏览器只拿到 RPC 存根，不接触内网服务地址。 */
@@ -17,7 +17,4 @@ export const generateNewsTakesFn = createServerFn({ method: 'POST' })
     const id = typeof record.id === 'string' ? record.id.trim().slice(0, 200) : ''
     return { id, locale: record.locale === 'zh' ? 'zh' : 'en' }
   })
-  .handler(async ({ data }): Promise<NewsTake[]> => {
-    if (!data.id) return []
-    return requestNewsTakes(data.id, data.locale)
-  })
+  .handler(async ({ data }): Promise<NewsTakesResult> => requestNewsTakes(data.id, data.locale))
