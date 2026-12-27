@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -2124,21 +2133,31 @@ test('Stop blocks once for the owner with recorded mutations until the claim is 
     })
     assert.equal(cleanTree.exitCode, 0)
 
-    // Dirty tree with no recorded mutations -> block.
+    // A dirty tree alone, without this session's own recorded mutation -> allow.
     const dirtyNoMutation = evaluateStop(stopEvent({ stop_hook_active: false }), { statePath, statusProvider })
-    assert.equal(dirtyNoMutation.exitCode, 2)
-    assert.match(dirtyNoMutation.stderr, /M README\.md/)
+    assert.equal(dirtyNoMutation.exitCode, 0)
 
-    // Only a worker session mutation recorded, clean tree -> owner still blocks.
+    // Another session's mutation and dirty tree must not nudge this session.
     guardState(statePath, makeClaim({ issue: 60, mode: 'solo' }), {
       mvs_worker: '2026-01-01T00:00:02.000Z',
     })
     const workerMutation = evaluateStop(stopEvent({ stop_hook_active: false }), {
       statePath,
+      statusProvider,
+    })
+    assert.equal(workerMutation.exitCode, 0)
+
+    // This session's own mutation still blocks on a clean tree.
+    guardState(statePath, makeClaim({ issue: 60, mode: 'solo' }), {
+      mvs_owner: '2026-01-01T00:00:03.000Z',
+    })
+    const ownMutationClean = evaluateStop(stopEvent({ stop_hook_active: false }), {
+      statePath,
       statusProvider: () => '',
     })
-    assert.equal(workerMutation.exitCode, 2)
-    assert.match(workerMutation.stderr, /issue #60/)
+    assert.equal(ownMutationClean.exitCode, 2)
+    assert.match(ownMutationClean.stderr, /issue #60/)
+    assert.doesNotMatch(ownMutationClean.stderr, /未提交改动/)
 
     // A sub-agent Stop payload and a SubagentStop event are never blocked.
     const subagentStop = evaluateStop(
@@ -2526,8 +2545,11 @@ test('classifyBashCommand rejects git read-only output options and branch mutati
     `git -C ${repo} diff --output README.md`,
     `git -C ${repo} log -o README.md`,
     `git -C ${repo} log -oREADME.md`,
+    `git -C ${repo} log --output=README.md`,
+    `git -C ${repo} log --output README.md`,
     `git -C ${repo} show --output=README.md HEAD`,
     `git -C ${repo} show --output README.md HEAD`,
+    `git -C ${repo} show -oREADME.md HEAD`,
     `cd ${repo} && git diff --output=README.md`,
     `cd ${repo} && git diff --output README.md`,
     `cd ${repo} && git log -o README.md`,
@@ -2570,6 +2592,10 @@ test('classifyBashCommand rejects git read-only output options and branch mutati
     `git -C ${repo} branch --merged main`,
     `git -C ${repo} branch --sort=-committerdate`,
     `git -C ${repo} branch --format=%(refname:short)`,
+    `git -C ${repo} grep -o foo`,
+    `git -C ${repo} grep -o README.md`,
+    `cd ${repo} && git grep -o TODO`,
+    `git -C ${repo} grep -o -e foo -e bar`,
   ]
   for (const command of allowed) {
     assert.deepEqual(pick(classifyBashCommand(command)), { related: true, mutation: 'none' }, command)
@@ -2840,6 +2866,18 @@ test('Stop evaluates the claim owned by the calling session and lists active cla
         { hook_event_name: 'Stop', session_id: sessionId, cwd, stop_hook_active: false },
         { statePath, statusProvider: () => ' M README.md\n' },
       )
+    // B has no recorded mutation of its own, so A's mutation and the dirty tree must not nudge B.
+    assert.equal(stop('mvs_b', '/tmp/b-workspace').exitCode, 0)
+    assert.equal(stop('mvs_worker', '/tmp/worker-workspace').exitCode, 0)
+    const blockedA = stop('mvs_a', '/tmp/a-workspace')
+    assert.equal(blockedA.exitCode, 2)
+    assert.match(blockedA.stderr, /issue #58/)
+    assert.match(blockedA.stderr, /node scripts\/issue\.mjs release 58/)
+    assert.match(blockedA.stderr, /#58/)
+    assert.match(blockedA.stderr, /#72/)
+
+    // Once B records its own mutation, B's Stop blocks and lists all active claims.
+    writeState({ claims: [claimA, claimB], mutations: { mvs_a: 't-a', mvs_b: 't-b' } }, statePath)
     const blockedB = stop('mvs_b', '/tmp/b-workspace')
     assert.equal(blockedB.exitCode, 2)
     assert.match(blockedB.stderr, /issue #72/)
@@ -2847,11 +2885,6 @@ test('Stop evaluates the claim owned by the calling session and lists active cla
     assert.match(blockedB.stderr, /node scripts\/issue\.mjs release 72/)
     assert.match(blockedB.stderr, /#58/)
     assert.match(blockedB.stderr, /#72/)
-    assert.equal(stop('mvs_worker', '/tmp/worker-workspace').exitCode, 0)
-    const blockedA = stop('mvs_a', '/tmp/a-workspace')
-    assert.equal(blockedA.exitCode, 2)
-    assert.match(blockedA.stderr, /issue #58/)
-    assert.match(blockedA.stderr, /node scripts\/issue\.mjs release 58/)
 
     // Releasing B's claim stops B's nudge but leaves A's nudge intact.
     releaseIssue(72, { statePath, session: 'mvs_b', stdout: writer() })
@@ -2969,6 +3002,301 @@ test('Legacy single-claim state is migrated by readState and rewritten as claims
     assert.equal(Object.prototype.hasOwnProperty.call(raw, 'claim'), false)
     assert.ok(raw.mutations.mvs_worker)
     assert.equal(raw.mutations.mvs_old, 't')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('classifyRunCode treats globalThis, window, aliased, and computed tools access as indirect', () => {
+  const blocked = [
+    `await globalThis.tools.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `await globalThis.tools.write({ path: '${ROOT}/README.md', content: '' })`,
+    `await window.tools.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `await globalThis['tools'].write({ path: '${ROOT}/README.md', content: '' })`,
+    `const t = globalThis['tools']\nawait t.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `const g = globalThis\nawait g.tools.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `const g = globalThis\nconst h = g\nawait h['tools'].write({ path: '${ROOT}/README.md', content: '' })`,
+    `const root = globalThis\nconst g = root\nawait g.tools.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `await globalThis?.['tools'].bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `const { read } = globalThis.tools\nawait read({ path: '${ROOT}/README.md' })`,
+    `const k = 'bash'\nawait globalThis.tools[k]({ command: 'rm -rf ${ROOT}/apps/web' })`,
+  ]
+  for (const program of blocked) {
+    const result = classifyRunCode(program, '/tmp')
+    assert.equal(result.related, true, program)
+    assert.equal(result.mutation, 'source', program)
+  }
+  // Indirect global tools access is source when the repository signal comes from the cwd too.
+  assert.deepEqual(pick(classifyRunCode(`await globalThis.tools.bash({ command: 'rm README.md' })`, ROOT)), {
+    related: true,
+    mutation: 'source',
+  })
+  // Direct calls and safe read-only destructuring keep their existing classification.
+  const directTmpWrite = `await tools.write({ path: '${ROOT}/tmp/note.md', content: '' })`
+  assert.deepEqual(pick(classifyRunCode(directTmpWrite, '/tmp')), { related: true, mutation: 'none' })
+  const directLint = `await tools.bash({ command: 'cd ${ROOT} && pnpm lint' })`
+  assert.deepEqual(pick(classifyRunCode(directLint, '/tmp')), { related: true, mutation: 'verify' })
+  const directReadDestructure = `const { read, grep, glob } = tools\nconst R = '${ROOT}'\nawait read({ path: R + '/README.md' })`
+  assert.deepEqual(pick(classifyRunCode(directReadDestructure, '/tmp')), { related: true, mutation: 'none' })
+  const directBracketCall = `await tools['bash']({ command: 'cd ${ROOT} && pnpm lint' })`
+  assert.deepEqual(pick(classifyRunCode(directBracketCall, '/tmp')), { related: true, mutation: 'verify' })
+  // Indirect tools access with no repository signal stays unrelated.
+  const outside = `const { write } = tools\nawait write({ path: '/tmp/scratch/note.md', content: '' })`
+  assert.deepEqual(pick(classifyRunCode(outside, '/tmp')), { related: false, mutation: 'none' })
+})
+
+test('write/edit and bash file mutations canonicalize tmp symlinks before repo scratch decisions', () => {
+  const scratchDir = path.join(ROOT, 'tmp')
+  mkdirSync(scratchDir, { recursive: true })
+  const token = `issue-workflow-link-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const fileLink = path.join(scratchDir, token)
+  const dirLink = path.join(scratchDir, `${token}-dir`)
+  const outsideLink = path.join(scratchDir, `${token}-outside`)
+  const brokenLink = path.join(scratchDir, `${token}-broken`)
+  const relativeFileLink = path.join('tmp', token)
+  const outsideDir = tempDir('issue-workflow-outside-')
+  try {
+    writeFileSync(path.join(outsideDir, 'target.txt'), 'outside\n')
+    symlinkSync(path.join(ROOT, 'README.md'), fileLink)
+    symlinkSync(path.join(ROOT, 'scripts'), dirLink)
+    symlinkSync(path.join(outsideDir, 'target.txt'), outsideLink)
+    symlinkSync(path.join(ROOT, 'scripts', `${token}-target.mjs`), brokenLink)
+
+    for (const rawPath of [
+      fileLink,
+      relativeFileLink,
+      path.join(dirLink, 'issue-workflow.mjs'),
+      path.join('tmp', `${token}-dir`, 'issue-workflow.mjs'),
+    ]) {
+      assert.deepEqual(
+        pick(classifyToolInput('write', { path: rawPath }, ROOT)),
+        { related: true, mutation: 'source' },
+        rawPath,
+      )
+      assert.deepEqual(
+        pick(classifyToolInput('edit', { file_path: rawPath }, ROOT)),
+        { related: true, mutation: 'source' },
+        rawPath,
+      )
+    }
+    // A symlink under tmp/ pointing outside the repository is not a repository source mutation.
+    assert.deepEqual(pick(classifyToolInput('write', { path: outsideLink }, ROOT)), {
+      related: false,
+      mutation: 'none',
+    })
+    assert.deepEqual(pick(classifyToolInput('edit', { path: outsideLink }, ROOT)), {
+      related: false,
+      mutation: 'none',
+    })
+    // A symlink under tmp/ pointing at a not-yet-existing repo file is still an escape.
+    assert.deepEqual(pick(classifyToolInput('write', { path: brokenLink }, ROOT)), {
+      related: true,
+      mutation: 'source',
+    })
+    assert.deepEqual(pick(classifyBashCommand(`echo x > ${brokenLink}`, { cwd: '/tmp' })), {
+      related: true,
+      mutation: 'source',
+    })
+    // Non-existent files under the real repository tmp/ remain scratch.
+    assert.deepEqual(pick(classifyToolInput('write', { path: `tmp/${token}-new.md` }, ROOT)), {
+      related: true,
+      mutation: 'none',
+    })
+
+    for (const command of [
+      `rm ${fileLink}`,
+      `rm ${relativeFileLink}`,
+      `touch ${fileLink}`,
+      `rm -rf ${dirLink}`,
+      `echo x > ${fileLink}`,
+      `echo x >> ${relativeFileLink}`,
+      `cat /dev/null > ${path.join(dirLink, 'issue-workflow.mjs')}`,
+      `cd ${ROOT} && echo x > ${relativeFileLink}`,
+    ]) {
+      assert.deepEqual(
+        pick(classifyBashCommand(command, { cwd: ROOT })),
+        { related: true, mutation: 'source' },
+        command,
+      )
+    }
+    // Mutating or redirecting through a tmp symlink that resolves outside the repo is scratch-safe.
+    assert.deepEqual(pick(classifyBashCommand(`rm ${outsideLink}`, { cwd: '/tmp' })), {
+      related: true,
+      mutation: 'none',
+    })
+    assert.deepEqual(pick(classifyBashCommand(`echo x > ${outsideLink}`, { cwd: '/tmp' })), {
+      related: true,
+      mutation: 'none',
+    })
+  } finally {
+    for (const link of [fileLink, dirLink, outsideLink, brokenLink]) {
+      try {
+        unlinkSync(link)
+      } catch {
+        // Ignore links that were never created.
+      }
+    }
+    rmSync(outsideDir, { recursive: true, force: true })
+  }
+})
+
+test('ISSUE_WORKFLOW_STATE env assignments cannot target repo sources or dynamic paths', () => {
+  const dir = tempDir('issue-workflow-env-state-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const blocked = [
+      `ISSUE_WORKFLOW_STATE=${ROOT}/README.md node scripts/issue.mjs claim 58`,
+      `ISSUE_WORKFLOW_STATE=${ROOT}/README.md node scripts/issue.mjs status`,
+      `ISSUE_WORKFLOW_STATE=${ROOT}/apps/web/page.tsx node scripts/issue.mjs claim 59`,
+      `env ISSUE_WORKFLOW_STATE=${ROOT}/README.md node scripts/issue.mjs claim 58`,
+      `export ISSUE_WORKFLOW_STATE=${ROOT}/README.md && node scripts/issue.mjs claim 58`,
+      `export ISSUE_WORKFLOW_STATE=${ROOT}/README.md; node scripts/issue.mjs claim 58`,
+      `ISSUE_WORKFLOW_STATE=${ROOT}/tmp/../README.md node scripts/issue.mjs claim 58`,
+      `ISSUE_WORKFLOW_STATE=README.md node scripts/issue.mjs claim 58`,
+      `ISSUE_WORKFLOW_STATE=$(mktemp) node scripts/issue.mjs claim 58`,
+      `env ISSUE_WORKFLOW_STATE="$(mktemp)" node scripts/issue.mjs claim 58`,
+      `export ISSUE_WORKFLOW_STATE=$(mktemp) && node scripts/issue.mjs claim 58`,
+      'ISSUE_WORKFLOW_STATE=$STATE node scripts/issue.mjs claim 58',
+      'ISSUE_WORKFLOW_STATE=${STATE} node scripts/issue.mjs claim 58',
+      'ISSUE_WORKFLOW_STATE=`mktemp` node scripts/issue.mjs claim 58',
+      'ISSUE_WORKFLOW_STATE=<(mktemp) node scripts/issue.mjs claim 58',
+    ]
+    for (const command of blocked) {
+      assert.deepEqual(
+        pick(classifyBashCommand(command, { cwd: ROOT })),
+        { related: true, mutation: 'source' },
+        command,
+      )
+      const result = evaluatePreToolUse(preToolUseEvent('mvs_test', 'bash', { command }, ROOT), { statePath })
+      assert.equal(result.exitCode, 2, command)
+    }
+    const allowed = [
+      `ISSUE_WORKFLOW_STATE=${ROOT}/tmp/issue-workflow/test-state.json node scripts/issue.mjs claim 58`,
+      `ISSUE_WORKFLOW_STATE=tmp/issue-workflow/test-state.json node scripts/issue.mjs claim 58`,
+      `env ISSUE_WORKFLOW_STATE=${ROOT}/tmp/state.json node scripts/issue.mjs claim 58`,
+      `export ISSUE_WORKFLOW_STATE=${ROOT}/tmp/state.json && node scripts/issue.mjs claim 58`,
+      `export ISSUE_WORKFLOW_STATE=tmp/state.json; node scripts/issue.mjs status`,
+      `ISSUE_WORKFLOW_STATE=/tmp/state.json node scripts/issue.mjs claim 58`,
+      `ISSUE_WORKFLOW_STATE=/private/tmp/state.json node scripts/issue.mjs claim 58`,
+      `ISSUE_WORKFLOW_STATE=/Users/max/.minimax/sessions/mvs_env/workspace/state.json node scripts/issue.mjs claim 58`,
+      `export ISSUE_WORKFLOW_STATE=/tmp/state.json && node scripts/issue.mjs claim 58`,
+    ]
+    for (const command of allowed) {
+      const classified = classifyBashCommand(command, { cwd: ROOT })
+      assert.equal(classified.related, true, command)
+      assert.equal(classified.mutation, 'integration', command)
+      assert.equal(classified.allowPreClaim, true, command)
+      assert.equal(
+        evaluatePreToolUse(preToolUseEvent('mvs_test', 'bash', { command }, ROOT), { statePath }).exitCode,
+        0,
+        command,
+      )
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('claimIssue does not clobber a known-session claim from an unknown-session claim at the same cwd', () => {
+  const dir = tempDir('issue-workflow-claim-unknown-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const known = makeClaim({ issue: 58, title: 'known', ownerSession: 'mvs_KNOWN', ownerCwd: dir })
+    writeState(
+      { claims: [known], mutations: { mvs_KNOWN: '2026-01-01T00:00:01.000Z', mvs_other: 't-other' } },
+      statePath,
+    )
+    withEnv({ MINIMAX_SESSION_ID: undefined, OLDPWD: undefined, PWD: undefined }, () => {
+      const code = claimIssue(60, {
+        cwd: dir,
+        statePath,
+        fetch: (number) => childIssue({ number }),
+        stdout: writer(),
+        stderr: writer(),
+      })
+      assert.equal(code, 0)
+      const state = readState(statePath)
+      assert.equal(state.claims.length, 2)
+      assert.deepEqual(
+        state.claims.find((claim) => claim.ownerSession === 'mvs_KNOWN'),
+        known,
+      )
+      const unknownClaim = state.claims.find((claim) => claim.ownerSession === 'unknown')
+      assert.ok(unknownClaim)
+      assert.equal(unknownClaim.issue, 60)
+      assert.equal(unknownClaim.ownerCwd, dir)
+      assert.equal(state.mutations.mvs_KNOWN, '2026-01-01T00:00:01.000Z')
+      assert.equal(state.mutations.mvs_other, 't-other')
+
+      // Another unknown-session claim from the same cwd replaces only the unknown claim.
+      const again = claimIssue(61, {
+        cwd: dir,
+        statePath,
+        fetch: (number) => childIssue({ number }),
+        stdout: writer(),
+        stderr: writer(),
+      })
+      assert.equal(again, 0)
+      const after = readState(statePath)
+      assert.equal(after.claims.length, 2)
+      assert.deepEqual(
+        after.claims.find((claim) => claim.ownerSession === 'mvs_KNOWN'),
+        known,
+      )
+      assert.equal(after.claims.filter((claim) => claim.ownerSession === 'unknown').length, 1)
+      assert.equal(after.claims.find((claim) => claim.ownerSession === 'unknown').issue, 61)
+      assert.equal(after.mutations.mvs_KNOWN, '2026-01-01T00:00:01.000Z')
+
+      // An unknown-session claim from a different cwd stays a separate claim.
+      const otherCwd = path.join(dir, 'other-workspace')
+      const other = claimIssue(62, {
+        cwd: otherCwd,
+        statePath,
+        fetch: (number) => childIssue({ number }),
+        stdout: writer(),
+        stderr: writer(),
+      })
+      assert.equal(other, 0)
+      const withOther = readState(statePath)
+      assert.equal(withOther.claims.length, 3)
+      assert.equal(withOther.claims.filter((claim) => claim.ownerSession === 'unknown').length, 2)
+      assert.equal(withOther.claims.filter((claim) => claim.ownerSession === 'mvs_KNOWN').length, 1)
+    })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('CLI entry checks resolve symlinked paths for issue.mjs, issue-guard.mjs, and check-issue-commits.mjs', () => {
+  const dir = tempDir('issue-workflow-entry-symlink-')
+  try {
+    const issueLink = path.join(dir, 'issue-link.mjs')
+    const guardLink = path.join(dir, 'guard-link.mjs')
+    const checkLink = path.join(dir, 'check-link.mjs')
+    symlinkSync(ISSUE_CLI, issueLink)
+    symlinkSync(GUARD_CLI, guardLink)
+    symlinkSync(CHECK_CLI, checkLink)
+    const env = { ...process.env, ISSUE_WORKFLOW_STATE: path.join(dir, 'state.json') }
+
+    const help = spawnSync(process.execPath, [issueLink, 'help'], { encoding: 'utf8', env })
+    assert.equal(help.status, 0)
+    assert.match(help.stdout, /Usage:/)
+
+    const status = spawnSync(process.execPath, [issueLink, 'status'], { encoding: 'utf8', env })
+    assert.equal(status.status, 0)
+    assert.match(status.stdout, /No active issue claim/)
+
+    const guard = spawnSync(process.execPath, [guardLink], {
+      encoding: 'utf8',
+      env,
+      input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'mvs_test', cwd: dir }),
+    })
+    assert.equal(guard.status, 0)
+    assert.match(guard.stdout, /工作流提醒/)
+
+    const checkHelp = spawnSync(process.execPath, [checkLink, '--help'], { encoding: 'utf8', env })
+    assert.equal(checkHelp.status, 0)
+    assert.match(checkHelp.stdout, /Usage:/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

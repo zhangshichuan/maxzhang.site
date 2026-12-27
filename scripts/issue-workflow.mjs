@@ -3,7 +3,7 @@
  * issue reference parsing, commit message validation, workflow state, and
  * classification of tool calls that could modify the repository.
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -392,14 +392,50 @@ function resolveToolPath(value, cwd) {
   return path.resolve(cwd || process.cwd(), expandHome(raw))
 }
 
+function canonicalPath(value, seen = new Set(), depth = 0) {
+  const absolute = path.resolve(String(value ?? ''))
+  const suffix = []
+  let current = absolute
+  while (true) {
+    try {
+      const resolved = realpathSync(current)
+      return suffix.length > 0 ? path.join(resolved, ...suffix.reverse()) : resolved
+    } catch {
+      if (depth < 20 && !seen.has(current)) {
+        try {
+          if (lstatSync(current).isSymbolicLink()) {
+            seen.add(current)
+            const target = path.resolve(path.dirname(current), readlinkSync(current))
+            const resolvedTarget = canonicalPath(target, seen, depth + 1)
+            return suffix.length > 0 ? path.join(resolvedTarget, ...suffix.reverse()) : resolvedTarget
+          }
+        } catch {
+          // Not a readable symlink; keep walking up to the parent directory.
+        }
+      }
+      const parent = path.dirname(current)
+      if (parent === current) return absolute
+      suffix.push(path.basename(current))
+      current = parent
+    }
+  }
+}
+
+function repositoryArea(absolutePath) {
+  const canonical = canonicalPath(absolutePath)
+  if (isInside(canonicalPath(REPO_SCRATCH_DIR), canonical)) return 'scratch'
+  if (isInside(canonicalPath(ROOT), canonical)) return 'repo'
+  return 'outside'
+}
+
 export function isInsideRepo(value, cwd = process.cwd()) {
   if (!value) return false
-  return isInside(ROOT, resolveToolPath(value, cwd))
+  return isInside(canonicalPath(ROOT), canonicalPath(resolveToolPath(value, cwd)))
 }
 
 export function isRepoScratch(value, cwd = process.cwd()) {
   if (!value) return false
-  return isInside(REPO_SCRATCH_DIR, resolveToolPath(value, cwd))
+  return isInside(canonicalPath(REPO_SCRATCH_DIR), canonicalPath(resolveToolPath(value, cwd)))
 }
 
 export function mentionsRepo(text) {
@@ -530,6 +566,8 @@ const GIT_SOURCE_SUBCOMMANDS = new Set([
   'rm',
   'mv',
 ])
+
+const GIT_OUTPUT_OPTION_SUBCOMMANDS = new Set(['diff', 'log', 'show'])
 
 const GIT_READ_ONLY_SUBCOMMANDS = new Set([
   'status',
@@ -1195,7 +1233,7 @@ function classifyGit(args) {
     return { mutation: 'source', reason: 'git config write' }
   }
   if (GIT_READ_ONLY_SUBCOMMANDS.has(sub)) {
-    if (gitHasOutputOption(rest)) {
+    if (GIT_OUTPUT_OPTION_SUBCOMMANDS.has(sub) && gitHasOutputOption(rest)) {
       return { mutation: 'source', reason: `git ${sub} --output writes a file` }
     }
     return { mutation: 'none', reason: `git ${sub} (read-only)` }
@@ -1375,6 +1413,31 @@ function resolveBashPath(raw, currentDir) {
 }
 
 /**
+ * Validate an `ISSUE_WORKFLOW_STATE=...` assignment. Explicit paths outside
+ * repository sources (repo tmp/, OS temp, session workspace) are allowed;
+ * repository paths outside tmp/ and dynamic values are source mutations.
+ */
+function classifyStateEnvAssignment(token, currentDir) {
+  const text = String(token ?? '')
+  const eq = text.indexOf('=')
+  if (eq <= 0) return null
+  if (text.slice(0, eq) !== 'ISSUE_WORKFLOW_STATE') return null
+  const raw = text.slice(eq + 1)
+  if (raw === '') return null
+  if (raw.includes('$') || raw.includes('`') || raw.includes('(') || raw.includes(')') || /\bmktemp\b/.test(raw)) {
+    return { mutation: 'source', reason: 'ISSUE_WORKFLOW_STATE must be an explicit non-dynamic path' }
+  }
+  const absolute = resolveBashPath(raw, currentDir)
+  if (repositoryArea(absolute) === 'repo') {
+    return {
+      mutation: 'source',
+      reason: `ISSUE_WORKFLOW_STATE cannot point inside repository sources (${raw})`,
+    }
+  }
+  return { mutation: 'none', reason: 'ISSUE_WORKFLOW_STATE points outside repository sources' }
+}
+
+/**
  * Pull output-redirection targets (`>`, `>>`, `>|`, `&>`) out of a shell
  * segment, skipping quoted text, here-documents, here-strings, input
  * redirections, and file-descriptor duplications such as `2>&1`.
@@ -1481,8 +1544,9 @@ function classifyRedirections(segment, currentDir) {
     if (!target || target.startsWith('&')) continue
     if (['/dev/null', '/dev/stdout', '/dev/stderr'].includes(target)) continue
     const absolute = resolveBashPath(target, currentDir)
-    if (isInside(REPO_SCRATCH_DIR, absolute)) continue
-    if (isInside(ROOT, absolute)) {
+    const area = repositoryArea(absolute)
+    if (area === 'scratch') continue
+    if (area === 'repo') {
       return { mutation: 'source', reason: `output redirection writes repository path ${target}` }
     }
     if (absolute.includes('$') || absolute.includes('`')) {
@@ -1558,8 +1622,9 @@ function classifyFileMutation(base, args, currentDir) {
   for (const target of targets) {
     if (!target) return { mutation: 'source', reason: `${base} target could not be determined` }
     const absolute = resolveBashPath(target, currentDir)
-    if (isInside(REPO_SCRATCH_DIR, absolute)) continue
-    if (isInside(ROOT, absolute)) {
+    const area = repositoryArea(absolute)
+    if (area === 'scratch') continue
+    if (area === 'repo') {
       return { mutation: 'source', reason: `${base} modifies repository path ${target}` }
     }
     if (absolute.includes('$') || absolute.includes('`')) {
@@ -1690,20 +1755,30 @@ function classifySnippet(rawSegment, depth = 0, currentDir = process.cwd()) {
 
   const tokens = tokenize(segment)
   let index = 0
-  while (index < tokens.length && isEnvAssignment(tokens[index])) index += 1
+  while (index < tokens.length && isEnvAssignment(tokens[index])) {
+    best = pickStronger(best, classifyStateEnvAssignment(tokens[index], currentDir))
+    index += 1
+  }
   while (index < tokens.length && WRAPPER_COMMANDS.has(tokens[index].toLowerCase())) {
     const wrapper = tokens[index].toLowerCase()
     if (wrapper === 'command' && (tokens[index + 1] === '-v' || tokens[index + 1] === '-V')) {
       return pickStronger(best, { mutation: 'none', reason: 'command -v' })
     }
     index += 1
-    while (index < tokens.length && isEnvAssignment(tokens[index])) index += 1
+    while (index < tokens.length && isEnvAssignment(tokens[index])) {
+      best = pickStronger(best, classifyStateEnvAssignment(tokens[index], currentDir))
+      index += 1
+    }
   }
   if (index >= tokens.length) return best
 
   const commandToken = tokens[index]
   const args = tokens.slice(index + 1)
   const base = baseName(commandToken)
+  if (base === 'export') {
+    for (const arg of args) best = pickStronger(best, classifyStateEnvAssignment(arg, currentDir))
+    return pickStronger(best, { mutation: 'none', reason: 'export sets shell variables only' })
+  }
   if (FILE_MUTATION_SPECS[base]) {
     return pickStronger(best, classifyFileMutation(base, args, currentDir))
   }
@@ -2197,12 +2272,33 @@ function destructuringIsSafe(content) {
   return true
 }
 
+/** Collect identifiers that alias a global object (`const g = globalThis`, ...). */
+function findGlobalObjectAliases(masked) {
+  const names = new Set(['globalThis', 'window', 'self', 'global'])
+  const pattern = /\b([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)\b/g
+  let changed = true
+  while (changed) {
+    changed = false
+    pattern.lastIndex = 0
+    let match = pattern.exec(masked)
+    while (match) {
+      if (names.has(match[2]) && !names.has(match[1])) {
+        names.add(match[1])
+        changed = true
+      }
+      match = pattern.exec(masked)
+    }
+  }
+  return names
+}
+
 /**
  * Find direct `tools.write|edit|bash(...)` (and exact-literal bracket) calls
  * and flag any other reference to those tool functions: destructuring that
  * includes them (or a rest/computed key), aliases such as `tools.write` or
- * `const w = tools`, optional chaining, computed bracket access, or bare
- * references. Destructuring only read-only tools stays safe.
+ * `const w = tools`, optional chaining, computed bracket access, global object
+ * access such as `globalThis.tools` / `globalThis['tools']` / `window.tools`,
+ * or bare references. Destructuring only read-only tools stays safe.
  */
 function analyzeToolReferences(program, masked) {
   const calls = []
@@ -2222,6 +2318,8 @@ function analyzeToolReferences(program, masked) {
     const prev = previousSignificantChar(masked, index)
     const isSpread = masked.slice(Math.max(0, index - 3), index) === '...'
     if (prev.char === '.' && !isSpread) {
+      // Any property access named tools (globalThis.tools, window.tools, g.tools) is indirect.
+      indirect = true
       advance()
       continue
     }
@@ -2291,6 +2389,22 @@ function analyzeToolReferences(program, masked) {
     }
     indirect = true
     advance()
+  }
+  const aliases = findGlobalObjectAliases(masked)
+  const escaped = [...aliases]
+    .sort((a, b) => b.length - a.length)
+    .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  if (escaped.length > 0) {
+    const globalPattern = new RegExp(`(^|[^\\w$])(${escaped.join('|')})(?![\\w$])`, 'g')
+    let globalMatch = globalPattern.exec(masked)
+    while (globalMatch) {
+      const start = globalMatch.index + globalMatch[1].length
+      const end = start + globalMatch[2].length
+      let cursor = skipWhitespace(masked, end)
+      if (masked[cursor] === '?' && masked[cursor + 1] === '.') cursor = skipWhitespace(masked, cursor + 2)
+      if (masked[cursor] === '[') indirect = true
+      globalMatch = globalPattern.exec(masked)
+    }
   }
   return { calls, indirect }
 }
@@ -2438,8 +2552,9 @@ export function classifyRunCode(program, cwd = process.cwd()) {
     const resolved = resolveValueExpression(expression, vars)
     if (resolved !== null) {
       const absolute = path.resolve(workDir, expandHome(resolved))
-      if (isInside(REPO_SCRATCH_DIR, absolute)) continue
-      if (isInside(ROOT, absolute)) {
+      const area = repositoryArea(absolute)
+      if (area === 'scratch') continue
+      if (area === 'repo') {
         related = true
         best = pickStronger(best, {
           mutation: 'source',
@@ -2498,10 +2613,11 @@ export function classifyToolInput(toolName, toolInput, cwd = process.cwd()) {
       return { related: false, mutation: 'none', reason: `${name} call without a path field` }
     }
     const absolute = path.resolve(workDir, expandHome(rawPath))
-    if (isInside(REPO_SCRATCH_DIR, absolute)) {
+    const area = repositoryArea(absolute)
+    if (area === 'scratch') {
       return { related: true, mutation: 'none', reason: `${name} inside repository tmp/ scratch` }
     }
-    if (isInside(ROOT, absolute)) {
+    if (area === 'repo') {
       return { related: true, mutation: 'source', reason: `${name} targets repository path ${rawPath}` }
     }
     return { related: false, mutation: 'none', reason: `${name} is outside the repository` }

@@ -13,7 +13,7 @@
  * than the commit's committer date.
  */
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -336,5 +336,16 @@ export function main(argv = process.argv.slice(2), io = {}) {
   return 1
 }
 
-const entry = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : ''
+function resolveEntryUrl(argv1) {
+  if (!argv1) return ''
+  let resolved = path.resolve(argv1)
+  try {
+    resolved = realpathSync(resolved)
+  } catch {
+    // Fall back to the lexical path when the entry path cannot be resolved.
+  }
+  return pathToFileURL(resolved).href
+}
+
+const entry = resolveEntryUrl(process.argv[1])
 if (import.meta.url === entry) process.exitCode = main()

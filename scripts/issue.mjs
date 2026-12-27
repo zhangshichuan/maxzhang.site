@@ -9,6 +9,7 @@
  *   node scripts/issue.mjs help
  */
 import { execFileSync } from 'node:child_process'
+import { realpathSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -142,6 +143,26 @@ export function checkIssue(number, options = {}) {
   return 0
 }
 
+function hasRealSessionId(value) {
+  if (value === undefined || value === null) return false
+  const text = String(value).trim()
+  return text !== '' && text !== 'unknown'
+}
+
+/**
+ * Claim upsert identity: replace an existing claim only when both sides share
+ * the same real session id, or both lack a real session id and share the cwd.
+ * The guard's cwd fallback for ownership checks is intentionally broader.
+ */
+function isClaimUpsertMatch(existing, { sessionId, cwd }) {
+  if (!existing || typeof existing !== 'object') return false
+  const nextId = hasRealSessionId(sessionId) ? String(sessionId).trim() : ''
+  const existingId = hasRealSessionId(existing.ownerSession) ? String(existing.ownerSession).trim() : ''
+  if (nextId || existingId) return Boolean(nextId && existingId && nextId === existingId)
+  if (!existing.ownerCwd || !cwd) return false
+  return path.resolve(String(cwd)) === path.resolve(String(existing.ownerCwd))
+}
+
 /** `claim <N> [--session <id>]`: validate, then replace the active claim atomically. */
 export function claimIssue(number, options = {}) {
   const fetch = options.fetch ?? fetchIssue
@@ -186,7 +207,7 @@ export function claimIssue(number, options = {}) {
     children: result.kind === 'parent' ? result.openChildren : [],
   }
   const current = readState(options.statePath)
-  const replaced = current.claims.filter((existing) => isOwnerSession(existing, { sessionId, cwd }))
+  const replaced = current.claims.filter((existing) => isClaimUpsertMatch(existing, { sessionId, cwd }))
   const kept = current.claims.filter((existing) => !replaced.includes(existing))
   const mutations = { ...(current.mutations ?? {}) }
   delete mutations[sessionId]
@@ -404,5 +425,16 @@ export function main(argv = process.argv.slice(2), io = {}) {
   return 1
 }
 
-const entry = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : ''
+function resolveEntryUrl(argv1) {
+  if (!argv1) return ''
+  let resolved = path.resolve(argv1)
+  try {
+    resolved = realpathSync(resolved)
+  } catch {
+    // Fall back to the lexical path when the entry path cannot be resolved.
+  }
+  return pathToFileURL(resolved).href
+}
+
+const entry = resolveEntryUrl(process.argv[1])
 if (import.meta.url === entry) process.exitCode = main()

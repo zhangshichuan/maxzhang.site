@@ -11,7 +11,7 @@
  * SubagentStart prints `hookSpecificOutput.additionalContext` JSON.
  */
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -300,7 +300,8 @@ export function evaluateStop(event = {}, options = {}) {
   if (!claim) return allow()
 
   const mutations = state.mutations ?? {}
-  const recordedMutation = Object.values(mutations).some((value) => Boolean(value))
+  // Nudge only when this session recorded its own repository mutation under its claim.
+  if (!mutations[sessionId]) return allow()
 
   let status = ''
   try {
@@ -313,8 +314,6 @@ export function evaluateStop(event = {}, options = {}) {
     .split('\n')
     .map((line) => line.trimEnd())
     .filter(Boolean)
-
-  if (dirty.length === 0 && !recordedMutation) return allow()
 
   const lines = [
     `issue #${claim.issue}「${claim.title ?? ''}」仍处于 claim 中（mode=${claim.mode}，session=${claim.ownerSession}），本轮对仓库的修改还没有收尾。`,
@@ -419,5 +418,16 @@ function main() {
   process.exitCode = result.exitCode ?? 0
 }
 
-const entry = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : ''
+function resolveEntryUrl(argv1) {
+  if (!argv1) return ''
+  let resolved = path.resolve(argv1)
+  try {
+    resolved = realpathSync(resolved)
+  } catch {
+    // Fall back to the lexical path when the entry path cannot be resolved.
+  }
+  return pathToFileURL(resolved).href
+}
+
+const entry = resolveEntryUrl(process.argv[1])
 if (import.meta.url === entry) main()
