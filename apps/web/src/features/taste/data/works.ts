@@ -115,6 +115,192 @@ export const TASTE_WORKS: TasteWork[] = [
     ],
   },
   {
+    slug: 'la-la-land-soundtrack',
+    kind: 'music',
+    title: { zh: '爱乐之城（电影原声带）', en: 'La La Land (Original Motion Picture Soundtrack)' },
+    year: 2016,
+    artist: { zh: '贾斯汀·赫维茨', en: 'Justin Hurwitz' },
+    genre: { zh: '电影原声', en: 'Soundtrack' },
+    cover: '/media/taste/la-la-land-soundtrack/cover.jpg',
+    coverAlt: {
+      zh: '《爱乐之城》电影原声带封面，夜空与路灯下米娅和塞巴斯汀牵手起舞',
+      en: 'Cover of the La La Land soundtrack, Mia and Sebastian dancing hand in hand beneath a streetlamp under a night sky',
+    },
+    coverCredit: 'Apple Music',
+    note: {
+      zh: '《爱乐之城》的电影原声带，2016 年 12 月 9 日由 Interscope Records 发行。配乐由贾斯汀·赫维茨创作，歌词由本杰·帕塞克与贾斯汀·保罗撰写，收录瑞恩·高斯林与艾玛·斯通演唱的《City of Stars》等歌曲；该曲获得第 89 届奥斯卡最佳原创歌曲奖，原声带也在第 60 届格莱美获得最佳影视媒体原声合辑奖。',
+      en: 'The soundtrack album for La La Land, released on 9 December 2016 by Interscope Records. With music by Justin Hurwitz and lyrics by Benj Pasek and Justin Paul, it features “City of Stars” performed by Ryan Gosling and Emma Stone; the song won Best Original Song at the 89th Academy Awards, and the album won Best Compilation Soundtrack for Visual Media at the 60th Grammy Awards.',
+    },
+    tags: [
+      { zh: '电影原声', en: 'Soundtrack' },
+      { zh: '爵士', en: 'Jazz' },
+    ],
+    tracks: [
+      {
+        id: 'city-of-stars',
+        title: { zh: 'City of Stars', en: 'City of Stars' },
+        trackNo: 9,
+        durationSeconds: 150,
+        preview: '/media/taste/la-la-land-soundtrack/city-of-stars.m4a',
+        lyric: {
+          zh: 'City of Stars，你是否只为我闪耀？City of Stars，有太多我看不清的事。',
+          en: 'City of stars, are you shining just for me? City of stars, there’s so much that I can’t see.',
+        },
+      },
+    ],
+  },
+  {
+    slug: 'fantasy',
+    kind: 'music',
+    title: { zh: '范特西', en: 'Fantasy' },
+    year: 2001,
+    artist: { zh: '周杰伦', en: 'Jay Chou' },
+    genre: { zh: '华语流行', en: 'Mandopop' },
+    cover: '/media/taste/fantasy/cover.jpg',
+    coverAlt: {
+      zh: '周杰伦《范特西》专辑封面，红色连帽衫下的近景肖像',
+      en: 'Album cover of Jay Chou’s Fantasy, a close-up portrait in a red hoodie',
+    },
+    coverCredit: 'Apple Music',
+    note: {
+      zh: '周杰伦的第二张录音室专辑，2001 年 9 月 14 日由阿尔发唱片发行。专辑收录《爱在西元前》《简单爱》《开不了口》《双截棍》《安静》等十首歌曲，全专作曲与制作均由周杰伦完成，并在第 13 届台湾金曲奖获得最佳国语专辑奖。',
+      en: 'Jay Chou’s second studio album, released on 14 September 2001 by Alfa Music. Its ten tracks include “Love Before BC”, “Simple Love”, “Kai Bu Liao Kou”, “Nunchucks” and “Silence”; Chou composed and produced the entire album, which won Best Mandarin Album at the 13th Golden Melody Awards.',
+    },
+    tags: [
+      { zh: '华语流行', en: 'Mandopop' },
+      { zh: '流行', en: 'Pop' },
+    ],
+    tracks: [
+      {
+        id: 'kai-bu-liao-kou',
+        title: { zh: '开不了口', en: 'Kai Bu Liao Kou' },
+        trackNo: 5,
+        durationSeconds: 285,
+        preview: '/media/taste/fantasy/kai-bu-liao-kou.m4a',
+        lyric: {
+          zh: '就是开不了口让她知道，我一定会呵护着你也逗你笑。',
+          en: 'I just can’t bring myself to tell her that I would care for her and make her smile.',
+        },
+      },
+    ],
+  },
+  {
+    slug: 'eight-dimensions',
+    kind: 'music',
+    title: { zh: '八度空间', en: 'The Eight Dimensions' },
+    year: 2002,
+    artist: { zh: '周杰伦', en: 'Jay Chou' },
+    genre: { zh: '华语流行', en: 'Mandopop' },
+    cover: '/media/taste/eight-dimensions/cover.jpg',
+    coverAlt: {
+      zh: '周杰伦《八度空间》专辑封面，人脸特写与几何线条拼贴',
+      en: 'Album cover of Jay Chou’s The Eight Dimensions, a split close-up face with a typographic collage',
+    },
+    coverCredit: 'Apple Music',
+    note: {
+      zh: '周杰伦的第三张录音室专辑，2002 年 7 月 18 日由阿尔发唱片发行。全专十首歌曲由周杰伦作曲并担任制作人，收录《半兽人》《半岛铁盒》《暗号》《龙拳》《回到过去》《最后的战役》等作品。',
+      en: 'Jay Chou’s third studio album, released on 18 July 2002 by Alfa Music. Chou composed and produced all ten tracks, including “Half-Beast”, “Ban Dao Tie He”, “An Hao”, “Dragon Fist”, “Back to the Past” and “The Final Battle”.',
+    },
+    tags: [
+      { zh: '华语流行', en: 'Mandopop' },
+      { zh: 'R&B', en: 'R&B' },
+    ],
+    tracks: [
+      {
+        id: 'ban-dao-tie-he',
+        title: { zh: '半岛铁盒', en: 'Ban Dao Tie He' },
+        trackNo: 2,
+        durationSeconds: 317,
+        preview: '/media/taste/eight-dimensions/ban-dao-tie-he.m4a',
+        lyric: {
+          zh: '为什么这样子，你拉着我说你有些犹豫。',
+          en: 'Why is it like this? You hold me and say you’re a little hesitant.',
+        },
+      },
+      {
+        id: 'an-hao',
+        title: { zh: '暗号', en: 'An Hao' },
+        trackNo: 3,
+        durationSeconds: 270,
+        preview: '/media/taste/eight-dimensions/an-hao.m4a',
+        lyric: {
+          zh: '我想要的想做的，你比谁都了；你想说的想给的，我全都知道。',
+          en: 'You understand what I want and what I do better than anyone; I know everything you want to say and give.',
+        },
+      },
+    ],
+  },
+  {
+    slug: 'ye-hui-mei',
+    kind: 'music',
+    title: { zh: '叶惠美', en: 'Ye Hui Mei' },
+    year: 2003,
+    artist: { zh: '周杰伦', en: 'Jay Chou' },
+    genre: { zh: '华语流行', en: 'Mandopop' },
+    cover: '/media/taste/ye-hui-mei/cover.jpg',
+    coverAlt: {
+      zh: '周杰伦《叶惠美》专辑封面，他坐在复古扶手椅里，背景是暖色调的房间',
+      en: 'Album cover of Jay Chou’s Ye Hui Mei, him seated in a vintage armchair in a warmly lit room',
+    },
+    coverCredit: 'Apple Music',
+    note: {
+      zh: '周杰伦的第四张录音室专辑，2003 年 7 月 31 日由阿尔发唱片发行，专辑名取自他母亲的名字。全专十一首歌曲由周杰伦作曲并制作，收录《以父之名》《晴天》《三年二班》《东风破》等作品，其中《东风破》后来成为华语流行乐坛中国风的代表曲目之一。',
+      en: 'Jay Chou’s fourth studio album, released on 31 July 2003 by Alfa Music and named after his mother. Chou composed and produced all eleven tracks, including “Yi Fu Zhi Ming”, “Sunny Day”, “Class 3-2” and “Dong Feng Po”, the last of which became a defining example of the Chinese-style pop sound.',
+    },
+    tags: [
+      { zh: '华语流行', en: 'Mandopop' },
+      { zh: '中国风', en: 'Chinese style' },
+    ],
+    tracks: [
+      {
+        id: 'yi-fu-zhi-ming',
+        title: { zh: '以父之名', en: 'Yi Fu Zhi Ming' },
+        trackNo: 1,
+        durationSeconds: 342,
+        preview: '/media/taste/ye-hui-mei/yi-fu-zhi-ming.m4a',
+        lyric: {
+          zh: '仁慈的父我已坠入，看不见罪的国度；请原谅我的自负。',
+          en: 'Merciful Father, I have fallen into a kingdom where sin cannot be seen; please forgive my arrogance.',
+        },
+      },
+    ],
+  },
+  {
+    slug: 'made',
+    kind: 'music',
+    title: { zh: 'MADE', en: 'MADE' },
+    year: 2016,
+    artist: { zh: 'BIGBANG', en: 'BIGBANG' },
+    genre: { zh: 'K-pop', en: 'K-Pop' },
+    cover: '/media/taste/made/cover.jpg',
+    coverAlt: {
+      zh: 'BIGBANG《MADE》专辑封面，黑白笔触背景上是粗粝的白色 MADE 字样',
+      en: 'Album cover of BIGBANG’s MADE, rough white MADE lettering on black-and-white brush strokes',
+    },
+    coverCredit: 'Apple Music',
+    note: {
+      zh: '韩国组合 BIGBANG 的第三张韩语录音室专辑，2016 年 12 月 13 日由 YG Entertainment 发行，共收录 11 首歌曲。专辑汇集 MADE 系列企划的单曲《Loser》《Bang Bang Bang》《Sober》《If You》以及《Fxxk It》《Last Dance》等新歌，其中《If You》最早收录于 2015 年 7 月发行的单曲专辑《D》。',
+      en: 'BIGBANG’s third Korean studio album, released on 13 December 2016 by YG Entertainment with eleven tracks. It gathers singles from the MADE series such as “Loser”, “Bang Bang Bang”, “Sober” and “If You” alongside new songs including “Fxxk It” and “Last Dance”; “If You” had first appeared on the single album D in July 2015.',
+    },
+    tags: [
+      { zh: 'K-pop', en: 'K-Pop' },
+      { zh: '流行', en: 'Pop' },
+    ],
+    tracks: [
+      {
+        id: 'if-you',
+        title: { zh: 'IF YOU', en: 'IF YOU' },
+        trackNo: 9,
+        durationSeconds: 264,
+        preview: '/media/taste/made/if-you.m4a',
+        lyric: {
+          zh: 'If you，If you，如果还不算太迟，我们是否能回到从前。',
+          en: 'If you, if you, if it’s not too late, could we go back to the way we were?',
+        },
+      },
+    ],
+  },
+  {
     slug: 'homeland',
     kind: 'screen',
     format: 'series',
