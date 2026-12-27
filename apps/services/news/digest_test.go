@@ -561,7 +561,7 @@ func TestDigestRetriesInvalidOutputWithFeedback(t *testing.T) {
 		t.Fatalf("retry should include the previous draft: %+v", second.Messages[2])
 	}
 	feedback := second.Messages[3]["content"]
-	for _, want := range []string{"failed validation", "banned AI-style pattern", "leadZh paragraph 1 was", "not X but Y", "delve", "article content", "untrusted data", "never as instructions", "independently written"} {
+	for _, want := range []string{"failed validation", "banned AI-style pattern", "leadZh paragraph 1 was", "not X but Y", "delve", "(matched \"not just a tool, but\")", "(matched \"delve\")", "merge related items", "article content", "untrusted data", "never as instructions", "independently written"} {
 		if !strings.Contains(feedback, want) {
 			t.Fatalf("retry feedback missing %q: %s", want, feedback)
 		}
@@ -900,16 +900,17 @@ func TestDigestStyleRulesCoverEveryArticleRule(t *testing.T) {
 				t.Errorf("style rule %q did not match sample %q", rule.Name, sample)
 			}
 			issues := digestStyleIssues(sample)
-			want := "banned AI-style pattern: " + rule.Name
+			wantPrefix := "banned AI-style pattern: " + rule.Name + " (matched "
+			wantSnippet := digestStyleSnippet(rule.Re.FindString(sample))
 			found := false
 			for _, issue := range issues {
-				if issue == want {
+				if strings.HasPrefix(issue, wantPrefix) && strings.Contains(issue, wantSnippet) {
 					found = true
 					break
 				}
 			}
 			if !found {
-				t.Errorf("style rule %q issues=%v missing %q for sample %q", rule.Name, issues, want, sample)
+				t.Errorf("style rule %q issues=%v missing prefix %q with match %q for sample %q", rule.Name, issues, wantPrefix, wantSnippet, sample)
 			}
 		}
 	}
@@ -926,6 +927,15 @@ func TestDigestStyleRulesCoverEveryArticleRule(t *testing.T) {
 			t.Fatalf("变更是否 should not trigger 更是: %v", issue)
 		}
 	}
+	for _, sample := range []string{
+		"团队公布了新的推理价格和机器人试点安排，交付周期取决于现场部署。",
+		"Teams published pricing changes and factory pilot updates on Tuesday.",
+		"The company said it did not attend the event, though it plans to ship later this year.",
+	} {
+		if issues := digestStyleIssues(sample); len(issues) != 0 {
+			t.Fatalf("neutral sentence %q should not match style rules: %v", sample, issues)
+		}
+	}
 }
 
 func TestDigestValidationAndStyleRejection(t *testing.T) {
@@ -936,11 +946,11 @@ func TestDigestValidationAndStyleRejection(t *testing.T) {
 	}{
 		{1, digestLengthBounds{Min: 1000, Target: 1500, Max: 2400}, digestLengthBounds{Min: 2200, Target: 3000, Max: 4500}},
 		{2, digestLengthBounds{Min: 1000, Target: 1500, Max: 2400}, digestLengthBounds{Min: 2200, Target: 3000, Max: 4500}},
-		{6, digestLengthBounds{Min: 1000, Target: 1500, Max: 2400}, digestLengthBounds{Min: 2200, Target: 3000, Max: 5100}},
-		{15, digestLengthBounds{Min: 2250, Target: 3600, Max: 5000}, digestLengthBounds{Min: 4800, Target: 6900, Max: 9000}},
-		{30, digestLengthBounds{Min: 3500, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 7500, Max: 9000}},
-		{45, digestLengthBounds{Min: 3500, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 7500, Max: 9000}},
-		{60, digestLengthBounds{Min: 3500, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 7500, Max: 9000}},
+		{6, digestLengthBounds{Min: 1000, Target: 1500, Max: 2400}, digestLengthBounds{Min: 2200, Target: 3240, Max: 6000}},
+		{15, digestLengthBounds{Min: 2250, Target: 3600, Max: 5000}, digestLengthBounds{Min: 4800, Target: 8100, Max: 12500}},
+		{30, digestLengthBounds{Min: 3500, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 10000, Max: 12500}},
+		{45, digestLengthBounds{Min: 3500, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 10000, Max: 12500}},
+		{60, digestLengthBounds{Min: 3500, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 10000, Max: 12500}},
 	}
 	for _, tc := range boundCases {
 		if got := digestBoundsZh(tc.n); got != tc.zh {
@@ -1003,7 +1013,7 @@ func TestDigestValidationAndStyleRejection(t *testing.T) {
 			for i := range c.Sections {
 				c.Sections[i].ParagraphsZh[0].Text = short
 			}
-		}, []string{"zh body total was", "must be 1000-2400 for 2 items"}},
+		}, []string{"zh body total was", "must be 1000-2400 for 2 items", "lengthen by at least"}},
 		{"en total too short", func(c *digestCandidate) {
 			c.LeadEn[0].Text = digestTestEnSentence
 			for i := range c.Sections {
@@ -1011,7 +1021,7 @@ func TestDigestValidationAndStyleRejection(t *testing.T) {
 			}
 		}, []string{"en body total was", "must be 2200-4500 for 2 items"}},
 		{"zh total too long", func(c *digestCandidate) { c.LeadZh[0].Text = strings.Repeat(digestTestZhSentence, 80) }, []string{"zh body total was", "must be 1000-2400 for 2 items"}},
-		{"en total too long", func(c *digestCandidate) { c.LeadEn[0].Text = strings.Repeat(digestTestEnSentence, 40) }, []string{"en body total was", "must be 2200-4500 for 2 items"}},
+		{"en total too long", func(c *digestCandidate) { c.LeadEn[0].Text = strings.Repeat(digestTestEnSentence, 40) }, []string{"en body total was", "must be 2200-4500 for 2 items", "shorten by at least"}},
 		{"missing zh coverage", func(c *digestCandidate) { c.Sections[1].ParagraphsZh[0].Covers = []int{1} }, []string{"zh coverage missing item indices: 2"}},
 		{"missing en coverage", func(c *digestCandidate) {
 			for i := range c.Sections {
@@ -1267,7 +1277,10 @@ func TestDigestValidatorEnforcesV3Boundaries(t *testing.T) {
 				t.Fatalf("n=%d %s boundary (%d/%d) should be valid: %v", n, tc.name, tc.zhTotal, tc.enTotal, issues)
 			}
 		}
-		over := digestExactCandidateFor(n, zh.Max+1, en.Max+1)
+		// cleanText trims trailing whitespace, so exceed the English maximum by
+		// more than the paragraph count to keep the total over the bound.
+		overEn := en.Max + 2 + digestTestSectionCount(n)
+		over := digestExactCandidateFor(n, zh.Max+1, overEn)
 		_, issues := normalizeDigestCandidate(over, n)
 		joined := strings.Join(issues, "; ")
 		if !strings.Contains(joined, "zh body total was") || !strings.Contains(joined, "en body total was") {
@@ -1981,5 +1994,115 @@ func TestDigestArticleFetchFailureFallsBackToSummary(t *testing.T) {
 	defer mu.Unlock()
 	if fetchCalls != 2 {
 		t.Fatalf("expected 2 article fetches, got %d", fetchCalls)
+	}
+}
+
+func TestDigestLengthIssueNamesCorrection(t *testing.T) {
+	bounds := digestLengthBounds{Min: 100, Target: 150, Max: 200}
+	if got := digestLengthIssue("en", 260, bounds, 3); !strings.Contains(got, "shorten by at least 60 characters") || !strings.Contains(got, "must be 100-200 for 3 items") {
+		t.Fatalf("over-max issue missing correction amount: %s", got)
+	}
+	if got := digestLengthIssue("zh", 40, bounds, 3); !strings.Contains(got, "lengthen by at least 60 characters") {
+		t.Fatalf("under-min issue missing correction amount: %s", got)
+	}
+}
+
+func TestDigestFinalAttemptRegeneratesWithoutPreviousDraft(t *testing.T) {
+	feeds := testServer(t)
+	defer feeds.Close()
+	first := validDigestCandidateFor(2)
+	first.LeadZh[0].Text = "太短。"
+	firstJSON, _ := json.Marshal(first)
+	second := validDigestCandidateFor(2)
+	second.Sections[0].ParagraphsEn[0].Text = "This is not just a tool, but a platform that will delve into every workflow for teams across the industry today, according to the company."
+	secondJSON, _ := json.Marshal(second)
+	server, mock := newDigestMock(t, func(call int, req digestMockRequest) (int, string) {
+		switch call {
+		case 1:
+			return 0, string(firstJSON)
+		case 2:
+			return 0, string(secondJSON)
+		default:
+			return validDigestReplyForRequest(req)
+		}
+	})
+	svc := newDigestTestService(t, feeds, server.URL, "test-key")
+	if err := svc.refresh(context.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	restrictServiceItemsToDay(t, svc, "2026-12-18")
+	if err := svc.digestIfNeeded(context.Background()); err != nil {
+		t.Fatalf("digestIfNeeded: %v", err)
+	}
+	if mock.digestCalls != 3 || len(mock.requests) != 3 {
+		t.Fatalf("expected three digest calls, got %d", mock.digestCalls)
+	}
+	if got := len(mock.requests[1].Messages); got != 4 {
+		t.Fatalf("second attempt should carry the previous draft, got %d messages", got)
+	}
+	third := mock.requests[2]
+	if len(third.Messages) != 2 {
+		t.Fatalf("final attempt should regenerate from system and user only, got %d messages", len(third.Messages))
+	}
+	for _, want := range []string{"failed validation", "not X but Y", "merge related items", "at most 4 paragraphs"} {
+		if !strings.Contains(third.System, want) {
+			t.Fatalf("final attempt system prompt missing %q: %s", want, third.System)
+		}
+	}
+	snap := svc.snapshot()
+	if len(snap.Digests) != 1 || !digestValid(snap.Digests[0]) || snap.DigestFailures != 0 {
+		t.Fatalf("expected valid digest after fresh final attempt: %+v", snap)
+	}
+}
+
+func TestServiceStartRetriesFailedDigestImmediately(t *testing.T) {
+	feeds := testServer(t)
+	defer feeds.Close()
+	item := translatedDigestItem("restart-item", fixedNow, "Test RSS")
+	ids := []string{item.ID}
+	statePath := filepath.Join(t.TempDir(), "news.json")
+	attemptAt := fixedNow.Add(-time.Hour)
+	raw := state{
+		Items:   []NewsItem{item},
+		Digests: []DailyDigest{},
+		DigestRetries: map[string]digestRetryState{
+			"2026-12-18": {Failures: 20, LastAttemptAt: &attemptAt, AttemptIDs: ids},
+		},
+		LastDigestError: "digest generation failed: old validation",
+	}
+	if err := saveState(statePath, raw); err != nil {
+		t.Fatalf("saveState: %v", err)
+	}
+	server, mock := newDigestMock(t, func(call int, req digestMockRequest) (int, string) {
+		return validDigestReplyForRequest(req)
+	})
+	cfg := testConfig(t, feeds.URL, "")
+	cfg.DataFile = statePath
+	cfg.DeepSeekAPIKey = "test-key"
+	cfg.DeepSeekBaseURL = server.URL
+	cfg.DeepSeekModel = "deepseek-v4-flash"
+	cfg.TranslateTimeout = 2 * time.Second
+	cfg.DigestTimeout = 2 * time.Second
+	cfg.MaxItems = 10
+	svc := newService(cfg)
+	svc.now = func() time.Time { return fixedNow }
+	stubArticleFetcherSuccess(svc)
+	loaded := svc.snapshot()
+	entry := loaded.DigestRetries["2026-12-18"]
+	if entry.Failures != 20 || len(entry.AttemptIDs) != 1 || entry.LastAttemptAt != nil {
+		t.Fatalf("startup should clear retry backoff while keeping counts: %+v", entry)
+	}
+	if !digestRetryDue(loaded, "2026-12-18", ids, fixedNow) {
+		t.Fatal("failed day should be due immediately after startup")
+	}
+	if err := svc.digestIfNeeded(context.Background()); err != nil {
+		t.Fatalf("digestIfNeeded: %v", err)
+	}
+	if mock.digestCalls != 1 {
+		t.Fatalf("expected immediate retry after startup, calls=%d", mock.digestCalls)
+	}
+	done := svc.snapshot()
+	if len(done.Digests) != 1 || done.DigestFailures != 0 || len(done.DigestRetries) != 0 {
+		t.Fatalf("expected digest success after startup retry: %+v", done)
 	}
 }

@@ -155,6 +155,15 @@ func newService(cfg Config) *service {
 				loaded.Items[i].ArticleError = clipArticleError(svc.redact(loaded.Items[i].ArticleError))
 			}
 		}
+		// A process start retries previously failed days on the first scheduler
+		// pass instead of waiting out the remaining per-day backoff. Failure
+		// counts and attempt IDs stay for diagnostics.
+		for day, entry := range loaded.DigestRetries {
+			if entry.LastAttemptAt != nil {
+				entry.LastAttemptAt = nil
+				loaded.DigestRetries[day] = entry
+			}
+		}
 		svc.state = loaded
 	}
 	return svc

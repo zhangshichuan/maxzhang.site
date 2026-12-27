@@ -107,16 +107,18 @@ those rules and adds rules specific to the brief; see Section 6.
 - **Length** scales with the number of items `n` in the day. Total length counts
   all lead and section paragraphs in that language:
 
-  | Bound   | Chinese (characters)          | English (characters)          |
-  | ------- | ----------------------------- | ----------------------------- |
-  | Minimum | max(1000, min(3500, 150 × n)) | max(2200, min(6500, 320 × n)) |
-  | Target  | max(1500, min(4200, 240 × n)) | max(3000, min(7500, 460 × n)) |
-  | Maximum | max(2400, min(5000, 400 × n)) | max(4500, min(9000, 850 × n)) |
+  | Bound   | Chinese (characters)          | English (characters)            |
+  | ------- | ----------------------------- | ------------------------------- |
+  | Minimum | max(1000, min(3500, 150 × n)) | max(2200, min(6500, 320 × n))   |
+  | Target  | max(1500, min(4200, 240 × n)) | max(3000, min(10000, 540 × n))  |
+  | Maximum | max(2400, min(5000, 400 × n)) | max(4500, min(12500, 1000 × n)) |
 
   Examples (with targets in parentheses): 2 items allow 1000–2400 Chinese /
   2200–4500 English characters (1500 / 3000); 15 items allow 2250–5000 Chinese /
-  4800–9000 English characters (3600 / 6900); 30 items allow 3500–5000 Chinese /
-  6500–9000 English characters (4200 / 7500).
+  4800–12500 English characters (3600 / 8100); 30 items allow 3500–5000 Chinese /
+  6500–12500 English characters (4200 / 10000). English bounds are wider because
+  the same reporting takes more characters in English prose, so a full 30–40
+  item day typically lands near 10,000 English characters.
 
 - Briefs aim near the target and must read as full reports with concrete
   specifics rather than summary rewrites. Output is capped at 8192 tokens per
@@ -166,8 +168,11 @@ those rules and adds rules specific to the brief; see Section 6.
   `furthermore`, `notably`, `in conclusion`, `in summary`, `ultimately`,
   `it's worth noting`, `paradigm shift`, `testament to`.
 - Validation checks all of the above on the headline, lead, headings, and body
-  of both editions. On failure the model retries with the concrete issue list
-  and its previous draft, up to three attempts; invalid drafts are never saved.
+  of both editions. Body-total issues state how many characters to cut or add;
+  style issues quote the matched word or phrase. The first retry carries the
+  concrete issue list and the previous draft; if that draft is also invalid,
+  the final attempt regenerates from the system prompt and issue list without
+  the previous draft. Invalid drafts are never saved.
 - Keep the lists aligned: when `scripts/check-ai-style.mjs` or
   `docs/article-style-guide.md` changes, update the prompt and
   `digestStyleRules` in `apps/services/news/digest.go`, the tests, and this
@@ -256,10 +261,12 @@ The server stores and returns `version: 2`:
 - When a day's item set changes, its brief is regenerated and replaces the
   previous one. Storage keeps at most the newest seven dates.
 - Failures retry with 15-minute exponential backoff capped at 6 hours per day,
-  up to three attempts per run. A previously valid brief stays visible until a
-  replacement succeeds. A single article fetch failure never blocks a day's
-  brief. Without `DEEPSEEK_API_KEY`, no brief is generated and the feed keeps
-  working.
+  up to three attempts per run. Starting the service clears the per-day backoff
+  timestamps so previously failed days retry on the first scheduler pass, while
+  failure counts and attempt IDs stay for diagnostics. A previously valid brief
+  stays visible until a replacement succeeds. A single article fetch failure
+  never blocks a day's brief. Without `DEEPSEEK_API_KEY`, no brief is generated
+  and the feed keeps working.
 - Production refreshes feeds every 6 hours (`NEWS_REFRESH_HOURS`, default 24
   in the process) and scales the refresh timeout with feed count; a changed
   feed registry refreshes on the next pass; the digest timeout defaults to 300
@@ -276,10 +283,11 @@ The server stores and returns `version: 2`:
       fallback, and never returned by `/api/news`.
 - [ ] Prompt items include `content` within the per-item rune budget and treat
       every item field as untrusted data.
-- [ ] Go tests cover coverage indices, the scaled length bounds, structure and
-      paragraph limits, every AI-style rule, truncation rejection, newest-first
-      multi-day backfill, pruning to seven, per-day backoff, article
-      fetch/extraction, and feed filtering.
+- [ ] Go tests cover coverage indices, the scaled length bounds, correction
+      hints, structure and paragraph limits, every AI-style rule with matched
+      snippets, fresh final attempts, truncation rejection, newest-first
+      multi-day backfill, pruning to seven, per-day and startup backoff,
+      article fetch/extraction, and feed filtering.
 - [ ] Web tests cover version 2 normalization and SSR for lead, sections,
       sources, and date switching; version 1 payloads are ignored; the footer
       renders no AI disclaimer note.
