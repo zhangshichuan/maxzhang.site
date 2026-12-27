@@ -4,7 +4,7 @@ about: A scoped, verifiable child issue in the issue-first workflow
 labels: enhancement
 ---
 
-Before running `node scripts/issue.mjs check <N>`, replace every placeholder with real content: `## Context`, `## Scope` (`In:`, `Out:`, `Write set:`), `## Acceptance criteria` (at least one `- [ ]` checkbox), and `## Verification` (at least one `- [ ]` checkbox) are required; `## Dependencies` is optional.
+Read the workflow contract in [docs/issue-workflow.md](../../docs/issue-workflow.md) first. Before running `node scripts/issue.mjs check <N>`, replace every placeholder with real content: `## Context`, `## Scope` (`In:`, `Out:`, `Write set:`), `## Acceptance criteria` (at least one `- [ ]` checkbox), and `## Verification` (at least one `- [ ]` checkbox) are required; `## Dependencies` is optional.
 
 ## Context
 
