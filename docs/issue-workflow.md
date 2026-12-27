@@ -316,7 +316,7 @@ overwrite each other.
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `node scripts/issue.mjs check <N>`   | Lints issue `<N>`'s body. A parent needs `## Original request` (at least 40 characters), `## Goal`, `## Non-goals`, `## Acceptance criteria` (at least one `- [ ]`), and `## Child issues` (at least one `#<number>`). A child needs `## Context`, `## Scope` (containing `In:`, `Out:`, and `Write set:`), `## Acceptance criteria` (at least one `- [ ]`), and `## Verification` (at least one `- [ ]`). Exits non-zero and lists the missing requirements on failure.                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `node scripts/issue.mjs claim <N>`   | Refuses closed issues and runs `check <N>`. For a parent, requires at least one real linked GitHub sub-issue, validates every open child with the child rules, and sets mode `orchestrated` when there are two or more open linked children, otherwise `solo`. A standalone issue or a child claimed directly is `solo`. Upserts only the calling session's claim, replacing that session's previous claim and keeping other sessions' claims. Writes state atomically on success; on failure exits non-zero with actionable messages and leaves state untouched. Session id comes from `--session <id>`, then `MINIMAX_SESSION_ID`, then `PWD`/`OLDPWD` matching `/sessions/<mvs_id>/workspace`. `ownerCwd` is stored as the session workspace `/Users/max/.minimax/sessions/<mvs_id>/workspace` when the session id was auto-detected, otherwise the current directory. |
-| `node scripts/issue.mjs release [N]` | Releases the calling session's claim, or the claim matching `<N>` when given; other sessions' claims are kept. With no argument it releases the caller's own claim.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `node scripts/issue.mjs release [N]` | With no argument, releases only the calling session's own claim using strict session identity: the same real session id, or both sides lack a real session id and the cwd matches. An unknown-session caller never releases a known-session claim at the same cwd. With `<N>`, releases the claim matching `<N>`. Other sessions' claims are kept.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `node scripts/issue.mjs status`      | Lists all active claims (issue, parent, mode, owner session, owner cwd, children, timestamps) plus a working-tree summary, or says there is no active claim.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `node scripts/issue.mjs help`        | Prints usage.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 
@@ -381,13 +381,19 @@ PreToolUse classification details:
   segments, and command substitution `$(...)` plus process substitution `<(...)`
   are inspected recursively, so a hidden mutating command inside either is
   classified as a mutation.
-- `run_code` (PTC) is inspected for `tools.write` / `tools.edit` path arguments
-  and `tools.bash` command strings. Direct `tools.write(...)`, `tools.edit(...)`,
-  and `tools.bash(...)` calls and safe read-only destructuring of `tools` are
-  recognized; any non-direct access to the tools object — `globalThis.tools.*`,
-  `globalThis['tools']`, `window`/`self` tools access, bracket or computed
-  access, or aliases — is treated as an unresolved mutation, as are unresolved
-  write paths and unparseable bash commands that reference the repository.
+- `run_code` (PTC) that is repository-related is inspected for `tools.write` /
+  `tools.edit` path arguments and `tools.bash` command strings. Direct
+  `tools.write(...)`, `tools.edit(...)`, and `tools.bash(...)` calls and safe
+  read-only destructuring of `tools` are recognized. Any non-direct access to
+  the tools object — `globalThis.tools.*`, `globalThis['tools']`,
+  `window`/`self` tools access, bracket or computed access, or aliases — is
+  treated as an unresolved mutation, as are unresolved write paths and
+  unparseable bash commands that reference the repository. Reflection and
+  dynamic-global access in repository-related `run_code` — `eval`, `Function`,
+  `Reflect`, `globalThis`/`window`/`self`/`global`, property descriptors such
+  as `getOwnPropertyDescriptor`, `getPrototypeOf`, `constructor`, `__proto__`,
+  and dynamic `import(` or `require(` — is conservatively treated as a source
+  mutation; mild fail-closed false positives are accepted.
 - `node --test` counts as verification only with at least one explicit non-flag
   argument, and every such argument must be a repo test file: a path ending in
   `.test.mjs`, `.test.js`, or `.test.ts`, with no `tmp/` segment, no `..`, and
@@ -420,6 +426,11 @@ PreToolUse classification details:
   before the `tmp/` scratch versus repository-path decision for writes, edits,
   bash mutations, and redirection targets. A symlink under `tmp/` that points
   into the repository is therefore treated as a repository mutation.
+- Hard links are treated as repository mutations: `ln` without `-s` and `cp -l`
+  or `cp --link` touching repository files are source mutations, and an existing
+  `tmp/` target with multiple hard links (`nlink > 1`) is treated as a
+  repository path in write, edit, and redirection classification. Symlinks
+  remain canonicalized and allowed, as do legitimate `tmp/` writes.
 - `ISSUE_WORKFLOW_STATE` (the workflow CLI's state-file override) is allowed
   only as an explicit path under `tmp/` or outside the repository. An override
   that resolves inside the repository outside `tmp/`, or whose value is dynamic
