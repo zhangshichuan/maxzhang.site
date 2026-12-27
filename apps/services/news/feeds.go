@@ -19,11 +19,12 @@ import (
 )
 
 const (
-	maxFeedBytes    = 2 << 20
-	maxItemsPerFeed = 40
-	maxTitleRunes   = 160
-	maxSummaryRunes = 220
-	newsUserAgent   = "maxzhang-news/1.0 (+https://maxzhang.site)"
+	maxFeedBytes         = 2 << 20
+	maxItemsPerFeed      = 40
+	maxTitleRunes        = 160
+	maxSummaryRunes      = 220
+	feedFetchConcurrency = 4
+	newsUserAgent        = "maxzhang-news/1.0 (+https://maxzhang.site)"
 )
 
 // Feed 描述一个公开 RSS/Atom 资讯源。
@@ -32,6 +33,8 @@ type Feed struct {
 	Name     string
 	URL      string
 	Language string
+	// RequireTopic 为 true 时只保留标题或摘要命中 AI 主题的条目，适合综合类资讯源。
+	RequireTopic bool
 }
 
 // defaultFeeds 只收录经过验证、无需鉴权的公开 RSS/Atom 源。
@@ -47,6 +50,28 @@ var defaultFeeds = []Feed{
 	{ID: "techcrunch-robotics", Name: "TechCrunch Robotics", URL: "https://techcrunch.com/category/robotics/feed/", Language: "en"},
 	{ID: "ieee-robotics", Name: "IEEE Spectrum Robotics", URL: "https://spectrum.ieee.org/feeds/topic/robotics.rss", Language: "en"},
 	{ID: "qbitai", Name: "量子位", URL: "https://www.qbitai.com/feed", Language: "zh"},
+
+	// AI 从业者、研究者与产品/设计写作者。
+	{ID: "simonwillison", Name: "Simon Willison", URL: "https://simonwillison.net/atom/everything/", Language: "en"},
+	{ID: "karpathy", Name: "Karpathy", URL: "https://karpathy.bearblog.dev/feed/", Language: "en"},
+	{ID: "latent-space", Name: "Latent Space", URL: "https://www.latent.space/feed", Language: "en"},
+	{ID: "one-useful-thing", Name: "One Useful Thing", URL: "https://www.oneusefulthing.org/feed", Language: "en"},
+	{ID: "import-ai", Name: "Import AI", URL: "https://importai.substack.com/feed", Language: "en"},
+	{ID: "interconnects", Name: "Interconnects", URL: "https://www.interconnects.ai/feed", Language: "en"},
+	{ID: "understanding-ai", Name: "Understanding AI", URL: "https://www.understandingai.org/feed", Language: "en"},
+	{ID: "baoyu", Name: "宝玉的分享", URL: "https://baoyu.io/feed.xml", Language: "zh"},
+
+	// 产品、设计与科技内幕：综合类源启用 AI 主题过滤。
+	{ID: "lennys-newsletter", Name: "Lenny's Newsletter", URL: "https://www.lennysnewsletter.com/feed", Language: "en", RequireTopic: true},
+	{ID: "platformer", Name: "Platformer", URL: "https://www.platformer.news/feed", Language: "en", RequireTopic: true},
+	{ID: "big-technology", Name: "Big Technology", URL: "https://www.bigtechnology.com/feed", Language: "en", RequireTopic: true},
+	{ID: "404-media", Name: "404 Media", URL: "https://www.404media.co/rss/", Language: "en", RequireTopic: true},
+	{ID: "techmeme", Name: "Techmeme", URL: "https://www.techmeme.com/feed.xml", Language: "en", RequireTopic: true},
+	{ID: "the-decoder", Name: "The Decoder", URL: "https://the-decoder.com/feed/", Language: "en"},
+	{ID: "wired-ai", Name: "Wired AI", URL: "https://www.wired.com/feed/tag/ai/latest/rss", Language: "en"},
+	{ID: "hacker-news-ai", Name: "Hacker News AI", URL: "https://hnrss.org/newest?q=AI", Language: "en"},
+	{ID: "sspai", Name: "少数派", URL: "https://sspai.com/feed", Language: "zh", RequireTopic: true},
+	{ID: "ifanr", Name: "爱范儿", URL: "https://www.ifanr.com/feed", Language: "zh", RequireTopic: true},
 }
 
 type feedLink struct {
@@ -103,6 +128,7 @@ func fetchFeed(ctx context.Context, client *http.Client, feed Feed, now time.Tim
 
 	items := make([]NewsItem, 0, len(raws))
 	seen := make(map[string]bool, len(raws))
+	filteredOut := 0
 	for _, raw := range raws {
 		title := cleanText(raw.Title, maxTitleRunes)
 		if title == "" {
@@ -126,6 +152,10 @@ func fetchFeed(ctx context.Context, client *http.Client, feed Feed, now time.Tim
 		}
 		seen[id] = true
 		summary := cleanText(firstNonEmpty(raw.Description, raw.Summary, raw.Content), maxSummaryRunes)
+		if feed.RequireTopic && !matchesNewsTopic(title+" "+summary) {
+			filteredOut++
+			continue
+		}
 		items = append(items, NewsItem{
 			ID:          id,
 			Title:       title,
@@ -139,6 +169,10 @@ func fetchFeed(ctx context.Context, client *http.Client, feed Feed, now time.Tim
 		})
 	}
 	if len(items) == 0 {
+		// 综合类源当天没有命中 AI 主题的条目属于正常情况，不记为抓取失败。
+		if filteredOut > 0 {
+			return nil, nil
+		}
 		return nil, errors.New("no usable items")
 	}
 	return items, nil
@@ -527,6 +561,32 @@ var categoryKeywords = map[string][]newsKeyword{
 }
 
 var categoryOrder = []string{"embodied", "models", "tools", "industry"}
+
+// topicKeywords 用于综合类资讯源的 AI 主题过滤；英文短词按整词边界匹配，
+// 避免 "ai" 误命中 "said"、"email" 等单词。
+var topicKeywords = []string{
+	"ai", "agi", "artificial intelligence", "machine learning", "deep learning", "neural",
+	"llm", "llms", "gpt", "gpts", "openai", "anthropic", "claude", "gemini", "deepseek",
+	"qwen", "llama", "mistral", "copilot", "grok", "agent", "agents", "agentic",
+	"robot", "robots", "robotics", "humanoid", "humanoids", "nvidia", "gpu", "gpus",
+	"chip", "chips", "model", "models", "startup", "startups", "transformer", "transformers",
+	"chatbot", "chatbots", "generative", "inference", "fine-tuning", "multimodal",
+	"人工智能", "生成式", "大模型", "模型", "机器学习", "深度学习", "神经网络",
+	"智能体", "机器人", "具身", "算力", "芯片", "英伟达", "多模态", "自动驾驶",
+}
+
+func matchesNewsTopic(text string) bool {
+	text = strings.ToLower(text)
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	for _, keyword := range topicKeywords {
+		if countKeyword(text, keyword) > 0 {
+			return true
+		}
+	}
+	return false
+}
 
 func classifyNews(title, summary string) string {
 	text := strings.ToLower(title + " " + summary)

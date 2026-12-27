@@ -71,8 +71,13 @@ func translationRetryInterval(failures int) time.Duration {
 	return delay
 }
 
+// refreshTimeout 覆盖全部源抓取波次，以及开启翻译时的翻译耗时。
 func (s *service) refreshTimeout() time.Duration {
-	timeout := s.cfg.FetchTimeout + 5*time.Second
+	waves := (len(s.cfg.Feeds) + feedFetchConcurrency - 1) / feedFetchConcurrency
+	if waves < 1 {
+		waves = 1
+	}
+	timeout := time.Duration(waves)*s.cfg.FetchTimeout + 5*time.Second
 	if s.translationEnabled() {
 		timeout += s.translationTimeout()
 	}

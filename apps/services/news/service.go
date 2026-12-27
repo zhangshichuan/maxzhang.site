@@ -186,7 +186,7 @@ func (s *service) refreshLocked(ctx context.Context) error {
 	attempt := s.now().UTC()
 	feeds := s.cfg.Feeds
 	outcomes := make(chan fetchOutcome, len(feeds))
-	semaphore := make(chan struct{}, 4)
+	semaphore := make(chan struct{}, feedFetchConcurrency)
 	var wg sync.WaitGroup
 	for _, feed := range feeds {
 		wg.Add(1)
