@@ -1458,7 +1458,60 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '友谊', en: 'Friendship' },
       { zh: '音乐', en: 'Music' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'ivan-labanda',
+        name: { zh: '伊万·拉班达', en: 'Ivan Labanda' },
+        latinName: 'Ivan Labanda',
+        role: 'Dog / Robot / Various',
+        photos: [
+          {
+            src: '/media/taste/robot-dreams/ivan-labanda-1.jpg',
+            alt: { zh: '伊万·拉班达', en: 'Ivan Labanda' },
+            credit: 'TMDB',
+          },
+        ],
+      },
+      {
+        id: 'tito-trifol',
+        name: { zh: '阿尔伯特·特里佛·塞加拉', en: 'Tito Trifol' },
+        latinName: 'Tito Trifol',
+        role: 'Various',
+        photos: [
+          {
+            src: '/media/taste/robot-dreams/tito-trifol-1.jpg',
+            alt: { zh: '阿尔伯特·特里佛·塞加拉', en: 'Tito Trifol' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'rafa-calvo',
+        name: { zh: '拉法·卡尔沃', en: 'Rafa Calvo' },
+        latinName: 'Rafa Calvo',
+        role: 'Various',
+        photos: [
+          {
+            src: '/media/taste/robot-dreams/rafa-calvo-1.jpg',
+            alt: { zh: '拉法·卡尔沃', en: 'Rafa Calvo' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'jose-garcia-tos',
+        name: { zh: '何塞·加西亚·托斯', en: 'José García Tos' },
+        latinName: 'José García Tos',
+        role: 'Various',
+        photos: [
+          {
+            src: '/media/taste/robot-dreams/jose-garcia-tos-1.jpg',
+            alt: { zh: '何塞·加西亚·托斯', en: 'José García Tos' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'la-la-land',
@@ -1489,7 +1542,80 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '歌舞', en: 'Musical' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'ryan-gosling',
+        name: { zh: '瑞恩·高斯林', en: 'Ryan Gosling' },
+        latinName: 'Ryan Gosling',
+        role: 'Sebastian',
+        photos: [
+          {
+            src: '/media/taste/la-la-land/ryan-gosling-1.jpg',
+            alt: { zh: '瑞恩·高斯林', en: 'Ryan Gosling' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/la-la-land/ryan-gosling-2.jpg',
+            alt: { zh: '瑞恩·高斯林', en: 'Ryan Gosling' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'emma-stone',
+        name: { zh: '艾玛·斯通', en: 'Emma Stone' },
+        latinName: 'Emma Stone',
+        role: 'Mia',
+        photos: [
+          {
+            src: '/media/taste/la-la-land/emma-stone-1.jpg',
+            alt: { zh: '艾玛·斯通', en: 'Emma Stone' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/la-la-land/emma-stone-2.jpg',
+            alt: { zh: '艾玛·斯通', en: 'Emma Stone' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'john-legend',
+        name: { zh: '约翰·传奇', en: 'John Legend' },
+        latinName: 'John Legend',
+        role: 'Keith',
+        photos: [
+          {
+            src: '/media/taste/la-la-land/john-legend-1.jpg',
+            alt: { zh: '约翰·传奇', en: 'John Legend' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/la-la-land/john-legend-2.jpg',
+            alt: { zh: '约翰·传奇', en: 'John Legend' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'rosemarie-dewitt',
+        name: { zh: '罗丝玛丽·德薇特', en: 'Rosemarie DeWitt' },
+        latinName: 'Rosemarie DeWitt',
+        role: 'Laura',
+        photos: [
+          {
+            src: '/media/taste/la-la-land/rosemarie-dewitt-1.jpg',
+            alt: { zh: '罗丝玛丽·德薇特', en: 'Rosemarie DeWitt' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/la-la-land/rosemarie-dewitt-2.jpg',
+            alt: { zh: '罗丝玛丽·德薇特', en: 'Rosemarie DeWitt' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'the-intouchables',
@@ -1519,7 +1645,75 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '法国电影', en: 'French film' },
       { zh: '友情', en: 'Friendship' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'francois-cluzet',
+        name: { zh: '弗朗索瓦·克鲁塞', en: 'François Cluzet' },
+        latinName: 'François Cluzet',
+        role: 'Philippe',
+        photos: [
+          {
+            src: '/media/taste/the-intouchables/francois-cluzet-1.jpg',
+            alt: { zh: '弗朗索瓦·克鲁塞', en: 'François Cluzet' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/the-intouchables/francois-cluzet-2.jpg',
+            alt: { zh: '弗朗索瓦·克鲁塞', en: 'François Cluzet' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'omar-sy',
+        name: { zh: '奥玛·希', en: 'Omar Sy' },
+        latinName: 'Omar Sy',
+        role: 'Driss',
+        photos: [
+          {
+            src: '/media/taste/the-intouchables/omar-sy-1.jpg',
+            alt: { zh: '奥玛·希', en: 'Omar Sy' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/the-intouchables/omar-sy-2.jpg',
+            alt: { zh: '奥玛·希', en: 'Omar Sy' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'anne-le-ny',
+        name: { zh: '安娜·勒尼', en: 'Anne Le Ny' },
+        latinName: 'Anne Le Ny',
+        role: 'Yvonne',
+        photos: [
+          {
+            src: '/media/taste/the-intouchables/anne-le-ny-1.jpg',
+            alt: { zh: '安娜·勒尼', en: 'Anne Le Ny' },
+            credit: 'TMDB',
+          },
+        ],
+      },
+      {
+        id: 'audrey-fleurot',
+        name: { zh: '奥德雷·弗勒罗', en: 'Audrey Fleurot' },
+        latinName: 'Audrey Fleurot',
+        role: 'Magalie',
+        photos: [
+          {
+            src: '/media/taste/the-intouchables/audrey-fleurot-1.jpg',
+            alt: { zh: '奥德雷·弗勒罗', en: 'Audrey Fleurot' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/the-intouchables/audrey-fleurot-2.jpg',
+            alt: { zh: '奥德雷·弗勒罗', en: 'Audrey Fleurot' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'green-book',
@@ -1550,7 +1744,75 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '公路', en: 'Road movie' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'viggo-mortensen',
+        name: { zh: '维果·莫腾森', en: 'Viggo Mortensen' },
+        latinName: 'Viggo Mortensen',
+        role: 'Tony Lip',
+        photos: [
+          {
+            src: '/media/taste/green-book/viggo-mortensen-1.jpg',
+            alt: { zh: '维果·莫腾森', en: 'Viggo Mortensen' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/green-book/viggo-mortensen-2.jpg',
+            alt: { zh: '维果·莫腾森', en: 'Viggo Mortensen' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'mahershala-ali',
+        name: { zh: '马赫沙拉·阿里', en: 'Mahershala Ali' },
+        latinName: 'Mahershala Ali',
+        role: 'Dr. Don Shirley',
+        photos: [
+          {
+            src: '/media/taste/green-book/mahershala-ali-1.jpg',
+            alt: { zh: '马赫沙拉·阿里', en: 'Mahershala Ali' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/green-book/mahershala-ali-2.jpg',
+            alt: { zh: '马赫沙拉·阿里', en: 'Mahershala Ali' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'linda-cardellini',
+        name: { zh: '琳达·卡德里尼', en: 'Linda Cardellini' },
+        latinName: 'Linda Cardellini',
+        role: 'Dolores',
+        photos: [
+          {
+            src: '/media/taste/green-book/linda-cardellini-1.jpg',
+            alt: { zh: '琳达·卡德里尼', en: 'Linda Cardellini' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/green-book/linda-cardellini-2.jpg',
+            alt: { zh: '琳达·卡德里尼', en: 'Linda Cardellini' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'sebastian-maniscalco',
+        name: { zh: '塞巴斯蒂安·马尼斯科', en: 'Sebastian Maniscalco' },
+        latinName: 'Sebastian Maniscalco',
+        role: 'Johnny Venere',
+        photos: [
+          {
+            src: '/media/taste/green-book/sebastian-maniscalco-1.jpg',
+            alt: { zh: '塞巴斯蒂安·马尼斯科', en: 'Sebastian Maniscalco' },
+            credit: 'TMDB',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'dangal',
@@ -1581,7 +1843,80 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '印度电影', en: 'Indian film' },
       { zh: '运动', en: 'Sports' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'aamir-khan',
+        name: { zh: '阿米尔·汗', en: 'Aamir Khan' },
+        latinName: 'Aamir Khan',
+        role: 'Mahavir Singh Phogat',
+        photos: [
+          {
+            src: '/media/taste/dangal/aamir-khan-1.jpg',
+            alt: { zh: '阿米尔·汗', en: 'Aamir Khan' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/dangal/aamir-khan-2.jpg',
+            alt: { zh: '阿米尔·汗', en: 'Aamir Khan' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'fatima-sana-shaikh',
+        name: { zh: '法缇玛·萨那·纱卡', en: 'Fatima Sana Shaikh' },
+        latinName: 'Fatima Sana Shaikh',
+        role: 'Geeta Phogat',
+        photos: [
+          {
+            src: '/media/taste/dangal/fatima-sana-shaikh-1.jpg',
+            alt: { zh: '法缇玛·萨那·纱卡', en: 'Fatima Sana Shaikh' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/dangal/fatima-sana-shaikh-2.jpg',
+            alt: { zh: '法缇玛·萨那·纱卡', en: 'Fatima Sana Shaikh' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'sanya-malhotra',
+        name: { zh: '桑亚·玛荷塔', en: 'Sanya Malhotra' },
+        latinName: 'Sanya Malhotra',
+        role: 'Babita Kumari',
+        photos: [
+          {
+            src: '/media/taste/dangal/sanya-malhotra-1.jpg',
+            alt: { zh: '桑亚·玛荷塔', en: 'Sanya Malhotra' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/dangal/sanya-malhotra-2.jpg',
+            alt: { zh: '桑亚·玛荷塔', en: 'Sanya Malhotra' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'zaira-wasim',
+        name: { zh: '塞伊拉·沃西', en: 'Zaira Wasim' },
+        latinName: 'Zaira Wasim',
+        role: 'Young Geeta',
+        photos: [
+          {
+            src: '/media/taste/dangal/zaira-wasim-1.jpg',
+            alt: { zh: '塞伊拉·沃西', en: 'Zaira Wasim' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/dangal/zaira-wasim-2.jpg',
+            alt: { zh: '塞伊拉·沃西', en: 'Zaira Wasim' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'howls-moving-castle',
@@ -1612,7 +1947,75 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '日本电影', en: 'Japanese film' },
       { zh: '动画', en: 'Animation' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'chieko-baisho',
+        name: { zh: '倍赏千惠子', en: 'Chieko Baisho' },
+        latinName: 'Chieko Baisho',
+        role: 'Sophie',
+        photos: [
+          {
+            src: '/media/taste/howls-moving-castle/chieko-baisho-1.jpg',
+            alt: { zh: '倍赏千惠子', en: 'Chieko Baisho' },
+            credit: 'TMDB',
+          },
+        ],
+      },
+      {
+        id: 'takuya-kimura',
+        name: { zh: '木村拓哉', en: 'Takuya Kimura' },
+        latinName: 'Takuya Kimura',
+        role: 'Howl',
+        photos: [
+          {
+            src: '/media/taste/howls-moving-castle/takuya-kimura-1.jpg',
+            alt: { zh: '木村拓哉', en: 'Takuya Kimura' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/howls-moving-castle/takuya-kimura-2.jpg',
+            alt: { zh: '木村拓哉', en: 'Takuya Kimura' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'akihiro-miwa',
+        name: { zh: '美轮明宏', en: 'Akihiro Miwa' },
+        latinName: 'Akihiro Miwa',
+        role: 'Witch of the Waste',
+        photos: [
+          {
+            src: '/media/taste/howls-moving-castle/akihiro-miwa-1.jpg',
+            alt: { zh: '美轮明宏', en: 'Akihiro Miwa' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/howls-moving-castle/akihiro-miwa-2.jpg',
+            alt: { zh: '美轮明宏', en: 'Akihiro Miwa' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'tatsuya-gashuin',
+        name: { zh: '我修院达也', en: 'Tatsuya Gashuin' },
+        latinName: 'Tatsuya Gashuin',
+        role: 'Calcifer',
+        photos: [
+          {
+            src: '/media/taste/howls-moving-castle/tatsuya-gashuin-1.jpg',
+            alt: { zh: '我修院达也', en: 'Tatsuya Gashuin' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/howls-moving-castle/tatsuya-gashuin-2.jpg',
+            alt: { zh: '我修院达也', en: 'Tatsuya Gashuin' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'dying-to-survive',
@@ -1642,7 +2045,80 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '中国电影', en: 'Chinese film' },
       { zh: '现实题材', en: 'Social realism' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'xu-zheng',
+        name: { zh: '徐峥', en: 'Xu Zheng' },
+        latinName: 'Xu Zheng',
+        role: 'Cheng Yong',
+        photos: [
+          {
+            src: '/media/taste/dying-to-survive/xu-zheng-1.jpg',
+            alt: { zh: '徐峥', en: 'Xu Zheng' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/dying-to-survive/xu-zheng-2.jpg',
+            alt: { zh: '徐峥', en: 'Xu Zheng' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'zhou-yiwei',
+        name: { zh: '周一围', en: 'Zhou Yiwei' },
+        latinName: 'Zhou Yiwei',
+        role: 'Cao Bin',
+        photos: [
+          {
+            src: '/media/taste/dying-to-survive/zhou-yiwei-1.jpg',
+            alt: { zh: '周一围', en: 'Zhou Yiwei' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/dying-to-survive/zhou-yiwei-2.jpg',
+            alt: { zh: '周一围', en: 'Zhou Yiwei' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'wang-chuanjun',
+        name: { zh: '王传君', en: 'Wang Chuanjun' },
+        latinName: 'Wang Chuanjun',
+        role: 'Lü Shouyi',
+        photos: [
+          {
+            src: '/media/taste/dying-to-survive/wang-chuanjun-1.jpg',
+            alt: { zh: '王传君', en: 'Wang Chuanjun' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/dying-to-survive/wang-chuanjun-2.jpg',
+            alt: { zh: '王传君', en: 'Wang Chuanjun' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'tan-zhuo',
+        name: { zh: '谭卓', en: 'Tan Zhuo' },
+        latinName: 'Tan Zhuo',
+        role: 'Liu Sihui',
+        photos: [
+          {
+            src: '/media/taste/dying-to-survive/tan-zhuo-1.jpg',
+            alt: { zh: '谭卓', en: 'Tan Zhuo' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/dying-to-survive/tan-zhuo-2.jpg',
+            alt: { zh: '谭卓', en: 'Tan Zhuo' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'flipped',
@@ -1672,7 +2148,80 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '青春', en: 'Coming of age' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'madeline-carroll',
+        name: { zh: '玛德琳·卡罗尔', en: 'Madeline Carroll' },
+        latinName: 'Madeline Carroll',
+        role: 'Juli Baker',
+        photos: [
+          {
+            src: '/media/taste/flipped/madeline-carroll-1.jpg',
+            alt: { zh: '玛德琳·卡罗尔', en: 'Madeline Carroll' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/flipped/madeline-carroll-2.jpg',
+            alt: { zh: '玛德琳·卡罗尔', en: 'Madeline Carroll' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'callan-mcauliffe',
+        name: { zh: '卡兰·麦克奥利菲', en: 'Callan McAuliffe' },
+        latinName: 'Callan McAuliffe',
+        role: 'Bryce Loski',
+        photos: [
+          {
+            src: '/media/taste/flipped/callan-mcauliffe-1.jpg',
+            alt: { zh: '卡兰·麦克奥利菲', en: 'Callan McAuliffe' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/flipped/callan-mcauliffe-2.jpg',
+            alt: { zh: '卡兰·麦克奥利菲', en: 'Callan McAuliffe' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'rebecca-de-mornay',
+        name: { zh: '瑞贝卡·德·莫妮', en: 'Rebecca De Mornay' },
+        latinName: 'Rebecca De Mornay',
+        role: 'Patsy Loski',
+        photos: [
+          {
+            src: '/media/taste/flipped/rebecca-de-mornay-1.jpg',
+            alt: { zh: '瑞贝卡·德·莫妮', en: 'Rebecca De Mornay' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/flipped/rebecca-de-mornay-2.jpg',
+            alt: { zh: '瑞贝卡·德·莫妮', en: 'Rebecca De Mornay' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'anthony-edwards',
+        name: { zh: '安东尼·爱德华兹', en: 'Anthony Edwards' },
+        latinName: 'Anthony Edwards',
+        role: 'Steven Loski',
+        photos: [
+          {
+            src: '/media/taste/flipped/anthony-edwards-1.jpg',
+            alt: { zh: '安东尼·爱德华兹', en: 'Anthony Edwards' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/flipped/anthony-edwards-2.jpg',
+            alt: { zh: '安东尼·爱德华兹', en: 'Anthony Edwards' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'good-will-hunting',
@@ -1699,7 +2248,80 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '成长', en: 'Coming of age' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'matt-damon',
+        name: { zh: '马特·达蒙', en: 'Matt Damon' },
+        latinName: 'Matt Damon',
+        role: 'Will Hunting',
+        photos: [
+          {
+            src: '/media/taste/good-will-hunting/matt-damon-1.jpg',
+            alt: { zh: '马特·达蒙', en: 'Matt Damon' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/good-will-hunting/matt-damon-2.jpg',
+            alt: { zh: '马特·达蒙', en: 'Matt Damon' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'robin-williams',
+        name: { zh: '罗宾·威廉姆斯', en: 'Robin Williams' },
+        latinName: 'Robin Williams',
+        role: 'Sean Maguire',
+        photos: [
+          {
+            src: '/media/taste/good-will-hunting/robin-williams-1.jpg',
+            alt: { zh: '罗宾·威廉姆斯', en: 'Robin Williams' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/good-will-hunting/robin-williams-2.jpg',
+            alt: { zh: '罗宾·威廉姆斯', en: 'Robin Williams' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'ben-affleck',
+        name: { zh: '本·阿弗莱克', en: 'Ben Affleck' },
+        latinName: 'Ben Affleck',
+        role: 'Chuckie Sullivan',
+        photos: [
+          {
+            src: '/media/taste/good-will-hunting/ben-affleck-1.jpg',
+            alt: { zh: '本·阿弗莱克', en: 'Ben Affleck' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/good-will-hunting/ben-affleck-2.jpg',
+            alt: { zh: '本·阿弗莱克', en: 'Ben Affleck' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'stellan-skarsgard',
+        name: { zh: '斯特兰·斯卡斯加德', en: 'Stellan Skarsgård' },
+        latinName: 'Stellan Skarsgård',
+        role: 'Gerald Lambeau',
+        photos: [
+          {
+            src: '/media/taste/good-will-hunting/stellan-skarsgard-1.jpg',
+            alt: { zh: '斯特兰·斯卡斯加德', en: 'Stellan Skarsgård' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/good-will-hunting/stellan-skarsgard-2.jpg',
+            alt: { zh: '斯特兰·斯卡斯加德', en: 'Stellan Skarsgård' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'the-boy-in-the-striped-pyjamas',
@@ -1730,7 +2352,80 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '英国电影', en: 'British film' },
       { zh: '战争', en: 'War' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'asa-butterfield',
+        name: { zh: '阿萨·巴特菲尔德', en: 'Asa Butterfield' },
+        latinName: 'Asa Butterfield',
+        role: 'Bruno',
+        photos: [
+          {
+            src: '/media/taste/the-boy-in-the-striped-pyjamas/asa-butterfield-1.jpg',
+            alt: { zh: '阿萨·巴特菲尔德', en: 'Asa Butterfield' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/the-boy-in-the-striped-pyjamas/asa-butterfield-2.jpg',
+            alt: { zh: '阿萨·巴特菲尔德', en: 'Asa Butterfield' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'vera-farmiga',
+        name: { zh: '维拉·法米加', en: 'Vera Farmiga' },
+        latinName: 'Vera Farmiga',
+        role: 'Mother',
+        photos: [
+          {
+            src: '/media/taste/the-boy-in-the-striped-pyjamas/vera-farmiga-1.jpg',
+            alt: { zh: '维拉·法米加', en: 'Vera Farmiga' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/the-boy-in-the-striped-pyjamas/vera-farmiga-2.jpg',
+            alt: { zh: '维拉·法米加', en: 'Vera Farmiga' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'david-thewlis',
+        name: { zh: '大卫·休里斯', en: 'David Thewlis' },
+        latinName: 'David Thewlis',
+        role: 'Father',
+        photos: [
+          {
+            src: '/media/taste/the-boy-in-the-striped-pyjamas/david-thewlis-1.jpg',
+            alt: { zh: '大卫·休里斯', en: 'David Thewlis' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/the-boy-in-the-striped-pyjamas/david-thewlis-2.jpg',
+            alt: { zh: '大卫·休里斯', en: 'David Thewlis' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'rupert-friend',
+        name: { zh: '鲁伯特·弗兰德', en: 'Rupert Friend' },
+        latinName: 'Rupert Friend',
+        role: 'Lieutenant Kotler',
+        photos: [
+          {
+            src: '/media/taste/the-boy-in-the-striped-pyjamas/rupert-friend-1.jpg',
+            alt: { zh: '鲁伯特·弗兰德', en: 'Rupert Friend' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/the-boy-in-the-striped-pyjamas/rupert-friend-2.jpg',
+            alt: { zh: '鲁伯特·弗兰德', en: 'Rupert Friend' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'kung-fu-hustle',
@@ -1762,7 +2457,75 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '中国香港电影', en: 'Hong Kong film' },
       { zh: '功夫', en: 'Kung fu' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'stephen-chow',
+        name: { zh: '周星驰', en: 'Stephen Chow' },
+        latinName: 'Stephen Chow',
+        role: 'Sing',
+        photos: [
+          {
+            src: '/media/taste/kung-fu-hustle/stephen-chow-1.jpg',
+            alt: { zh: '周星驰', en: 'Stephen Chow' },
+            credit: 'TMDB',
+          },
+        ],
+      },
+      {
+        id: 'yuen-qiu',
+        name: { zh: '元秋', en: 'Yuen Qiu' },
+        latinName: 'Yuen Qiu',
+        role: 'Landlady',
+        photos: [
+          {
+            src: '/media/taste/kung-fu-hustle/yuen-qiu-1.jpg',
+            alt: { zh: '元秋', en: 'Yuen Qiu' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/kung-fu-hustle/yuen-qiu-2.jpg',
+            alt: { zh: '元秋', en: 'Yuen Qiu' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'yuen-wah',
+        name: { zh: '元华', en: 'Yuen Wah' },
+        latinName: 'Yuen Wah',
+        role: 'Landlord',
+        photos: [
+          {
+            src: '/media/taste/kung-fu-hustle/yuen-wah-1.jpg',
+            alt: { zh: '元华', en: 'Yuen Wah' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/kung-fu-hustle/yuen-wah-2.jpg',
+            alt: { zh: '元华', en: 'Yuen Wah' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'lam-tze-chung',
+        name: { zh: '林子聪', en: 'Lam Tze-chung' },
+        latinName: 'Lam Tze-chung',
+        role: 'Sing’s Sidekick',
+        photos: [
+          {
+            src: '/media/taste/kung-fu-hustle/lam-tze-chung-1.jpg',
+            alt: { zh: '林子聪', en: 'Lam Tze-chung' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/kung-fu-hustle/lam-tze-chung-2.jpg',
+            alt: { zh: '林子聪', en: 'Lam Tze-chung' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'titanic',
@@ -1792,7 +2555,80 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '爱情', en: 'Romance' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'leonardo-dicaprio',
+        name: { zh: '莱昂纳多·迪卡普里奥', en: 'Leonardo DiCaprio' },
+        latinName: 'Leonardo DiCaprio',
+        role: 'Jack Dawson',
+        photos: [
+          {
+            src: '/media/taste/titanic/leonardo-dicaprio-1.jpg',
+            alt: { zh: '莱昂纳多·迪卡普里奥', en: 'Leonardo DiCaprio' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/titanic/leonardo-dicaprio-2.jpg',
+            alt: { zh: '莱昂纳多·迪卡普里奥', en: 'Leonardo DiCaprio' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'kate-winslet',
+        name: { zh: '凯特·温斯莱特', en: 'Kate Winslet' },
+        latinName: 'Kate Winslet',
+        role: 'Rose DeWitt Bukater',
+        photos: [
+          {
+            src: '/media/taste/titanic/kate-winslet-1.jpg',
+            alt: { zh: '凯特·温斯莱特', en: 'Kate Winslet' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/titanic/kate-winslet-2.jpg',
+            alt: { zh: '凯特·温斯莱特', en: 'Kate Winslet' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'billy-zane',
+        name: { zh: '比利·赞恩', en: 'Billy Zane' },
+        latinName: 'Billy Zane',
+        role: 'Cal Hockley',
+        photos: [
+          {
+            src: '/media/taste/titanic/billy-zane-1.jpg',
+            alt: { zh: '比利·赞恩', en: 'Billy Zane' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/titanic/billy-zane-2.jpg',
+            alt: { zh: '比利·赞恩', en: 'Billy Zane' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'kathy-bates',
+        name: { zh: '凯西·贝茨', en: 'Kathy Bates' },
+        latinName: 'Kathy Bates',
+        role: 'Molly Brown',
+        photos: [
+          {
+            src: '/media/taste/titanic/kathy-bates-1.jpg',
+            alt: { zh: '凯西·贝茨', en: 'Kathy Bates' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/titanic/kathy-bates-2.jpg',
+            alt: { zh: '凯西·贝茨', en: 'Kathy Bates' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'spirited-away',
@@ -1824,7 +2660,80 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '日本电影', en: 'Japanese film' },
       { zh: '动画', en: 'Animation' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'rumi-hiiragi',
+        name: { zh: '柊瑠美', en: 'Rumi Hiiragi' },
+        latinName: 'Rumi Hiiragi',
+        role: 'Chihiro',
+        photos: [
+          {
+            src: '/media/taste/spirited-away/rumi-hiiragi-1.jpg',
+            alt: { zh: '柊瑠美', en: 'Rumi Hiiragi' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/spirited-away/rumi-hiiragi-2.jpg',
+            alt: { zh: '柊瑠美', en: 'Rumi Hiiragi' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'miyu-irino',
+        name: { zh: '入野自由', en: 'Miyu Irino' },
+        latinName: 'Miyu Irino',
+        role: 'Haku',
+        photos: [
+          {
+            src: '/media/taste/spirited-away/miyu-irino-1.jpg',
+            alt: { zh: '入野自由', en: 'Miyu Irino' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/spirited-away/miyu-irino-2.jpg',
+            alt: { zh: '入野自由', en: 'Miyu Irino' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'mari-natsuki',
+        name: { zh: '夏木真理', en: 'Mari Natsuki' },
+        latinName: 'Mari Natsuki',
+        role: 'Yubaba / Zeniba',
+        photos: [
+          {
+            src: '/media/taste/spirited-away/mari-natsuki-1.jpg',
+            alt: { zh: '夏木真理', en: 'Mari Natsuki' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/spirited-away/mari-natsuki-2.jpg',
+            alt: { zh: '夏木真理', en: 'Mari Natsuki' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'takashi-naito',
+        name: { zh: '内藤刚志', en: 'Takashi Naito' },
+        latinName: 'Takashi Naito',
+        role: 'Father',
+        photos: [
+          {
+            src: '/media/taste/spirited-away/takashi-naito-1.jpg',
+            alt: { zh: '内藤刚志', en: 'Takashi Naito' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/spirited-away/takashi-naito-2.jpg',
+            alt: { zh: '内藤刚志', en: 'Takashi Naito' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'interstellar',
@@ -1855,7 +2764,75 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '科幻', en: 'Science Fiction' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'matthew-mcconaughey',
+        name: { zh: '马修·麦康纳', en: 'Matthew McConaughey' },
+        latinName: 'Matthew McConaughey',
+        role: 'Cooper',
+        photos: [
+          {
+            src: '/media/taste/interstellar/matthew-mcconaughey-1.jpg',
+            alt: { zh: '马修·麦康纳', en: 'Matthew McConaughey' },
+            credit: 'TMDB',
+          },
+        ],
+      },
+      {
+        id: 'anne-hathaway',
+        name: { zh: '安妮·海瑟薇', en: 'Anne Hathaway' },
+        latinName: 'Anne Hathaway',
+        role: 'Brand',
+        photos: [
+          {
+            src: '/media/taste/interstellar/anne-hathaway-1.jpg',
+            alt: { zh: '安妮·海瑟薇', en: 'Anne Hathaway' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/interstellar/anne-hathaway-2.jpg',
+            alt: { zh: '安妮·海瑟薇', en: 'Anne Hathaway' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'michael-caine',
+        name: { zh: '迈克尔·凯恩', en: 'Michael Caine' },
+        latinName: 'Michael Caine',
+        role: 'Professor Brand',
+        photos: [
+          {
+            src: '/media/taste/interstellar/michael-caine-1.jpg',
+            alt: { zh: '迈克尔·凯恩', en: 'Michael Caine' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/interstellar/michael-caine-2.jpg',
+            alt: { zh: '迈克尔·凯恩', en: 'Michael Caine' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'jessica-chastain',
+        name: { zh: '杰西卡·查斯坦', en: 'Jessica Chastain' },
+        latinName: 'Jessica Chastain',
+        role: 'Murph',
+        photos: [
+          {
+            src: '/media/taste/interstellar/jessica-chastain-1.jpg',
+            alt: { zh: '杰西卡·查斯坦', en: 'Jessica Chastain' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/interstellar/jessica-chastain-2.jpg',
+            alt: { zh: '杰西卡·查斯坦', en: 'Jessica Chastain' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'inception',
@@ -1886,7 +2863,80 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '科幻', en: 'Science Fiction' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'leonardo-dicaprio',
+        name: { zh: '莱昂纳多·迪卡普里奥', en: 'Leonardo DiCaprio' },
+        latinName: 'Leonardo DiCaprio',
+        role: 'Dom Cobb',
+        photos: [
+          {
+            src: '/media/taste/inception/leonardo-dicaprio-1.jpg',
+            alt: { zh: '莱昂纳多·迪卡普里奥', en: 'Leonardo DiCaprio' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/inception/leonardo-dicaprio-2.jpg',
+            alt: { zh: '莱昂纳多·迪卡普里奥', en: 'Leonardo DiCaprio' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'joseph-gordon-levitt',
+        name: { zh: '约瑟夫·高登-莱维特', en: 'Joseph Gordon-Levitt' },
+        latinName: 'Joseph Gordon-Levitt',
+        role: 'Arthur',
+        photos: [
+          {
+            src: '/media/taste/inception/joseph-gordon-levitt-1.jpg',
+            alt: { zh: '约瑟夫·高登-莱维特', en: 'Joseph Gordon-Levitt' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/inception/joseph-gordon-levitt-2.jpg',
+            alt: { zh: '约瑟夫·高登-莱维特', en: 'Joseph Gordon-Levitt' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'ken-watanabe',
+        name: { zh: '渡边谦', en: 'Ken Watanabe' },
+        latinName: 'Ken Watanabe',
+        role: 'Saito',
+        photos: [
+          {
+            src: '/media/taste/inception/ken-watanabe-1.jpg',
+            alt: { zh: '渡边谦', en: 'Ken Watanabe' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/inception/ken-watanabe-2.jpg',
+            alt: { zh: '渡边谦', en: 'Ken Watanabe' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'tom-hardy',
+        name: { zh: '汤姆·哈迪', en: 'Tom Hardy' },
+        latinName: 'Tom Hardy',
+        role: 'Eames',
+        photos: [
+          {
+            src: '/media/taste/inception/tom-hardy-1.jpg',
+            alt: { zh: '汤姆·哈迪', en: 'Tom Hardy' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/inception/tom-hardy-2.jpg',
+            alt: { zh: '汤姆·哈迪', en: 'Tom Hardy' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'life-is-beautiful',
@@ -1916,7 +2966,75 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '意大利电影', en: 'Italian film' },
       { zh: '亲情', en: 'Family' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'roberto-benigni',
+        name: { zh: '罗伯托·贝尼尼', en: 'Roberto Benigni' },
+        latinName: 'Roberto Benigni',
+        role: 'Guido',
+        photos: [
+          {
+            src: '/media/taste/life-is-beautiful/roberto-benigni-1.jpg',
+            alt: { zh: '罗伯托·贝尼尼', en: 'Roberto Benigni' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/life-is-beautiful/roberto-benigni-2.jpg',
+            alt: { zh: '罗伯托·贝尼尼', en: 'Roberto Benigni' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'nicoletta-braschi',
+        name: { zh: '尼可莱塔·布拉斯基', en: 'Nicoletta Braschi' },
+        latinName: 'Nicoletta Braschi',
+        role: 'Dora',
+        photos: [
+          {
+            src: '/media/taste/life-is-beautiful/nicoletta-braschi-1.jpg',
+            alt: { zh: '尼可莱塔·布拉斯基', en: 'Nicoletta Braschi' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/life-is-beautiful/nicoletta-braschi-2.jpg',
+            alt: { zh: '尼可莱塔·布拉斯基', en: 'Nicoletta Braschi' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'giorgio-cantarini',
+        name: { zh: '乔治·坎塔里尼', en: 'Giorgio Cantarini' },
+        latinName: 'Giorgio Cantarini',
+        role: 'Giosué',
+        photos: [
+          {
+            src: '/media/taste/life-is-beautiful/giorgio-cantarini-1.jpg',
+            alt: { zh: '乔治·坎塔里尼', en: 'Giorgio Cantarini' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/life-is-beautiful/giorgio-cantarini-2.jpg',
+            alt: { zh: '乔治·坎塔里尼', en: 'Giorgio Cantarini' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'giustino-durano',
+        name: { zh: '朱斯蒂诺·杜拉诺', en: 'Giustino Durano' },
+        latinName: 'Giustino Durano',
+        role: 'Zio',
+        photos: [
+          {
+            src: '/media/taste/life-is-beautiful/giustino-durano-1.jpg',
+            alt: { zh: '朱斯蒂诺·杜拉诺', en: 'Giustino Durano' },
+            credit: 'TMDB',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'schindlers-list',
@@ -1947,7 +3065,80 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '历史', en: 'History' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'liam-neeson',
+        name: { zh: '连姆·尼森', en: 'Liam Neeson' },
+        latinName: 'Liam Neeson',
+        role: 'Oskar Schindler',
+        photos: [
+          {
+            src: '/media/taste/schindlers-list/liam-neeson-1.jpg',
+            alt: { zh: '连姆·尼森', en: 'Liam Neeson' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/schindlers-list/liam-neeson-2.jpg',
+            alt: { zh: '连姆·尼森', en: 'Liam Neeson' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'ben-kingsley',
+        name: { zh: '本·金斯利', en: 'Ben Kingsley' },
+        latinName: 'Ben Kingsley',
+        role: 'Itzhak Stern',
+        photos: [
+          {
+            src: '/media/taste/schindlers-list/ben-kingsley-1.jpg',
+            alt: { zh: '本·金斯利', en: 'Ben Kingsley' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/schindlers-list/ben-kingsley-2.jpg',
+            alt: { zh: '本·金斯利', en: 'Ben Kingsley' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'ralph-fiennes',
+        name: { zh: '拉尔夫·费因斯', en: 'Ralph Fiennes' },
+        latinName: 'Ralph Fiennes',
+        role: 'Amon Goeth',
+        photos: [
+          {
+            src: '/media/taste/schindlers-list/ralph-fiennes-1.jpg',
+            alt: { zh: '拉尔夫·费因斯', en: 'Ralph Fiennes' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/schindlers-list/ralph-fiennes-2.jpg',
+            alt: { zh: '拉尔夫·费因斯', en: 'Ralph Fiennes' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'caroline-goodall',
+        name: { zh: '卡罗琳·古多尔', en: 'Caroline Goodall' },
+        latinName: 'Caroline Goodall',
+        role: 'Emilie Schindler',
+        photos: [
+          {
+            src: '/media/taste/schindlers-list/caroline-goodall-1.jpg',
+            alt: { zh: '卡罗琳·古多尔', en: 'Caroline Goodall' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/schindlers-list/caroline-goodall-2.jpg',
+            alt: { zh: '卡罗琳·古多尔', en: 'Caroline Goodall' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'zootopia',
@@ -1979,7 +3170,80 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '动画', en: 'Animation' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'ginnifer-goodwin',
+        name: { zh: '金妮弗·古德温', en: 'Ginnifer Goodwin' },
+        latinName: 'Ginnifer Goodwin',
+        role: 'Judy Hopps',
+        photos: [
+          {
+            src: '/media/taste/zootopia/ginnifer-goodwin-1.jpg',
+            alt: { zh: '金妮弗·古德温', en: 'Ginnifer Goodwin' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/zootopia/ginnifer-goodwin-2.jpg',
+            alt: { zh: '金妮弗·古德温', en: 'Ginnifer Goodwin' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'jason-bateman',
+        name: { zh: '杰森·贝特曼', en: 'Jason Bateman' },
+        latinName: 'Jason Bateman',
+        role: 'Nick Wilde',
+        photos: [
+          {
+            src: '/media/taste/zootopia/jason-bateman-1.jpg',
+            alt: { zh: '杰森·贝特曼', en: 'Jason Bateman' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/zootopia/jason-bateman-2.jpg',
+            alt: { zh: '杰森·贝特曼', en: 'Jason Bateman' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'idris-elba',
+        name: { zh: '伊德瑞斯·艾尔巴', en: 'Idris Elba' },
+        latinName: 'Idris Elba',
+        role: 'Chief Bogo',
+        photos: [
+          {
+            src: '/media/taste/zootopia/idris-elba-1.jpg',
+            alt: { zh: '伊德瑞斯·艾尔巴', en: 'Idris Elba' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/zootopia/idris-elba-2.jpg',
+            alt: { zh: '伊德瑞斯·艾尔巴', en: 'Idris Elba' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'jenny-slate',
+        name: { zh: '珍妮·斯蕾特', en: 'Jenny Slate' },
+        latinName: 'Jenny Slate',
+        role: 'Bellwether',
+        photos: [
+          {
+            src: '/media/taste/zootopia/jenny-slate-1.jpg',
+            alt: { zh: '珍妮·斯蕾特', en: 'Jenny Slate' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/zootopia/jenny-slate-2.jpg',
+            alt: { zh: '珍妮·斯蕾特', en: 'Jenny Slate' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: '3-idiots',
@@ -2009,7 +3273,75 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '印度电影', en: 'Indian film' },
       { zh: '教育', en: 'Education' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'aamir-khan',
+        name: { zh: '阿米尔·汗', en: 'Aamir Khan' },
+        latinName: 'Aamir Khan',
+        role: 'Ranchoddas “Rancho” Chanchad',
+        photos: [
+          {
+            src: '/media/taste/3-idiots/aamir-khan-1.jpg',
+            alt: { zh: '阿米尔·汗', en: 'Aamir Khan' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/3-idiots/aamir-khan-2.jpg',
+            alt: { zh: '阿米尔·汗', en: 'Aamir Khan' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'r-madhavan',
+        name: { zh: '马达范', en: 'R. Madhavan' },
+        latinName: 'R. Madhavan',
+        role: 'Farhan Qureshi',
+        photos: [
+          {
+            src: '/media/taste/3-idiots/r-madhavan-1.jpg',
+            alt: { zh: '马达范', en: 'R. Madhavan' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/3-idiots/r-madhavan-2.jpg',
+            alt: { zh: '马达范', en: 'R. Madhavan' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'sharman-joshi',
+        name: { zh: '沙尔曼·乔希', en: 'Sharman Joshi' },
+        latinName: 'Sharman Joshi',
+        role: 'Raju Rastogi',
+        photos: [
+          {
+            src: '/media/taste/3-idiots/sharman-joshi-1.jpg',
+            alt: { zh: '沙尔曼·乔希', en: 'Sharman Joshi' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'kareena-kapoor-khan',
+        name: { zh: '卡琳娜·卡普尔', en: 'Kareena Kapoor Khan' },
+        latinName: 'Kareena Kapoor Khan',
+        role: 'Pia Sahastrabudhhe',
+        photos: [
+          {
+            src: '/media/taste/3-idiots/kareena-kapoor-khan-1.jpg',
+            alt: { zh: '卡琳娜·卡普尔', en: 'Kareena Kapoor Khan' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/3-idiots/kareena-kapoor-khan-2.jpg',
+            alt: { zh: '卡琳娜·卡普尔', en: 'Kareena Kapoor Khan' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'les-choristes',
@@ -2040,7 +3372,75 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '法国电影', en: 'French film' },
       { zh: '音乐', en: 'Music' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'gerard-jugnot',
+        name: { zh: '热拉尔·朱尼奥', en: 'Gérard Jugnot' },
+        latinName: 'Gérard Jugnot',
+        role: 'Clément Mathieu',
+        photos: [
+          {
+            src: '/media/taste/les-choristes/gerard-jugnot-1.jpg',
+            alt: { zh: '热拉尔·朱尼奥', en: 'Gérard Jugnot' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/les-choristes/gerard-jugnot-2.jpg',
+            alt: { zh: '热拉尔·朱尼奥', en: 'Gérard Jugnot' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'francois-berleand',
+        name: { zh: '弗朗索瓦·贝莱昂', en: 'François Berléand' },
+        latinName: 'François Berléand',
+        role: 'Rachin',
+        photos: [
+          {
+            src: '/media/taste/les-choristes/francois-berleand-1.jpg',
+            alt: { zh: '弗朗索瓦·贝莱昂', en: 'François Berléand' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/les-choristes/francois-berleand-2.jpg',
+            alt: { zh: '弗朗索瓦·贝莱昂', en: 'François Berléand' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'kad-merad',
+        name: { zh: '凯德·麦拉德', en: 'Kad Merad' },
+        latinName: 'Kad Merad',
+        role: 'Chabert',
+        photos: [
+          {
+            src: '/media/taste/les-choristes/kad-merad-1.jpg',
+            alt: { zh: '凯德·麦拉德', en: 'Kad Merad' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/les-choristes/kad-merad-2.jpg',
+            alt: { zh: '凯德·麦拉德', en: 'Kad Merad' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'jean-paul-bonnaire',
+        name: { zh: '让-保罗·博奈雷', en: 'Jean-Paul Bonnaire' },
+        latinName: 'Jean-Paul Bonnaire',
+        role: 'Father Maxence',
+        photos: [
+          {
+            src: '/media/taste/les-choristes/jean-paul-bonnaire-1.jpg',
+            alt: { zh: '让-保罗·博奈雷', en: 'Jean-Paul Bonnaire' },
+            credit: 'TMDB',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'coco',
@@ -2072,7 +3472,80 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '动画', en: 'Animation' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'anthony-gonzalez',
+        name: { zh: '安东尼·冈萨雷斯', en: 'Anthony Gonzalez' },
+        latinName: 'Anthony Gonzalez',
+        role: 'Miguel Rivera',
+        photos: [
+          {
+            src: '/media/taste/coco/anthony-gonzalez-1.jpg',
+            alt: { zh: '安东尼·冈萨雷斯', en: 'Anthony Gonzalez' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/coco/anthony-gonzalez-2.jpg',
+            alt: { zh: '安东尼·冈萨雷斯', en: 'Anthony Gonzalez' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'gael-garcia-bernal',
+        name: { zh: '盖尔·加西亚·贝纳尔', en: 'Gael García Bernal' },
+        latinName: 'Gael García Bernal',
+        role: 'Héctor',
+        photos: [
+          {
+            src: '/media/taste/coco/gael-garcia-bernal-1.jpg',
+            alt: { zh: '盖尔·加西亚·贝纳尔', en: 'Gael García Bernal' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/coco/gael-garcia-bernal-2.jpg',
+            alt: { zh: '盖尔·加西亚·贝纳尔', en: 'Gael García Bernal' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'benjamin-bratt',
+        name: { zh: '本杰明·布拉特', en: 'Benjamin Bratt' },
+        latinName: 'Benjamin Bratt',
+        role: 'Ernesto de la Cruz',
+        photos: [
+          {
+            src: '/media/taste/coco/benjamin-bratt-1.jpg',
+            alt: { zh: '本杰明·布拉特', en: 'Benjamin Bratt' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/coco/benjamin-bratt-2.jpg',
+            alt: { zh: '本杰明·布拉特', en: 'Benjamin Bratt' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'alanna-ubach',
+        name: { zh: '阿兰娜·乌巴赫', en: 'Alanna Ubach' },
+        latinName: 'Alanna Ubach',
+        role: 'Mamá Imelda',
+        photos: [
+          {
+            src: '/media/taste/coco/alanna-ubach-1.jpg',
+            alt: { zh: '阿兰娜·乌巴赫', en: 'Alanna Ubach' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/coco/alanna-ubach-2.jpg',
+            alt: { zh: '阿兰娜·乌巴赫', en: 'Alanna Ubach' },
+            credit: 'Douban',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'infernal-affairs',
@@ -2103,7 +3576,75 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '中国香港电影', en: 'Hong Kong film' },
       { zh: '警匪', en: 'Crime thriller' },
     ],
-    cast: [],
+    cast: [
+      {
+        id: 'andy-lau-tak-wah',
+        name: { zh: '刘德华', en: 'Andy Lau Tak-wah' },
+        latinName: 'Andy Lau Tak-wah',
+        role: 'Senior Inspector Lau Kin-ming',
+        photos: [
+          {
+            src: '/media/taste/infernal-affairs/andy-lau-tak-wah-1.jpg',
+            alt: { zh: '刘德华', en: 'Andy Lau Tak-wah' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/infernal-affairs/andy-lau-tak-wah-2.jpg',
+            alt: { zh: '刘德华', en: 'Andy Lau Tak-wah' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'tony-leung-chiu-wai',
+        name: { zh: '梁朝伟', en: 'Tony Leung Chiu-wai' },
+        latinName: 'Tony Leung Chiu-wai',
+        role: 'Chan Wing-yan',
+        photos: [
+          {
+            src: '/media/taste/infernal-affairs/tony-leung-chiu-wai-1.jpg',
+            alt: { zh: '梁朝伟', en: 'Tony Leung Chiu-wai' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/infernal-affairs/tony-leung-chiu-wai-2.jpg',
+            alt: { zh: '梁朝伟', en: 'Tony Leung Chiu-wai' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'anthony-wong-chau-sang',
+        name: { zh: '黄秋生', en: 'Anthony Wong Chau-sang' },
+        latinName: 'Anthony Wong Chau-sang',
+        role: 'Superintendent Wong Chi-shing',
+        photos: [
+          {
+            src: '/media/taste/infernal-affairs/anthony-wong-chau-sang-1.jpg',
+            alt: { zh: '黄秋生', en: 'Anthony Wong Chau-sang' },
+            credit: 'TMDB',
+          },
+          {
+            src: '/media/taste/infernal-affairs/anthony-wong-chau-sang-2.jpg',
+            alt: { zh: '黄秋生', en: 'Anthony Wong Chau-sang' },
+            credit: 'Douban',
+          },
+        ],
+      },
+      {
+        id: 'eric-tsang-chi-wai',
+        name: { zh: '曾志伟', en: 'Eric Tsang Chi-wai' },
+        latinName: 'Eric Tsang Chi-wai',
+        role: 'Hon Sam',
+        photos: [
+          {
+            src: '/media/taste/infernal-affairs/eric-tsang-chi-wai-1.jpg',
+            alt: { zh: '曾志伟', en: 'Eric Tsang Chi-wai' },
+            credit: 'TMDB',
+          },
+        ],
+      },
+    ],
   },
   {
     slug: 'data-intensive-applications',

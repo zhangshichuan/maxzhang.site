@@ -178,7 +178,7 @@ describe('taste archive model', () => {
     expect(tasteHref('homeland')).toBe('/taste/homeland')
   })
 
-  it('credits screen posters to TMDB, cast plates and book covers to Douban', () => {
+  it('credits screen posters to TMDB, cast plates to TMDB and Douban, and book covers to Douban', () => {
     for (const work of TASTE_WORKS) {
       if (work.kind === 'book') {
         expect(work.coverCredit).toBe('Douban')
@@ -191,7 +191,7 @@ describe('taste archive model', () => {
       for (const member of work.cast) {
         expect(member.role).toBeTruthy()
         for (const photo of member.photos) {
-          expect(photo.credit).toBe('Douban')
+          expect(['TMDB', 'Douban']).toContain(photo.credit)
           expect(photo.alt.zh).toBe(member.name.zh)
           expect(photo.alt.en).toBe(member.name.en)
           expect('note' in photo).toBe(false)

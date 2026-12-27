@@ -697,8 +697,8 @@ around it.
 7. Empty state: `000 / Archive empty` panel with a short line. A category tab
    with zero entries shows its own short empty line inside the active panel.
 8. Footer line: curator credit and the artwork credit (record covers from
-   Apple Music, screen posters from TMDB, book covers and cast portraits from
-   Douban; shown for personal curation only).
+   Apple Music, screen posters from TMDB, book covers from Douban, and cast
+   portraits from TMDB and Douban; shown for personal curation only).
 
 ### Collection detail (`/taste/$slug`)
 
