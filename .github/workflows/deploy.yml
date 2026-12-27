@@ -19,9 +19,19 @@ jobs:
     runs-on: ubuntu-latest
     env:
       DATABASE_URL: file:./prisma/dev.db
+    outputs:
+      images: ${{ steps.changes.outputs.images }}
+      services: ${{ steps.changes.outputs.services }}
+      migrate: ${{ steps.changes.outputs.migrate }}
+      compose_changed: ${{ steps.changes.outputs.compose_changed }}
+      host_config_changed: ${{ steps.changes.outputs.host_config_changed }}
+      should_deploy: ${{ steps.changes.outputs.should_deploy }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
+        with:
+          # 变更检测需要 before..head 的提交关系；拿不到 before 时脚本会回退为全量部署。
+          fetch-depth: 0
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6.1.1
@@ -36,13 +46,25 @@ jobs:
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Detect changed services
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: node scripts/ci-changes.mjs
 
       - name: Validate deploy configuration
         run: |
           bash -n deploy/server/apply-server-config.sh
+          bash -n deploy/server/deploy-release.sh
           node -e "JSON.parse(require('fs').readFileSync('deploy/docker/daemon.json', 'utf8'))"
+
+      - name: Test CI tooling and deploy script
+        run: node --test scripts/ci-changes.test.mjs scripts/deploy-release.test.mjs
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Lint
         run: pnpm lint
@@ -80,8 +102,8 @@ jobs:
           go build ./...
 
   build-images:
-    if: github.event_name != 'pull_request'
     needs: [verify, go]
+    if: github.event_name != 'pull_request' && needs.verify.outputs.images != '[]' && needs.verify.outputs.images != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -89,26 +111,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: web
-            context: .
-            file: apps/web/Dockerfile
-          # buildx 的 --file 相对仓库根目录解析（不是相对 context），所以统一写根相对路径。
-          - name: migrate
-            context: apps/web
-            file: apps/web/Dockerfile.prisma
-          - name: chat
-            context: apps/services/chat
-            file: apps/services/chat/Dockerfile
-          - name: news
-            context: apps/services/news
-            file: apps/services/news/Dockerfile
-          - name: storage
-            context: apps/services/storage
-            file: apps/services/storage/Dockerfile
-          - name: tts
-            context: apps/services/tts
-            file: apps/services/tts/Dockerfile
+        include: ${{ fromJSON(needs.verify.outputs.images) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -150,8 +153,15 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
 
   deploy:
-    if: github.event_name != 'pull_request'
-    needs: build-images
+    needs: [verify, go, build-images]
+    if: |
+      always() &&
+      !cancelled() &&
+      github.event_name != 'pull_request' &&
+      needs.verify.result == 'success' &&
+      needs.go.result == 'success' &&
+      (needs.build-images.result == 'success' || needs.build-images.result == 'skipped') &&
+      needs.verify.outputs.should_deploy == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -160,8 +170,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7.0.1
         with:
-          # 取回上一个提交，供 IndexNow 增量推送计算变更文件；拿不到时会回退为全量。
-          fetch-depth: 2
+          # IndexNow 需要 before..head 的提交关系；拿不到时会回退为全量。
+          fetch-depth: 0
 
       - name: Copy compose and server config to server
         uses: appleboy/scp-action@v1.0.0
@@ -169,7 +179,7 @@ jobs:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
-          # deploy/ holds the nginx, journald, sshd, and Docker daemon files applied below.
+          # deploy/ holds the nginx, journald, sshd, Docker daemon files, and deploy scripts.
           source: 'docker-compose.yml,deploy'
           target: ${{ secrets.DEPLOY_PATH }}
           overwrite: true
@@ -180,69 +190,35 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_ACTOR: ${{ github.actor }}
           IMAGE_TAG: sha-${{ github.sha }}
+          SERVICES: ${{ needs.verify.outputs.services }}
+          MIGRATE_CHANGED: ${{ needs.verify.outputs.migrate }}
+          COMPOSE_CHANGED: ${{ needs.verify.outputs.compose_changed }}
+          HOST_CONFIG_CHANGED: ${{ needs.verify.outputs.host_config_changed }}
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
-          envs: GHCR_TOKEN,GITHUB_ACTOR,IMAGE_TAG
+          envs: GHCR_TOKEN,GITHUB_ACTOR,IMAGE_TAG,SERVICES,MIGRATE_CHANGED,COMPOSE_CHANGED,HOST_CONFIG_CHANGED
           script: |
             set -euo pipefail
             umask 077
             cd "${{ secrets.DEPLOY_PATH }}"
 
-            # 先下发宿主机配置（nginx、journald、sshd、Docker 默认值）。脚本会备份到
-            # /var/backups/maxzhang，并在校验或 reload 失败时自动回滚并终止部署。
-            sudo -n bash deploy/server/apply-server-config.sh
-
-            # 引号 heredoc 按原样写入密钥，避免 shell 二次展开；IMAGE_TAG 取本次构建的镜像 tag。
-            cat > .env <<'EOF'
+            # 密钥写入仅当前用户可读写的临时文件，由 deploy-release.sh 合并进 .env；
+            # 引号 heredoc 按原样写入，避免 shell 二次展开。
+            SECRETS_FILE=$(mktemp)
+            cleanup_secrets() { rm -f "$SECRETS_FILE"; }
+            trap cleanup_secrets EXIT
+            cat > "$SECRETS_FILE" <<'EOF'
             DATABASE_URL=${{ secrets.DATABASE_URL }}
             DEEPSEEK_API_KEY=${{ secrets.DEEPSEEK_API_KEY }}
             STORAGE_API_KEY=${{ secrets.STORAGE_API_KEY }}
             ADMIN_PASSWORD=${{ secrets.ADMIN_PASSWORD }}
             NEWS_REFRESH_TOKEN=${{ secrets.NEWS_REFRESH_TOKEN }}
             EOF
-            printf 'IMAGE_TAG=%s\n' "$IMAGE_TAG" >> .env
-            # 覆盖已有文件时保留旧权限，这里显式收紧到仅当前用户可读写。
-            chmod 600 .env
 
-            # 用临时 DOCKER_CONFIG 登录 GHCR，退出（成功或失败）时登出并删除凭据。
-            DOCKER_CONFIG=$(mktemp -d)
-            export DOCKER_CONFIG
-            cleanup() {
-              docker logout ghcr.io >/dev/null 2>&1 || true
-              rm -rf "$DOCKER_CONFIG"
-            }
-            trap cleanup EXIT
-
-            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-
-            # 镜像只在 CI 构建，服务器不保留构建缓存；先回收空间再拉取新镜像，避免磁盘被占满。
-            docker builder prune -af >/dev/null 2>&1 || true
-            docker image prune -af --filter "until=168h" >/dev/null || true
-
-            # 连同 migrate（profile: migrate）一起拉取，确保迁移镜像就绪后再停旧应用。
-            docker compose --profile migrate pull
-
-            # 迁移期间停掉旧应用，避免 SQLite 被占用；任一步失败都恢复旧容器并终止部署。
-            docker compose stop app 2>/dev/null || true
-            restore_app() {
-              echo "$1，恢复旧应用并终止部署" >&2
-              docker compose start app 2>/dev/null || true
-              exit 1
-            }
-            if ! docker compose run --rm migrate; then
-              restore_app "数据库迁移失败"
-            fi
-            # 二次确认没有待执行的迁移；有则退出，避免带病发布。
-            if ! docker compose run --rm migrate ./node_modules/.bin/prisma migrate status; then
-              restore_app "迁移状态校验失败"
-            fi
-
-            # 启动应用
-            if ! docker compose up -d --remove-orphans; then
-              restore_app "应用启动失败"
-            fi
+            # deploy-release.sh 只拉取、迁移并重启受到变更的服务，未变更服务保留原 tag。
+            SECRETS_FILE="$SECRETS_FILE" bash deploy/server/deploy-release.sh
 
       - name: Setup Node.js
         uses: actions/setup-node@v7.2.0
