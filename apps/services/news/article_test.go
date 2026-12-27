@@ -39,10 +39,10 @@ func TestExtractArticleText(t *testing.T) {
 	}
 }
 
-func TestExtractArticleTextUsesMainFallbackAndRejectsEmpty(t *testing.T) {
-	mainDoc := `<html><body><header>Top nav</header><main><p>This paragraph lives inside the main element and carries enough weight to count as real article body text for extraction. Repeated detail keeps the paragraph well above the minimum article weight threshold so the fallback path is exercised.</p></main></body></html>`
+func TestExtractArticleTextUsesMainScopeAndRejectsEmpty(t *testing.T) {
+	mainDoc := `<html><body><header>Top nav</header><main><p>This paragraph lives inside the main element and carries enough weight to count as real article body text for extraction. Repeated detail keeps the paragraph well above the minimum article weight threshold so the main scope is exercised.</p></main></body></html>`
 	if got := extractArticleText(mainDoc); !strings.Contains(got, "main element") {
-		t.Fatalf("main fallback failed: %q", got)
+		t.Fatalf("main scope failed: %q", got)
 	}
 	if got := extractArticleText(`<html><body><script>var x = 1;</script><div>No paragraphs here</div></body></html>`); got != "" {
 		t.Fatalf("expected empty extraction, got %q", got)
@@ -106,21 +106,5 @@ func TestFetchArticleText(t *testing.T) {
 	}
 	if _, err := fetchArticleText(ctx, client, "javascript:alert(1)"); err == nil {
 		t.Fatal("expected invalid url to fail")
-	}
-}
-
-func TestTakeFallbackEligible(t *testing.T) {
-	base := NewsItem{Title: "OpenAI ships model", TitleZh: "OpenAI 发布模型", TitleEn: "OpenAI ships model", Summary: testSummaryEn, SummaryZh: testSummaryZh, SummaryEn: testSummaryEn, Language: "en"}
-	if !takeFallbackEligible(base) {
-		t.Fatal("expected bilingual title and summary to be eligible fallback")
-	}
-	noSummary := base
-	noSummary.Summary, noSummary.SummaryZh, noSummary.SummaryEn = "", "", ""
-	if takeFallbackEligible(noSummary) {
-		t.Fatal("expected item without summary to reject fallback")
-	}
-	short := NewsItem{Title: "Tiny", Summary: "Short", Language: "en"}
-	if takeFallbackEligible(short) {
-		t.Fatal("expected short title and summary to reject fallback")
 	}
 }

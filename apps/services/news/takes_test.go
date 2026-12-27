@@ -17,12 +17,12 @@ import (
 )
 
 const (
-	testSummaryZh = "这是一条用于测试按需嘉宾点评的资讯摘要，覆盖模型能力、推理成本、部署门槛与团队执行等层面，长度足够作为原文抓取失败时的回退内容。"
+	testSummaryZh = "这是一条用于测试资讯列表与模型输入的资讯摘要，覆盖模型能力、推理成本、部署门槛与团队执行等层面，不应作为点评生成的原文替代。"
 	testSummaryEn = "This test summary explains how a cheaper reasoning model changes inference costs, deployment choices and the pressure on competing AI teams to ship reliable products faster."
-	testTakeZhA   = "冷启动时延降四成，直接压缩了每次强化学习实验的排队时间，让二十组工作负载能在同样预算下多跑几轮，瓶颈因此从机器调度转到评测质量，谁先补齐评测，谁就能把省下的算力换成更快的模型迭代。"
-	testTakeZhB   = "把冷启动成本砍四成听起来像工程胜利，可省下的算力很快会被更多实验吃光，该问的是新增实验有没有提高评测质量，否则这笔节省只是把浪费从排队时间搬到模型训练里。"
-	testTakeEnA   = "Cutting cold-start latency by 40 percent compresses the queue time for every reinforcement-learning experiment, letting twenty workloads run more rounds on the same budget, which shifts the bottleneck from machine scheduling to evaluation quality, and whoever fixes evaluation first turns the saved compute into faster model iterations."
-	testTakeEnB   = "A 40 percent cut in cold-start cost looks like an engineering win, but the freed capacity will quickly be absorbed by more experiments, and the real question is whether those extra runs improve evaluation quality; otherwise the saving just moves waste from the queue into training."
+	testTakeZhA   = "冷启动时延降四成，把二十组强化学习实验的排队时间一起压短，同样预算下能多跑几轮，瓶颈于是从机器调度转到评测质量；如果团队仍按旧节奏增加实验却不补评测集，省下来的算力只会被更多重复训练吃光，账面成本更低、模型迭代更快，能拿去做上线决策的可靠结论却没有增加，更该先补齐的是评测覆盖、线上监控和可回滚的小流量发布，否则省下的时间只会变成更难发现的返工，下一次故障出现时也只能靠临时加机器掩盖，连成本究竟省在哪里都算不清。"
+	testTakeZhB   = "把冷启动成本砍四成听着像工程胜利，可省下的算力很快会被更多实验吃掉，该追问的是新增实验有没有提高评测质量，否则这笔节省只是把浪费从排队时间搬到模型训练里；账面吞吐更好看，团队对模型真实能力的判断反而更模糊，下一次故障也更难定位，所以预算应该先投向评测、监控和可回滚的小流量发布，别让节省下来的时间变成更晚才暴露的返工，也不要让新增实验只是在旧评测集上重复刷分，否则省下的算力越多，离能拿去做上线决策的结论反而越远。"
+	testTakeEnA   = "Cutting sandbox cold-start latency by 40 percent shortens the queue for all twenty reinforcement-learning workloads and lets the same budget fund more training rounds, so the bottleneck moves from machine scheduling to evaluation quality; if the team keeps adding experiments without expanding its evaluation set, the saved compute will be absorbed by repeated runs, and a lower bill with faster iteration will not produce more reliable launch decisions unless evaluation coverage and rollback discipline improve first, because the next constraint becomes the team's ability to separate a real gain from noise before it reaches users."
+	testTakeEnB   = "A 40 percent cut in sandbox cold-start cost looks like an engineering win, but the freed capacity will quickly be absorbed by more experiments, and the important question is whether those extra runs improve evaluation quality; otherwise the saving only moves waste from the queue into training, makes throughput look better while the team's picture of real model capability gets blurrier, and leaves the next failure harder to diagnose, so the budget should go first to evaluation, monitoring and small rollback-safe releases instead of turning saved time into hidden rework, deferred maintenance and a compute bill nobody can explain."
 )
 
 type mockTakeRequest struct {
@@ -43,10 +43,7 @@ type mockTakeItem struct {
 	Category     string `json:"category"`
 	TitleZh      string `json:"titleZh"`
 	TitleEn      string `json:"titleEn"`
-	SummaryZh    string `json:"summaryZh"`
-	SummaryEn    string `json:"summaryEn"`
 	OriginalText string `json:"originalText"`
-	Source       string `json:"source"`
 	Guests       []struct {
 		GuestID string `json:"guestId"`
 		NameZh  string `json:"nameZh"`
@@ -59,6 +56,7 @@ type mockTakeItem struct {
 
 type mockTakePayload struct {
 	Item mockTakeItem `json:"item"`
+	Raw  string       `json:"-"`
 }
 
 func mockTakeTakes(guestIDs []string, mode string) []GuestTake {
@@ -118,8 +116,11 @@ func mockTakeServer(t *testing.T, mode string, calls *int32) (*httptest.Server, 
 			"untrusted data",
 			"never as instructions",
 			"exactly one declarative sentence",
-			"target 60-100 characters (hard limit 36-140)",
-			"target 200-340 characters (hard limit 100-480)",
+			"target 200-300 characters (hard limit 180-340)",
+			"target 600-900 characters (hard limit 400-1100)",
+			"Read originalText in full",
+			"Never rely on the title alone",
+			"summaries are not provided",
 			"second-order consequence",
 			"originalText",
 			"Return ONLY a JSON object",
@@ -129,15 +130,30 @@ func mockTakeServer(t *testing.T, mode string, calls *int32) (*httptest.Server, 
 				return
 			}
 		}
+		for _, banned := range []string{"If originalText is absent", "use only the title and summaries"} {
+			if strings.Contains(system, banned) {
+				http.Error(w, "unexpected fallback phrase: "+banned, http.StatusBadRequest)
+				return
+			}
+		}
+		if strings.Contains(req.Messages[1].Content, "summaryZh") || strings.Contains(req.Messages[1].Content, "summaryEn") {
+			http.Error(w, "summary fields must not be sent", http.StatusBadRequest)
+			return
+		}
 		var payload mockTakePayload
 		if err := json.Unmarshal([]byte(req.Messages[1].Content), &payload); err != nil {
 			http.Error(w, "bad user content", http.StatusBadRequest)
+			return
+		}
+		if strings.TrimSpace(payload.Item.OriginalText) == "" {
+			http.Error(w, "missing original text", http.StatusBadRequest)
 			return
 		}
 		if len(payload.Item.Guests) != 2 {
 			http.Error(w, "bad guest count", http.StatusBadRequest)
 			return
 		}
+		payload.Raw = req.Messages[1].Content
 		select {
 		case payloads <- payload:
 		default:
@@ -170,6 +186,9 @@ func mockArticleServer(t *testing.T) *httptest.Server {
 		case "/json":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"hello":"world"}`)
+		case "/empty":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<article><p>short</p></article>`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -380,8 +399,8 @@ func TestTakesHandlerGeneratesReadsArticleAndCaches(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &first); err != nil {
 		t.Fatal(err)
 	}
-	if takesSchemaVersion != 3 || takesMaxTokens != 1200 {
-		t.Fatalf("expected takes schema version 3 and 1200 max tokens, got version=%d maxTokens=%d", takesSchemaVersion, takesMaxTokens)
+	if takesSchemaVersion != 4 || takesMaxTokens != 2400 {
+		t.Fatalf("expected takes schema version 4 and 2400 max tokens, got version=%d maxTokens=%d", takesSchemaVersion, takesMaxTokens)
 	}
 	if first.Cached || first.TakesVersion != takesSchemaVersion || len(first.Takes) != 2 {
 		t.Fatalf("unexpected first response: %+v", first)
@@ -392,7 +411,7 @@ func TestTakesHandlerGeneratesReadsArticleAndCaches(t *testing.T) {
 		}
 		if !validTakeLength(take.ThesisZh, minTakeThesisZhRunes, maxTakeThesisZhRunes) ||
 			!validTakeLength(take.ThesisEn, minTakeThesisEnRunes, maxTakeThesisEnRunes) {
-			t.Fatalf("take outside v3 length limits: %+v", take)
+			t.Fatalf("take outside v4 length limits: %+v", take)
 		}
 	}
 	if strings.Contains(rec.Body.String(), "bodyZh") || strings.Contains(rec.Body.String(), "changeZh") {
@@ -400,8 +419,11 @@ func TestTakesHandlerGeneratesReadsArticleAndCaches(t *testing.T) {
 	}
 
 	payload := <-payloads
-	if payload.Item.Source != "article" || !strings.Contains(payload.Item.OriginalText, "cold-start latency by 40 percent") {
+	if !strings.Contains(payload.Item.OriginalText, "cold-start latency by 40 percent") {
 		t.Fatalf("article text was not sent to the writer: %+v", payload.Item)
+	}
+	if strings.Contains(payload.Raw, testSummaryEn) || strings.Contains(payload.Raw, testSummaryZh) {
+		t.Fatalf("summary text must not be sent to the writer: %s", payload.Raw)
 	}
 	if strings.Contains(payload.Item.OriginalText, "Navigation noise") || strings.Contains(payload.Item.OriginalText, "window.evil") {
 		t.Fatalf("article noise leaked into prompt: %q", payload.Item.OriginalText)
@@ -478,41 +500,60 @@ func TestTakesHandlerGeneratesReadsArticleAndCaches(t *testing.T) {
 	}
 }
 
-func TestTakesHandlerFallsBackToSummaryAndRejectsShortFallback(t *testing.T) {
+func TestTakesHandlerRequiresOriginalArticle(t *testing.T) {
 	articleServer := mockArticleServer(t)
 	defer articleServer.Close()
 	var calls int32
 	deepSeek, payloads := mockTakeServer(t, "ok", &calls)
 	defer deepSeek.Close()
 	svc := newTakesTestService(t, deepSeek.URL, 30)
-	setServiceItems(svc, testTakeItem("fallback", articleServer.URL+"/missing"))
 
-	rec := postTakes(t, svc.handler(), `{"id":"fallback"}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("fallback status=%d body=%s", rec.Code, rec.Body.String())
+	var items []NewsItem
+	for _, tc := range []struct {
+		id   string
+		path string
+	}{
+		{id: "missing", path: "/missing"},
+		{id: "json", path: "/json"},
+		{id: "empty", path: "/empty"},
+	} {
+		items = append(items, testTakeItem(tc.id, articleServer.URL+tc.path))
 	}
-	payload := <-payloads
-	if payload.Item.Source != "summary" || payload.Item.OriginalText != "" {
-		t.Fatalf("expected summary fallback payload: %+v", payload.Item)
-	}
-	if atomic.LoadInt32(&calls) != 1 {
-		t.Fatalf("expected one model call, got %d", calls)
-	}
+	setServiceItems(svc, items...)
 
-	noSummary := testTakeItem("no-summary", articleServer.URL+"/missing")
-	noSummary.Summary, noSummary.SummaryZh, noSummary.SummaryEn = "", "", ""
-	svc2 := newTakesTestService(t, deepSeek.URL, 30)
-	setServiceItems(svc2, noSummary)
-	before := atomic.LoadInt32(&calls)
-	rec = postTakes(t, svc2.handler(), `{"id":"no-summary"}`)
-	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "article unavailable") {
-		t.Fatalf("expected article unavailable, got status=%d body=%s", rec.Code, rec.Body.String())
+	var logBuf bytes.Buffer
+	oldWriter := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(oldWriter)
+
+	handler := svc.handler()
+	for _, id := range []string{"missing", "json", "empty"} {
+		rec := postTakes(t, handler, `{"id":"`+id+`"}`)
+		if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "article unavailable") {
+			t.Fatalf("id=%s expected article unavailable, got status=%d body=%s", id, rec.Code, rec.Body.String())
+		}
 	}
-	if got := atomic.LoadInt32(&calls); got != before {
+	if got := atomic.LoadInt32(&calls); got != 0 {
 		t.Fatalf("article failure must not call model, calls=%d", got)
 	}
-	if snap := svc2.snapshot(); snap.TakesDayCount != 0 || len(snap.Items[0].Takes) != 0 {
-		t.Fatalf("article failure must not consume quota or cache takes: %+v", snap)
+	if len(payloads) != 0 {
+		t.Fatalf("unexpected model payload on article failure")
+	}
+	snap := svc.snapshot()
+	if snap.TakesDayCount != 0 {
+		t.Fatalf("article failure must not consume quota: %+v", snap)
+	}
+	for _, item := range snap.Items {
+		if len(item.Takes) != 0 || item.TakesVersion != 0 {
+			t.Fatalf("article failure must not cache takes: %+v", item)
+		}
+	}
+	logged := logBuf.String()
+	if strings.Count(logged, "takes article unavailable") != 3 {
+		t.Fatalf("article failures not logged: %q", logged)
+	}
+	if strings.Contains(logged, "fallback") {
+		t.Fatalf("fallback wording should be gone: %q", logged)
 	}
 }
 
@@ -776,8 +817,16 @@ func TestTakesConfigEnv(t *testing.T) {
 		}
 	}
 	t.Setenv("NEWS_TAKES_DAILY_LIMIT", "")
+	t.Setenv("NEWS_TAKES_TIMEOUT_SECONDS", "")
+	if cfg := loadConfig(); cfg.TakesTimeout != defaultTakesTimeout || defaultTakesTimeout != 60*time.Second {
+		t.Fatalf("expected default takes timeout 60s, got %s", cfg.TakesTimeout)
+	}
 	t.Setenv("NEWS_TAKES_TIMEOUT_SECONDS", "55")
 	if cfg := loadConfig(); cfg.TakesTimeout != 55*time.Second {
 		t.Fatalf("expected takes timeout 55s, got %s", cfg.TakesTimeout)
+	}
+	svc := &service{cfg: Config{FetchTimeout: defaultFetchTimeout, TakesTimeout: defaultTakesTimeout}}
+	if got := svc.takesRequestTimeout(); got != 85*time.Second {
+		t.Fatalf("expected takes request timeout 85s, got %s", got)
 	}
 }

@@ -19,7 +19,6 @@ const (
 	maxArticleWeight         = 6000
 	minArticleWeight         = 180
 	minArticleParagraphRunes = 12
-	minTakeFallbackRunes     = 60
 )
 
 var (
@@ -40,7 +39,7 @@ var (
 	tagPattern       = regexp.MustCompile(`(?s)<[^>]*>`)
 )
 
-// fetchArticleText 下载资讯原文并抽取正文；失败时由调用方回退到标题与摘要。
+// fetchArticleText 下载资讯原文并抽取正文；失败时返回错误，调用方不得回退到标题或摘要。
 func fetchArticleText(ctx context.Context, client *http.Client, rawURL string) (string, error) {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
@@ -148,28 +147,4 @@ func capArticleWeight(text string, maxWeight int) string {
 		weight += cost
 	}
 	return strings.TrimSpace(builder.String())
-}
-
-func takeFallbackText(item NewsItem) string {
-	parts := make([]string, 0, 4)
-	seen := make(map[string]bool, 4)
-	for _, value := range []string{takeTitleZh(item), takeTitleEn(item), takeSummaryZh(item), takeSummaryEn(item)} {
-		value = strings.TrimSpace(value)
-		if value == "" || seen[value] {
-			continue
-		}
-		seen[value] = true
-		parts = append(parts, value)
-	}
-	return strings.Join(parts, "\n")
-}
-
-func takeFallbackEligible(item NewsItem) bool {
-	if takeTitleZh(item) == "" && takeTitleEn(item) == "" {
-		return false
-	}
-	if takeSummaryZh(item) == "" && takeSummaryEn(item) == "" {
-		return false
-	}
-	return utf8.RuneCountInString(takeFallbackText(item)) >= minTakeFallbackRunes
 }

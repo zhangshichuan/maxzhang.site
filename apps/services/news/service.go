@@ -28,7 +28,7 @@ const (
 	defaultFetchTimeout     = 15 * time.Second
 	minRetryInterval        = 15 * time.Minute
 	defaultTranslateTimeout = 30 * time.Second
-	defaultTakesTimeout     = 40 * time.Second
+	defaultTakesTimeout     = 60 * time.Second
 	defaultTakesDailyLimit  = 30
 	defaultDeepSeekBaseURL  = "https://api.deepseek.com"
 	defaultDeepSeekModel    = "deepseek-v4-flash"
