@@ -1,1 +1,1 @@
-export { generateNewsTakesFn, getHomeNewsFn } from './news'
+export { getHomeNewsFn } from './news'

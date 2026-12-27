@@ -1,9 +1,9 @@
 import type { NewsFeed as NewsFeedData } from '../model'
 import { formatNewsTimestamp } from '../model'
 import { useLocale, useTranslations } from '@/src/i18n/client'
-import { NewsFeed } from './news-feed'
+import { NewsBrief } from './news-brief'
 
-/** /news 独立资讯页：紧凑页头右侧给更新状态，信息流直接按分类筛选展示。 */
+/** /news 独立日报页：紧凑页头右侧给更新状态，正文直接展示当天日报，可切换最近 7 天。 */
 export function NewsPage({ feed }: { feed: NewsFeedData }) {
   const t = useTranslations('NewsPage')
   const tFeed = useTranslations('NewsFeed')
@@ -22,7 +22,11 @@ export function NewsPage({ feed }: { feed: NewsFeedData }) {
           <span className="ni-news-status ni-mono">{statusLabel}</span>
         </div>
       </header>
-      <NewsFeed feed={feed} label={t('title')} />
+      {feed.digests.length > 0 ? (
+        <NewsBrief digests={feed.digests} />
+      ) : (
+        <p className="ni-news-empty">{feed.available ? tFeed('empty') : tFeed('unavailable')}</p>
+      )}
     </div>
   )
 }

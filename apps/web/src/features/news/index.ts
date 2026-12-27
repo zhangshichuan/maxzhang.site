@@ -1,23 +1,21 @@
-export { NewsFeed, NewsPage } from './components'
-export type { NewsFeedProps } from './components'
+export { NewsBrief, NewsPage } from './components'
+export type { NewsBriefProps } from './components'
 export type {
   NewsCategory,
+  NewsDigest,
+  NewsDigestSource,
   NewsFeed as NewsFeedData,
   NewsItem,
   NewsLocale,
-  NewsTake,
-  NewsTakesFailure,
-  NewsTakesResult,
 } from './model'
 export {
   NEWS_CATEGORIES,
-  NEWS_TAKES_VERSION,
+  NEWS_DIGEST_LIMIT,
+  NEWS_DIGEST_VERSION,
   emptyNewsFeed,
-  emptyNewsTakesResult,
   formatNewsTimestamp,
   isNewsCategory,
+  normalizeNewsDigests,
   normalizeNewsFeed,
-  normalizeTakes,
-  normalizeTakesResponse,
 } from './model'
-export { generateNewsTakesFn, getHomeNewsFn } from './server-functions'
+export { getHomeNewsFn } from './server-functions'

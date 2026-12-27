@@ -1,2 +1,2 @@
-export { NewsFeed, type NewsFeedProps } from './news-feed'
+export { NewsBrief, type NewsBriefProps } from './news-brief'
 export { NewsPage } from './news-page'

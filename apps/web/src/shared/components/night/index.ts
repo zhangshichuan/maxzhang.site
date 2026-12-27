@@ -1,4 +1,3 @@
-export { GuestMark } from './guest-mark'
 export { NightFooter } from './night-footer'
 export { NightMeta } from './night-meta'
 export { NightRail } from './night-rail'

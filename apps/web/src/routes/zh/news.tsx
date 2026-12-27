@@ -6,7 +6,7 @@ import { breadcrumbJsonLd, collectionPageJsonLd, pageSeoHead } from '@/src/i18n/
 export const Route = createFileRoute('/zh/news')({
   loader: ({ context }) => getHomeNewsFn({ data: { locale: context.locale } }),
   head: () => {
-    const title = getMessage('zh', 'NewsPage.meta.title') ?? 'AI 资讯 — Max Zhang'
+    const title = getMessage('zh', 'NewsPage.meta.title') ?? '日报 — Max Zhang'
     const description = getMessage('zh', 'NewsPage.meta.description') ?? ''
     return pageSeoHead({
       locale: 'zh',

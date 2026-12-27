@@ -1,12 +1,11 @@
 export { formatNewsTimestamp } from './format'
-export type { NewsCategory, NewsFeed, NewsItem, NewsLocale, NewsTake, NewsTakesFailure, NewsTakesResult } from './news'
+export type { NewsCategory, NewsDigest, NewsDigestSource, NewsFeed, NewsItem, NewsLocale } from './news'
 export {
   NEWS_CATEGORIES,
-  NEWS_TAKES_VERSION,
+  NEWS_DIGEST_LIMIT,
+  NEWS_DIGEST_VERSION,
   emptyNewsFeed,
-  emptyNewsTakesResult,
   isNewsCategory,
+  normalizeNewsDigests,
   normalizeNewsFeed,
-  normalizeTakes,
-  normalizeTakesResponse,
 } from './news'

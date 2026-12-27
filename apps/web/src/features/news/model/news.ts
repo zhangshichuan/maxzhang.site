@@ -1,25 +1,24 @@
-import { getGuest, isGuestId, type GuestId } from '@/src/shared/guests'
-
 export const NEWS_CATEGORIES = ['models', 'tools', 'embodied', 'industry'] as const
 
 export type NewsCategory = (typeof NEWS_CATEGORIES)[number]
 
 export type NewsLocale = 'en' | 'zh'
 
-export const NEWS_TAKES_VERSION = 4
+export const NEWS_DIGEST_VERSION = 1
+export const NEWS_DIGEST_LIMIT = 7
 
-export interface NewsTake {
-  guestId: GuestId
-  thesis: string
+export interface NewsDigestSource {
+  name: string
+  /** Outlet origin (scheme + host); empty when no valid http(s) origin exists. */
+  url: string
 }
 
-export type NewsTakesFailure = 'article' | 'failed'
-
-export interface NewsTakesResult {
-  takes: NewsTake[]
-  failure: NewsTakesFailure | null
-  /** 上游返回的安全失败原因；仅用于诊断，界面不展示具体内容。 */
-  reason?: string
+export interface NewsDigest {
+  date: string
+  title: string
+  paragraphs: string[]
+  itemCount: number
+  sources: NewsDigestSource[]
 }
 
 export interface NewsItem {
@@ -31,23 +30,18 @@ export interface NewsItem {
   summary: string
   publishedAt: string
   language: string
-  /** 两位不同领域嘉宾的视角；缺失或不合法时为空数组。 */
-  takes: NewsTake[]
 }
 
 export interface NewsFeed {
   items: NewsItem[]
+  digests: NewsDigest[]
   lastUpdated: string | null
-  /** 上游资讯服务是否可用；空列表但 available 为 true 表示服务正常、暂无条目。 */
+  /** 上游资讯服务是否可用；列表为空但 available 为 true 表示服务正常、暂无内容。 */
   available: boolean
 }
 
 export function emptyNewsFeed(): NewsFeed {
-  return { items: [], lastUpdated: null, available: false }
-}
-
-export function emptyNewsTakesResult(failure: NewsTakesFailure | null = null, reason?: string): NewsTakesResult {
-  return reason ? { takes: [], failure, reason } : { takes: [], failure }
+  return { items: [], digests: [], lastUpdated: null, available: false }
 }
 
 export function isNewsCategory(value: unknown): value is NewsCategory {
@@ -117,50 +111,82 @@ function safeHttpUrl(value: unknown): string | null {
   }
 }
 
+function safeOriginUrl(value: unknown): string {
+  const safe = safeHttpUrl(value)
+  if (!safe) return ''
+  return new URL(safe).origin + '/'
+}
+
 function safeIsoString(value: unknown): string | null {
   if (typeof value !== 'string') return null
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? null : date.toISOString()
 }
 
-const TAKE_LIMITS = {
-  zh: { min: 200, max: 300 },
-  en: { min: 400, max: 1100 },
-} as const
-
-function runeLength(value: string): number {
-  return Array.from(value).length
+function validDigestDate(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const date = value.trim()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null
+  const parsed = new Date(date + 'T00:00:00Z')
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) return null
+  return date
 }
 
-/** 归一化两位嘉宾的点评段落；只接受 takesVersion 4 的完整结果。 */
-export function normalizeTakes(value: unknown, version: unknown, locale: NewsLocale): NewsTake[] {
-  if (version !== NEWS_TAKES_VERSION || !Array.isArray(value)) return []
-  const limits = TAKE_LIMITS[locale]
-  const thesisKey = locale === 'zh' ? 'thesisZh' : 'thesisEn'
-  const seen = new Set<GuestId>()
-  const takes: NewsTake[] = []
+function cleanParagraphs(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const paragraphs: string[] = []
   for (const raw of value) {
-    if (takes.length >= 2) break
-    if (!isRecord(raw)) continue
-    const guestId = typeof raw.guestId === 'string' ? raw.guestId.trim() : ''
-    if (!isGuestId(guestId) || seen.has(guestId)) continue
-    const thesis = cleanString(raw[thesisKey])
-    if (!thesis) continue
-    const length = runeLength(thesis)
-    if (length < limits.min || length > limits.max) continue
-    seen.add(guestId)
-    takes.push({ guestId, thesis })
+    if (paragraphs.length >= 5) break
+    const paragraph = clip(cleanString(raw), 2000)
+    if (paragraph) paragraphs.push(paragraph)
   }
-  if (takes.length !== 2) return []
-  if (getGuest(takes[0].guestId).field.en === getGuest(takes[1].guestId).field.en) return []
-  if (takes[0].thesis === takes[1].thesis) return []
-  return takes
+  return paragraphs
 }
 
-/** 归一化按需点评接口响应；旧版本或结构异常返回空数组。 */
-export function normalizeTakesResponse(payload: unknown, locale: NewsLocale): NewsTake[] {
-  if (!isRecord(payload)) return []
-  return normalizeTakes(payload.takes, payload.takesVersion, locale)
+function normalizeDigestSources(value: unknown): NewsDigestSource[] {
+  if (!Array.isArray(value)) return []
+  const sources: NewsDigestSource[] = []
+  const seen = new Set<string>()
+  for (const raw of value) {
+    if (sources.length >= 24) break
+    if (!isRecord(raw)) continue
+    const name = clip(cleanString(raw.name), 120)
+    if (!name) continue
+    const key = name.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    sources.push({ name, url: safeOriginUrl(raw.url) })
+  }
+  return sources
+}
+
+/**
+ * 归一化上游 /api/news 响应里的日报列表。
+ *
+ * 只接受 version 1、合法 CST 日期、完整段落与条目数的条目，按日期倒序保留最近 7 篇；
+ * 数据源链接只保留 http(s) 来源站 origin，异常结构一律跳过。
+ */
+export function normalizeNewsDigests(value: unknown, locale: NewsLocale = 'en'): NewsDigest[] {
+  if (!Array.isArray(value)) return []
+  const digests: NewsDigest[] = []
+  const seen = new Set<string>()
+  let scanned = 0
+  for (const raw of value) {
+    if (scanned >= 30) break
+    scanned += 1
+    if (!isRecord(raw) || raw.version !== NEWS_DIGEST_VERSION) continue
+    const date = validDigestDate(raw.date)
+    if (!date || seen.has(date)) continue
+    const title = clip(cleanString(locale === 'zh' ? raw.titleZh : raw.titleEn), 120)
+    const paragraphs = cleanParagraphs(locale === 'zh' ? raw.paragraphsZh : raw.paragraphsEn)
+    const itemCount =
+      typeof raw.itemCount === 'number' && Number.isInteger(raw.itemCount) && raw.itemCount > 0 ? raw.itemCount : 0
+    if (!title || paragraphs.length === 0 || itemCount === 0) continue
+    seen.add(date)
+    digests.push({ date, title, paragraphs, itemCount, sources: normalizeDigestSources(raw.sources) })
+  }
+  digests.sort((a, b) => b.date.localeCompare(a.date))
+  return digests.slice(0, NEWS_DIGEST_LIMIT)
 }
 
 /**
@@ -212,7 +238,6 @@ export function normalizeNewsFeed(payload: unknown, limit = 48, locale: NewsLoca
       summary,
       publishedAt,
       language,
-      takes: normalizeTakes(raw.takes, raw.takesVersion, locale),
     })
   }
 
@@ -223,6 +248,7 @@ export function normalizeNewsFeed(payload: unknown, limit = 48, locale: NewsLoca
 
   return {
     items: items.slice(0, maxItems),
+    digests: normalizeNewsDigests(payload.digests, locale),
     lastUpdated: safeIsoString(payload.lastUpdated),
     available: true,
   }

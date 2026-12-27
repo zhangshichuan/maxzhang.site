@@ -1,11 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import {
-  emptyNewsFeed,
-  isNewsCategory,
-  normalizeNewsFeed,
-  normalizeTakes,
-  normalizeTakesResponse,
-} from '@/src/features/news/model'
+import { emptyNewsFeed, isNewsCategory, normalizeNewsDigests, normalizeNewsFeed } from '@/src/features/news/model'
 
 const bilingualPayload = {
   lastUpdated: '2026-12-18T01:00:00Z',
@@ -36,6 +30,23 @@ const bilingualPayload = {
     },
   ],
 }
+
+const digestPayload = (overrides: Record<string, unknown> = {}) => ({
+  date: '2026-12-18',
+  version: 1,
+  titleZh: '推理降价与机器人落地并进',
+  titleEn: 'Cheaper inference collides with robot reality',
+  paragraphsZh: ['中文第一段。', '中文第二段。'],
+  paragraphsEn: ['English one.', 'English two.'],
+  itemCount: 4,
+  itemIds: ['a', 'b', 'c', 'd'],
+  sources: [
+    { name: 'Test Atom', url: 'https://example.org/' },
+    { name: 'Test RSS', url: 'https://example.com/' },
+  ],
+  generatedAt: '2026-12-18T02:00:00Z',
+  ...overrides,
+})
 
 describe('资讯响应归一化', () => {
   it('只保留合法链接与日期，并按时间倒序截断', () => {
@@ -132,7 +143,7 @@ describe('资讯响应归一化', () => {
   it('异常响应返回不可用空状态', () => {
     expect(normalizeNewsFeed(null)).toEqual(emptyNewsFeed())
     expect(normalizeNewsFeed({ items: 'nope' })).toEqual(emptyNewsFeed())
-    expect(normalizeNewsFeed({ items: [] })).toEqual({ items: [], lastUpdated: null, available: true })
+    expect(normalizeNewsFeed({ items: [] })).toEqual({ items: [], digests: [], lastUpdated: null, available: true })
   })
 
   it('识别已知分类', () => {
@@ -159,164 +170,164 @@ describe('资讯响应归一化', () => {
     expect(partial.items[0].title).toBe('OpenAI ships model')
     expect(partial.items[0].summary).toBe('English summary')
   })
-})
 
-const takeItem = (takes: unknown, takesVersion = 4) => ({
-  id: 'with-takes',
-  title: 'OpenAI ships model',
-  summary: 'English summary',
-  titleZh: 'OpenAI 发布模型',
-  summaryZh: '中文摘要',
-  url: 'https://example.com/takes',
-  source: 'Example',
-  category: 'models',
-  publishedAt: '2026-12-18T00:30:00Z',
-  language: 'en',
-  takes,
-  takesVersion,
-})
-
-const takeZhJobs =
-  '冷启动时延降四成，把二十组强化学习实验的排队时间一起压短，同样预算下能多跑几轮，瓶颈于是从机器调度转到评测质量；如果团队仍按旧节奏增加实验却不补评测集，省下来的算力只会被更多重复训练吃光，账面成本更低、模型迭代更快，能拿去做上线决策的可靠结论却没有增加，更该先补齐的是评测覆盖、线上监控和可回滚的小流量发布，否则省下的时间只会变成更难发现的返工，下一次故障出现时也只能靠临时加机器掩盖，连成本究竟省在哪里都算不清。'
-const takeEnJobs =
-  "Cutting sandbox cold-start latency by 40 percent shortens the queue for all twenty reinforcement-learning workloads and lets the same budget fund more training rounds, so the bottleneck moves from machine scheduling to evaluation quality; if the team keeps adding experiments without expanding its evaluation set, the saved compute will be absorbed by repeated runs, and a lower bill with faster iteration will not produce more reliable launch decisions unless evaluation coverage and rollback discipline improve first, because the next constraint becomes the team's ability to separate a real gain from noise before it reaches users."
-const takeZhTaleb =
-  '把冷启动成本砍四成听着像工程胜利，可省下的算力很快会被更多实验吃掉，该追问的是新增实验有没有提高评测质量，否则这笔节省只是把浪费从排队时间搬到模型训练里；账面吞吐更好看，团队对模型真实能力的判断反而更模糊，下一次故障也更难定位，所以预算应该先投向评测、监控和可回滚的小流量发布，别让节省下来的时间变成更晚才暴露的返工，也不要让新增实验只是在旧评测集上重复刷分，否则省下的算力越多，离能拿去做上线决策的结论反而越远。'
-const takeEnTaleb =
-  "A 40 percent cut in sandbox cold-start cost looks like an engineering win, but the freed capacity will quickly be absorbed by more experiments, and the important question is whether those extra runs improve evaluation quality; otherwise the saving only moves waste from the queue into training, makes throughput look better while the team's picture of real model capability gets blurrier, and leaves the next failure harder to diagnose, so the budget should go first to evaluation, monitoring and small rollback-safe releases instead of turning saved time into hidden rework, deferred maintenance and a compute bill nobody can explain."
-
-const validTakes = [
-  {
-    guestId: 'charlie-munger',
-    thesisZh: `  ${takeZhJobs}  `,
-    thesisEn: `  ${takeEnJobs}  `,
-  },
-  {
-    guestId: 'nassim-taleb',
-    thesisZh: takeZhTaleb,
-    thesisEn: takeEnTaleb,
-  },
-]
-
-describe('资讯嘉宾点评归一化', () => {
-  it('按语言选取点评并清洗空白', () => {
-    const zh = normalizeNewsFeed({ items: [takeItem(validTakes)] }, 10, 'zh')
-    expect(zh.items[0].takes).toEqual([
-      { guestId: 'charlie-munger', thesis: takeZhJobs },
-      { guestId: 'nassim-taleb', thesis: takeZhTaleb },
-    ])
-    const en = normalizeNewsFeed({ items: [takeItem(validTakes)] }, 10, 'en')
-    expect(en.items[0].takes).toEqual([
+  it('条目只保留已知字段，缺失日报时返回空日报数组', () => {
+    const feed = normalizeNewsFeed(
       {
-        guestId: 'charlie-munger',
-        thesis: takeEnJobs,
+        items: [
+          {
+            id: 'legacy',
+            title: 'Legacy item',
+            url: 'https://example.com/legacy',
+            publishedAt: '2026-12-18T00:00:00Z',
+            legacyNote: 'should be dropped',
+          },
+        ],
       },
-      {
-        guestId: 'nassim-taleb',
-        thesis: takeEnTaleb,
-      },
-    ])
-  })
-
-  it('只接受 takesVersion 4，忽略旧版本与缺失版本', () => {
-    expect(normalizeNewsFeed({ items: [takeItem(validTakes, 3)] }, 10, 'en').items[0].takes).toEqual([])
-    expect(normalizeNewsFeed({ items: [takeItem(validTakes, 2)] }, 10, 'en').items[0].takes).toEqual([])
-    expect(normalizeNewsFeed({ items: [takeItem(validTakes, 1)] }, 10, 'en').items[0].takes).toEqual([])
-    expect(normalizeNewsFeed({ items: [takeItem(validTakes, 0)] }, 10, 'en').items[0].takes).toEqual([])
-    expect(normalizeTakes(validTakes, undefined, 'en')).toEqual([])
-    expect(normalizeTakes(validTakes, 3, 'en')).toEqual([])
-    expect(normalizeTakes(validTakes, 4, 'en')).toHaveLength(2)
-    expect(normalizeTakesResponse({ takes: validTakes, takesVersion: 4 }, 'en')).toHaveLength(2)
-    expect(normalizeTakesResponse({ takes: validTakes, takesVersion: 3 }, 'en')).toEqual([])
-    expect(normalizeTakesResponse({ takes: validTakes, takesVersion: 2 }, 'en')).toEqual([])
-    expect(normalizeTakesResponse({ takes: validTakes, takesVersion: 1 }, 'en')).toEqual([])
-    expect(normalizeTakesResponse(null, 'en')).toEqual([])
-  })
-
-  it('丢弃未知嘉宾、重复嘉宾与缺失点评', () => {
-    const unknown = normalizeNewsFeed(
-      { items: [takeItem([validTakes[0], { ...validTakes[1], guestId: 'nobody' }])] },
       10,
       'zh',
     )
-    expect(unknown.items[0].takes).toEqual([])
-    const duplicate = normalizeNewsFeed({ items: [takeItem([validTakes[0], validTakes[0]])] }, 10, 'zh')
-    expect(duplicate.items[0].takes).toEqual([])
-    const missing = normalizeNewsFeed(
-      { items: [takeItem([validTakes[0], { ...validTakes[1], thesisEn: '  ' }])] },
-      10,
-      'en',
-    )
-    expect(missing.items[0].takes).toEqual([])
-    const sameLine = normalizeNewsFeed(
-      { items: [takeItem([validTakes[0], { ...validTakes[1], thesisEn: validTakes[0].thesisEn }])] },
-      10,
-      'en',
-    )
-    expect(sameLine.items[0].takes).toEqual([])
-  })
-
-  it('接受新长度区间的边界并拒绝越界文本', () => {
-    const minZh = { ...validTakes[1], thesisZh: `${'长'.repeat(199)}。` }
-    const maxZh = { ...validTakes[1], thesisZh: `${'长'.repeat(299)}。` }
-    const minEn = { ...validTakes[1], thesisEn: `${'x'.repeat(399)}.` }
-    const maxEn = { ...validTakes[1], thesisEn: `${'y'.repeat(1099)}.` }
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], minZh])] }, 10, 'zh').items[0].takes).toHaveLength(2)
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], maxZh])] }, 10, 'zh').items[0].takes).toHaveLength(2)
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], minEn])] }, 10, 'en').items[0].takes).toHaveLength(2)
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], maxEn])] }, 10, 'en').items[0].takes).toHaveLength(2)
-    const belowMinZh = { ...validTakes[1], thesisZh: `${'长'.repeat(198)}。` }
-    const aboveMaxZh = { ...validTakes[1], thesisZh: `${'长'.repeat(300)}。` }
-    const belowMinEn = { ...validTakes[1], thesisEn: `${'x'.repeat(398)}.` }
-    const aboveMaxEn = { ...validTakes[1], thesisEn: `${'y'.repeat(1100)}.` }
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], belowMinZh])] }, 10, 'zh').items[0].takes).toEqual([])
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], aboveMaxZh])] }, 10, 'zh').items[0].takes).toEqual([])
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], belowMinEn])] }, 10, 'en').items[0].takes).toEqual([])
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], aboveMaxEn])] }, 10, 'en').items[0].takes).toEqual([])
-  })
-
-  it('接受多句段落，拒绝过短、超长文本并过滤非法字符', () => {
-    const twoSentencesZh = { ...validTakes[1], thesisZh: takeZhTaleb.replace('，该追问', '。该追问') }
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], twoSentencesZh])] }, 10, 'zh').items[0].takes).toEqual([
-      { guestId: 'charlie-munger', thesis: takeZhJobs },
-      { guestId: 'nassim-taleb', thesis: twoSentencesZh.thesisZh },
+    expect(feed.digests).toEqual([])
+    expect(Object.keys(feed.items[0]).sort()).toEqual([
+      'category',
+      'id',
+      'language',
+      'publishedAt',
+      'source',
+      'summary',
+      'title',
+      'url',
     ])
-    const twoSentencesEn = {
-      ...validTakes[1],
-      thesisEn: takeEnTaleb.replace(', and the important question', '. The important question'),
-    }
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], twoSentencesEn])] }, 10, 'en').items[0].takes).toEqual([
-      { guestId: 'charlie-munger', thesis: takeEnJobs },
-      { guestId: 'nassim-taleb', thesis: twoSentencesEn.thesisEn },
+  })
+})
+
+describe('日报归一化', () => {
+  it('按页面语言取标题与段落，缺失语言字段的条目会跳过', () => {
+    const zh = normalizeNewsDigests([digestPayload()], 'zh')
+    expect(zh).toEqual([
+      {
+        date: '2026-12-18',
+        title: '推理降价与机器人落地并进',
+        paragraphs: ['中文第一段。', '中文第二段。'],
+        itemCount: 4,
+        sources: [
+          { name: 'Test Atom', url: 'https://example.org/' },
+          { name: 'Test RSS', url: 'https://example.com/' },
+        ],
+      },
     ])
-    const shortZh = { ...validTakes[1], thesisZh: '先看机制' }
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], shortZh])] }, 10, 'zh').items[0].takes).toEqual([])
-    const shortEn = { ...validTakes[1], thesisEn: 'Risk first.' }
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], shortEn])] }, 10, 'en').items[0].takes).toEqual([])
-    const longZh = { ...validTakes[1], thesisZh: '长'.repeat(301) }
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], longZh])] }, 10, 'zh').items[0].takes).toEqual([])
-    const longEn = { ...validTakes[1], thesisEn: `Look at cost ${'x'.repeat(1100)}.` }
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], longEn])] }, 10, 'en').items[0].takes).toEqual([])
-    const dirty = {
-      ...validTakes[0],
-      thesisZh: validTakes[0].thesisZh.replace('冷启动', '冷\u202e启动'),
-    }
-    const cleaned = normalizeNewsFeed({ items: [takeItem([dirty, validTakes[1]])] }, 10, 'zh')
-    expect(cleaned.items[0].takes[0].thesis).toBe(takeZhJobs.replace('冷启动', '冷 启动'))
-    const third = { ...validTakes[1], guestId: 'paul-graham' }
-    const three = normalizeNewsFeed({ items: [takeItem([validTakes[0], validTakes[1], third])] }, 10, 'zh')
-    expect(three.items[0].takes.map((take) => take.guestId)).toEqual(['charlie-munger', 'nassim-taleb'])
+    const en = normalizeNewsDigests([digestPayload()], 'en')
+    expect(en[0].title).toBe('Cheaper inference collides with robot reality')
+    expect(en[0].paragraphs).toEqual(['English one.', 'English two.'])
+
+    const missingLocale = normalizeNewsDigests([digestPayload({ titleEn: ' ', paragraphsEn: [] })], 'en')
+    expect(missingLocale).toEqual([])
+    const emptyTitle = normalizeNewsDigests([digestPayload({ titleZh: '' })], 'zh')
+    expect(emptyTitle).toEqual([])
+    const emptyParagraph = normalizeNewsDigests([digestPayload({ paragraphsZh: ['  ', ''] })], 'zh')
+    expect(emptyParagraph).toEqual([])
   })
 
-  it('没有点评或结构异常时返回空数组', () => {
-    expect(normalizeNewsFeed({ items: [takeItem(undefined)] }, 10).items[0].takes).toEqual([])
-    expect(normalizeNewsFeed({ items: [takeItem('nope')] }, 10).items[0].takes).toEqual([])
-    const plain = {
-      id: 'no-takes',
-      title: 'No takes',
-      url: 'https://example.com/no',
-      publishedAt: '2026-12-18T00:00:00Z',
-    }
-    expect(normalizeNewsFeed({ items: [plain] }, 10).items[0].takes).toEqual([])
+  it('只接受 version 1、合法日期、正整数条目数与完整字段', () => {
+    expect(normalizeNewsDigests([digestPayload({ version: 2 })], 'en')).toEqual([])
+    expect(normalizeNewsDigests([digestPayload({ version: undefined })], 'en')).toEqual([])
+    expect(normalizeNewsDigests([digestPayload({ date: '2026-12-18T00:00:00Z' })], 'en')).toEqual([])
+    expect(normalizeNewsDigests([digestPayload({ date: '2026-02-30' })], 'en')).toEqual([])
+    expect(normalizeNewsDigests([digestPayload({ itemCount: 0 })], 'en')).toEqual([])
+    expect(normalizeNewsDigests([digestPayload({ itemCount: 1.5 })], 'en')).toEqual([])
+    expect(normalizeNewsDigests('nope', 'en')).toEqual([])
+    expect(normalizeNewsDigests([null, 'x', { ...digestPayload(), version: 1 }], 'en')).toHaveLength(1)
+  })
+
+  it('按日期倒序去重，只保留最近 7 篇', () => {
+    const digests = Array.from({ length: 9 }, (_, index) =>
+      digestPayload({
+        date: `2026-12-${String(9 + index).padStart(2, '0')}`,
+        titleZh: `第 ${index} 篇`,
+        titleEn: `Brief ${index}`,
+      }),
+    )
+    const shuffled = [
+      digests[3],
+      digests[0],
+      digests[8],
+      digests[1],
+      digests[7],
+      digests[2],
+      digests[6],
+      digests[4],
+      digests[5],
+    ]
+    const normalized = normalizeNewsDigests(shuffled, 'en')
+    expect(normalized).toHaveLength(7)
+    expect(normalized.map((digest) => digest.date)).toEqual([
+      '2026-12-17',
+      '2026-12-16',
+      '2026-12-15',
+      '2026-12-14',
+      '2026-12-13',
+      '2026-12-12',
+      '2026-12-11',
+    ])
+
+    const duplicate = normalizeNewsDigests([digestPayload(), digestPayload({ titleEn: 'Later duplicate' })], 'en')
+    expect(duplicate).toHaveLength(1)
+    expect(duplicate[0].title).toBe('Cheaper inference collides with robot reality')
+  })
+
+  it('清洗段落、标题与来源，无效来源链接降级为纯文本并去重', () => {
+    const normalized = normalizeNewsDigests(
+      [
+        digestPayload({
+          titleZh: `标题\u202e${'长'.repeat(200)}`,
+          paragraphsZh: [`段落\u2066一${'字'.repeat(2500)}`, '', '  ', '第二段'],
+          sources: [
+            { name: ' \u202eAlpha News ', url: 'https://alpha.example/story?x=1#top' },
+            { name: 'alpha news', url: 'https://other.example/' },
+            { name: 'Local', url: 'http://127.0.0.1/admin' },
+            { name: 'Creds', url: 'https://user:pass@example.com/' },
+            { name: 'No URL' },
+            { name: '', url: 'https://empty.example/' },
+            'bad',
+          ],
+        }),
+      ],
+      'zh',
+    )
+    expect(normalized).toHaveLength(1)
+    const digest = normalized[0]
+    expect(digest.title).not.toContain('\u202e')
+    expect(digest.title.length).toBeLessThanOrEqual(121)
+    expect(digest.paragraphs).toHaveLength(2)
+    expect(digest.paragraphs[0]).not.toContain('\u2066')
+    expect(digest.paragraphs[0].length).toBeLessThanOrEqual(2001)
+    expect(digest.paragraphs[1]).toBe('第二段')
+    expect(digest.sources).toEqual([
+      { name: 'Alpha News', url: 'https://alpha.example/' },
+      { name: 'Local', url: '' },
+      { name: 'Creds', url: '' },
+      { name: 'No URL', url: '' },
+    ])
+  })
+
+  it('最多保留 5 段并截断超出来源', () => {
+    const paragraphs = ['一', '二', '三', '四', '五', '六', '七']
+    const sources = Array.from({ length: 30 }, (_, index) => ({
+      name: `Source ${index}`,
+      url: `https://s${index}.example/`,
+    }))
+    const digest = normalizeNewsDigests([digestPayload({ paragraphsEn: paragraphs, sources })], 'en')[0]
+    expect(digest.paragraphs).toEqual(['一', '二', '三', '四', '五'])
+    expect(digest.sources).toHaveLength(24)
+  })
+
+  it('通过资讯响应归一化时一并返回按语言选取的日报', () => {
+    const feed = normalizeNewsFeed({ items: [], digests: [digestPayload()] }, 10, 'zh')
+    expect(feed.available).toBe(true)
+    expect(feed.digests).toHaveLength(1)
+    expect(feed.digests[0].title).toBe('推理降价与机器人落地并进')
+
+    const enFeed = normalizeNewsFeed({ items: [], digests: [digestPayload()] }, 10, 'en')
+    expect(enFeed.digests[0].title).toBe('Cheaper inference collides with robot reality')
   })
 })
