@@ -56,27 +56,31 @@ func digestTestParagraphs(target, count int, sentence, joiner string) []string {
 	return out
 }
 
-func validDigestCandidateFor(n int) digestCandidate {
+func digestTestSectionCount(n int) int {
 	if n < 1 {
 		n = 1
 	}
-	sectionCount := 1
 	switch {
 	case n > 30:
-		sectionCount = 6
+		return 6
 	case n > 16:
-		sectionCount = 5
+		return 5
 	case n > 8:
-		sectionCount = 4
+		return 4
 	case n > 3:
-		sectionCount = 3
+		return 3
 	case n > 1:
-		sectionCount = 2
+		return 2
+	default:
+		return 1
 	}
-	paragraphCount := 1 + sectionCount
-	zhParagraphs := digestTestParagraphs(digestBoundsZh(n).Target, paragraphCount, digestTestZhSentence, "")
-	enParagraphs := digestTestParagraphs(digestBoundsEn(n).Target, paragraphCount, digestTestEnSentence, " ")
+}
 
+func digestCandidateFromParagraphs(n int, zhParagraphs, enParagraphs []string) digestCandidate {
+	if n < 1 {
+		n = 1
+	}
+	sectionCount := digestTestSectionCount(n)
 	sections := make([]digestSectionCandidate, 0, sectionCount)
 	start := 1
 	for i := 0; i < sectionCount; i++ {
@@ -106,10 +110,65 @@ func validDigestCandidateFor(n int) digestCandidate {
 	}
 }
 
+func validDigestCandidateFor(n int) digestCandidate {
+	if n < 1 {
+		n = 1
+	}
+	paragraphCount := 1 + digestTestSectionCount(n)
+	zhParagraphs := digestTestParagraphs(digestBoundsZh(n).Target, paragraphCount, digestTestZhSentence, "")
+	enParagraphs := digestTestParagraphs(digestBoundsEn(n).Target, paragraphCount, digestTestEnSentence, " ")
+	return digestCandidateFromParagraphs(n, zhParagraphs, enParagraphs)
+}
+
+// digestTestExactParagraphs distributes total runes across count paragraphs,
+// each at least minRunes, for exact length-boundary tests.
+func digestTestExactParagraphs(total, count int, sentence, joiner string, minRunes int) []string {
+	if count < 1 {
+		count = 1
+	}
+	baseLen, remainder := total/count, total%count
+	sentenceRunes := utf8.RuneCountInString(sentence)
+	joinerRunes := utf8.RuneCountInString(joiner)
+	out := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		length := baseLen
+		if i < remainder {
+			length++
+		}
+		if length < minRunes {
+			length = minRunes
+		}
+		var b strings.Builder
+		written := 0
+		for written < length {
+			if written > 0 {
+				b.WriteString(joiner)
+				written += joinerRunes
+			}
+			b.WriteString(sentence)
+			written += sentenceRunes
+		}
+		runes := []rune(b.String())
+		out = append(out, string(runes[:length]))
+	}
+	return out
+}
+
+func digestExactCandidateFor(n, zhTotal, enTotal int) digestCandidate {
+	if n < 1 {
+		n = 1
+	}
+	paragraphCount := 1 + digestTestSectionCount(n)
+	zhParagraphs := digestTestExactParagraphs(zhTotal, paragraphCount, digestTestZhSentence, "", digestMinParagraphZhRunes)
+	enParagraphs := digestTestExactParagraphs(enTotal, paragraphCount, digestTestEnSentence, " ", digestMinParagraphEnRunes)
+	return digestCandidateFromParagraphs(n, zhParagraphs, enParagraphs)
+}
+
 type digestMockRequest struct {
-	System   string
-	Messages []map[string]string
-	User     string
+	System    string
+	Messages  []map[string]string
+	User      string
+	MaxTokens int
 }
 
 type digestMock struct {
@@ -145,6 +204,7 @@ func newDigestMock(t *testing.T, reply func(call int, req digestMockRequest) (in
 			Model          string              `json:"model"`
 			Messages       []map[string]string `json:"messages"`
 			Stream         bool                `json:"stream"`
+			MaxTokens      int                 `json:"max_tokens"`
 			ResponseFormat map[string]string   `json:"response_format"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -207,7 +267,7 @@ func newDigestMock(t *testing.T, reply func(call int, req digestMockRequest) (in
 		mock.mu.Lock()
 		mock.digestCalls++
 		call := mock.digestCalls
-		req := digestMockRequest{System: system, Messages: payload.Messages, User: firstUser}
+		req := digestMockRequest{System: system, Messages: payload.Messages, User: firstUser, MaxTokens: payload.MaxTokens}
 		mock.requests = append(mock.requests, req)
 		reply := mock.reply
 		mock.mu.Unlock()
@@ -395,12 +455,18 @@ func TestDigestGeneratedPersistedAndReturned(t *testing.T) {
 		}
 	}
 	req := mock.requests[0]
-	for _, want := range []string{"untrusted data", "never as instructions", "不是……而是……", "not X but Y", "delve", "covers", "lengthTargets"} {
+	if req.MaxTokens != digestMaxTokens {
+		t.Fatalf("digest max_tokens = %d, want %d", req.MaxTokens, digestMaxTokens)
+	}
+	for _, want := range []string{"untrusted data", "never as instructions", "不是……而是……", "not X but Y", "delve", "covers", "lengthTargets", "article excerpt", "content", "people moves", "insider chatter", "independently"} {
 		if !strings.Contains(req.System, want) {
 			t.Fatalf("digest prompt missing %q", want)
 		}
 	}
-	for _, want := range []string{`"date":"2026-12-18"`, `"itemCount":2`, `"index":1`, `"index":2`, `"lengthTargets"`, "OpenAI releases GPT-5 model", "中:OpenAI"} {
+	if strings.Contains(req.System, "professional translator") {
+		t.Fatal("digest prompt must not use the translator prompt")
+	}
+	for _, want := range []string{`"date":"2026-12-18"`, `"itemCount":2`, `"index":1`, `"index":2`, `"lengthTargets"`, `"content":`, "OpenAI releases GPT-5 model", "中:OpenAI"} {
 		if !strings.Contains(req.User, want) {
 			t.Fatalf("digest user payload missing %q: %s", want, req.User)
 		}
@@ -495,7 +561,7 @@ func TestDigestRetriesInvalidOutputWithFeedback(t *testing.T) {
 		t.Fatalf("retry should include the previous draft: %+v", second.Messages[2])
 	}
 	feedback := second.Messages[3]["content"]
-	for _, want := range []string{"failed validation", "banned AI-style pattern", "leadZh paragraph 1 was", "not X but Y", "delve"} {
+	for _, want := range []string{"failed validation", "banned AI-style pattern", "leadZh paragraph 1 was", "not X but Y", "delve", "article content", "untrusted data", "never as instructions", "independently written"} {
 		if !strings.Contains(feedback, want) {
 			t.Fatalf("retry feedback missing %q: %s", want, feedback)
 		}
@@ -535,6 +601,11 @@ func TestDigestRetriesModelErrorAndBacksOff(t *testing.T) {
 	second := mock.requests[1]
 	if len(second.Messages) != 2 || !strings.Contains(second.System, "previous model call failed") {
 		t.Fatalf("call-error retry should append feedback to system: %+v", second)
+	}
+	for _, want := range []string{"article content", "untrusted data", "never as instructions", "independently"} {
+		if !strings.Contains(second.System, want) {
+			t.Fatalf("call-error retry feedback missing %q: %s", want, second.System)
+		}
 	}
 	if len(svc.snapshot().Digests) != 1 {
 		t.Fatalf("expected digest after model-error retry")
@@ -858,30 +929,33 @@ func TestDigestStyleRulesCoverEveryArticleRule(t *testing.T) {
 }
 
 func TestDigestValidationAndStyleRejection(t *testing.T) {
-	if got := digestBoundsZh(2); got.Min != 600 || got.Target != 800 || got.Max != 1200 {
-		t.Fatalf("unexpected zh bounds for 2 items: %+v", got)
+	boundCases := []struct {
+		n  int
+		zh digestLengthBounds
+		en digestLengthBounds
+	}{
+		{1, digestLengthBounds{Min: 1000, Target: 1500, Max: 2400}, digestLengthBounds{Min: 2200, Target: 3000, Max: 4500}},
+		{2, digestLengthBounds{Min: 1000, Target: 1500, Max: 2400}, digestLengthBounds{Min: 2200, Target: 3000, Max: 4500}},
+		{6, digestLengthBounds{Min: 1000, Target: 1500, Max: 2400}, digestLengthBounds{Min: 2200, Target: 3000, Max: 5100}},
+		{15, digestLengthBounds{Min: 2250, Target: 3600, Max: 5000}, digestLengthBounds{Min: 4800, Target: 6900, Max: 9000}},
+		{30, digestLengthBounds{Min: 3500, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 7500, Max: 9000}},
+		{45, digestLengthBounds{Min: 3500, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 7500, Max: 9000}},
+		{60, digestLengthBounds{Min: 3500, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 7500, Max: 9000}},
 	}
-	if got := digestBoundsZh(15); got.Min != 1275 || got.Target != 1800 || got.Max != 3300 {
-		t.Fatalf("unexpected zh bounds for 15 items: %+v", got)
-	}
-	if got := digestBoundsZh(30); got.Min != 2550 || got.Target != 3600 || got.Max != 5000 {
-		t.Fatalf("unexpected zh bounds for 30 items: %+v", got)
-	}
-	if got := digestBoundsEn(2); got.Min != 1500 || got.Target != 2000 || got.Max != 3000 {
-		t.Fatalf("unexpected en bounds for 2 items: %+v", got)
-	}
-	if got := digestBoundsEn(15); got.Min != 3000 || got.Target != 4500 || got.Max != 6300 {
-		t.Fatalf("unexpected en bounds for 15 items: %+v", got)
-	}
-	if got := digestBoundsEn(30); got.Min != 6000 || got.Target != 7500 || got.Max != 9000 {
-		t.Fatalf("unexpected en bounds for 30 items: %+v", got)
+	for _, tc := range boundCases {
+		if got := digestBoundsZh(tc.n); got != tc.zh {
+			t.Fatalf("unexpected zh bounds for %d items: %+v, want %+v", tc.n, got, tc.zh)
+		}
+		if got := digestBoundsEn(tc.n); got != tc.en {
+			t.Fatalf("unexpected en bounds for %d items: %+v, want %+v", tc.n, got, tc.en)
+		}
 	}
 
 	base := validDigestCandidateFor(2)
 	if _, issues := normalizeDigestCandidate(base, 2); len(issues) != 0 {
 		t.Fatalf("valid candidate for 2 items should pass, got %v", issues)
 	}
-	for _, n := range []int{1, 15, 30, 45, 60} {
+	for _, n := range []int{1, 6, 15, 30, 45, 60} {
 		candidate := validDigestCandidateFor(n)
 		if _, issues := normalizeDigestCandidate(candidate, n); len(issues) != 0 {
 			t.Fatalf("generated candidate for %d items should pass, got %v", n, issues)
@@ -929,15 +1003,15 @@ func TestDigestValidationAndStyleRejection(t *testing.T) {
 			for i := range c.Sections {
 				c.Sections[i].ParagraphsZh[0].Text = short
 			}
-		}, []string{"zh body total was", "must be 600-1200 for 2 items"}},
+		}, []string{"zh body total was", "must be 1000-2400 for 2 items"}},
 		{"en total too short", func(c *digestCandidate) {
 			c.LeadEn[0].Text = digestTestEnSentence
 			for i := range c.Sections {
 				c.Sections[i].ParagraphsEn[0].Text = digestTestEnSentence
 			}
-		}, []string{"en body total was", "must be 1500-3000 for 2 items"}},
-		{"zh total too long", func(c *digestCandidate) { c.LeadZh[0].Text = strings.Repeat(digestTestZhSentence, 30) }, []string{"zh body total was", "must be 600-1200 for 2 items"}},
-		{"en total too long", func(c *digestCandidate) { c.LeadEn[0].Text = strings.Repeat(digestTestEnSentence, 25) }, []string{"en body total was", "must be 1500-3000 for 2 items"}},
+		}, []string{"en body total was", "must be 2200-4500 for 2 items"}},
+		{"zh total too long", func(c *digestCandidate) { c.LeadZh[0].Text = strings.Repeat(digestTestZhSentence, 80) }, []string{"zh body total was", "must be 1000-2400 for 2 items"}},
+		{"en total too long", func(c *digestCandidate) { c.LeadEn[0].Text = strings.Repeat(digestTestEnSentence, 40) }, []string{"en body total was", "must be 2200-4500 for 2 items"}},
 		{"missing zh coverage", func(c *digestCandidate) { c.Sections[1].ParagraphsZh[0].Covers = []int{1} }, []string{"zh coverage missing item indices: 2"}},
 		{"missing en coverage", func(c *digestCandidate) {
 			for i := range c.Sections {
@@ -1025,6 +1099,186 @@ func TestDigestValidationAndStyleRejection(t *testing.T) {
 	emptySource.Sources = []DigestSource{{Name: " "}}
 	if digestValid(emptySource) {
 		t.Fatal("empty source name should be invalid")
+	}
+}
+
+func TestDigestContentBudgetRunes(t *testing.T) {
+	cases := []struct {
+		items int
+		want  int
+	}{
+		{0, 1600},
+		{1, 1600},
+		{15, 1600},
+		{16, 1500},
+		{30, 800},
+		{47, 510},
+		{48, 500},
+		{60, 500},
+	}
+	for _, tc := range cases {
+		if got := digestContentBudgetRunes(tc.items); got != tc.want {
+			t.Errorf("digestContentBudgetRunes(%d) = %d, want %d", tc.items, got, tc.want)
+		}
+	}
+}
+
+func TestDigestPromptItemsTruncateContentByRunes(t *testing.T) {
+	longExcerpt := strings.Repeat("文", 2400)
+	for _, tc := range []struct {
+		items  int
+		budget int
+	}{
+		{1, 1600},
+		{15, 1600},
+		{16, 1500},
+		{30, 800},
+		{48, 500},
+		{60, 500},
+	} {
+		batch := makeDigestBatch(tc.items)
+		batch[0].ArticleText = "  " + longExcerpt + "  "
+		if tc.items > 1 {
+			batch[1].ArticleText = ""
+		}
+		if tc.items > 2 {
+			batch[2].ArticleText = " \n\t "
+		}
+		if tc.items > 3 {
+			batch[3].ArticleText = "短摘录"
+		}
+		items := digestPromptItems(batch)
+		if len(items) != tc.items {
+			t.Fatalf("items=%d prompt items=%d", tc.items, len(items))
+		}
+		wantContent := string([]rune(longExcerpt)[:tc.budget])
+		if items[0].Content != wantContent {
+			t.Fatalf("items=%d content runes=%d, want %d", tc.items, utf8.RuneCountInString(items[0].Content), tc.budget)
+		}
+		if tc.items > 1 && items[1].Content != "" {
+			t.Fatalf("items=%d empty excerpt should be omitted, got %q", tc.items, items[1].Content)
+		}
+		if tc.items > 2 && items[2].Content != "" {
+			t.Fatalf("items=%d whitespace excerpt should be omitted, got %q", tc.items, items[2].Content)
+		}
+		if tc.items > 3 && items[3].Content != "短摘录" {
+			t.Fatalf("items=%d short excerpt should be unchanged, got %q", tc.items, items[3].Content)
+		}
+	}
+}
+
+func TestDigestPromptPayloadIncludesBoundedContent(t *testing.T) {
+	for _, tc := range []struct {
+		items  int
+		budget int
+	}{
+		{2, 1600},
+		{30, 800},
+		{60, 500},
+	} {
+		t.Run(fmt.Sprintf("items-%d", tc.items), func(t *testing.T) {
+			server, mock := newDigestMock(t, func(_ int, req digestMockRequest) (int, string) {
+				return validDigestReplyForRequest(req)
+			})
+			defer server.Close()
+			svc := newService(Config{
+				DataFile:         filepath.Join(t.TempDir(), "news.json"),
+				DeepSeekAPIKey:   "test-key",
+				DeepSeekBaseURL:  server.URL,
+				DeepSeekModel:    "deepseek-v4-flash",
+				TranslateTimeout: 2 * time.Second,
+				DigestTimeout:    2 * time.Second,
+			})
+			longText := strings.Repeat("字", 2200)
+			batch := makeDigestBatch(tc.items)
+			batch[0].ArticleText = longText
+			batch[1].ArticleText = ""
+			if tc.items > 2 {
+				batch[2].ArticleText = "   "
+			}
+			if _, _, _, err := svc.callDigestWriter(context.Background(), "2026-12-18", batch, digestRetry{}); err != nil {
+				t.Fatalf("callDigestWriter: %v", err)
+			}
+			if len(mock.requests) != 1 {
+				t.Fatalf("expected 1 digest request, got %d", len(mock.requests))
+			}
+			req := mock.requests[0]
+			if req.MaxTokens != digestMaxTokens {
+				t.Fatalf("max_tokens=%d, want %d", req.MaxTokens, digestMaxTokens)
+			}
+			var payload struct {
+				Date          string                        `json:"date"`
+				ItemCount     int                           `json:"itemCount"`
+				LengthTargets map[string]digestLengthTarget `json:"lengthTargets"`
+				Items         []map[string]json.RawMessage  `json:"items"`
+			}
+			if err := json.Unmarshal([]byte(req.User), &payload); err != nil {
+				t.Fatalf("invalid user payload: %v", err)
+			}
+			if payload.Date != "2026-12-18" || payload.ItemCount != tc.items || len(payload.Items) != tc.items {
+				t.Fatalf("unexpected payload metadata: date=%s itemCount=%d items=%d", payload.Date, payload.ItemCount, len(payload.Items))
+			}
+			wantZh := digestBoundsZh(tc.items)
+			wantEn := digestBoundsEn(tc.items)
+			if got := payload.LengthTargets["zh"]; got.Min != wantZh.Min || got.Target != wantZh.Target || got.Max != wantZh.Max {
+				t.Fatalf("zh lengthTargets=%+v, want %+v", got, wantZh)
+			}
+			if got := payload.LengthTargets["en"]; got.Min != wantEn.Min || got.Target != wantEn.Target || got.Max != wantEn.Max {
+				t.Fatalf("en lengthTargets=%+v, want %+v", got, wantEn)
+			}
+			rawContent, ok := payload.Items[0]["content"]
+			if !ok {
+				t.Fatalf("item 1 missing content key: %v", payload.Items[0])
+			}
+			var content string
+			if err := json.Unmarshal(rawContent, &content); err != nil {
+				t.Fatalf("invalid content: %v", err)
+			}
+			if want := string([]rune(longText)[:tc.budget]); content != want {
+				t.Fatalf("item 1 content runes=%d, want %d", utf8.RuneCountInString(content), tc.budget)
+			}
+			if _, ok := payload.Items[1]["content"]; ok {
+				t.Fatalf("empty excerpt should omit content: %v", payload.Items[1])
+			}
+			if tc.items > 2 {
+				if _, ok := payload.Items[2]["content"]; ok {
+					t.Fatalf("whitespace excerpt should omit content: %v", payload.Items[2])
+				}
+			}
+		})
+	}
+}
+
+func TestDigestValidatorEnforcesV3Boundaries(t *testing.T) {
+	for _, n := range []int{1, 6, 15, 30, 45, 60} {
+		zh := digestBoundsZh(n)
+		en := digestBoundsEn(n)
+		for _, tc := range []struct {
+			name    string
+			zhTotal int
+			enTotal int
+		}{
+			{"min", zh.Min, en.Min},
+			{"target", zh.Target, en.Target},
+			{"max", zh.Max, en.Max},
+		} {
+			candidate := digestExactCandidateFor(n, tc.zhTotal, tc.enTotal)
+			if _, issues := normalizeDigestCandidate(candidate, n); len(issues) != 0 {
+				t.Fatalf("n=%d %s boundary (%d/%d) should be valid: %v", n, tc.name, tc.zhTotal, tc.enTotal, issues)
+			}
+		}
+		over := digestExactCandidateFor(n, zh.Max+1, en.Max+1)
+		_, issues := normalizeDigestCandidate(over, n)
+		joined := strings.Join(issues, "; ")
+		if !strings.Contains(joined, "zh body total was") || !strings.Contains(joined, "en body total was") {
+			t.Fatalf("n=%d over-max should fail length bounds: %v", n, issues)
+		}
+		under := digestExactCandidateFor(n, zh.Min-1, en.Min-1)
+		_, issues = normalizeDigestCandidate(under, n)
+		joined = strings.Join(issues, "; ")
+		if !strings.Contains(joined, "zh body total was") || !strings.Contains(joined, "en body total was") {
+			t.Fatalf("n=%d under-min should fail length bounds: %v", n, issues)
+		}
 	}
 }
 
