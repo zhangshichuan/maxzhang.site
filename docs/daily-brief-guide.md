@@ -174,11 +174,11 @@ those rules and adds rules specific to the brief; see Section 6.
 - Validation checks all of the above on the headline, lead, headings, and body
   of both editions. Body-total issues state how many characters to cut or add;
   style issues quote the matched word or phrase; coverage issues list every
-  missing index. Up to five attempts run per day. A draft that misses item
-  coverage skips the anchored retry; otherwise the first retry carries the
-  concrete issue list and the previous draft, and every later retry regenerates
-  from the system prompt and issue list without the previous draft. Invalid
-  drafts are never saved.
+  missing index. Up to six attempts run per day. A draft that misses item
+  coverage skips the anchored retry. When coverage is complete, the first retry
+  and the final retry carry the concrete issue list and the previous draft, and
+  the middle retries regenerate from the system prompt and issue list without
+  the previous draft. Invalid drafts are never saved.
 - Keep the lists aligned: when `scripts/check-ai-style.mjs` or
   `docs/article-style-guide.md` changes, update the prompt and
   `digestStyleRules` in `apps/services/news/digest.go`, the tests, and this
@@ -267,7 +267,7 @@ The server stores and returns `version: 2`:
 - When a day's item set changes, its brief is regenerated and replaces the
   previous one. Storage keeps at most the newest seven dates.
 - Failures retry with 15-minute exponential backoff capped at 6 hours per day,
-  up to five attempts per run. Starting the service clears the per-day backoff
+  up to six attempts per run. Starting the service clears the per-day backoff
   timestamps so previously failed days retry on the first scheduler pass, while
   failure counts and attempt IDs stay for diagnostics. A previously valid brief
   stays visible until a replacement succeeds. A single article fetch failure

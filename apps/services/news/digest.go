@@ -21,7 +21,7 @@ import (
 const (
 	digestSchemaVersion        = 2
 	digestMaxDigests           = 7
-	digestMaxAttempts          = 5
+	digestMaxAttempts          = 6
 	digestMaxResponseBytes     = 2 << 20
 	digestMaxTokens            = 8192
 	digestMinSections          = 1
@@ -1149,7 +1149,7 @@ Structure and length:
 - On busy days, write concise 2-3 sentence paragraphs and stay close to the target rather than the maximum so every item index is covered before the token limit.
 - Length targets for this day are in the user JSON under lengthTargets (zh and en, each with min, target, max). Total length counts all lead and section paragraphs in that language. Aim near target, cover every item, and never pad beyond what the items support.
 
-Style rules: write like a sharp human editor, plain and specific, with varied sentence length. No emojis, no markdown, no lists, no headings, no hashtags, no links, no exclamation marks, no em dash (— or ——), no customer-service politeness, no hype, no filler, no first person. Ban Chinese AI-style patterns including: 不是……而是……, 而是, 而非, 而不是, 不在…而在, 与其……不如, 不只是……更是, 不仅……还, 真正的, 真正……的是, 这才是, 这正是, 恰恰是, 核心在于, 关键在于, 这意味着, 这说明, 也就是说, 换句话说, 简单来说, 简而言之, 值得注意的是, 值得一提的是, 需要指出的是, 需要注意的是, 不难看出, 由此可见, 更重要的是, 更关键的是, 更值得关注的是, 所谓, 本质上, 原因在于, 更是, 综上所述, 总而言之, 总的来说, and opening sentences with 首先/其次/最后. Ban English AI-style patterns including: "not X but Y", "not just X, but Y", "It's not just X, it's Y", "In today's fast-paced world", "delve", "landscape", "game-changer", "seamless", "cutting-edge", "transformative", "revolutionize", "unprecedented", "moreover", "furthermore", "notably", "in conclusion", "in summary", "ultimately", "it's worth noting", "paradigm shift", "testament to". Do not write political advocacy or personal attacks, and never claim that a real person endorsed something. Chinese and English must carry the same facts and the same item coverage while reading as native prose in each language.
+Style rules: write like a sharp human editor, plain and specific, with varied sentence length. No emojis, no markdown, no lists, no headings, no hashtags, no links, no exclamation marks, no em dash (— or ——), no customer-service politeness, no hype, no filler, no first person. Ban Chinese AI-style patterns including: 不是……而是……, 而是, 而非, 而不是, 不在…而在, 与其……不如, 不只是……更是, 不仅……还, 真正的, 真正……的是, 这才是, 这正是, 恰恰是, 核心在于, 关键在于, 这意味着, 这说明, 也就是说, 换句话说, 简单来说, 简而言之, 值得注意的是, 值得一提的是, 需要指出的是, 需要注意的是, 不难看出, 由此可见, 更重要的是, 更关键的是, 更值得关注的是, 所谓, 本质上, 原因在于, 更是, 综上所述, 总而言之, 总的来说, and opening sentences with 首先/其次/最后. Ban English AI-style patterns including: "not X but Y", "not just X, but Y", "It's not just X, it's Y", "In today's fast-paced world", "delve", "landscape", "game-changer", "seamless", "cutting-edge", "transformative", "revolutionize", "unprecedented", "moreover", "furthermore", "notably", "in conclusion", "in summary", "ultimately", "it's worth noting", "paradigm shift", "testament to". After drafting, scan the finished text once for every banned phrase above, especially 而非, 而是, 而不是, 这意味着, 值得注意的是 in Chinese and "unprecedented", "landscape", "seamless", "delve", "cutting-edge", "transformative" in English, and rewrite any sentence that uses one in plain words. Do not write political advocacy or personal attacks, and never claim that a real person endorsed something. Chinese and English must carry the same facts and the same item coverage while reading as native prose in each language.
 
 Before returning, walk indices 1..itemCount in ascending order and verify that each one appears in covers in both editions, re-checking the middle of long batches; confirm the section count stays within 1-8, each section has at most 6 paragraphs per language, the body totals sit inside lengthTargets, and no banned phrase appears.
 
@@ -1377,7 +1377,11 @@ func (s *service) generateDigest(ctx context.Context, day string, batch []NewsIt
 		)
 		attemptReasons = append(attemptReasons, fmt.Sprintf("attempt %d: %s", attempt, strings.Join(issues, "; ")))
 		retry = digestRetry{feedback: buildDigestRetryFeedback(raw, issues, len(batch))}
-		if attempt == 1 && !digestIssuesMissingCoverage(issues) {
+		// Coverage misses need fresh drafts, since anchored edits tend to repeat
+		// the same omissions. Otherwise the first retry and the final retry
+		// anchor the previous draft so single style or length slips can be fixed
+		// without losing coverage.
+		if !digestIssuesMissingCoverage(issues) && (attempt == 1 || attempt == digestMaxAttempts-1) {
 			retry.previousRaw = rawContent
 		}
 	}

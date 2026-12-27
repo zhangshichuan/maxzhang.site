@@ -2007,7 +2007,7 @@ func TestDigestLengthIssueNamesCorrection(t *testing.T) {
 	}
 }
 
-func TestDigestLaterAttemptsRegenerateWithoutPreviousDraft(t *testing.T) {
+func TestDigestLaterAttemptsRegenerateAndFinalAttemptAnchors(t *testing.T) {
 	feeds := testServer(t)
 	defer feeds.Close()
 	first := validDigestCandidateFor(2)
@@ -2022,6 +2022,9 @@ func TestDigestLaterAttemptsRegenerateWithoutPreviousDraft(t *testing.T) {
 	fourth := validDigestCandidateFor(2)
 	fourth.LeadEn[0].Text = "Still too short."
 	fourthJSON, _ := json.Marshal(fourth)
+	fifth := validDigestCandidateFor(2)
+	fifth.TitleEn = "AI"
+	fifthJSON, _ := json.Marshal(fifth)
 	server, mock := newDigestMock(t, func(call int, req digestMockRequest) (int, string) {
 		switch call {
 		case 1:
@@ -2032,6 +2035,8 @@ func TestDigestLaterAttemptsRegenerateWithoutPreviousDraft(t *testing.T) {
 			return 0, string(thirdJSON)
 		case 4:
 			return 0, string(fourthJSON)
+		case 5:
+			return 0, string(fifthJSON)
 		default:
 			return validDigestReplyForRequest(req)
 		}
@@ -2070,9 +2075,19 @@ func TestDigestLaterAttemptsRegenerateWithoutPreviousDraft(t *testing.T) {
 	if !strings.Contains(mock.requests[4].System, "leadEn paragraph 1 was") {
 		t.Fatalf("fifth attempt system prompt missing fourth draft feedback: %s", mock.requests[4].System)
 	}
+	final := mock.requests[5]
+	if len(final.Messages) != 4 {
+		t.Fatalf("final attempt should anchor the fifth draft, got %d messages", len(final.Messages))
+	}
+	if final.Messages[2]["role"] != "assistant" || final.Messages[2]["content"] != string(fifthJSON) {
+		t.Fatalf("final attempt should include the fifth draft: %+v", final.Messages[2])
+	}
+	if feedback := final.Messages[3]["content"]; !strings.Contains(feedback, "titleEn was") || !strings.Contains(feedback, "failed validation") {
+		t.Fatalf("final attempt feedback missing fifth draft issues: %s", feedback)
+	}
 	snap := svc.snapshot()
 	if len(snap.Digests) != 1 || !digestValid(snap.Digests[0]) || snap.DigestFailures != 0 {
-		t.Fatalf("expected valid digest after fresh later attempt: %+v", snap)
+		t.Fatalf("expected valid digest after fresh middle and anchored final attempt: %+v", snap)
 	}
 }
 
