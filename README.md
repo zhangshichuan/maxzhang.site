@@ -55,7 +55,7 @@ For Go services, run `go test ./...`, `go vet ./...`, and `go build ./...` insid
 - **Articles**: 64 MDX articles each in English and Chinese, shared content components, article-specific figures, and on-demand narration.
 - **Collection**: `/taste` presents records, screen works with cast plates, and books, with per-work and per-cast comments.
 - **Comments and moderation**: quoted article annotations trigger AI replies; all comments pass through the asynchronous moderation queue in the chat service.
-- **AI news**: `/news` opens on the day's AI daily brief. The news service fetches models, tools, embodied AI, and industry items, translates them into Chinese and English, summarizes each day's items into one bilingual report, and keeps the latest seven days. The homepage still lists the latest five items; `/news` renders only the brief archive.
+- **AI news**: `/news` opens on the day's AI daily brief. The news service fetches models, tools, embodied AI, and industry items, translates them into Chinese and English, and turns every item of each Beijing-time day into one full bilingual report with a lead and thematic sections, following [docs/daily-brief-guide.md](docs/daily-brief-guide.md); it keeps the latest seven days. The homepage still lists the latest five items; `/news` renders only the brief archive.
 
 ## Contributing Workflow
 
@@ -67,6 +67,7 @@ Large or multi-part requests become GitHub issues before any editing, then each 
 - [DESIGN.md](DESIGN.md) — Night Instrument design system (dark + light)
 - [docs/tech-stack.md](docs/tech-stack.md) — stack and architecture standard
 - [docs/article-style-guide.md](docs/article-style-guide.md) — article sentence patterns and figure rules
+- [docs/daily-brief-guide.md](docs/daily-brief-guide.md) — daily brief coverage, structure, and style rules
 - [docs/article-figures.md](docs/article-figures.md) — article-specific React/MDX figures
 - [docs/mdx-components.md](docs/mdx-components.md) — shared MDX content components
 - [docs/server-config.md](docs/server-config.md) — server configuration as code, host settings, rollback
