@@ -46,8 +46,7 @@ func loadConfig() Config {
 		DeepSeekBaseURL:             envOr("DEEPSEEK_BASE_URL", defaultDeepSeekBaseURL),
 		DeepSeekModel:               envOr("DEEPSEEK_MODEL", defaultDeepSeekModel),
 		TranslateTimeout:            defaultTranslateTimeout,
-		TakesTimeout:                defaultTakesTimeout,
-		TakesDailyLimit:             defaultTakesDailyLimit,
+		DigestTimeout:               defaultDigestTimeout,
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("NEWS_REFRESH_HOURS")); raw != "" {
@@ -85,18 +84,11 @@ func loadConfig() Config {
 			log.Printf("news: ignore invalid NEWS_TRANSLATE_TIMEOUT_SECONDS=%q", raw)
 		}
 	}
-	if raw := strings.TrimSpace(os.Getenv("NEWS_TAKES_TIMEOUT_SECONDS")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("NEWS_DIGEST_TIMEOUT_SECONDS")); raw != "" {
 		if seconds, err := strconv.Atoi(raw); err == nil && seconds >= 10 && seconds <= 180 {
-			cfg.TakesTimeout = time.Duration(seconds) * time.Second
+			cfg.DigestTimeout = time.Duration(seconds) * time.Second
 		} else {
-			log.Printf("news: ignore invalid NEWS_TAKES_TIMEOUT_SECONDS=%q", raw)
-		}
-	}
-	if raw := strings.TrimSpace(os.Getenv("NEWS_TAKES_DAILY_LIMIT")); raw != "" {
-		if limit, err := strconv.Atoi(raw); err == nil && limit >= 1 && limit <= 200 {
-			cfg.TakesDailyLimit = limit
-		} else {
-			log.Printf("news: ignore invalid NEWS_TAKES_DAILY_LIMIT=%q", raw)
+			log.Printf("news: ignore invalid NEWS_DIGEST_TIMEOUT_SECONDS=%q", raw)
 		}
 	}
 	return cfg
@@ -127,8 +119,20 @@ func runScheduler(ctx context.Context, svc *service) {
 		}
 	}
 
+	digestIfNeeded := func() {
+		if !svc.digestEnabled() {
+			return
+		}
+		digestCtx, cancel := context.WithTimeout(ctx, svc.digestPassTimeout())
+		defer cancel()
+		if err := svc.digestIfNeeded(digestCtx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("news: digest pass failed: %v", err)
+		}
+	}
+
 	refreshIfNeeded()
 	translateIfNeeded()
+	digestIfNeeded()
 	ticker := time.NewTicker(schedulerTick)
 	defer ticker.Stop()
 	for {
@@ -138,6 +142,7 @@ func runScheduler(ctx context.Context, svc *service) {
 		case <-ticker.C:
 			refreshIfNeeded()
 			translateIfNeeded()
+			digestIfNeeded()
 		}
 	}
 }
@@ -152,9 +157,6 @@ func main() {
 	go runScheduler(ctx, svc)
 
 	writeTimeout := svc.refreshTimeout()
-	if takesTimeout := svc.takesRequestTimeout(); takesTimeout > writeTimeout {
-		writeTimeout = takesTimeout
-	}
 	server := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           svc.handler(),
@@ -173,15 +175,14 @@ func main() {
 			}
 		}
 		log.Printf(
-			"AI news service listening on :%s (interval=%s, retention=%s, max_items=%d, feeds=%d, translation=%t, takes=%t, takes_daily_limit=%d, model=%s)",
+			"AI news service listening on :%s (interval=%s, retention=%s, max_items=%d, feeds=%d, translation=%t, digest=%t, model=%s)",
 			cfg.Port,
 			cfg.RefreshInterval,
 			cfg.Retention,
 			cfg.MaxItems,
 			len(cfg.Feeds),
 			svc.translationEnabled(),
-			svc.takesEnabled(),
-			cfg.TakesDailyLimit,
+			svc.digestEnabled(),
 			cfg.DeepSeekModel,
 		)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

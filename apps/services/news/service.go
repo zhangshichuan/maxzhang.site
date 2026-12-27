@@ -28,8 +28,7 @@ const (
 	defaultFetchTimeout     = 15 * time.Second
 	minRetryInterval        = 15 * time.Minute
 	defaultTranslateTimeout = 30 * time.Second
-	defaultTakesTimeout     = 60 * time.Second
-	defaultTakesDailyLimit  = 30
+	defaultDigestTimeout    = 60 * time.Second
 	defaultDeepSeekBaseURL  = "https://api.deepseek.com"
 	defaultDeepSeekModel    = "deepseek-v4-flash"
 )
@@ -50,27 +49,25 @@ type Config struct {
 	DeepSeekBaseURL  string
 	DeepSeekModel    string
 	TranslateTimeout time.Duration
-	TakesTimeout     time.Duration
-	TakesDailyLimit  int
+	DigestTimeout    time.Duration
 }
 
 // NewsItem 是返回给 Web 端的一条资讯。
 type NewsItem struct {
-	ID           string      `json:"id"`
-	Title        string      `json:"title"`
-	URL          string      `json:"url"`
-	Source       string      `json:"source"`
-	SourceID     string      `json:"sourceId"`
-	Category     string      `json:"category"`
-	Summary      string      `json:"summary"`
-	PublishedAt  time.Time   `json:"publishedAt"`
-	Language     string      `json:"language"`
-	TitleZh      string      `json:"titleZh,omitempty"`
-	TitleEn      string      `json:"titleEn,omitempty"`
-	SummaryZh    string      `json:"summaryZh,omitempty"`
-	SummaryEn    string      `json:"summaryEn,omitempty"`
-	TakesVersion int         `json:"takesVersion,omitempty"`
-	Takes        []GuestTake `json:"takes,omitempty"`
+	ID          string    `json:"id"`
+	Title       string    `json:"title"`
+	URL         string    `json:"url"`
+	Source      string    `json:"source"`
+	SourceID    string    `json:"sourceId"`
+	Category    string    `json:"category"`
+	Summary     string    `json:"summary"`
+	PublishedAt time.Time `json:"publishedAt"`
+	FetchedAt   time.Time `json:"fetchedAt,omitempty"`
+	Language    string    `json:"language"`
+	TitleZh     string    `json:"titleZh,omitempty"`
+	TitleEn     string    `json:"titleEn,omitempty"`
+	SummaryZh   string    `json:"summaryZh,omitempty"`
+	SummaryEn   string    `json:"summaryEn,omitempty"`
 }
 
 type feedError struct {
@@ -79,18 +76,21 @@ type feedError struct {
 }
 
 type state struct {
-	Items                  []NewsItem  `json:"items"`
-	LastAttemptAt          *time.Time  `json:"lastAttemptAt,omitempty"`
-	LastSuccessAt          *time.Time  `json:"lastSuccessAt,omitempty"`
-	LastError              string      `json:"lastError,omitempty"`
-	LastTranslateAttemptAt *time.Time  `json:"lastTranslateAttemptAt,omitempty"`
-	TranslateFailures      int         `json:"translateFailures,omitempty"`
-	LastTranslateError     string      `json:"lastTranslateError,omitempty"`
-	TakesDay               string      `json:"takesDay,omitempty"`
-	TakesDayCount          int         `json:"takesDayCount,omitempty"`
-	TakesPromptTokens      int64       `json:"takesPromptTokens,omitempty"`
-	TakesCompletionTokens  int64       `json:"takesCompletionTokens,omitempty"`
-	FailedFeeds            []feedError `json:"failedFeeds,omitempty"`
+	Items                  []NewsItem    `json:"items"`
+	LastAttemptAt          *time.Time    `json:"lastAttemptAt,omitempty"`
+	LastSuccessAt          *time.Time    `json:"lastSuccessAt,omitempty"`
+	LastError              string        `json:"lastError,omitempty"`
+	LastTranslateAttemptAt *time.Time    `json:"lastTranslateAttemptAt,omitempty"`
+	TranslateFailures      int           `json:"translateFailures,omitempty"`
+	LastTranslateError     string        `json:"lastTranslateError,omitempty"`
+	Digests                []DailyDigest `json:"digests,omitempty"`
+	LastDigestAttemptAt    *time.Time    `json:"lastDigestAttemptAt,omitempty"`
+	DigestAttemptDay       string        `json:"digestAttemptDay,omitempty"`
+	DigestFailures         int           `json:"digestFailures,omitempty"`
+	LastDigestError        string        `json:"lastDigestError,omitempty"`
+	DigestPromptTokens     int64         `json:"digestPromptTokens,omitempty"`
+	DigestCompletionTokens int64         `json:"digestCompletionTokens,omitempty"`
+	FailedFeeds            []feedError   `json:"failedFeeds,omitempty"`
 }
 
 type service struct {
@@ -118,11 +118,8 @@ func newService(cfg Config) *service {
 	if cfg.TranslateTimeout <= 0 {
 		cfg.TranslateTimeout = defaultTranslateTimeout
 	}
-	if cfg.TakesTimeout <= 0 {
-		cfg.TakesTimeout = defaultTakesTimeout
-	}
-	if cfg.TakesDailyLimit <= 0 {
-		cfg.TakesDailyLimit = defaultTakesDailyLimit
+	if cfg.DigestTimeout <= 0 {
+		cfg.DigestTimeout = defaultDigestTimeout
 	}
 	cfg.DeepSeekBaseURL = normalizeDeepSeekBaseURL(cfg.DeepSeekBaseURL)
 	cfg.DeepSeekModel = strings.TrimSpace(cfg.DeepSeekModel)
@@ -149,22 +146,11 @@ func newService(cfg Config) *service {
 func (s *service) snapshot() state {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	items := append([]NewsItem(nil), s.state.Items...)
-	failed := append([]feedError(nil), s.state.FailedFeeds...)
-	return state{
-		Items:                  items,
-		LastAttemptAt:          s.state.LastAttemptAt,
-		LastSuccessAt:          s.state.LastSuccessAt,
-		LastError:              s.state.LastError,
-		LastTranslateAttemptAt: s.state.LastTranslateAttemptAt,
-		TranslateFailures:      s.state.TranslateFailures,
-		LastTranslateError:     s.state.LastTranslateError,
-		TakesDay:               s.state.TakesDay,
-		TakesDayCount:          s.state.TakesDayCount,
-		TakesPromptTokens:      s.state.TakesPromptTokens,
-		TakesCompletionTokens:  s.state.TakesCompletionTokens,
-		FailedFeeds:            failed,
-	}
+	current := s.state
+	current.Items = append([]NewsItem(nil), s.state.Items...)
+	current.FailedFeeds = append([]feedError(nil), s.state.FailedFeeds...)
+	current.Digests = cloneDigests(s.state.Digests)
+	return current
 }
 
 func (s *service) needsRefresh(now time.Time) bool {
@@ -230,20 +216,11 @@ func (s *service) refreshLocked(ctx context.Context) error {
 
 	s.mu.Lock()
 	previous := s.state
-	next := state{
-		Items:                  append([]NewsItem(nil), previous.Items...),
-		LastAttemptAt:          &attempt,
-		LastSuccessAt:          previous.LastSuccessAt,
-		LastError:              previous.LastError,
-		LastTranslateAttemptAt: previous.LastTranslateAttemptAt,
-		TranslateFailures:      previous.TranslateFailures,
-		LastTranslateError:     previous.LastTranslateError,
-		TakesDay:               previous.TakesDay,
-		TakesDayCount:          previous.TakesDayCount,
-		TakesPromptTokens:      previous.TakesPromptTokens,
-		TakesCompletionTokens:  previous.TakesCompletionTokens,
-		FailedFeeds:            failures,
-	}
+	next := previous
+	next.Items = append([]NewsItem(nil), previous.Items...)
+	next.Digests = cloneDigests(previous.Digests)
+	next.LastAttemptAt = &attempt
+	next.FailedFeeds = failures
 	if len(incoming) > 0 {
 		next.Items = mergeItems(previous.Items, incoming, attempt, s.cfg.Retention, s.cfg.MaxItems)
 		next.LastSuccessAt = &attempt
@@ -338,22 +315,16 @@ func mergeItems(existing, incoming []NewsItem, now time.Time, retention time.Dur
 				if item.SummaryEn == "" {
 					item.SummaryEn = previous.SummaryEn
 				}
-				if len(item.Takes) == 0 {
-					item.Takes = previous.Takes
-					item.TakesVersion = previous.TakesVersion
-				}
+				item.FetchedAt = previous.FetchedAt
 				byID[item.ID] = item
-			} else if (previous.Summary == "" && item.Summary != "") || (len(previous.Takes) == 0 && len(item.Takes) > 0) {
-				if previous.Summary == "" && item.Summary != "" {
-					previous.Summary = item.Summary
-				}
-				if len(previous.Takes) == 0 && len(item.Takes) > 0 {
-					previous.Takes = item.Takes
-					previous.TakesVersion = item.TakesVersion
-				}
+			} else if previous.Summary == "" && item.Summary != "" {
+				previous.Summary = item.Summary
 				byID[item.ID] = previous
 			}
 			return
+		}
+		if item.FetchedAt.IsZero() {
+			item.FetchedAt = now
 		}
 		byID[item.ID] = item
 	}
@@ -408,13 +379,14 @@ func loadState(path string) (state, error) {
 	if loaded.Items == nil {
 		loaded.Items = []NewsItem{}
 	}
-	for i := range loaded.Items {
-		if len(loaded.Items[i].Takes) == 2 && loaded.Items[i].TakesVersion == takesSchemaVersion && cachedTakesValid(loaded.Items[i].Takes) {
+	validDigests := make([]DailyDigest, 0, len(loaded.Digests))
+	for _, digest := range loaded.Digests {
+		if digest.Version != digestSchemaVersion || !digestValid(digest) {
 			continue
 		}
-		loaded.Items[i].Takes = nil
-		loaded.Items[i].TakesVersion = 0
+		validDigests = append(validDigests, digest)
 	}
+	loaded.Digests = pruneDigests(validDigests, digestMaxDigests)
 	return loaded, nil
 }
 
@@ -467,16 +439,16 @@ func (s *service) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /api/news", s.handleNews)
-	mux.HandleFunc("POST /api/news/takes", s.handleTakes)
 	mux.HandleFunc("POST /api/news/refresh", s.handleRefresh)
 	return mux
 }
 
 type newsResponse struct {
-	Items         []NewsItem `json:"items"`
-	Total         int        `json:"total"`
-	LastUpdated   *time.Time `json:"lastUpdated,omitempty"`
-	LastAttemptAt *time.Time `json:"lastAttemptAt,omitempty"`
+	Items         []NewsItem    `json:"items"`
+	Total         int           `json:"total"`
+	Digests       []DailyDigest `json:"digests"`
+	LastUpdated   *time.Time    `json:"lastUpdated,omitempty"`
+	LastAttemptAt *time.Time    `json:"lastAttemptAt,omitempty"`
 }
 
 func (s *service) handleNews(w http.ResponseWriter, r *http.Request) {
@@ -514,6 +486,7 @@ func (s *service) handleNews(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, newsResponse{
 		Items:         filtered,
 		Total:         total,
+		Digests:       cloneDigests(current.Digests),
 		LastUpdated:   current.LastSuccessAt,
 		LastAttemptAt: current.LastAttemptAt,
 	})
@@ -530,10 +503,11 @@ func (s *service) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 		"lastAttemptAt":      current.LastAttemptAt,
 		"translationEnabled": s.translationEnabled(),
 		"untranslatedItems":  countUntranslated(current.Items),
-		"takesEnabled":       s.takesEnabled(),
-		"itemsWithTakes":     countItemsWithTakes(current.Items),
-		"takesToday":         s.takesToday(current),
-		"takesDailyLimit":    s.takesDailyLimit(),
+		"digestEnabled":      s.digestEnabled(),
+		"digests":            len(current.Digests),
+		"latestDigest":       latestDigestDate(current.Digests),
+		"digestFailures":     current.DigestFailures,
+		"lastDigestError":    current.LastDigestError,
 	})
 }
 
@@ -566,10 +540,11 @@ func (s *service) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		"lastAttemptAt":      current.LastAttemptAt,
 		"translationEnabled": s.translationEnabled(),
 		"untranslatedItems":  countUntranslated(current.Items),
-		"takesEnabled":       s.takesEnabled(),
-		"itemsWithTakes":     countItemsWithTakes(current.Items),
-		"takesToday":         s.takesToday(current),
-		"takesDailyLimit":    s.takesDailyLimit(),
+		"digestEnabled":      s.digestEnabled(),
+		"digests":            len(current.Digests),
+		"latestDigest":       latestDigestDate(current.Digests),
+		"digestFailures":     current.DigestFailures,
+		"lastDigestError":    current.LastDigestError,
 	})
 }
 
