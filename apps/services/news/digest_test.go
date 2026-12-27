@@ -614,7 +614,7 @@ func TestDigestRetriesModelErrorAndBacksOff(t *testing.T) {
 	failingFeeds := testServer(t)
 	defer failingFeeds.Close()
 	failServer, failMock := newDigestMock(t, func(call int, req digestMockRequest) (int, string) {
-		if call <= 3 {
+		if call <= digestMaxAttempts {
 			return http.StatusInternalServerError, "upstream down key=test-key"
 		}
 		return validDigestReplyForRequest(req)
@@ -625,7 +625,7 @@ func TestDigestRetriesModelErrorAndBacksOff(t *testing.T) {
 	}
 	restrictServiceItemsToDay(t, failing, "2026-12-18")
 	if err := failing.digestIfNeeded(context.Background()); err == nil {
-		t.Fatal("expected digest failure after three attempts")
+		t.Fatal("expected digest failure after max attempts")
 	}
 	snap := failing.snapshot()
 	if len(snap.Digests) != 0 || snap.DigestFailures != 1 {
@@ -948,9 +948,9 @@ func TestDigestValidationAndStyleRejection(t *testing.T) {
 		{2, digestLengthBounds{Min: 300, Target: 1500, Max: 2400}, digestLengthBounds{Min: 640, Target: 3000, Max: 4500}},
 		{6, digestLengthBounds{Min: 900, Target: 1500, Max: 2400}, digestLengthBounds{Min: 1920, Target: 3240, Max: 6000}},
 		{15, digestLengthBounds{Min: 2250, Target: 3600, Max: 5000}, digestLengthBounds{Min: 4800, Target: 8100, Max: 12500}},
-		{30, digestLengthBounds{Min: 3500, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 10000, Max: 12500}},
-		{45, digestLengthBounds{Min: 3500, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 10000, Max: 12500}},
-		{60, digestLengthBounds{Min: 3500, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 10000, Max: 12500}},
+		{30, digestLengthBounds{Min: 3000, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 10000, Max: 12500}},
+		{45, digestLengthBounds{Min: 3000, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 10000, Max: 12500}},
+		{60, digestLengthBounds{Min: 3000, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 10000, Max: 12500}},
 	}
 	for _, tc := range boundCases {
 		if got := digestBoundsZh(tc.n); got != tc.zh {
@@ -1567,8 +1567,8 @@ func TestDigestPerDayBackoffAndChangedItemsRetryImmediately(t *testing.T) {
 	mu.Lock()
 	requestCount := len(requests)
 	mu.Unlock()
-	if requestCount != 4 {
-		t.Fatalf("expected 3 failing calls for day 18 + 1 success for day 17, got %d", requestCount)
+	if requestCount != digestMaxAttempts+1 {
+		t.Fatalf("expected %d failing calls for day 18 + 1 success for day 17, got %d", digestMaxAttempts, requestCount)
 	}
 	ids18 := digestIDsForDay(snap.Items, "2026-12-18")
 	if digestRetryDue(snap, "2026-12-18", ids18, fixedNow.Add(5*time.Minute)) {
@@ -1592,8 +1592,8 @@ func TestDigestPerDayBackoffAndChangedItemsRetryImmediately(t *testing.T) {
 	mu.Lock()
 	requestCount = len(requests)
 	mu.Unlock()
-	if requestCount != 7 {
-		t.Fatalf("expected 3 more calls for day 18 only, got %d total", requestCount)
+	if requestCount != 2*digestMaxAttempts+1 {
+		t.Fatalf("expected %d more calls for day 18 only, got %d total", digestMaxAttempts, requestCount)
 	}
 	if digestRetryDue(snap, "2026-12-18", ids18, fixedNow.Add(16*time.Minute+29*time.Minute)) {
 		t.Fatal("second failure should back off for 30 minutes")
@@ -1624,7 +1624,7 @@ func TestDigestPerDayBackoffAndChangedItemsRetryImmediately(t *testing.T) {
 	mu.Lock()
 	requestCount = len(requests)
 	mu.Unlock()
-	if requestCount != 8 {
+	if requestCount != 2*digestMaxAttempts+2 {
 		t.Fatalf("expected one call for the changed day, got %d total", requestCount)
 	}
 	final := svc.snapshot()
@@ -1700,7 +1700,7 @@ func TestDigestRejectsTruncatedCompletion(t *testing.T) {
 	if snap.DigestFailures != 1 || !strings.Contains(snap.LastDigestError, "model_truncated") {
 		t.Fatalf("expected model_truncated failure, got %q", snap.LastDigestError)
 	}
-	if snap.DigestPromptTokens != 21 || snap.DigestCompletionTokens != 27 {
+	if snap.DigestPromptTokens != digestMaxAttempts*7 || snap.DigestCompletionTokens != digestMaxAttempts*9 {
 		t.Fatalf("unexpected token totals: %d/%d", snap.DigestPromptTokens, snap.DigestCompletionTokens)
 	}
 	if digestCallFailureReason(errors.New("digest output truncated: finish_reason=length")) != "model_truncated" {
@@ -2007,7 +2007,7 @@ func TestDigestLengthIssueNamesCorrection(t *testing.T) {
 	}
 }
 
-func TestDigestFinalAttemptRegeneratesWithoutPreviousDraft(t *testing.T) {
+func TestDigestLaterAttemptsRegenerateWithoutPreviousDraft(t *testing.T) {
 	feeds := testServer(t)
 	defer feeds.Close()
 	first := validDigestCandidateFor(2)
@@ -2016,12 +2016,17 @@ func TestDigestFinalAttemptRegeneratesWithoutPreviousDraft(t *testing.T) {
 	second := validDigestCandidateFor(2)
 	second.Sections[0].ParagraphsEn[0].Text = "This is not just a tool, but a platform that will delve into every workflow for teams across the industry today, according to the company."
 	secondJSON, _ := json.Marshal(second)
+	third := validDigestCandidateFor(2)
+	third.LeadZh[0].Text = "又太短。"
+	thirdJSON, _ := json.Marshal(third)
 	server, mock := newDigestMock(t, func(call int, req digestMockRequest) (int, string) {
 		switch call {
 		case 1:
 			return 0, string(firstJSON)
 		case 2:
 			return 0, string(secondJSON)
+		case 3:
+			return 0, string(thirdJSON)
 		default:
 			return validDigestReplyForRequest(req)
 		}
@@ -2034,24 +2039,32 @@ func TestDigestFinalAttemptRegeneratesWithoutPreviousDraft(t *testing.T) {
 	if err := svc.digestIfNeeded(context.Background()); err != nil {
 		t.Fatalf("digestIfNeeded: %v", err)
 	}
-	if mock.digestCalls != 3 || len(mock.requests) != 3 {
-		t.Fatalf("expected three digest calls, got %d", mock.digestCalls)
+	if mock.digestCalls != digestMaxAttempts || len(mock.requests) != digestMaxAttempts {
+		t.Fatalf("expected %d digest calls, got %d", digestMaxAttempts, mock.digestCalls)
 	}
 	if got := len(mock.requests[1].Messages); got != 4 {
 		t.Fatalf("second attempt should carry the previous draft, got %d messages", got)
 	}
-	third := mock.requests[2]
-	if len(third.Messages) != 2 {
-		t.Fatalf("final attempt should regenerate from system and user only, got %d messages", len(third.Messages))
-	}
-	for _, want := range []string{"failed validation", "not X but Y", "merge related items", "at most 4 paragraphs"} {
-		if !strings.Contains(third.System, want) {
-			t.Fatalf("final attempt system prompt missing %q: %s", want, third.System)
+	for _, idx := range []int{2, 3} {
+		later := mock.requests[idx]
+		if len(later.Messages) != 2 {
+			t.Fatalf("attempt %d should regenerate from system and user only, got %d messages", idx+1, len(later.Messages))
 		}
+		if !strings.Contains(later.System, "failed validation") {
+			t.Fatalf("attempt %d system prompt missing validation feedback: %s", idx+1, later.System)
+		}
+	}
+	for _, want := range []string{"not X but Y", "merge related items", "at most 4 paragraphs"} {
+		if !strings.Contains(mock.requests[2].System, want) {
+			t.Fatalf("third attempt system prompt missing %q: %s", want, mock.requests[2].System)
+		}
+	}
+	if !strings.Contains(mock.requests[3].System, "leadZh paragraph 1 was") {
+		t.Fatalf("fourth attempt system prompt missing third draft feedback: %s", mock.requests[3].System)
 	}
 	snap := svc.snapshot()
 	if len(snap.Digests) != 1 || !digestValid(snap.Digests[0]) || snap.DigestFailures != 0 {
-		t.Fatalf("expected valid digest after fresh final attempt: %+v", snap)
+		t.Fatalf("expected valid digest after fresh later attempt: %+v", snap)
 	}
 }
 

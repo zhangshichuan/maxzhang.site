@@ -80,8 +80,9 @@ those rules and adds rules specific to the brief; see Section 6.
    its title and summary otherwise. Never attach an index to a paragraph that
    does not discuss the item.
 6. Related items may share a paragraph, and a pure synthesis paragraph may carry
-   `covers: []` as long as every item is covered elsewhere. Never use vague
-   filler such as "other news" to hide uncovered items.
+   `covers: []` as long as every item is covered elsewhere. On busy days, cover
+   several related items with one concise sentence each rather than dropping an
+   index. Never use vague filler such as "other news" to hide uncovered items.
 
 ## 4. Shape and length
 
@@ -109,16 +110,16 @@ those rules and adds rules specific to the brief; see Section 6.
 
   | Bound   | Chinese (characters)          | English (characters)            |
   | ------- | ----------------------------- | ------------------------------- |
-  | Minimum | max(150, min(3500, 150 × n))  | max(320, min(6500, 320 × n))    |
+  | Minimum | max(150, min(3000, 150 × n))  | max(320, min(6500, 320 × n))    |
   | Target  | max(1500, min(4200, 240 × n)) | max(3000, min(10000, 540 × n))  |
   | Maximum | max(2400, min(5000, 400 × n)) | max(4500, min(12500, 1000 × n)) |
 
   Examples (with targets in parentheses): 2 items allow 300–2400 Chinese /
   640–4500 English characters (1500 / 3000); 15 items allow 2250–5000 Chinese /
-  4800–12500 English characters (3600 / 8100); 30 items allow 3500–5000 Chinese /
+  4800–12500 English characters (3600 / 8100); 30 items allow 3000–5000 Chinese /
   6500–12500 English characters (4200 / 10000). Minimum bounds scale linearly
   for small batches so a thin day with one or two items accepts a short brief
-  instead of padding. English bounds are wider because the same reporting takes
+  instead of padding, and the Chinese minimum caps at 3,000 for busy days. English bounds are wider because the same reporting takes
   more characters in English prose, so a full 30–40 item day typically lands
   near 10,000 English characters.
 
@@ -171,10 +172,10 @@ those rules and adds rules specific to the brief; see Section 6.
   `it's worth noting`, `paradigm shift`, `testament to`.
 - Validation checks all of the above on the headline, lead, headings, and body
   of both editions. Body-total issues state how many characters to cut or add;
-  style issues quote the matched word or phrase. The first retry carries the
-  concrete issue list and the previous draft; if that draft is also invalid,
-  the final attempt regenerates from the system prompt and issue list without
-  the previous draft. Invalid drafts are never saved.
+  style issues quote the matched word or phrase. Up to four attempts run per
+  day: the first retry carries the concrete issue list and the previous draft,
+  and every later retry regenerates from the system prompt and issue list
+  without the previous draft. Invalid drafts are never saved.
 - Keep the lists aligned: when `scripts/check-ai-style.mjs` or
   `docs/article-style-guide.md` changes, update the prompt and
   `digestStyleRules` in `apps/services/news/digest.go`, the tests, and this
@@ -263,7 +264,7 @@ The server stores and returns `version: 2`:
 - When a day's item set changes, its brief is regenerated and replaces the
   previous one. Storage keeps at most the newest seven dates.
 - Failures retry with 15-minute exponential backoff capped at 6 hours per day,
-  up to three attempts per run. Starting the service clears the per-day backoff
+  up to four attempts per run. Starting the service clears the per-day backoff
   timestamps so previously failed days retry on the first scheduler pass, while
   failure counts and attempt IDs stay for diagnostics. A previously valid brief
   stays visible until a replacement succeeds. A single article fetch failure
@@ -287,7 +288,7 @@ The server stores and returns `version: 2`:
       every item field as untrusted data.
 - [ ] Go tests cover coverage indices, the scaled length bounds, correction
       hints, structure and paragraph limits, every AI-style rule with matched
-      snippets, fresh final attempts, truncation rejection, newest-first
+      snippets, fresh later attempts, truncation rejection, newest-first
       multi-day backfill, pruning to seven, per-day and startup backoff,
       article fetch/extraction, and feed filtering.
 - [ ] Web tests cover version 2 normalization and SSR for lead, sections,
