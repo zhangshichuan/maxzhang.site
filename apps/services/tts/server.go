@@ -39,8 +39,8 @@ type Server struct {
 	baseCtx context.Context
 	cancel  context.CancelFunc
 
-	mu  sync.Mutex
-	gen map[string]struct{} // 正在生成中的 hash（每个 hash 同时只允许一个生成任务）
+	mu   sync.Mutex
+	jobs map[string]*generationJob // 正在生成中的 hash → 任务
 }
 
 // NewServer 创建服务实例，确保缓存目录存在并填充缺省配置。
@@ -82,7 +82,7 @@ func NewServer(cfg Config, synth Synth, logger *slog.Logger) (*Server, error) {
 		logger:  logger,
 		baseCtx: baseCtx,
 		cancel:  cancel,
-		gen:     make(map[string]struct{}),
+		jobs:    make(map[string]*generationJob),
 	}, nil
 }
 
@@ -118,12 +118,41 @@ type ttsRequest struct {
 	Voice string `json:"voice"`
 }
 
-// genEvent 是后台生成 goroutine 发往 HTTP handler 的事件：
-// 普通事件携带一个分片的音频；done=true 的事件表示生成结束（err 非空即失败）。
-type genEvent struct {
-	audio []byte
-	err   error
-	done  bool
+// generationJob 表示某个 hash 正在进行的后台合成任务。
+// 生成 goroutine 把音频写入临时文件并在 job.mu 下更新可读大小、广播 changed；
+// 任意多个 HTTP 请求可以加入同一个 job，从临时文件重放已生成字节并跟随新分片。
+type generationJob struct {
+	hash    string
+	tmpPath string
+
+	mu      sync.Mutex
+	size    int64
+	done    bool
+	err     error
+	changed chan struct{} // 每次状态变化（新音频或结束）都会关闭并替换
+}
+
+func newGenerationJob(hash, tmpPath string) *generationJob {
+	return &generationJob{hash: hash, tmpPath: tmpPath, changed: make(chan struct{})}
+}
+
+// notifyLocked 广播任务状态变化；调用前必须持有 job.mu。
+func (j *generationJob) notifyLocked() {
+	close(j.changed)
+	j.changed = make(chan struct{})
+}
+
+// append 把新分片写入临时文件，更新可读大小并通知所有正在读取的流。
+// 顺序必须是先写文件再更新 size，读取方看到新 size 时对应字节已可读。
+func (j *generationJob) append(f *os.File, audio []byte) error {
+	if _, err := f.Write(audio); err != nil {
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	j.mu.Lock()
+	j.size += int64(len(audio))
+	j.notifyLocked()
+	j.mu.Unlock()
+	return nil
 }
 
 func (s *Server) handlePostTTS(w http.ResponseWriter, r *http.Request) {
@@ -175,123 +204,85 @@ func (s *Server) handlePostTTS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.beginGeneration(hash) {
-		writeError(w, http.StatusConflict, "generation in progress")
-		return
-	}
-	// 拿到 hash 锁后再看一次缓存：可能与刚完成的生成任务竞争。
-	if size, ok := s.cachedSize(hash); ok && size > 0 {
-		s.endGeneration(hash)
-		s.serveCached(w, r, hash, "")
-		return
-	}
-
 	chunks := ChunkText(req.Text)
 	if len(chunks) == 0 {
-		s.endGeneration(hash)
 		writeError(w, http.StatusBadRequest, "empty text")
 		return
 	}
 
-	s.streamGeneration(w, r, hash, chunks, req.Voice)
-}
-
-// streamGeneration 启动后台生成任务并把分片流式写给客户端。
-// 生成任务与请求 context 解耦：客户端断开时 handler 返回，后台任务继续跑完并写入缓存。
-func (s *Server) streamGeneration(w http.ResponseWriter, r *http.Request, hash string, chunks []string, voice string) {
-	events := make(chan genEvent, 1)
-	// stopForward 在 handler 退出时关闭；生成 goroutine 看到它后不再等待发送（直接丢弃分片继续合成）。
-	stopForward := make(chan struct{})
-	defer close(stopForward)
-
-	start := time.Now()
-	s.logger.Info("tts generation started", "hash", hashPrefix(hash), "chunks", len(chunks), "voice", voice)
-	s.launchGeneration(hash, chunks, voice, events, stopForward, start)
-
-	flusher, _ := w.(http.Flusher)
-	// ResponseController 的写超时对不支持 deadline 的 ResponseWriter（如测试录制器）返回错误，忽略即可。
-	rc := http.NewResponseController(w)
-	headersSent := false
-
-	for {
-		select {
-		case <-r.Context().Done():
-			// 客户端断开：生成任务继续在后台完成并落盘，handler 直接返回。
-			s.logger.Info("tts client disconnected, generation continues", "hash", hashPrefix(hash))
-			return
-		case ev, ok := <-events:
-			if !ok {
-				// 生成 goroutine 保证先发 done 事件再关闭 channel，此分支正常不会走到。
-				if !headersSent {
-					writeError(w, http.StatusBadGateway, "synthesis failed")
-				} else {
-					panic(http.ErrAbortHandler)
-				}
-				return
-			}
-			if ev.done {
-				if ev.err != nil {
-					if !headersSent {
-						writeError(w, http.StatusBadGateway, "synthesis failed")
-					} else {
-						// 响应头已发出，无法再改状态码：中止连接，避免下游把截断音频当完整文件缓存。
-						panic(http.ErrAbortHandler)
-					}
-				}
-				return
-			}
-			if !headersSent {
-				w.Header().Set("Content-Type", audioMediaType)
-				w.Header().Set("Cache-Control", audioCacheControl)
-				w.WriteHeader(http.StatusOK)
-				headersSent = true
-			}
-			// 写超时覆盖 Write 与 Flush，避免不读数据的客户端卡住 handler 与后台任务。
-			_ = rc.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
-			_, writeErr := w.Write(ev.audio)
-			if writeErr == nil && flusher != nil {
-				flusher.Flush()
-			}
-			_ = rc.SetWriteDeadline(time.Time{})
-			if writeErr != nil {
-				s.logger.Info("tts client write failed, generation continues", "hash", hashPrefix(hash), "err", writeErr)
-				return
-			}
-		}
+	// 在同一把锁内复查缓存、加入已有任务或创建新任务，避免并发请求漏接生成中的流。
+	s.mu.Lock()
+	if size, ok := s.cachedSize(hash); ok && size > 0 {
+		s.mu.Unlock()
+		s.serveCached(w, r, hash, "")
+		return
 	}
-}
-
-func (s *Server) launchGeneration(hash string, chunks []string, voice string, events chan genEvent, stop <-chan struct{}, started time.Time) {
-	go func() {
-		defer s.endGeneration(hash)
-		ctx, cancel := context.WithTimeout(s.baseCtx, s.cfg.GenerationTimeout)
-		defer cancel()
-
-		err := s.generate(ctx, hash, chunks, voice, events, stop)
-		dur := time.Since(started).Round(time.Millisecond)
-		if err != nil {
-			s.logger.Warn("tts generation failed", "hash", hashPrefix(hash), "chunks", len(chunks), "voice", voice, "duration", dur, "err", err)
-		} else {
-			s.logger.Info("tts generation finished", "hash", hashPrefix(hash), "chunks", len(chunks), "voice", voice, "duration", dur)
-		}
-		// done 事件不随任务 ctx 取消：即使生成超时，也要让仍在监听的 handler 收到失败并退出。
-		sendEvent(context.Background(), events, stop, genEvent{done: true, err: err})
-		close(events)
-	}()
-}
-
-// generate 在后台完成实际合成：逐片写入临时文件并转发给 handler，全部成功后原子重命名到最终缓存路径。
-func (s *Server) generate(ctx context.Context, hash string, chunks []string, voice string, events chan genEvent, stop <-chan struct{}) error {
+	if job := s.jobs[hash]; job != nil {
+		s.mu.Unlock()
+		s.logger.Info("tts client joined generation", "hash", hashPrefix(hash))
+		s.streamJob(w, r, job)
+		return
+	}
 	target := cachePath(s.cfg.CacheDir, hash)
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("create shard dir: %w", err)
+		s.mu.Unlock()
+		s.logger.Warn("create tts shard dir", "hash", hashPrefix(hash), "err", err)
+		writeError(w, http.StatusInternalServerError, "cache write failed")
+		return
 	}
 	f, err := os.CreateTemp(dir, hash+".*.tmp")
 	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
+		s.mu.Unlock()
+		s.logger.Warn("create tts temp file", "hash", hashPrefix(hash), "err", err)
+		writeError(w, http.StatusInternalServerError, "cache write failed")
+		return
 	}
-	tmpName := f.Name()
+	job := newGenerationJob(hash, f.Name())
+	s.jobs[hash] = job
+	s.mu.Unlock()
+
+	started := time.Now()
+	s.logger.Info("tts generation started", "hash", hashPrefix(hash), "chunks", len(chunks), "voice", req.Voice)
+	go s.runGeneration(job, f, chunks, req.Voice, started)
+	s.streamJob(w, r, job)
+}
+
+// runGeneration 在后台完成合成：逐片写入临时文件并通知所有已加入的流；
+// 全部成功后原子重命名到最终缓存路径。客户端断开不会取消它。
+func (s *Server) runGeneration(job *generationJob, f *os.File, chunks []string, voice string, started time.Time) {
+	err := s.generate(job, f, chunks, voice)
+
+	// 先移除活跃任务再标记结束，使后续 POST 要么命中已经落盘的缓存，
+	// 要么在失败后立刻创建新的生成任务。
+	s.mu.Lock()
+	if s.jobs[job.hash] == job {
+		delete(s.jobs, job.hash)
+	}
+	job.mu.Lock()
+	job.done = true
+	job.err = err
+	job.notifyLocked()
+	job.mu.Unlock()
+	s.mu.Unlock()
+
+	dur := time.Since(started).Round(time.Millisecond)
+	if err != nil {
+		s.logger.Warn("tts generation failed", "hash", hashPrefix(job.hash), "chunks", len(chunks), "voice", voice, "duration", dur, "err", err)
+	} else {
+		s.logger.Info("tts generation finished", "hash", hashPrefix(job.hash), "chunks", len(chunks), "voice", voice, "duration", dur)
+	}
+}
+
+// generate 完成实际合成：逐片写入临时文件并通过 job 通知所有等待的流；
+// 全部成功后原子重命名到最终缓存路径。
+func (s *Server) generate(job *generationJob, f *os.File, chunks []string, voice string) error {
+	hash := job.hash
+	target := cachePath(s.cfg.CacheDir, hash)
+	tmpName := job.tmpPath
+	ctx, cancel := context.WithTimeout(s.baseCtx, s.cfg.GenerationTimeout)
+	defer cancel()
+
 	committed := false
 	defer func() {
 		if !committed {
@@ -302,20 +293,19 @@ func (s *Server) generate(ctx context.Context, hash string, chunks []string, voi
 
 	var total int64
 	for i, piece := range chunks {
-		chunkCtx, cancel := context.WithTimeout(ctx, s.cfg.ChunkTimeout)
+		chunkCtx, cancelChunk := context.WithTimeout(ctx, s.cfg.ChunkTimeout)
 		audio, synthErr := s.synth.Synthesize(chunkCtx, piece, voice)
-		cancel()
+		cancelChunk()
 		if synthErr != nil {
 			return fmt.Errorf("chunk %d/%d: %w", i+1, len(chunks), synthErr)
 		}
 		if len(audio) == 0 {
 			continue
 		}
-		if _, err := f.Write(audio); err != nil {
-			return fmt.Errorf("write temp file: %w", err)
+		if err := job.append(f, audio); err != nil {
+			return err
 		}
 		total += int64(len(audio))
-		sendEvent(ctx, events, stop, genEvent{audio: audio})
 	}
 	if total == 0 {
 		return errors.New("synth produced no audio")
@@ -333,12 +323,118 @@ func (s *Server) generate(ctx context.Context, hash string, chunks []string, voi
 	return nil
 }
 
-// sendEvent 在 handler 仍在监听时投递事件；handler 已退出或任务已取消则丢弃，绝不阻塞合成。
-func sendEvent(ctx context.Context, events chan<- genEvent, stop <-chan struct{}, ev genEvent) {
-	select {
-	case events <- ev:
-	case <-stop:
-	case <-ctx.Done():
+// streamJob 把生成任务的音频流写给客户端。新加入的请求从临时文件开头重放，
+// 再随生成进度继续读取新写入的分片；客户端断开时只退出本 handler，
+// 后台生成继续完成并写入缓存。
+func (s *Server) streamJob(w http.ResponseWriter, r *http.Request, job *generationJob) {
+	var f *os.File
+	for {
+		opened, err := os.Open(job.tmpPath)
+		if err == nil {
+			f = opened
+			break
+		}
+		job.mu.Lock()
+		done, jobErr, waitCh := job.done, job.err, job.changed
+		job.mu.Unlock()
+		if done {
+			if jobErr == nil {
+				s.serveCached(w, r, job.hash, "")
+			} else {
+				writeError(w, http.StatusBadGateway, "synthesis failed")
+			}
+			return
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			s.logger.Warn("open tts temp file", "hash", hashPrefix(job.hash), "err", err)
+			writeError(w, http.StatusInternalServerError, "cache read failed")
+			return
+		}
+		// 临时文件刚被重命名到缓存路径：等待任务状态变化后重试（通常会命中缓存）。
+		select {
+		case <-r.Context().Done():
+			s.logger.Info("tts client disconnected, generation continues", "hash", hashPrefix(job.hash))
+			return
+		case <-waitCh:
+		}
+	}
+	defer f.Close()
+
+	flusher, _ := w.(http.Flusher)
+	// ResponseController 的写超时对不支持 deadline 的 ResponseWriter（如测试录制器）返回错误，忽略即可。
+	rc := http.NewResponseController(w)
+	headersSent := false
+	var sent int64
+	buf := make([]byte, 32*1024)
+
+	for {
+		job.mu.Lock()
+		size := job.size
+		done := job.done
+		jobErr := job.err
+		waitCh := job.changed
+		job.mu.Unlock()
+
+		for sent < size {
+			want := size - sent
+			if want > int64(len(buf)) {
+				want = int64(len(buf))
+			}
+			read, readErr := f.ReadAt(buf[:want], sent)
+			if read > 0 {
+				if !headersSent {
+					w.Header().Set("Content-Type", audioMediaType)
+					w.Header().Set("Cache-Control", audioCacheControl)
+					w.WriteHeader(http.StatusOK)
+					headersSent = true
+				}
+				// 写超时覆盖 Write 与 Flush，避免不读数据的客户端卡住 handler。
+				_ = rc.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
+				_, writeErr := w.Write(buf[:read])
+				if writeErr == nil && flusher != nil {
+					flusher.Flush()
+				}
+				_ = rc.SetWriteDeadline(time.Time{})
+				if writeErr != nil {
+					s.logger.Info("tts client write failed, generation continues", "hash", hashPrefix(job.hash), "err", writeErr)
+					return
+				}
+				sent += int64(read)
+			}
+			if read > 0 && readErr == nil {
+				continue
+			}
+			if read > 0 && errors.Is(readErr, io.EOF) && sent >= size {
+				break
+			}
+			s.logger.Warn("read tts temp file", "hash", hashPrefix(job.hash), "read", read, "want", want, "err", readErr)
+			if headersSent {
+				panic(http.ErrAbortHandler)
+			}
+			writeError(w, http.StatusInternalServerError, "cache read failed")
+			return
+		}
+		if done {
+			if jobErr != nil {
+				if !headersSent {
+					writeError(w, http.StatusBadGateway, "synthesis failed")
+				} else {
+					// 响应头已发出，无法再改状态码：中止连接，避免下游把截断音频当完整文件缓存。
+					panic(http.ErrAbortHandler)
+				}
+			}
+			return
+		}
+		if sent < size {
+			continue
+		}
+		select {
+		case <-r.Context().Done():
+			// 客户端断开：生成任务继续在后台完成并落盘，handler 直接返回。
+			s.logger.Info("tts client disconnected, generation continues", "hash", hashPrefix(job.hash))
+			return
+		case <-waitCh:
+		}
 	}
 }
 
@@ -348,22 +444,6 @@ func (s *Server) cachedSize(hash string) (int64, bool) {
 		return 0, false
 	}
 	return info.Size(), true
-}
-
-func (s *Server) beginGeneration(hash string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, busy := s.gen[hash]; busy {
-		return false
-	}
-	s.gen[hash] = struct{}{}
-	return true
-}
-
-func (s *Server) endGeneration(hash string) {
-	s.mu.Lock()
-	delete(s.gen, hash)
-	s.mu.Unlock()
 }
 
 // CleanupLoop 立即执行一次清理，之后按 Config.CleanupInterval 周期执行，直到 ctx 结束。

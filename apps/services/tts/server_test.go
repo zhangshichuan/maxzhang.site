@@ -419,8 +419,8 @@ func TestPostAcceptsTextBeyondSixtyThousandRunes(t *testing.T) {
 	_, ts, dir := newTestServer(t, fake, nil) // 默认 MaxTextLength = 200000
 	client := ts.Client()
 
-	// 800 句 × 100 runes = 80000 runes（> 60000，<= 200000）
-	text := zhSentences(t, 800, 100)
+	// 2000 句 × 40 runes = 80000 runes（> 60000，<= 200000）
+	text := zhSentences(t, 2000, 40)
 	if n := utf8.RuneCountInString(text); n != 80000 {
 		t.Fatalf("setup: text has %d runes, want 80000", n)
 	}
@@ -432,9 +432,9 @@ func TestPostAcceptsTextBeyondSixtyThousandRunes(t *testing.T) {
 	}
 
 	calls := fake.snapshot()
-	// 首片 500（5 句），之后每片 2000（20 句）：500 + 39×2000 + 1500 = 80000 → 41 片。
-	if len(calls) != 41 {
-		t.Fatalf("synth calls = %d, want 41", len(calls))
+	// 首片 120（3 句），之后每片 400（10 句）：120 + 199×400 + 280 = 80000 → 201 片。
+	if len(calls) != 201 {
+		t.Fatalf("synth calls = %d, want 201", len(calls))
 	}
 	var joined, wantBody strings.Builder
 	for i, c := range calls {
@@ -494,8 +494,8 @@ func TestPostDoesNotNormalizeText(t *testing.T) {
 	client := ts.Client()
 
 	raw := "# 标题\n\n这是 **加粗** 和 _斜体_ 以及 `code` 与 ~~删除~~。\n\n---\n\n```go\nfmt.Println(\"ACRONYM\")\n```\n\n- 列表项一\n- 列表项二\n\n> 引用 [链接](https://example.com) --- 结束.\n"
-	if utf8.RuneCountInString(raw) > firstChunkRunes {
-		t.Fatalf("setup: raw text should fit in one chunk, got %d runes", utf8.RuneCountInString(raw))
+	if utf8.RuneCountInString(raw) <= firstChunkRunes {
+		t.Fatal("setup: raw text should span multiple chunks")
 	}
 	hash := sha256Hex(raw)
 
@@ -504,15 +504,23 @@ func TestPostDoesNotNormalizeText(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("markdown text with matching raw hash: status=%d body=%s", resp.StatusCode, body)
 	}
-	if string(body) != "audio-1;" {
-		t.Errorf("body = %q, want audio-1;", body)
-	}
 	calls := fake.snapshot()
-	if len(calls) != 1 || calls[0].text != raw {
-		t.Fatalf("synth received modified text: calls=%d text=%q", len(calls), calls[0].text)
+	var joined, wantBody strings.Builder
+	for i, c := range calls {
+		joined.WriteString(c.text)
+		wantBody.WriteString(fmt.Sprintf("audio-%d;", i+1))
+		if c.voice != "zh-CN-XiaoxiaoNeural" {
+			t.Errorf("call %d voice = %q", i+1, c.voice)
+		}
+	}
+	if joined.String() != raw {
+		t.Fatalf("synth received modified text: calls=%d joined=%q", len(calls), joined.String())
+	}
+	if string(body) != wantBody.String() {
+		t.Errorf("body = %q, want %q", body, wantBody.String())
 	}
 	cached, err := os.ReadFile(cachePath(dir, hash))
-	if err != nil || string(cached) != "audio-1;" {
+	if err != nil || string(cached) != wantBody.String() {
 		t.Fatalf("cache file = %q, err=%v", cached, err)
 	}
 
@@ -525,8 +533,8 @@ func TestPostDoesNotNormalizeText(t *testing.T) {
 	if resp2.StatusCode != http.StatusBadRequest || errorMessage(t, body2) != "hash mismatch" {
 		t.Fatalf("stripped-hash request: status=%d body=%s, want 400 hash mismatch", resp2.StatusCode, body2)
 	}
-	if fake.callCount() != 1 {
-		t.Errorf("synth calls = %d, want 1 (no synthesis on mismatch)", fake.callCount())
+	if got := fake.callCount(); got != len(calls) {
+		t.Errorf("synth calls = %d, want %d (no synthesis on mismatch)", got, len(calls))
 	}
 }
 
@@ -540,8 +548,8 @@ func TestPostStreamsChunksCachesAndServesRange(t *testing.T) {
 	_, ts, dir := newTestServer(t, fake, nil)
 	client := ts.Client()
 
-	// 30 句 × 100 runes = 3000 runes → 3 片：500 + 2000 + 500。
-	text := zhSentences(t, 30, 100)
+	// 9 句 × 100 runes = 900 runes → 3 片：100 + 400 + 400。
+	text := zhSentences(t, 9, 100)
 	hash := sha256Hex(text)
 	payload, _ := json.Marshal(map[string]string{"text": text, "voice": "zh-CN-XiaoxiaoNeural"})
 
@@ -625,14 +633,14 @@ func TestPostStreamsChunksCachesAndServesRange(t *testing.T) {
 	if joined.String() != text {
 		t.Error("synth chunk texts do not reassemble the original text")
 	}
-	if n := utf8.RuneCountInString(calls[0].text); n != 500 {
-		t.Errorf("first chunk = %d runes, want 500", n)
+	if n := utf8.RuneCountInString(calls[0].text); n != 100 {
+		t.Errorf("first chunk = %d runes, want 100", n)
 	}
-	if n := utf8.RuneCountInString(calls[1].text); n != 2000 {
-		t.Errorf("second chunk = %d runes, want 2000", n)
+	if n := utf8.RuneCountInString(calls[1].text); n != 400 {
+		t.Errorf("second chunk = %d runes, want 400", n)
 	}
-	if n := utf8.RuneCountInString(calls[2].text); n != 500 {
-		t.Errorf("third chunk = %d runes, want 500", n)
+	if n := utf8.RuneCountInString(calls[2].text); n != 400 {
+		t.Errorf("third chunk = %d runes, want 400", n)
 	}
 
 	cached, err := os.ReadFile(cachePath(dir, hash))
@@ -709,77 +717,146 @@ func TestPostStreamsChunksCachesAndServesRange(t *testing.T) {
 	}
 }
 
-func TestConcurrentPostReturns409WhileGenerating(t *testing.T) {
+func TestConcurrentPostJoinsGeneration(t *testing.T) {
 	fake := newFakeSynth()
-	fake.block(1)
+	fake.setAudioFn(func(call int, text, voice string) []byte {
+		return []byte(fmt.Sprintf("<chunk-%d>", call))
+	})
+	fake.block(2)
 	t.Cleanup(fake.releaseAll)
 	_, ts, dir := newTestServer(t, fake, nil)
 	client := ts.Client()
 
-	// 400 句 × 100 runes = 40000 runes → 首片 500 + 19×2000 + 1500 = 21 片。
-	text := zhSentences(t, 400, 100)
+	// 9 句 × 100 runes = 900 runes → 3 片：100 + 400 + 400。
+	text := zhSentences(t, 9, 100)
 	hash := sha256Hex(text)
 	payload, _ := json.Marshal(map[string]string{"text": text, "voice": "zh-CN-XiaoxiaoNeural"})
 
-	type postResult struct {
-		status int
-		body   []byte
-		err    error
-	}
-	done := make(chan postResult, 1)
-	go func() {
-		resp, err := client.Post(ts.URL+"/tts/"+hash, "application/json", bytes.NewReader(payload))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	startPost := func() *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/tts/"+hash, bytes.NewReader(payload))
 		if err != nil {
-			done <- postResult{err: err}
-			return
+			t.Fatalf("new POST request: %v", err)
 		}
-		defer resp.Body.Close()
-		b, readErr := io.ReadAll(resp.Body)
-		done <- postResult{status: resp.StatusCode, body: b, err: readErr}
-	}()
-
-	waitStarted(t, fake, 1)
-
-	// 生成进行中：第二个 POST 立刻得到 409。
-	resp2, body2 := postTTS(t, client, ts.URL, hash, map[string]string{"text": text, "voice": "zh-CN-XiaoxiaoNeural"})
-	if resp2.StatusCode != http.StatusConflict {
-		t.Fatalf("second POST status = %d, want 409 (body %s)", resp2.StatusCode, body2)
+		req.Header.Set("Content-Type", "application/json")
+		respCh := make(chan *http.Response, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			resp, err := client.Do(req)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			respCh <- resp
+		}()
+		select {
+		case resp := <-respCh:
+			return resp
+		case err := <-errCh:
+			t.Fatalf("POST before streaming: %v", err)
+			return nil
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for POST response headers")
+			return nil
+		}
 	}
-	if ct := resp2.Header.Get("Content-Type"); ct != "application/json" {
-		t.Errorf("409 Content-Type = %q", ct)
+
+	// 首请求启动生成并拿到第一片；此时第二片被 gate 卡住。
+	resp1 := startPost()
+	waitStarted(t, fake, 2)
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("first POST status = %d, want 200", resp1.StatusCode)
 	}
-	if msg := errorMessage(t, body2); msg != "generation in progress" {
-		t.Errorf("409 error = %q, want generation in progress", msg)
+	first1 := make([]byte, len("<chunk-1>"))
+	readWithin(t, resp1.Body, first1, 3*time.Second)
+	if string(first1) != "<chunk-1>" {
+		t.Fatalf("first POST first chunk = %q", first1)
 	}
 
-	// 生成仍未结束：缓存文件不应存在。
+	// 生成进行中：第二个 POST 必须加入同一条流，从临时文件重放首片后继续等待后续分片。
+	resp2 := startPost()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("second POST status = %d, want 200", resp2.StatusCode)
+	}
+	if ct := resp2.Header.Get("Content-Type"); ct != "audio/mpeg" {
+		t.Errorf("second POST Content-Type = %q, want audio/mpeg", ct)
+	}
+	first2 := make([]byte, len("<chunk-1>"))
+	readWithin(t, resp2.Body, first2, 3*time.Second)
+	if string(first2) != "<chunk-1>" {
+		t.Fatalf("second POST replayed chunk = %q, want <chunk-1>", first2)
+	}
+	if got := fake.callCount(); got != 2 {
+		t.Fatalf("synth calls while blocked = %d, want 2 (shared job)", got)
+	}
+
+	// 生成仍未结束：最终缓存文件不应存在。
 	if _, err := os.Stat(cachePath(dir, hash)); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("cache file exists mid-generation: err=%v", err)
+		t.Errorf("final cache file exists mid-generation: err=%v", err)
 	}
 
-	fake.release(1)
-	var r1 postResult
-	select {
-	case r1 = <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for first POST to complete")
+	fake.release(2)
+	rest1, err := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if err != nil {
+		t.Fatalf("read first POST rest: %v", err)
 	}
-	if r1.err != nil || r1.status != http.StatusOK {
-		t.Fatalf("first POST: status=%d err=%v", r1.status, r1.err)
+	rest2, err := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if err != nil {
+		t.Fatalf("read second POST rest: %v", err)
 	}
+	wantBody := "<chunk-1><chunk-2><chunk-3>"
+	if got := string(first1) + string(rest1); got != wantBody {
+		t.Fatalf("first POST body = %q, want %q", got, wantBody)
+	}
+	if got := string(first2) + string(rest2); got != wantBody {
+		t.Fatalf("second POST body = %q, want %q", got, wantBody)
+	}
+
+	calls := fake.snapshot()
+	if len(calls) != 3 {
+		t.Fatalf("synth calls = %d, want 3", len(calls))
+	}
+	var joined strings.Builder
+	for i, c := range calls {
+		joined.WriteString(c.text)
+		if c.voice != "zh-CN-XiaoxiaoNeural" {
+			t.Errorf("call %d voice = %q", i+1, c.voice)
+		}
+	}
+	if joined.String() != text {
+		t.Error("synth chunk texts do not reassemble the original text")
+	}
+	if n := utf8.RuneCountInString(calls[0].text); n != 100 {
+		t.Errorf("first chunk = %d runes, want 100", n)
+	}
+	if n := utf8.RuneCountInString(calls[1].text); n != 400 {
+		t.Errorf("second chunk = %d runes, want 400", n)
+	}
+	if n := utf8.RuneCountInString(calls[2].text); n != 400 {
+		t.Errorf("third chunk = %d runes, want 400", n)
+	}
+	cached, err := os.ReadFile(cachePath(dir, hash))
+	if err != nil || string(cached) != wantBody {
+		t.Fatalf("cache file = %q, err=%v", cached, err)
+	}
+	assertNoTempFiles(t, dir)
 
 	// 完成后：缓存命中，再次 POST 返回缓存全量，且只生成过一次。
 	resp3, body3 := postTTS(t, client, ts.URL, hash, map[string]string{"text": text, "voice": "zh-CN-XiaoxiaoNeural"})
 	if resp3.StatusCode != http.StatusOK {
 		t.Fatalf("POST after completion: status = %d", resp3.StatusCode)
 	}
-	if !bytes.Equal(body3, r1.body) {
-		t.Error("cached body differs from originally streamed body")
+	if string(body3) != wantBody {
+		t.Errorf("cached body = %q, want %q", body3, wantBody)
 	}
-	if got := fake.callCount(); got != 21 {
-		t.Errorf("synth calls = %d, want 21", got)
+	if got := fake.callCount(); got != 3 {
+		t.Errorf("synth calls = %d, want 3", got)
 	}
-	assertNoTempFiles(t, dir)
 }
 
 func TestClientDisconnectContinuesGeneration(t *testing.T) {
@@ -792,7 +869,7 @@ func TestClientDisconnectContinuesGeneration(t *testing.T) {
 	_, ts, dir := newTestServer(t, fake, nil)
 	client := ts.Client()
 
-	text := zhSentences(t, 30, 100) // 3 片
+	text := zhSentences(t, 9, 100) // 9 句 × 100 runes = 900 runes → 3 片
 	hash := sha256Hex(text)
 	payload, _ := json.Marshal(map[string]string{"text": text, "voice": "en-US-JennyNeural"})
 
@@ -843,8 +920,50 @@ func TestClientDisconnectContinuesGeneration(t *testing.T) {
 		t.Errorf("final cache file exists while generation still blocked: err=%v", err)
 	}
 
-	// 放开上游：后台生成必须继续完成并写入缓存。
+	// 关闭后再次点击朗读：新请求加入同一个生成任务，立即重放已生成的首片。
+	retryCh := make(chan *http.Response, 1)
+	retryErrCh := make(chan error, 1)
+	go func() {
+		req, reqErr := http.NewRequest(http.MethodPost, ts.URL+"/tts/"+hash, bytes.NewReader(payload))
+		if reqErr != nil {
+			retryErrCh <- reqErr
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			retryErrCh <- err
+			return
+		}
+		retryCh <- resp
+	}()
+	var retry *http.Response
+	select {
+	case retry = <-retryCh:
+	case err := <-retryErrCh:
+		t.Fatalf("retry POST failed: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for retry POST headers")
+	}
+	if retry.StatusCode != http.StatusOK {
+		t.Fatalf("retry status = %d, want 200", retry.StatusCode)
+	}
+	retryFirst := make([]byte, len("part-1|"))
+	readWithin(t, retry.Body, retryFirst, 3*time.Second)
+	if string(retryFirst) != "part-1|" {
+		t.Fatalf("retry first chunk = %q, want part-1|", retryFirst)
+	}
+
+	// 放开上游：后台生成必须继续完成并写入缓存，重试的流也收到剩余分片。
 	fake.release(2)
+	retryRest, err := io.ReadAll(retry.Body)
+	retry.Body.Close()
+	if err != nil {
+		t.Fatalf("read retry rest: %v", err)
+	}
+	if got := string(retryFirst) + string(retryRest); got != "part-1|part-2|part-3|" {
+		t.Fatalf("retry stream = %q, want part-1|part-2|part-3|", got)
+	}
 	cached := waitCacheHit(t, client, ts.URL+"/tts/"+hash, 5*time.Second)
 	if string(cached) != "part-1|part-2|part-3|" {
 		t.Fatalf("cached audio = %q, want part-1|part-2|part-3|", cached)
@@ -956,7 +1075,7 @@ func TestUpstreamErrorMidStreamAbortsCleansTempAndReleasesLock(t *testing.T) {
 	_, ts, dir := newTestServer(t, fake, nil)
 	client := ts.Client()
 
-	text := zhSentences(t, 30, 100) // 3 片；第 2 片失败
+	text := zhSentences(t, 9, 100) // 3 片；第 2 片失败
 	hash := sha256Hex(text)
 	payload, _ := json.Marshal(map[string]string{"text": text, "voice": "zh-CN-XiaoxiaoNeural"})
 
@@ -1177,37 +1296,4 @@ func TestLoadConfigInvalidValuesFallBackToDefaults(t *testing.T) {
 	if cfg.GenerationTimeout != defaultGenerationTimeout {
 		t.Errorf("GenerationTimeout = %v, want default", cfg.GenerationTimeout)
 	}
-}
-
-func TestSendEventDoesNotBlockWhenContextDoneOrStopped(t *testing.T) {
-	t.Run("context canceled", func(t *testing.T) {
-		events := make(chan genEvent) // unbuffered: a send would block
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		done := make(chan struct{})
-		go func() {
-			sendEvent(ctx, events, nil, genEvent{audio: []byte("x")})
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(time.Second):
-			t.Fatal("sendEvent blocked after context cancellation")
-		}
-	})
-	t.Run("handler stopped", func(t *testing.T) {
-		events := make(chan genEvent)
-		stop := make(chan struct{})
-		close(stop)
-		done := make(chan struct{})
-		go func() {
-			sendEvent(context.Background(), events, stop, genEvent{audio: []byte("x")})
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(time.Second):
-			t.Fatal("sendEvent blocked after handler stopped")
-		}
-	})
 }

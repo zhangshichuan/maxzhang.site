@@ -14,7 +14,8 @@ const VOICES: Record<string, string> = {
  * /api/tts/{locale}/{slug}（.mp3 后缀可选）
  *
  * 1. 从 MDX 提取纯文本并计算内容哈希（内容更新 → hash 变化 → 自动重新生成）
- * 2. 优先命中 TTS 缓存（支持 Range）；未命中时把文本 POST 给 TTS 服务实时合成
+ * 2. 优先命中 TTS 缓存（支持 Range）；未命中时把文本 POST 给 TTS 服务实时合成并流式透传，
+ *    同一篇文章正在生成时的重复请求会直接加入同一条流，不再轮询等待整篇缓存
  * 3. 浏览器只跟同源 URL 打交道，无 CORS 问题
  */
 export const Route = createFileRoute('/api/tts/$locale/$slug')({
@@ -66,7 +67,7 @@ export const Route = createFileRoute('/api/tts/$locale/$slug')({
           return new Response('TTS upstream error', { status: 502 })
         }
 
-        // 未命中：POST 文本触发实时合成
+        // 未命中：POST 文本触发实时合成；生成中的相同 hash 请求会直接加入同一条流
         let generated: Response
         try {
           generated = await fetch(ttsUrl, {
@@ -83,37 +84,10 @@ export const Route = createFileRoute('/api/tts/$locale/$slug')({
             headers: {
               'Content-Type': 'audio/mpeg',
               'Cache-Control': 'public, max-age=86400',
+              // 禁止反向代理缓冲 chunked 音频，首片到达即开始播放。
+              'X-Accel-Buffering': 'no',
             },
           })
-        }
-
-        // 409 = 已在生成中：轮询缓存，就绪后返回文件（支持 Range/拖动）
-        if (generated.status === 409) {
-          for (let attempt = 0; attempt < 150; attempt += 1) {
-            await new Promise((resolve) => setTimeout(resolve, 2000))
-            let ready: Response
-            try {
-              ready = await fetch(ttsUrl, {
-                headers: range ? { range } : {},
-              })
-            } catch {
-              break
-            }
-            if (ready.ok || ready.status === 206) {
-              return new Response(ready.body, {
-                status: ready.status,
-                headers: {
-                  'Content-Type': 'audio/mpeg',
-                  'Accept-Ranges': ready.headers.get('accept-ranges') ?? 'bytes',
-                  ...(ready.headers.get('content-range')
-                    ? { 'Content-Range': ready.headers.get('content-range')! }
-                    : {}),
-                  'Cache-Control': 'public, max-age=86400',
-                },
-              })
-            }
-          }
-          return new Response('TTS generation timeout', { status: 504 })
         }
 
         return new Response('TTS upstream error', { status: 502 })

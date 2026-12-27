@@ -59,10 +59,10 @@ func TestChunkTextShortSingleChunk(t *testing.T) {
 
 func TestChunkTextFirstChunkTargetThenLaterTarget(t *testing.T) {
 	// 30 句 × 100 runes = 3000 runes。
-	// 首片目标 500 → 5 句；之后目标 2000 → 20 句；余下 5 句。
+	// 首片目标 120 → 1 句（100）；之后目标 400 → 每片 4 句；余下 1 句。
 	text := zhSentences(t, 30, 100)
 	chunks := ChunkText(text)
-	wantSizes := []int{500, 2000, 500}
+	wantSizes := []int{100, 400, 400, 400, 400, 400, 400, 400, 100}
 	if len(chunks) != len(wantSizes) {
 		t.Fatalf("got %d chunks, want %d (%v runes)", len(chunks), len(wantSizes), chunkRuneCounts(chunks))
 	}
@@ -130,12 +130,13 @@ func TestChunkTextEnglishBoundaries(t *testing.T) {
 }
 
 func TestChunkTextLongSentenceAfterFirst(t *testing.T) {
-	// 首句 1200 runes 超过首片目标 500：先硬切 500；余下 700 与下一句 1000 合并进后续分片（<=2000）。
+	// 首句 1200 runes 超过首片目标 120：先硬切 120；后续按 400 切分为 400、400、280；
+	// 下一句 1000 再切为 400、400、200。
 	s1 := strings.Repeat("甲", 1199) + "。"
 	s2 := strings.Repeat("乙", 999) + "。"
 	text := s1 + s2
 	chunks := ChunkText(text)
-	wantSizes := []int{500, 1700}
+	wantSizes := []int{120, 400, 400, 280, 400, 400, 200}
 	if len(chunks) != len(wantSizes) {
 		t.Fatalf("got %d chunks (%v), want %d", len(chunks), chunkRuneCounts(chunks), len(wantSizes))
 	}
@@ -150,7 +151,7 @@ func TestChunkTextLongSentenceAfterFirst(t *testing.T) {
 func TestChunkTextHardSplitSingleLongSentence(t *testing.T) {
 	text := strings.Repeat("字", 5000) // 没有标点，整段是一句
 	chunks := ChunkText(text)
-	wantSizes := []int{500, 2000, 2000, 500}
+	wantSizes := []int{120, 400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 80}
 	if len(chunks) != len(wantSizes) {
 		t.Fatalf("got %d chunks (%v), want %d", len(chunks), chunkRuneCounts(chunks), len(wantSizes))
 	}
@@ -166,7 +167,7 @@ func TestChunkTextEmojiNeverSplitMidRune(t *testing.T) {
 	// 每个 emoji 4 字节：硬切必须按 rune 而不是字节边界。
 	text := strings.Repeat("😀", 3000)
 	chunks := ChunkText(text)
-	wantSizes := []int{500, 2000, 500}
+	wantSizes := []int{120, 400, 400, 400, 400, 400, 400, 400, 80}
 	if len(chunks) != len(wantSizes) {
 		t.Fatalf("got %d chunks (%v), want %d", len(chunks), chunkRuneCounts(chunks), len(wantSizes))
 	}
@@ -210,8 +211,8 @@ func TestChunkTextRealisticMixedText(t *testing.T) {
 	}
 	chunks := ChunkText(text)
 	checkChunks(t, text, chunks, firstChunkRunes, nextChunkRunes)
-	// 首片应尽量接近 500（至少包含多句，不能只有零头）。
-	if n := utf8.RuneCountInString(chunks[0]); n < 300 {
+	// 首片应尽量接近首片目标（至少包含多句，不能只有零头）。
+	if n := utf8.RuneCountInString(chunks[0]); n < firstChunkRunes/2 {
 		t.Errorf("first chunk only %d runes, expected close to %d", n, firstChunkRunes)
 	}
 }

@@ -54,7 +54,7 @@ Go is the default and only backend language. It covers HTTP APIs, SSE relays, cr
 **TTS (`apps/services/tts`).** Go standard library + `github.com/wujunwei928/edge-tts-go`, pinned to pseudo-version `v0.0.3-0.20261104144930-df1e1524239b`.
 
 - HTTP contract: `GET/POST /tts/{hash}`, `GET /healthz`.
-- Content-hash cache with 30-day / 1 GiB cleanup, Range requests, `409` while a hash is generating, and MP3 streamed from sentence-aligned chunks.
+- Content-hash cache with 30-day / 1 GiB cleanup and Range requests. MP3 is streamed from small sentence-aligned chunks (120-rune first chunk, 400-rune follow-ups); concurrent POSTs for a hash that is still generating join the same job, replay the temp file from the start, and follow new chunks instead of returning `409`. Streamed responses set `X-Accel-Buffering: no` so proxy buffering does not delay the first chunk.
 - Risk: a small community library tracks an undocumented Edge endpoint that periodically breaks. Mitigations: exact pseudo-version pin and the content-hash cache. Revisit trigger: library unmaintained or repeatedly broken, or a paid TTS API becomes preferable.
 
 **Single-owner normalization.** The web route extracts and normalizes article text and computes its SHA-256. The TTS service verifies `sha256(received text) == hash` and does not re-run MDX stripping or preprocessing.

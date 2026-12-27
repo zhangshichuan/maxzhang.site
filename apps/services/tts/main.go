@@ -4,12 +4,12 @@
 //   - 接收文章纯文本（markdown 清理与预处理由 web 端统一负责，本服务不改写文本），
 //     调用 Edge TTS 实时合成为 MP3 并流式返回
 //   - 以文本 SHA-256 为缓存键：文章内容变化 → hash 变化 → 自动重新生成
-//   - 支持 GET 缓存读取（单区间 Range）与 POST 实时合成（同一 hash 并发生成返回 409）
+//   - 支持 GET 缓存读取（单区间 Range）与 POST 实时合成（同一 hash 的并发请求加入同一条流）
 //   - 缓存超过 30 天或总量超过 1GB 时自动清理
 //
 // 接口：
 // - GET  /tts/{hash}    命中缓存则返回音频（支持 Range），未命中 404
-// - POST /tts/{hash}    请求体 {"text","voice"}，实时合成并流式返回
+// - POST /tts/{hash}    请求体 {"text","voice"}，实时合成并流式返回；生成中的相同 hash 请求从头重放并继续跟随
 // - GET  /healthz       健康检查
 package main
 

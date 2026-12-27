@@ -3,14 +3,15 @@ package main
 import "unicode"
 
 const (
-	// firstChunkRunes 是首个分片的目标长度：首段尽快产出，降低首段音频延迟。
-	firstChunkRunes = 500
-	// nextChunkRunes 是后续分片的目标长度：减少 websocket 往返次数。
-	nextChunkRunes = 2000
+	// firstChunkRunes 是首个分片的目标长度：尽量小以降低首段音频延迟。
+	firstChunkRunes = 120
+	// nextChunkRunes 是后续分片的目标长度：在 websocket 往返开销和播放缓冲之间取平衡，
+	// 保证正常语速与 2 倍速播放都不会在下一片到达前耗尽缓冲。
+	nextChunkRunes = 400
 )
 
 // ChunkText 把文本切分为按句子边界对齐的分片。
-// 首个分片目标不超过 500 个 rune，后续分片目标不超过 2000 个 rune。
+// 首个分片目标不超过 120 个 rune，后续分片目标不超过 400 个 rune。
 // 切分只识别句子边界，不做任何 markdown/文本改写；分片是原文本的连续切片，
 // 按顺序拼接后与原文完全一致，不会在 UTF-8 字符中间切断。
 func ChunkText(text string) []string {
