@@ -93,7 +93,7 @@ those rules and adds rules specific to the brief; see Section 6.
 - **Lead** (`leadZh`, `leadEn`): 1–2 paragraphs. Open with the day's most
   consequential development or thread and give the day's overall picture.
 - **Sections** (`sections`): 1–8 thematic groups (normally 3–6 on busy days).
-  Each section has paired `headingZh` and `headingEn`, plus 1–6 paragraphs in
+  Each section has paired `headingZh` and `headingEn`, plus 1–8 paragraphs in
   each language.
   - A heading is a short noun phrase or topic label: Chinese 2–18 characters,
     English 2–64 characters, with no ending punctuation, no markdown, no
@@ -174,11 +174,12 @@ those rules and adds rules specific to the brief; see Section 6.
 - Validation checks all of the above on the headline, lead, headings, and body
   of both editions. Body-total issues state how many characters to cut or add;
   style issues quote the matched word or phrase; coverage issues list every
-  missing index. Up to six attempts run per day. A draft that misses item
-  coverage skips the anchored retry. When coverage is complete, the first retry
-  and the final retry carry the concrete issue list and the previous draft, and
-  the middle retries regenerate from the system prompt and issue list without
-  the previous draft. Invalid drafts are never saved.
+  missing index. Up to six attempts run per day. The first retry anchors the
+  previous draft only when coverage is complete. The final retry anchors it
+  when coverage is complete or at most two indices are missing, so a
+  near-complete draft can be repaired; the middle retries regenerate from the
+  system prompt and issue list without the previous draft. Invalid drafts are
+  never saved.
 - Keep the lists aligned: when `scripts/check-ai-style.mjs` or
   `docs/article-style-guide.md` changes, update the prompt and
   `digestStyleRules` in `apps/services/news/digest.go`, the tests, and this

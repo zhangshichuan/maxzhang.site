@@ -383,13 +383,13 @@ describe('日报归一化', () => {
     ])
   })
 
-  it('限制导语 2 段、小节 8 个与每节 6 段，并截断超出来源', () => {
+  it('限制导语 2 段、小节 8 个与每节 8 段，并截断超出来源', () => {
     const lead = ['一', '二', '三']
     const sections = Array.from({ length: 10 }, (_, index) => ({
       headingZh: `小节 ${index}`,
       headingEn: `Section ${index}`,
-      paragraphsZh: ['一', '二', '三', '四', '五', '六', '七'],
-      paragraphsEn: ['one', 'two', 'three', 'four', 'five', 'six', 'seven'],
+      paragraphsZh: ['一', '二', '三', '四', '五', '六', '七', '八', '九'],
+      paragraphsEn: ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'],
     }))
     const sources = Array.from({ length: 30 }, (_, index) => ({
       name: `Source ${index}`,
@@ -398,7 +398,7 @@ describe('日报归一化', () => {
     const digest = normalizeNewsDigests([digestPayload({ leadEn: lead, sections, sources })], 'en')[0]
     expect(digest.lead).toEqual(['一', '二'])
     expect(digest.sections).toHaveLength(8)
-    expect(digest.sections[0].paragraphs).toEqual(['one', 'two', 'three', 'four', 'five', 'six'])
+    expect(digest.sections[0].paragraphs).toEqual(['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'])
     expect(digest.sources).toHaveLength(24)
   })
 

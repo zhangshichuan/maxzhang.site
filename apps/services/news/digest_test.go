@@ -995,8 +995,8 @@ func TestDigestValidationAndStyleRejection(t *testing.T) {
 			c.Sections = append(c.Sections, c.Sections[0], c.Sections[0], c.Sections[0], c.Sections[0], c.Sections[0], c.Sections[0], c.Sections[0])
 		}, []string{"sections had 9 sections, must be 1-8"}},
 		{"too many section paragraphs", func(c *digestCandidate) {
-			c.Sections[0].ParagraphsZh = append(c.Sections[0].ParagraphsZh, c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0])
-		}, []string{"sections[1].paragraphsZh had 7 paragraphs, must be 1-6"}},
+			c.Sections[0].ParagraphsZh = append(c.Sections[0].ParagraphsZh, c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0])
+		}, []string{"sections[1].paragraphsZh had 9 paragraphs, must be 1-8"}},
 		{"empty paragraph", func(c *digestCandidate) { c.LeadZh[0].Text = "   " }, []string{"leadZh paragraph 1 is empty"}},
 		{"markdown bullet", func(c *digestCandidate) { c.LeadEn[0].Text = "- " + c.LeadEn[0].Text }, []string{"leadEn paragraph 1 must be plain prose without markdown"}},
 		{"code fence", func(c *digestCandidate) { c.LeadEn[0].Text = "```" + c.LeadEn[0].Text }, []string{"leadEn paragraph 1 must be plain prose without markdown"}},
@@ -2064,7 +2064,7 @@ func TestDigestLaterAttemptsRegenerateAndFinalAttemptAnchors(t *testing.T) {
 			t.Fatalf("attempt %d system prompt missing validation feedback: %s", idx+1, later.System)
 		}
 	}
-	for _, want := range []string{"not X but Y", "merge related items", "at most 6 paragraphs"} {
+	for _, want := range []string{"not X but Y", "merge related items", "at most 8 paragraphs"} {
 		if !strings.Contains(mock.requests[2].System, want) {
 			t.Fatalf("third attempt system prompt missing %q: %s", want, mock.requests[2].System)
 		}
@@ -2088,6 +2088,69 @@ func TestDigestLaterAttemptsRegenerateAndFinalAttemptAnchors(t *testing.T) {
 	snap := svc.snapshot()
 	if len(snap.Digests) != 1 || !digestValid(snap.Digests[0]) || snap.DigestFailures != 0 {
 		t.Fatalf("expected valid digest after fresh middle and anchored final attempt: %+v", snap)
+	}
+}
+
+func TestDigestCoverageMissingCount(t *testing.T) {
+	cases := []struct {
+		issues []string
+		want   int
+	}{
+		{nil, 0},
+		{[]string{"banned AI-style pattern: 而非 (matched \"而非\")"}, 0},
+		{[]string{"zh coverage missing item indices: 3"}, 1},
+		{[]string{"zh coverage missing item indices: 3, 32", "en coverage missing item indices: 3, 32"}, 2},
+		{[]string{"zh coverage missing item indices: 1, 2, 3, 4", "en coverage missing item indices: 1, 2, 3, 4"}, 4},
+	}
+	for _, tc := range cases {
+		if got := digestCoverageMissingCount(tc.issues); got != tc.want {
+			t.Fatalf("digestCoverageMissingCount(%v) = %d, want %d", tc.issues, got, tc.want)
+		}
+	}
+}
+
+func TestDigestFinalAttemptAnchorsSmallCoverageMiss(t *testing.T) {
+	feeds := testServer(t)
+	defer feeds.Close()
+	missing := validDigestCandidateFor(2)
+	missing.Sections[1].ParagraphsZh[0].Covers = nil
+	missing.Sections[1].ParagraphsEn[0].Covers = nil
+	missingJSON, _ := json.Marshal(missing)
+	server, mock := newDigestMock(t, func(call int, req digestMockRequest) (int, string) {
+		if call < digestMaxAttempts {
+			return 0, string(missingJSON)
+		}
+		return validDigestReplyForRequest(req)
+	})
+	svc := newDigestTestService(t, feeds, server.URL, "test-key")
+	if err := svc.refresh(context.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	restrictServiceItemsToDay(t, svc, "2026-12-18")
+	if err := svc.digestIfNeeded(context.Background()); err != nil {
+		t.Fatalf("digestIfNeeded: %v", err)
+	}
+	if mock.digestCalls != digestMaxAttempts {
+		t.Fatalf("expected %d digest calls, got %d", digestMaxAttempts, mock.digestCalls)
+	}
+	for idx := 1; idx < digestMaxAttempts-1; idx++ {
+		if got := len(mock.requests[idx].Messages); got != 2 {
+			t.Fatalf("attempt %d with missing coverage should regenerate fresh, got %d messages", idx+1, got)
+		}
+	}
+	final := mock.requests[digestMaxAttempts-1]
+	if len(final.Messages) != 4 {
+		t.Fatalf("final attempt with a small coverage miss should anchor the previous draft, got %d messages", len(final.Messages))
+	}
+	if final.Messages[2]["role"] != "assistant" || final.Messages[2]["content"] != string(missingJSON) {
+		t.Fatalf("final attempt should include the fifth draft: %+v", final.Messages[2])
+	}
+	if feedback := final.Messages[3]["content"]; !strings.Contains(feedback, "coverage missing item indices: 2") {
+		t.Fatalf("final attempt feedback missing coverage issue: %s", feedback)
+	}
+	snap := svc.snapshot()
+	if len(snap.Digests) != 1 || !digestValid(snap.Digests[0]) || snap.DigestFailures != 0 {
+		t.Fatalf("expected valid digest after anchored final repair: %+v", snap)
 	}
 }
 
