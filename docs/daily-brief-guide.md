@@ -109,16 +109,18 @@ those rules and adds rules specific to the brief; see Section 6.
 
   | Bound   | Chinese (characters)          | English (characters)            |
   | ------- | ----------------------------- | ------------------------------- |
-  | Minimum | max(1000, min(3500, 150 × n)) | max(2200, min(6500, 320 × n))   |
+  | Minimum | max(150, min(3500, 150 × n))  | max(320, min(6500, 320 × n))    |
   | Target  | max(1500, min(4200, 240 × n)) | max(3000, min(10000, 540 × n))  |
   | Maximum | max(2400, min(5000, 400 × n)) | max(4500, min(12500, 1000 × n)) |
 
-  Examples (with targets in parentheses): 2 items allow 1000–2400 Chinese /
-  2200–4500 English characters (1500 / 3000); 15 items allow 2250–5000 Chinese /
+  Examples (with targets in parentheses): 2 items allow 300–2400 Chinese /
+  640–4500 English characters (1500 / 3000); 15 items allow 2250–5000 Chinese /
   4800–12500 English characters (3600 / 8100); 30 items allow 3500–5000 Chinese /
-  6500–12500 English characters (4200 / 10000). English bounds are wider because
-  the same reporting takes more characters in English prose, so a full 30–40
-  item day typically lands near 10,000 English characters.
+  6500–12500 English characters (4200 / 10000). Minimum bounds scale linearly
+  for small batches so a thin day with one or two items accepts a short brief
+  instead of padding. English bounds are wider because the same reporting takes
+  more characters in English prose, so a full 30–40 item day typically lands
+  near 10,000 English characters.
 
 - Briefs aim near the target and must read as full reports with concrete
   specifics rather than summary rewrites. Output is capped at 8192 tokens per

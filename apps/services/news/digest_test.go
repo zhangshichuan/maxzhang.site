@@ -944,9 +944,9 @@ func TestDigestValidationAndStyleRejection(t *testing.T) {
 		zh digestLengthBounds
 		en digestLengthBounds
 	}{
-		{1, digestLengthBounds{Min: 1000, Target: 1500, Max: 2400}, digestLengthBounds{Min: 2200, Target: 3000, Max: 4500}},
-		{2, digestLengthBounds{Min: 1000, Target: 1500, Max: 2400}, digestLengthBounds{Min: 2200, Target: 3000, Max: 4500}},
-		{6, digestLengthBounds{Min: 1000, Target: 1500, Max: 2400}, digestLengthBounds{Min: 2200, Target: 3240, Max: 6000}},
+		{1, digestLengthBounds{Min: 150, Target: 1500, Max: 2400}, digestLengthBounds{Min: 320, Target: 3000, Max: 4500}},
+		{2, digestLengthBounds{Min: 300, Target: 1500, Max: 2400}, digestLengthBounds{Min: 640, Target: 3000, Max: 4500}},
+		{6, digestLengthBounds{Min: 900, Target: 1500, Max: 2400}, digestLengthBounds{Min: 1920, Target: 3240, Max: 6000}},
 		{15, digestLengthBounds{Min: 2250, Target: 3600, Max: 5000}, digestLengthBounds{Min: 4800, Target: 8100, Max: 12500}},
 		{30, digestLengthBounds{Min: 3500, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 10000, Max: 12500}},
 		{45, digestLengthBounds{Min: 3500, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 10000, Max: 12500}},
@@ -1013,15 +1013,15 @@ func TestDigestValidationAndStyleRejection(t *testing.T) {
 			for i := range c.Sections {
 				c.Sections[i].ParagraphsZh[0].Text = short
 			}
-		}, []string{"zh body total was", "must be 1000-2400 for 2 items", "lengthen by at least"}},
+		}, []string{"zh body total was", "must be 300-2400 for 2 items", "lengthen by at least"}},
 		{"en total too short", func(c *digestCandidate) {
 			c.LeadEn[0].Text = digestTestEnSentence
 			for i := range c.Sections {
 				c.Sections[i].ParagraphsEn[0].Text = digestTestEnSentence
 			}
-		}, []string{"en body total was", "must be 2200-4500 for 2 items"}},
-		{"zh total too long", func(c *digestCandidate) { c.LeadZh[0].Text = strings.Repeat(digestTestZhSentence, 80) }, []string{"zh body total was", "must be 1000-2400 for 2 items"}},
-		{"en total too long", func(c *digestCandidate) { c.LeadEn[0].Text = strings.Repeat(digestTestEnSentence, 40) }, []string{"en body total was", "must be 2200-4500 for 2 items", "shorten by at least"}},
+		}, []string{"en body total was", "must be 640-4500 for 2 items"}},
+		{"zh total too long", func(c *digestCandidate) { c.LeadZh[0].Text = strings.Repeat(digestTestZhSentence, 80) }, []string{"zh body total was", "must be 300-2400 for 2 items"}},
+		{"en total too long", func(c *digestCandidate) { c.LeadEn[0].Text = strings.Repeat(digestTestEnSentence, 40) }, []string{"en body total was", "must be 640-4500 for 2 items", "shorten by at least"}},
 		{"missing zh coverage", func(c *digestCandidate) { c.Sections[1].ParagraphsZh[0].Covers = []int{1} }, []string{"zh coverage missing item indices: 2"}},
 		{"missing en coverage", func(c *digestCandidate) {
 			for i := range c.Sections {

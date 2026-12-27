@@ -566,23 +566,25 @@ type digestLengthBounds struct {
 }
 
 // digestBoundsZh returns the v3 Chinese body length bounds in characters for a
-// batch of n items: min=max(1000,min(3500,150n)), target=max(1500,min(4200,240n)),
-// max=max(2400,min(5000,400n)).
+// batch of n items: min=max(150,min(3500,150n)), target=max(1500,min(4200,240n)),
+// max=max(2400,min(5000,400n)). The minimum scales linearly for small batches
+// so a thin day with one or two items can pass with a short brief.
 func digestBoundsZh(n int) digestLengthBounds {
 	return digestLengthBounds{
-		Min:    scaledDigestBound(n, 150, 1000, 3500),
+		Min:    scaledDigestBound(n, 150, 150, 3500),
 		Target: scaledDigestBound(n, 240, 1500, 4200),
 		Max:    scaledDigestBound(n, 400, 2400, 5000),
 	}
 }
 
 // digestBoundsEn returns the v3 English body length bounds in characters for a
-// batch of n items: min=max(2200,min(6500,320n)), target=max(3000,min(10000,540n)),
+// batch of n items: min=max(320,min(6500,320n)), target=max(3000,min(10000,540n)),
 // max=max(4500,min(12500,1000n)). English needs more characters than Chinese for
-// the same reporting, so large batches get a higher target and ceiling.
+// the same reporting, so large batches get a higher target and ceiling, and the
+// minimum scales linearly for small batches.
 func digestBoundsEn(n int) digestLengthBounds {
 	return digestLengthBounds{
-		Min:    scaledDigestBound(n, 320, 2200, 6500),
+		Min:    scaledDigestBound(n, 320, 320, 6500),
 		Target: scaledDigestBound(n, 540, 3000, 10000),
 		Max:    scaledDigestBound(n, 1000, 4500, 12500),
 	}
