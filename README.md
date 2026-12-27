@@ -10,7 +10,7 @@ Live site: <https://maxzhang.site>
 - **Design**: Night Instrument (dark + light), defined in [DESIGN.md](DESIGN.md).
 - **Services**: four Go 1.27 services under `apps/services/`: `chat` (:9000, DeepSeek SSE relay, comment replies and moderation), `tts` (:8001, edge-tts streaming), `storage` (:9001, legacy image processing), and `news` (:9002, RSS/Atom AI news with translation and on-demand guest takes).
 - **Content**: build-time MDX with per-article React/MDX figures; English unprefixed and Chinese under `/zh`.
-- **Delivery**: Docker Compose stack behind host Nginx; GitHub Actions verifies, builds multi-arch images to GHCR, and deploys the exact commit tag.
+- **Delivery**: Docker Compose stack behind host Nginx; GitHub Actions verifies, builds multi-arch images only for changed services, and deploys exact per-service commit tags (manual dispatch rebuilds and redeploys everything).
 
 ## Repository Layout
 
