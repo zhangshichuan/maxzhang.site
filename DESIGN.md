@@ -592,8 +592,10 @@ separate visual systems.
    inset padding, clearly separate from the news body. One small mono label
    `Guest takes` / `嘉宾点评` sits above a two-column grid (one column at 620px
    and below with a hairline divider). Each cell shows a 22px circular hairline
-   monogram, guest short name, 8.5px mono field, and one declarative sentence
-   in 13px ink (Chinese 12–60 characters, English 30–240 characters). The block
+   monogram, guest short name, 8.5px mono field, and one substantive declarative
+   sentence in 13px ink (Chinese 36–140 characters, English 100–480 characters;
+   target 60–100 Chinese and 200–340 English, grounded in concrete facts from
+   the article and ending on a clear judgement rather than adjective padding). The block
    has no button, link, chevron, expand/collapse state, reasoning, change
    condition, disclaimer, or animation, and never looks clickable.
 7. Deep links `#news-<id>` scroll to the item only; they never open or generate
@@ -604,8 +606,10 @@ separate visual systems.
    on-demand endpoint fetches the item URL, extracts body text, and caps it at
    about 6000 Latin or 3000 Chinese characters; when the article cannot be read
    it falls back to the title and summary. Two guests from distinct fields
-   write the takes from the article facts. Each item stores at most one cached
-   pair with `takesVersion: 2`; older takes are ignored. A configurable daily
+   write the takes from the article facts: one sentence per guest that names
+   the mechanism, number, incentive, or trade-off and its consequence. Each
+   item stores at most one cached pair with `takesVersion: 3`; older takes are
+   ignored. A configurable daily
    limit (default 30 items) bounds cost, and each generation logs prompt and
    completion tokens.
 
