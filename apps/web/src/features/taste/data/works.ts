@@ -2500,11 +2500,6 @@ export const TASTE_WORKS: TasteWork[] = [
             alt: { zh: '元华', en: 'Yuen Wah' },
             credit: 'TMDB',
           },
-          {
-            src: '/media/taste/kung-fu-hustle/yuen-wah-2.jpg',
-            alt: { zh: '元华', en: 'Yuen Wah' },
-            credit: 'Douban',
-          },
         ],
       },
       {
@@ -2707,11 +2702,6 @@ export const TASTE_WORKS: TasteWork[] = [
             src: '/media/taste/spirited-away/mari-natsuki-1.jpg',
             alt: { zh: '夏木真理', en: 'Mari Natsuki' },
             credit: 'TMDB',
-          },
-          {
-            src: '/media/taste/spirited-away/mari-natsuki-2.jpg',
-            alt: { zh: '夏木真理', en: 'Mari Natsuki' },
-            credit: 'Douban',
           },
         ],
       },
