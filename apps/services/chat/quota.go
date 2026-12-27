@@ -43,6 +43,10 @@ func (q *quotaStore) ensureLoadedLocked(path string) {
 	if path == "" {
 		return
 	}
+	// 原子写入被异常中断时可能留下一个 .tmp 文件，启动加载时顺手清掉。
+	if err := os.Remove(path + ".tmp"); err != nil && !os.IsNotExist(err) {
+		log.Printf("remove stale quota state temp file: %v", err)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if !os.IsNotExist(err) {

@@ -134,6 +134,9 @@ func newService(cfg Config) *service {
 		client: newHTTPClient(cfg.FetchTimeout),
 		now:    time.Now,
 	}
+	if removed := purgeTempFiles(cfg.DataFile); removed > 0 {
+		log.Printf("news: removed %d stale temp state files", removed)
+	}
 	loaded, err := loadState(cfg.DataFile)
 	if err != nil {
 		log.Printf("news: ignore unreadable state %s: %v", cfg.DataFile, err)
@@ -388,6 +391,31 @@ func loadState(path string) (state, error) {
 	}
 	loaded.Digests = pruneDigests(validDigests, digestMaxDigests)
 	return loaded, nil
+}
+
+// purgeTempFiles 清理上次进程异常退出时遗留的 .news-*.tmp 临时状态文件。
+func purgeTempFiles(dataFile string) int {
+	if strings.TrimSpace(dataFile) == "" {
+		return 0
+	}
+	entries, err := os.ReadDir(filepath.Dir(dataFile))
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, ".news-") || !strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		if err := os.Remove(filepath.Join(filepath.Dir(dataFile), name)); err == nil {
+			removed++
+		}
+	}
+	return removed
 }
 
 func saveState(path string, current state) error {
