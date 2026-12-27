@@ -19,16 +19,64 @@ interface PersonnelCopy {
   tag: string
 }
 
+export interface NightHomeIndex {
+  notes: number
+  news: number
+  works: number
+}
+
+interface NightHomeProps {
+  index?: NightHomeIndex
+}
+
 /**
- * 首页 Hero：左侧是超大口号与联系入口，右侧是人物影像卡。
+ * 首页 Hero：左侧是超大口号与联系入口，右侧是人物影像卡，底部是首页目录。
  * 动效只保留：入场模糊揭示、光标经过时点亮网格、口号局部色散回声、肖像视差与随光高光。
  */
-export function NightHome() {
+export function NightHome({ index }: NightHomeProps) {
   const t = useTranslations('HomePage')
   const hero = t.raw<HeroCopy>('hero')
   const personnel = t.raw<PersonnelCopy>('personnel')
   const lead = hero.titleLead.trim()
   const accent = hero.titleAccent.trim()
+  const indexCells = [
+    {
+      key: 'notes',
+      href: '#notes',
+      count: index?.notes,
+      num: t('sections.notesIndex'),
+      title: t('sections.notesTitle'),
+      countKey: 'sections.notesCount',
+    },
+    {
+      key: 'news',
+      href: '#dispatches',
+      count: index?.news,
+      num: t('sections.newsIndex'),
+      title: t('sections.newsTitle'),
+      countKey: 'sections.newsCount',
+    },
+    {
+      key: 'works',
+      href: '#collection',
+      count: index?.works,
+      num: t('sections.collectionIndex'),
+      title: t('sections.collectionTitle'),
+      countKey: 'sections.collectionCount',
+    },
+  ].flatMap((cell) => {
+    const count = cell.count
+    if (typeof count !== 'number' || count <= 0) return []
+    return [
+      {
+        key: cell.key,
+        href: cell.href,
+        num: cell.num,
+        title: cell.title,
+        countLabel: t(cell.countKey, { count }),
+      },
+    ]
+  })
   const heroRef = useRef<HTMLElement>(null)
   const titleRef = useRef<HTMLHeadingElement>(null)
 
@@ -123,6 +171,9 @@ export function NightHome() {
   return (
     <section ref={heroRef} className="ni-hero" aria-labelledby="ni-hero-title">
       <div className="ni-hero-copy">
+        <p className="ni-kicker ni-mono">
+          {personnel.role} · {personnel.location}
+        </p>
         <h1 ref={titleRef} id="ni-hero-title" className="ni-hero-title" lang="en" aria-label={lead + ' ' + accent}>
           <span className="ni-hero-line">{lead}</span>
           <span className="ni-hero-line ni-hero-line--accent">{accent}</span>
@@ -142,28 +193,43 @@ export function NightHome() {
         </div>
       </div>
 
-      <aside className="ni-personnel" aria-label={personnel.name}>
-        <div className="ni-personnel-photo">
-          <img src={Avatar} alt={personnel.name} width={800} height={800} />
-          <div className="ni-personnel-top ni-mono">
-            <span>
-              <b aria-hidden="true">●</b> {personnel.live}
-            </span>
-            <span>{personnel.fig}</span>
-          </div>
-          <div className="ni-personnel-cap">
-            <div>
-              <h2>{personnel.name}</h2>
-              <p>
-                {personnel.role}
-                <br />
-                {personnel.location}
-              </p>
+      <div className="ni-personnel-wrap">
+        <aside className="ni-personnel" aria-label={personnel.name}>
+          <div className="ni-personnel-photo">
+            <img src={Avatar} alt={personnel.name} width={800} height={800} />
+            <div className="ni-personnel-top ni-mono">
+              <span>
+                <b aria-hidden="true">●</b> {personnel.live}
+              </span>
+              <span>{personnel.fig}</span>
             </div>
-            <span className="ni-tag ni-mono">{personnel.tag}</span>
+            <div className="ni-personnel-cap">
+              <div>
+                <h2>{personnel.name}</h2>
+                <p>
+                  {personnel.role}
+                  <br />
+                  {personnel.location}
+                </p>
+              </div>
+              <span className="ni-tag ni-mono">{personnel.tag}</span>
+            </div>
           </div>
-        </div>
-      </aside>
+        </aside>
+      </div>
+
+      <nav className="ni-hero-index" aria-label={t('hero.indexLabel')}>
+        {indexCells.map((cell) => (
+          <a key={cell.key} className="ni-hero-index-cell" href={cell.href}>
+            <span className="ni-hero-index-num">{cell.num}</span>
+            <span className="ni-hero-index-title">{cell.title}</span>
+            <span className="ni-hero-index-count">{cell.countLabel}</span>
+            <span className="ni-hero-index-arrow" aria-hidden="true">
+              ↗
+            </span>
+          </a>
+        ))}
+      </nav>
     </section>
   )
 }

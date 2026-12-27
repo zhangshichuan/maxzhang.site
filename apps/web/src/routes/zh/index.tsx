@@ -30,10 +30,12 @@ function HomeComponent() {
   return (
     <>
       <FingerprintRegistrar />
-      <NightHome />
-      <FeaturedNotes posts={posts} />
-      <HomeNews items={news} />
-      <HomeCollection items={collection} />
+      <div className="ni-home">
+        <NightHome index={{ notes: posts.length, news: Math.min(news.length, 5), works: collection.length }} />
+        <FeaturedNotes posts={posts} />
+        <HomeNews items={news} />
+        <HomeCollection items={collection} />
+      </div>
     </>
   )
 }
