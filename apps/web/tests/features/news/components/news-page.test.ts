@@ -34,7 +34,11 @@ const feedWithDigests: NewsFeed = {
     {
       date: '2026-12-18',
       title: '推理降价与机器人落地并进',
-      paragraphs: ['第一段。', '第二段。'],
+      lead: ['导语第一段。'],
+      sections: [
+        { heading: '模型与工具', paragraphs: ['小节第一段。', '小节第二段。'] },
+        { heading: '机器人与产业', paragraphs: ['小节第三段。'] },
+      ],
       itemCount: 4,
       sources: [
         { name: 'Test Atom', url: 'https://example.org/' },
@@ -44,7 +48,8 @@ const feedWithDigests: NewsFeed = {
     {
       date: '2026-12-17',
       title: '旧日报标题',
-      paragraphs: ['旧日报段落。'],
+      lead: ['旧日报导语。'],
+      sections: [{ heading: '旧小节', paragraphs: ['旧日报段落。'] }],
       itemCount: 2,
       sources: [],
     },
@@ -52,7 +57,7 @@ const feedWithDigests: NewsFeed = {
 }
 
 describe('/news 日报页', () => {
-  it('SSR 直接输出最新日报、日期按钮、数据源与 AI 声明', async () => {
+  it('SSR 直接输出最新日报的导语与主题小节、日期按钮、数据源与 AI 声明', async () => {
     const { NewsPage } = await import('@/src/features/news')
     const html = renderToStaticMarkup(createElement(NewsPage, { feed: feedWithDigests }))
 
@@ -60,9 +65,20 @@ describe('/news 日报页', () => {
     expect(html).toContain('日报')
     expect(html).toContain('ni-brief')
     expect(html).toContain('推理降价与机器人落地并进')
-    expect(html).toContain('第一段。')
-    expect(html).toContain('第二段。')
+    expect(html).toContain('ni-brief-lead')
+    expect(html).toContain('导语第一段。')
+    expect(html).toContain('ni-brief-section')
+    expect(html).toContain('ni-brief-section-title')
+    expect(html).toContain('aria-labelledby="ni-brief-section-1"')
+    expect(html).toContain('id="ni-brief-section-1"')
+    expect(html).toContain('模型与工具')
+    expect(html).toContain('小节第一段。')
+    expect(html).toContain('小节第二段。')
+    expect(html).toContain('机器人与产业')
+    expect(html).toContain('小节第三段。')
     expect(html).not.toContain('旧日报标题')
+    expect(html).not.toContain('旧日报导语。')
+    expect(html).not.toContain('旧小节')
     expect(html).toContain('aria-label="2026-12-18"')
     expect(html).toContain('aria-label="2026-12-17"')
     expect(html).toContain('aria-pressed="true"')

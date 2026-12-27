@@ -33,11 +33,25 @@ const bilingualPayload = {
 
 const digestPayload = (overrides: Record<string, unknown> = {}) => ({
   date: '2026-12-18',
-  version: 1,
+  version: 2,
   titleZh: '推理降价与机器人落地并进',
   titleEn: 'Cheaper inference collides with robot reality',
-  paragraphsZh: ['中文第一段。', '中文第二段。'],
-  paragraphsEn: ['English one.', 'English two.'],
+  leadZh: ['中文导语。'],
+  leadEn: ['English lead.'],
+  sections: [
+    {
+      headingZh: '模型与工具',
+      headingEn: 'Models and tools',
+      paragraphsZh: ['中文小节第一段。', '中文小节第二段。'],
+      paragraphsEn: ['English section one.', 'English section two.'],
+    },
+    {
+      headingZh: '机器人与产业',
+      headingEn: 'Robotics and industry',
+      paragraphsZh: ['中文小节第三段。'],
+      paragraphsEn: ['English section three.'],
+    },
+  ],
   itemCount: 4,
   itemIds: ['a', 'b', 'c', 'd'],
   sources: [
@@ -202,13 +216,17 @@ describe('资讯响应归一化', () => {
 })
 
 describe('日报归一化', () => {
-  it('按页面语言取标题与段落，缺失语言字段的条目会跳过', () => {
+  it('按页面语言取标题、导语与主题小节，缺失语言字段的条目会跳过', () => {
     const zh = normalizeNewsDigests([digestPayload()], 'zh')
     expect(zh).toEqual([
       {
         date: '2026-12-18',
         title: '推理降价与机器人落地并进',
-        paragraphs: ['中文第一段。', '中文第二段。'],
+        lead: ['中文导语。'],
+        sections: [
+          { heading: '模型与工具', paragraphs: ['中文小节第一段。', '中文小节第二段。'] },
+          { heading: '机器人与产业', paragraphs: ['中文小节第三段。'] },
+        ],
         itemCount: 4,
         sources: [
           { name: 'Test Atom', url: 'https://example.org/' },
@@ -218,25 +236,64 @@ describe('日报归一化', () => {
     ])
     const en = normalizeNewsDigests([digestPayload()], 'en')
     expect(en[0].title).toBe('Cheaper inference collides with robot reality')
-    expect(en[0].paragraphs).toEqual(['English one.', 'English two.'])
+    expect(en[0].lead).toEqual(['English lead.'])
+    expect(en[0].sections).toEqual([
+      { heading: 'Models and tools', paragraphs: ['English section one.', 'English section two.'] },
+      { heading: 'Robotics and industry', paragraphs: ['English section three.'] },
+    ])
 
-    const missingLocale = normalizeNewsDigests([digestPayload({ titleEn: ' ', paragraphsEn: [] })], 'en')
-    expect(missingLocale).toEqual([])
+    const missingTitle = normalizeNewsDigests([digestPayload({ titleEn: ' ' })], 'en')
+    expect(missingTitle).toEqual([])
     const emptyTitle = normalizeNewsDigests([digestPayload({ titleZh: '' })], 'zh')
     expect(emptyTitle).toEqual([])
-    const emptyParagraph = normalizeNewsDigests([digestPayload({ paragraphsZh: ['  ', ''] })], 'zh')
-    expect(emptyParagraph).toEqual([])
+    const emptyLead = normalizeNewsDigests([digestPayload({ leadZh: ['  ', ''] })], 'zh')
+    expect(emptyLead).toEqual([])
+    const emptySections = normalizeNewsDigests([digestPayload({ sections: [] })], 'en')
+    expect(emptySections).toEqual([])
+    const invalidSections = normalizeNewsDigests(
+      [
+        digestPayload({
+          sections: [
+            { headingEn: '  ', paragraphsEn: ['No heading'] },
+            { headingEn: 'No paragraphs', paragraphsEn: ['  ', ''] },
+            'bad',
+          ],
+        }),
+      ],
+      'en',
+    )
+    expect(invalidSections).toEqual([])
+
+    const mixedLocale = normalizeNewsDigests(
+      [
+        digestPayload({
+          sections: [
+            { headingZh: '仅中文', paragraphsZh: ['中文段落'], headingEn: '', paragraphsEn: [] },
+            {
+              headingZh: '有效小节',
+              paragraphsZh: ['有效段落'],
+              headingEn: 'Valid',
+              paragraphsEn: ['Valid paragraph'],
+            },
+          ],
+        }),
+      ],
+      'en',
+    )
+    expect(mixedLocale).toHaveLength(1)
+    expect(mixedLocale[0].sections).toEqual([{ heading: 'Valid', paragraphs: ['Valid paragraph'] }])
   })
 
-  it('只接受 version 1、合法日期、正整数条目数与完整字段', () => {
-    expect(normalizeNewsDigests([digestPayload({ version: 2 })], 'en')).toEqual([])
+  it('只接受 version 2、合法日期、正整数条目数与完整字段', () => {
+    expect(normalizeNewsDigests([digestPayload({ version: 1 })], 'en')).toEqual([])
+    expect(normalizeNewsDigests([digestPayload({ version: 3 })], 'en')).toEqual([])
     expect(normalizeNewsDigests([digestPayload({ version: undefined })], 'en')).toEqual([])
     expect(normalizeNewsDigests([digestPayload({ date: '2026-12-18T00:00:00Z' })], 'en')).toEqual([])
     expect(normalizeNewsDigests([digestPayload({ date: '2026-02-30' })], 'en')).toEqual([])
     expect(normalizeNewsDigests([digestPayload({ itemCount: 0 })], 'en')).toEqual([])
     expect(normalizeNewsDigests([digestPayload({ itemCount: 1.5 })], 'en')).toEqual([])
     expect(normalizeNewsDigests('nope', 'en')).toEqual([])
-    expect(normalizeNewsDigests([null, 'x', { ...digestPayload(), version: 1 }], 'en')).toHaveLength(1)
+    expect(normalizeNewsDigests([null, 'x', { ...digestPayload(), version: 1 }, digestPayload()], 'en')).toHaveLength(1)
   })
 
   it('按日期倒序去重，只保留最近 7 篇', () => {
@@ -275,12 +332,22 @@ describe('日报归一化', () => {
     expect(duplicate[0].title).toBe('Cheaper inference collides with robot reality')
   })
 
-  it('清洗段落、标题与来源，无效来源链接降级为纯文本并去重', () => {
+  it('清洗导语、小节、标题与来源，无效来源链接降级为纯文本并去重', () => {
     const normalized = normalizeNewsDigests(
       [
         digestPayload({
           titleZh: `标题\u202e${'长'.repeat(200)}`,
-          paragraphsZh: [`段落\u2066一${'字'.repeat(2500)}`, '', '  ', '第二段'],
+          leadZh: [`导语\u2066一${'字'.repeat(4500)}`, '  '],
+          sections: [
+            {
+              headingZh: `小节\u202e${'题'.repeat(100)}`,
+              headingEn: 'Section',
+              paragraphsZh: [`段落\u2066一${'字'.repeat(4500)}`, '', '  '],
+              paragraphsEn: ['English'],
+            },
+            { headingZh: '   ', paragraphsZh: ['无标题小节'], paragraphsEn: ['No heading'] },
+            { headingZh: '无段落小节', paragraphsZh: ['  '], paragraphsEn: ['  '] },
+          ],
           sources: [
             { name: ' \u202eAlpha News ', url: 'https://alpha.example/story?x=1#top' },
             { name: 'alpha news', url: 'https://other.example/' },
@@ -298,10 +365,16 @@ describe('日报归一化', () => {
     const digest = normalized[0]
     expect(digest.title).not.toContain('\u202e')
     expect(digest.title.length).toBeLessThanOrEqual(121)
-    expect(digest.paragraphs).toHaveLength(2)
-    expect(digest.paragraphs[0]).not.toContain('\u2066')
-    expect(digest.paragraphs[0].length).toBeLessThanOrEqual(2001)
-    expect(digest.paragraphs[1]).toBe('第二段')
+    expect(digest.lead).toHaveLength(1)
+    expect(digest.lead[0]).not.toContain('\u2066')
+    expect(digest.lead[0].length).toBeLessThanOrEqual(4001)
+    expect(digest.sections).toHaveLength(1)
+    const section = digest.sections[0]
+    expect(section.heading).not.toContain('\u202e')
+    expect(section.heading.length).toBeLessThanOrEqual(81)
+    expect(section.paragraphs).toHaveLength(1)
+    expect(section.paragraphs[0]).not.toContain('\u2066')
+    expect(section.paragraphs[0].length).toBeLessThanOrEqual(4001)
     expect(digest.sources).toEqual([
       { name: 'Alpha News', url: 'https://alpha.example/' },
       { name: 'Local', url: '' },
@@ -310,14 +383,22 @@ describe('日报归一化', () => {
     ])
   })
 
-  it('最多保留 5 段并截断超出来源', () => {
-    const paragraphs = ['一', '二', '三', '四', '五', '六', '七']
+  it('限制导语 2 段、小节 6 个与每节 4 段，并截断超出来源', () => {
+    const lead = ['一', '二', '三']
+    const sections = Array.from({ length: 8 }, (_, index) => ({
+      headingZh: `小节 ${index}`,
+      headingEn: `Section ${index}`,
+      paragraphsZh: ['一', '二', '三', '四', '五'],
+      paragraphsEn: ['one', 'two', 'three', 'four', 'five'],
+    }))
     const sources = Array.from({ length: 30 }, (_, index) => ({
       name: `Source ${index}`,
       url: `https://s${index}.example/`,
     }))
-    const digest = normalizeNewsDigests([digestPayload({ paragraphsEn: paragraphs, sources })], 'en')[0]
-    expect(digest.paragraphs).toEqual(['一', '二', '三', '四', '五'])
+    const digest = normalizeNewsDigests([digestPayload({ leadEn: lead, sections, sources })], 'en')[0]
+    expect(digest.lead).toEqual(['一', '二'])
+    expect(digest.sections).toHaveLength(6)
+    expect(digest.sections[0].paragraphs).toEqual(['one', 'two', 'three', 'four'])
     expect(digest.sources).toHaveLength(24)
   })
 
@@ -326,6 +407,8 @@ describe('日报归一化', () => {
     expect(feed.available).toBe(true)
     expect(feed.digests).toHaveLength(1)
     expect(feed.digests[0].title).toBe('推理降价与机器人落地并进')
+    expect(feed.digests[0].lead).toEqual(['中文导语。'])
+    expect(feed.digests[0].sections[0].heading).toBe('模型与工具')
 
     const enFeed = normalizeNewsFeed({ items: [], digests: [digestPayload()] }, 10, 'en')
     expect(enFeed.digests[0].title).toBe('Cheaper inference collides with robot reality')

@@ -15,7 +15,7 @@ function formatDateButton(date: string): string {
 }
 
 /**
- * 当天日报：顶部切换最近 7 天日期，正文只有标题与段落，底部标注当天引用的数据源。
+ * 当天日报：顶部切换最近 7 天日期，正文由导语与主题小节组成，底部标注当天引用的数据源。
  * 切换只改本地选中日期，不再请求服务端；最新一篇默认选中。
  */
 export function NewsBrief({ digests }: NewsBriefProps) {
@@ -49,11 +49,26 @@ export function NewsBrief({ digests }: NewsBriefProps) {
       <h2 className="ni-brief-title" id="ni-brief-title">
         {active.title}
       </h2>
-      {active.paragraphs.map((paragraph, index) => (
-        <p className="ni-brief-p" key={index}>
+      {active.lead.map((paragraph, index) => (
+        <p className="ni-brief-lead" key={index}>
           {paragraph}
         </p>
       ))}
+      {active.sections.map((section, sectionIndex) => {
+        const headingId = `ni-brief-section-${sectionIndex + 1}`
+        return (
+          <section className="ni-brief-section" key={sectionIndex} aria-labelledby={headingId}>
+            <h3 className="ni-brief-section-title" id={headingId}>
+              {section.heading}
+            </h3>
+            {section.paragraphs.map((paragraph, index) => (
+              <p className="ni-brief-p" key={index}>
+                {paragraph}
+              </p>
+            ))}
+          </section>
+        )
+      })}
       <footer className="ni-brief-foot">
         {active.sources.length > 0 ? (
           <p className="ni-brief-sources ni-mono">

@@ -4,11 +4,19 @@ const fetchMock = vi.fn()
 
 const digestPayload = {
   date: '2026-12-18',
-  version: 1,
+  version: 2,
   titleZh: '推理降价与机器人落地并进',
   titleEn: 'Cheaper inference collides with robot reality',
-  paragraphsZh: ['中文第一段。', '中文第二段。'],
-  paragraphsEn: ['English one.', 'English two.'],
+  leadZh: ['中文导语。'],
+  leadEn: ['English lead.'],
+  sections: [
+    {
+      headingZh: '模型与工具',
+      headingEn: 'Models and tools',
+      paragraphsZh: ['中文小节第一段。', '中文小节第二段。'],
+      paragraphsEn: ['English section one.', 'English section two.'],
+    },
+  ],
   itemCount: 4,
   itemIds: ['a', 'b', 'c', 'd'],
   sources: [
@@ -64,6 +72,8 @@ describe('资讯查询', () => {
     expect(feed.items[0].title).toBe('Model release')
     expect(feed.digests).toHaveLength(1)
     expect(feed.digests[0].title).toBe('Cheaper inference collides with robot reality')
+    expect(feed.digests[0].lead).toEqual(['English lead.'])
+    expect(feed.digests[0].sections[0].heading).toBe('Models and tools')
     expect(feed.digests[0].sources).toEqual([
       { name: 'Test Atom', url: 'https://example.org/' },
       { name: 'Test RSS', url: 'https://example.com/' },
@@ -100,7 +110,8 @@ describe('资讯查询', () => {
     expect(feed.items[0].title).toBe('新模型发布')
     expect(feed.items[0].summary).toBe('摘要内容')
     expect(feed.digests[0].title).toBe('推理降价与机器人落地并进')
-    expect(feed.digests[0].paragraphs).toEqual(['中文第一段。', '中文第二段。'])
+    expect(feed.digests[0].lead).toEqual(['中文导语。'])
+    expect(feed.digests[0].sections[0].heading).toBe('模型与工具')
   })
 
   it('上游非 2xx 时降级为空状态', async () => {

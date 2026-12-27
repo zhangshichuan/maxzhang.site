@@ -4,7 +4,7 @@ export type NewsCategory = (typeof NEWS_CATEGORIES)[number]
 
 export type NewsLocale = 'en' | 'zh'
 
-export const NEWS_DIGEST_VERSION = 1
+export const NEWS_DIGEST_VERSION = 2
 export const NEWS_DIGEST_LIMIT = 7
 
 export interface NewsDigestSource {
@@ -13,10 +13,16 @@ export interface NewsDigestSource {
   url: string
 }
 
+export interface NewsDigestSection {
+  heading: string
+  paragraphs: string[]
+}
+
 export interface NewsDigest {
   date: string
   title: string
-  paragraphs: string[]
+  lead: string[]
+  sections: NewsDigestSection[]
   itemCount: number
   sources: NewsDigestSource[]
 }
@@ -132,12 +138,12 @@ function validDigestDate(value: unknown): string | null {
   return date
 }
 
-function cleanParagraphs(value: unknown): string[] {
+function cleanParagraphList(value: unknown, maxCount: number): string[] {
   if (!Array.isArray(value)) return []
   const paragraphs: string[] = []
   for (const raw of value) {
-    if (paragraphs.length >= 5) break
-    const paragraph = clip(cleanString(raw), 2000)
+    if (paragraphs.length >= maxCount) break
+    const paragraph = clip(cleanString(raw), 4000)
     if (paragraph) paragraphs.push(paragraph)
   }
   return paragraphs
@@ -160,11 +166,26 @@ function normalizeDigestSources(value: unknown): NewsDigestSource[] {
   return sources
 }
 
+function normalizeDigestSections(value: unknown, locale: NewsLocale): NewsDigestSection[] {
+  if (!Array.isArray(value)) return []
+  const sections: NewsDigestSection[] = []
+  for (const raw of value) {
+    if (sections.length >= 6) break
+    if (!isRecord(raw)) continue
+    const heading = clip(cleanString(locale === 'zh' ? raw.headingZh : raw.headingEn), 80)
+    const paragraphs = cleanParagraphList(locale === 'zh' ? raw.paragraphsZh : raw.paragraphsEn, 4)
+    if (!heading || paragraphs.length === 0) continue
+    sections.push({ heading, paragraphs })
+  }
+  return sections
+}
+
 /**
  * 归一化上游 /api/news 响应里的日报列表。
  *
- * 只接受 version 1、合法 CST 日期、完整段落与条目数的条目，按日期倒序保留最近 7 篇；
- * 数据源链接只保留 http(s) 来源站 origin，异常结构一律跳过。
+ * 只接受 version 2、合法 CST 日期、导语与主题小节、条目数完整的条目，按日期倒序保留最近 7 篇；
+ * 导语最多 2 段、小节 1–6 个、每节段落最多 4 段，数据源链接只保留 http(s) 来源站 origin，
+ * 异常结构一律跳过。
  */
 export function normalizeNewsDigests(value: unknown, locale: NewsLocale = 'en'): NewsDigest[] {
   if (!Array.isArray(value)) return []
@@ -178,12 +199,13 @@ export function normalizeNewsDigests(value: unknown, locale: NewsLocale = 'en'):
     const date = validDigestDate(raw.date)
     if (!date || seen.has(date)) continue
     const title = clip(cleanString(locale === 'zh' ? raw.titleZh : raw.titleEn), 120)
-    const paragraphs = cleanParagraphs(locale === 'zh' ? raw.paragraphsZh : raw.paragraphsEn)
+    const lead = cleanParagraphList(locale === 'zh' ? raw.leadZh : raw.leadEn, 2)
+    const sections = normalizeDigestSections(raw.sections, locale)
     const itemCount =
       typeof raw.itemCount === 'number' && Number.isInteger(raw.itemCount) && raw.itemCount > 0 ? raw.itemCount : 0
-    if (!title || paragraphs.length === 0 || itemCount === 0) continue
+    if (!title || lead.length === 0 || sections.length === 0 || itemCount === 0) continue
     seen.add(date)
-    digests.push({ date, title, paragraphs, itemCount, sources: normalizeDigestSources(raw.sources) })
+    digests.push({ date, title, lead, sections, itemCount, sources: normalizeDigestSources(raw.sources) })
   }
   digests.sort((a, b) => b.date.localeCompare(a.date))
   return digests.slice(0, NEWS_DIGEST_LIMIT)
