@@ -2119,3 +2119,42 @@ func TestServiceStartRetriesFailedDigestImmediately(t *testing.T) {
 		t.Fatalf("expected digest success after startup retry: %+v", done)
 	}
 }
+
+func TestDigestCoverageFailureRetriesWithoutPreviousDraft(t *testing.T) {
+	feeds := testServer(t)
+	defer feeds.Close()
+	bad := validDigestCandidateFor(2)
+	bad.Sections[1].ParagraphsZh[0].Covers = nil
+	bad.Sections[1].ParagraphsEn[0].Covers = nil
+	badJSON, _ := json.Marshal(bad)
+	server, mock := newDigestMock(t, func(call int, req digestMockRequest) (int, string) {
+		if call == 1 {
+			return 0, string(badJSON)
+		}
+		return validDigestReplyForRequest(req)
+	})
+	svc := newDigestTestService(t, feeds, server.URL, "test-key")
+	if err := svc.refresh(context.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	restrictServiceItemsToDay(t, svc, "2026-12-18")
+	if err := svc.digestIfNeeded(context.Background()); err != nil {
+		t.Fatalf("digestIfNeeded: %v", err)
+	}
+	if mock.digestCalls != 2 || len(mock.requests) != 2 {
+		t.Fatalf("expected retry after coverage failure, calls=%d", mock.digestCalls)
+	}
+	second := mock.requests[1]
+	if len(second.Messages) != 2 {
+		t.Fatalf("coverage failure retry should regenerate from system and user only, got %d messages", len(second.Messages))
+	}
+	for _, want := range []string{"failed validation", "coverage missing item indices: 2", "every listed index must appear in covers"} {
+		if !strings.Contains(second.System, want) {
+			t.Fatalf("coverage retry system prompt missing %q: %s", want, second.System)
+		}
+	}
+	snap := svc.snapshot()
+	if len(snap.Digests) != 1 || !digestValid(snap.Digests[0]) || snap.DigestFailures != 0 {
+		t.Fatalf("expected valid digest after coverage retry: %+v", snap)
+	}
+}

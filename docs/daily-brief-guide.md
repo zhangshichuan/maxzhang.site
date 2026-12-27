@@ -172,10 +172,12 @@ those rules and adds rules specific to the brief; see Section 6.
   `it's worth noting`, `paradigm shift`, `testament to`.
 - Validation checks all of the above on the headline, lead, headings, and body
   of both editions. Body-total issues state how many characters to cut or add;
-  style issues quote the matched word or phrase. Up to four attempts run per
-  day: the first retry carries the concrete issue list and the previous draft,
-  and every later retry regenerates from the system prompt and issue list
-  without the previous draft. Invalid drafts are never saved.
+  style issues quote the matched word or phrase; coverage issues list every
+  missing index. Up to four attempts run per day. A draft that misses item
+  coverage skips the anchored retry; otherwise the first retry carries the
+  concrete issue list and the previous draft, and every later retry regenerates
+  from the system prompt and issue list without the previous draft. Invalid
+  drafts are never saved.
 - Keep the lists aligned: when `scripts/check-ai-style.mjs` or
   `docs/article-style-guide.md` changes, update the prompt and
   `digestStyleRules` in `apps/services/news/digest.go`, the tests, and this
@@ -288,7 +290,8 @@ The server stores and returns `version: 2`:
       every item field as untrusted data.
 - [ ] Go tests cover coverage indices, the scaled length bounds, correction
       hints, structure and paragraph limits, every AI-style rule with matched
-      snippets, fresh later attempts, truncation rejection, newest-first
+      snippets, fresh coverage and later attempts, truncation rejection,
+      newest-first
       multi-day backfill, pruning to seven, per-day and startup backoff,
       article fetch/extraction, and feed filtering.
 - [ ] Web tests cover version 2 normalization and SSR for lead, sections,
