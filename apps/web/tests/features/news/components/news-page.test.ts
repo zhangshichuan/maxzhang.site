@@ -18,7 +18,6 @@ vi.mock('@/src/i18n/client', () => ({
       digestDatesLabel: '日报日期',
       digestItems: `汇总 ${values?.count ?? 0} 条资讯`,
       digestSourcesLabel: '数据源：',
-      digestNote: 'AI 据当日资讯标题与摘要总结。',
       empty: '今日日报还在生成，稍后再来看看。',
       unavailable: '资讯服务暂时不可用，下次刷新后恢复。',
     }
@@ -57,7 +56,7 @@ const feedWithDigests: NewsFeed = {
 }
 
 describe('/news 日报页', () => {
-  it('SSR 直接输出最新日报的导语与主题小节、日期按钮、数据源与 AI 声明', async () => {
+  it('SSR 直接输出最新日报的导语与主题小节、日期按钮与数据源，底部不含 AI 声明', async () => {
     const { NewsPage } = await import('@/src/features/news')
     const html = renderToStaticMarkup(createElement(NewsPage, { feed: feedWithDigests }))
 
@@ -87,12 +86,14 @@ describe('/news 日报页', () => {
     expect(html).toContain('汇总 4 条资讯')
     expect(html).toContain('2026.12.18')
     expect(html).toContain('role="group" aria-label="日报日期"')
+    expect(html).toContain('ni-brief-foot')
     expect(html).toContain('数据源：')
     expect(html).toContain('href="https://example.org/"')
     expect(html).toContain('rel="nofollow noopener noreferrer"')
     expect(html).toContain('Test Atom ↗')
     expect(html).toContain('Broken')
-    expect(html).toContain('AI 据当日资讯标题与摘要总结。')
+    expect(html).not.toContain('ni-brief-note')
+    expect(html).not.toContain('AI 据当日资讯标题与摘要总结。')
     expect(html).not.toContain('ni-news-list')
   })
 

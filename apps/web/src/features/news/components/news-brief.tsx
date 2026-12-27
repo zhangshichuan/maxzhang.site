@@ -91,7 +91,6 @@ export function NewsBrief({ digests }: NewsBriefProps) {
             ))}
           </p>
         ) : null}
-        <p className="ni-brief-note ni-mono">{t('digestNote')}</p>
       </footer>
     </article>
   )
