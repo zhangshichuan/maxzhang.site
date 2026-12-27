@@ -428,6 +428,16 @@ function repositoryArea(absolutePath) {
   return 'outside'
 }
 
+/** True when an existing scratch path shares its inode with another file. */
+function isHardlinkedScratchTarget(absolutePath) {
+  try {
+    const stat = lstatSync(canonicalPath(absolutePath))
+    return !stat.isDirectory() && stat.nlink > 1
+  } catch {
+    return false
+  }
+}
+
 export function isInsideRepo(value, cwd = process.cwd()) {
   if (!value) return false
   return isInside(canonicalPath(ROOT), canonicalPath(resolveToolPath(value, cwd)))
@@ -1545,7 +1555,15 @@ function classifyRedirections(segment, currentDir) {
     if (['/dev/null', '/dev/stdout', '/dev/stderr'].includes(target)) continue
     const absolute = resolveBashPath(target, currentDir)
     const area = repositoryArea(absolute)
-    if (area === 'scratch') continue
+    if (area === 'scratch') {
+      if (isHardlinkedScratchTarget(absolute)) {
+        return {
+          mutation: 'source',
+          reason: `output redirection writes hard-linked repository tmp/ path ${target}`,
+        }
+      }
+      continue
+    }
     if (area === 'repo') {
       return { mutation: 'source', reason: `output redirection writes repository path ${target}` }
     }
@@ -1556,7 +1574,7 @@ function classifyRedirections(segment, currentDir) {
   return null
 }
 
-function extractFileMutationTargets(base, args) {
+function parseFileMutationArgs(base, args) {
   const spec = FILE_MUTATION_SPECS[base] ?? {}
   if (spec.dd) {
     const targets = []
@@ -1564,10 +1582,11 @@ function extractFileMutationTargets(base, args) {
       if (arg.startsWith('of=')) targets.push(arg.slice(3))
       else if (!arg.includes('=')) return null
     }
-    return targets
+    return { spec, dd: true, targets, positionals: [], targetDirs: [], flags: [] }
   }
   const positionals = []
   const targetDirs = []
+  const flags = []
   let index = 0
   let endOfOptions = false
   while (index < args.length) {
@@ -1578,6 +1597,7 @@ function extractFileMutationTargets(base, args) {
       continue
     }
     if (!endOfOptions && arg.startsWith('-') && arg !== '-') {
+      flags.push(arg)
       if (spec.modeCommand && /^-[rwxXst]+$/.test(arg)) {
         index += 1
         continue
@@ -1601,6 +1621,14 @@ function extractFileMutationTargets(base, args) {
     positionals.push(arg)
     index += 1
   }
+  return { spec, dd: false, targets: null, positionals, targetDirs, flags }
+}
+
+function extractFileMutationTargets(base, args) {
+  const parsed = parseFileMutationArgs(base, args)
+  if (parsed === null) return null
+  if (parsed.dd) return parsed.targets
+  const { spec, positionals, targetDirs } = parsed
   if (spec.destinationOnly && !args.includes('-d') && !args.includes('--directory')) {
     if (targetDirs.length > 0) return targetDirs
     if (positionals.length < 2) return []
@@ -1613,7 +1641,54 @@ function extractFileMutationTargets(base, args) {
   return [...positionals, ...targetDirs]
 }
 
+function lnCreatesSymlink(parsed) {
+  return parsed.flags.some((flag) => {
+    if (flag === '--symbolic' || flag.startsWith('--symbolic=')) return true
+    if (flag.startsWith('--')) return false
+    if (flag === '-S') return false
+    const letters = flag.slice(1).split('=')[0]
+    return letters.includes('s')
+  })
+}
+
+function cpCreatesHardLink(parsed) {
+  return parsed.flags.some((flag) => {
+    if (flag === '--link' || flag.startsWith('--link=')) return true
+    if (flag.startsWith('--')) return false
+    const letters = flag.slice(1).split('=')[0]
+    return letters.includes('l')
+  })
+}
+
+function hardLinkOperandInRepo(parsed, currentDir) {
+  const operands = [...parsed.positionals, ...parsed.targetDirs]
+  for (const operand of operands) {
+    if (!operand) continue
+    const absolute = resolveBashPath(operand, currentDir)
+    const area = repositoryArea(absolute)
+    if (area === 'repo') return operand
+    if (area === 'scratch' && isHardlinkedScratchTarget(absolute)) return operand
+  }
+  return null
+}
+
 function classifyFileMutation(base, args, currentDir) {
+  const parsed = parseFileMutationArgs(base, args)
+  if (parsed === null) {
+    return { mutation: 'source', reason: `${base} arguments could not be parsed` }
+  }
+  if (base === 'ln' && !lnCreatesSymlink(parsed)) {
+    const repoOperand = hardLinkOperandInRepo(parsed, currentDir)
+    if (repoOperand) {
+      return { mutation: 'source', reason: `ln creates a hard link involving repository path ${repoOperand}` }
+    }
+  }
+  if (base === 'cp' && cpCreatesHardLink(parsed)) {
+    const repoOperand = hardLinkOperandInRepo(parsed, currentDir)
+    if (repoOperand) {
+      return { mutation: 'source', reason: `cp --link creates a hard link involving repository path ${repoOperand}` }
+    }
+  }
   const targets = extractFileMutationTargets(base, args)
   if (targets === null) {
     return { mutation: 'source', reason: `${base} arguments could not be parsed` }
@@ -1623,7 +1698,12 @@ function classifyFileMutation(base, args, currentDir) {
     if (!target) return { mutation: 'source', reason: `${base} target could not be determined` }
     const absolute = resolveBashPath(target, currentDir)
     const area = repositoryArea(absolute)
-    if (area === 'scratch') continue
+    if (area === 'scratch') {
+      if (isHardlinkedScratchTarget(absolute)) {
+        return { mutation: 'source', reason: `${base} writes through hard-linked repository tmp/ path ${target}` }
+      }
+      continue
+    }
     if (area === 'repo') {
       return { mutation: 'source', reason: `${base} modifies repository path ${target}` }
     }
@@ -2204,6 +2284,42 @@ function maskCode(source) {
 
 const TOOL_MUTATOR_NAMES = new Set(['write', 'edit', 'bash'])
 
+const REFLECTION_IDENTIFIERS = new Set([
+  'globalThis',
+  'window',
+  'self',
+  'global',
+  'Reflect',
+  'eval',
+  'Function',
+  'constructor',
+  '__proto__',
+  'getOwnPropertyDescriptor',
+  'getOwnPropertyDescriptors',
+  'getOwnPropertyNames',
+  'getOwnPropertySymbols',
+  'getPrototypeOf',
+  'setPrototypeOf',
+  'defineProperty',
+  'defineProperties',
+  '__defineGetter__',
+  '__defineSetter__',
+  '__lookupGetter__',
+  '__lookupSetter__',
+])
+
+/** Dynamic imports, CommonJS require, and reflection/global-escape identifiers. */
+function hasReflectionOrDynamicAccess(masked) {
+  if (/\bimport\s*\(|\brequire\s*\(/.test(masked)) return true
+  const pattern = /[A-Za-z_$][\w$]*/g
+  let match = pattern.exec(masked)
+  while (match) {
+    if (REFLECTION_IDENTIFIERS.has(match[0])) return true
+    match = pattern.exec(masked)
+  }
+  return false
+}
+
 function previousSignificantChar(text, fromIndex) {
   let i = fromIndex - 1
   while (i >= 0 && /\s/.test(text[i])) i -= 1
@@ -2501,6 +2617,7 @@ export function classifyRunCode(program, cwd = process.cwd()) {
   const cwdInsideRepo = isInside(ROOT, workDir)
   const signal = literalSignal || variableSignal || cwdInsideRepo
   const analysis = analyzeToolReferences(program, masked)
+  if (hasReflectionOrDynamicAccess(masked)) analysis.indirect = true
 
   let best = null
   let related = signal
@@ -2553,7 +2670,16 @@ export function classifyRunCode(program, cwd = process.cwd()) {
     if (resolved !== null) {
       const absolute = path.resolve(workDir, expandHome(resolved))
       const area = repositoryArea(absolute)
-      if (area === 'scratch') continue
+      if (area === 'scratch') {
+        if (isHardlinkedScratchTarget(absolute)) {
+          related = true
+          best = pickStronger(best, {
+            mutation: 'source',
+            reason: 'tools.' + call.name + ' targets hard-linked repository tmp/ path ' + resolved,
+          })
+        }
+        continue
+      }
       if (area === 'repo') {
         related = true
         best = pickStronger(best, {
@@ -2580,7 +2706,7 @@ export function classifyRunCode(program, cwd = process.cwd()) {
   if (analysis.indirect && related) {
     best = pickStronger(best, {
       mutation: 'source',
-      reason: 'run_code references write/edit/bash tools indirectly, so the call could not be verified',
+      reason: 'run_code references tools or globals indirectly/reflectively, so the call could not be verified',
     })
   }
 
@@ -2615,6 +2741,13 @@ export function classifyToolInput(toolName, toolInput, cwd = process.cwd()) {
     const absolute = path.resolve(workDir, expandHome(rawPath))
     const area = repositoryArea(absolute)
     if (area === 'scratch') {
+      if (isHardlinkedScratchTarget(absolute)) {
+        return {
+          related: true,
+          mutation: 'source',
+          reason: `${name} targets hard-linked repository tmp/ path ${rawPath}`,
+        }
+      }
       return { related: true, mutation: 'none', reason: `${name} inside repository tmp/ scratch` }
     }
     if (area === 'repo') {

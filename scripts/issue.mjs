@@ -17,7 +17,6 @@ import {
   ROOT,
   detectSession,
   errorText,
-  isOwnerSession,
   isParentIssue,
   linkedChildNumbers,
   lintChildIssue,
@@ -150,9 +149,10 @@ function hasRealSessionId(value) {
 }
 
 /**
- * Claim upsert identity: replace an existing claim only when both sides share
- * the same real session id, or both lack a real session id and share the cwd.
- * The guard's cwd fallback for ownership checks is intentionally broader.
+ * Strict claim identity used for upsert and own-claim release: match only when
+ * both sides share the same real session id, or both lack a real session id
+ * and share the cwd. The guard's cwd fallback for ownership checks is
+ * intentionally broader.
  */
 function isClaimUpsertMatch(existing, { sessionId, cwd }) {
   if (!existing || typeof existing !== 'object') return false
@@ -254,10 +254,7 @@ export function releaseIssue(number, options = {}) {
       return 0
     }
   } else {
-    targets = claims.filter((claim) => isOwnerSession(claim, { sessionId, cwd }))
-    if (targets.length === 0 && sessionId === 'unknown' && claims.length === 1) {
-      targets = claims
-    }
+    targets = claims.filter((claim) => isClaimUpsertMatch(claim, { sessionId, cwd }))
     if (targets.length === 0) {
       out.write(`No claim owned by this session; active claims: ${activeList}; the claims were left unchanged.\n`)
       return 0
@@ -267,7 +264,7 @@ export function releaseIssue(number, options = {}) {
   const mutations = { ...(state.mutations ?? {}) }
   for (const target of targets) {
     delete mutations[String(target.ownerSession ?? '')]
-    if (isOwnerSession(target, { sessionId, cwd })) delete mutations[sessionId]
+    if (isClaimUpsertMatch(target, { sessionId, cwd })) delete mutations[sessionId]
   }
   writeState({ claims: remaining, mutations }, options.statePath)
   for (const target of targets) {

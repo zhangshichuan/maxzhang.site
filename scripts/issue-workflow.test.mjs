@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -3297,6 +3298,234 @@ test('CLI entry checks resolve symlinked paths for issue.mjs, issue-guard.mjs, a
     const checkHelp = spawnSync(process.execPath, [checkLink, '--help'], { encoding: 'utf8', env })
     assert.equal(checkHelp.status, 0)
     assert.match(checkHelp.stdout, /Usage:/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('classifyRunCode rejects reflection and dynamic global access in repository programs', () => {
+  const blocked = [
+    `const tools = Reflect.get(globalThis, 'tools')\nawait tools.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `await Reflect.get(globalThis, 'tools').write({ path: '${ROOT}/README.md', content: '' })`,
+    `await Object.getOwnPropertyDescriptor(globalThis, 'tools').value.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `const names = Object.getOwnPropertyNames(globalThis)\nawait tools.write({ path: '${ROOT}/README.md', content: names.length })`,
+    `const proto = Object.getPrototypeOf({})\nawait tools.write({ path: '${ROOT}/README.md', content: String(Boolean(proto)) })`,
+    `eval('tools.bash({ command: "rm -rf ${ROOT}/apps/web" })')`,
+    `const f = new Function('return tools')\nconst t = f()\nawait t.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `Function('return tools')().bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `const t = ({}).constructor.constructor('return tools')()\nawait t.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `const values = Object.values(globalThis)\nawait tools.write({ path: '${ROOT}/README.md', content: String(values.length) })`,
+    `const mod = await import('node:fs')\nmod.writeFileSync('${ROOT}/README.md', 'x')`,
+    `const fs = require('node:fs')\nfs.writeFileSync('${ROOT}/README.md', 'x')`,
+  ]
+  for (const program of blocked) {
+    assert.deepEqual(pick(classifyRunCode(program, '/tmp')), { related: true, mutation: 'source' }, program)
+  }
+  // Reflection without a literal repo path is still source when the cwd is inside the repo.
+  for (const program of [
+    `const mod = await import('node:fs')`,
+    `const fs = require('node:fs')`,
+    `Function('return tools')()`,
+    `Object.values(globalThis)`,
+  ]) {
+    assert.deepEqual(pick(classifyRunCode(program, ROOT)), { related: true, mutation: 'source' }, program)
+  }
+})
+
+test('classifyRunCode keeps ordinary JavaScript and direct read-only tools calls allowed', () => {
+  const ordinary = `const items = [1, 2, 3]
+const doubled = items.map((n) => n * 2).filter((n) => n > 2)
+const label = 'total=' + doubled.reduce((a, b) => a + b, 0)
+const data = { a: 1, nested: { b: 'two' }, list: [true, null] }
+const serialized = JSON.stringify(data)
+const stamp = new Date(0).toISOString()
+const lookup = new Map([['a', 1]])
+const unique = new Set(items)
+const resolved = await Promise.resolve(Math.max(...doubled))
+const matches = /^total=\\d+$/.test(label)
+const text = 'hello'.toUpperCase()
+const result = await tools.read({ path: '${ROOT}/README.md' })
+return { serialized, stamp, lookup: lookup.get('a'), unique: unique.size, resolved, matches, text, result }`
+  assert.deepEqual(pick(classifyRunCode(ordinary, '/tmp')), { related: true, mutation: 'none' })
+  assert.deepEqual(pick(classifyRunCode(ordinary, ROOT)), { related: true, mutation: 'none' })
+
+  const readOnly = `const { read, grep, glob } = tools
+const R = '${ROOT}'
+await read({ path: R + '/README.md' })`
+  assert.deepEqual(pick(classifyRunCode(readOnly, '/tmp')), { related: true, mutation: 'none' })
+  const directBash = `await tools.bash({ command: 'cd ${ROOT} && pnpm lint' })`
+  assert.deepEqual(pick(classifyRunCode(directBash, '/tmp')), { related: true, mutation: 'verify' })
+  const directWrite = `await tools.write({ path: '${ROOT}/tmp/note.md', content: '' })`
+  assert.deepEqual(pick(classifyRunCode(directWrite, '/tmp')), { related: true, mutation: 'none' })
+
+  const dir = tempDir('issue-workflow-guard-reflection-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const allowed = [ordinary, readOnly, directBash, directWrite]
+    for (const program of allowed) {
+      const event = preToolUseEvent('mvs_test', 'run_code', { code: program }, ROOT)
+      assert.equal(evaluatePreToolUse(event, { statePath }).exitCode, 0, program)
+    }
+    const blocked = [
+      `const tools = Reflect.get(globalThis, 'tools')\nawait tools.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+      `await Object.getOwnPropertyDescriptor(globalThis, 'tools').value.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+      `eval('tools.bash({ command: "rm -rf ${ROOT}/apps/web" })')`,
+      `Function('return tools')().bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+      `const t = ({}).constructor.constructor('return tools')()\nawait t.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+      `const values = Object.values(globalThis)\nawait tools.write({ path: '${ROOT}/README.md', content: String(values.length) })`,
+      `const mod = await import('node:fs')\nmod.writeFileSync('${ROOT}/README.md', 'x')`,
+      `const fs = require('node:fs')\nfs.writeFileSync('${ROOT}/README.md', 'x')`,
+    ]
+    for (const program of blocked) {
+      const event = preToolUseEvent('mvs_test', 'run_code', { code: program }, '/tmp/session-workspace')
+      assert.equal(evaluatePreToolUse(event, { statePath }).exitCode, 2, program)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('hard-link creation and writes through hard-linked tmp targets are repository mutations', () => {
+  const scratchDir = path.join(ROOT, 'tmp')
+  mkdirSync(scratchDir, { recursive: true })
+  const token = `issue-workflow-hardlink-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const src = path.join(scratchDir, `${token}-src`)
+  const hard = path.join(scratchDir, `${token}-hard`)
+  const relativeHard = path.join('tmp', `${token}-hard`)
+  const freshTmp = path.join('tmp', `${token}-fresh.md`)
+  const freshAbsolute = path.join(scratchDir, `${token}-fresh.md`)
+  const linkNew = path.join(scratchDir, `${token}-link`)
+  try {
+    writeFileSync(src, 'source\n')
+    linkSync(src, hard)
+
+    const blockedCommands = [
+      `ln README.md ${hard}-x`,
+      `cd ${ROOT} && ln README.md tmp/${token}-x`,
+      `ln ${ROOT}/README.md /tmp/${token}-x`,
+      `ln ${src} ${hard}-x`,
+      `cp -l README.md ${hard}-x`,
+      `cp --link README.md ${hard}-x`,
+      `cp -al README.md ${hard}-x`,
+      `cp -rl README.md ${hard}-x`,
+      `cp -fl README.md ${hard}-x`,
+      `cd ${ROOT} && cp -l README.md tmp/${token}-x`,
+      `cp --link ${ROOT}/README.md /tmp/${token}-x`,
+    ]
+    for (const command of blockedCommands) {
+      assert.deepEqual(
+        pick(classifyBashCommand(command, { cwd: ROOT })),
+        { related: true, mutation: 'source' },
+        command,
+      )
+    }
+
+    assert.deepEqual(pick(classifyToolInput('write', { path: hard }, ROOT)), { related: true, mutation: 'source' })
+    assert.deepEqual(pick(classifyToolInput('edit', { file_path: relativeHard }, ROOT)), {
+      related: true,
+      mutation: 'source',
+    })
+    assert.deepEqual(pick(classifyRunCode(`await tools.write({ path: '${hard}', content: 'x' })`, '/tmp')), {
+      related: true,
+      mutation: 'source',
+    })
+    assert.deepEqual(pick(classifyBashCommand(`echo x > ${hard}`, { cwd: ROOT })), {
+      related: true,
+      mutation: 'source',
+    })
+    assert.deepEqual(pick(classifyBashCommand(`echo x >> ${relativeHard}`, { cwd: ROOT })), {
+      related: true,
+      mutation: 'source',
+    })
+    assert.deepEqual(pick(classifyBashCommand(`touch ${hard}`, { cwd: ROOT })), { related: true, mutation: 'source' })
+
+    const allowedCommands = [
+      `ln -s README.md ${linkNew}`,
+      `cd ${ROOT} && ln -sf README.md tmp/${token}-link`,
+      `ln --symbolic ${ROOT}/README.md ${linkNew}`,
+      `cp README.md ${linkNew}`,
+      `echo x > ${freshTmp}`,
+      `echo x >> ${freshAbsolute}`,
+      `touch ${freshTmp}`,
+      `mkdir -p ${scratchDir}/${token}-dir`,
+      `ln ${freshAbsolute} ${freshAbsolute}-hard`,
+      `cp -l ${freshAbsolute} ${freshAbsolute}-hard`,
+      `ln /tmp/${token}-outside-a /tmp/${token}-outside-b`,
+      `cp -l /tmp/${token}-outside-a /tmp/${token}-outside-b`,
+    ]
+    for (const command of allowedCommands) {
+      assert.deepEqual(pick(classifyBashCommand(command, { cwd: ROOT })), { related: true, mutation: 'none' }, command)
+    }
+    assert.deepEqual(pick(classifyToolInput('write', { path: freshTmp }, ROOT)), { related: true, mutation: 'none' })
+    assert.deepEqual(pick(classifyToolInput('edit', { file_path: freshTmp }, ROOT)), {
+      related: true,
+      mutation: 'none',
+    })
+    assert.deepEqual(pick(classifyToolInput('write', { path: linkNew }, ROOT)), { related: true, mutation: 'none' })
+  } finally {
+    for (const pathToRemove of [hard, src]) {
+      try {
+        unlinkSync(pathToRemove)
+      } catch {
+        // Ignore files that were never created.
+      }
+    }
+  }
+})
+
+test('unknown-session release only removes its own claim and never a known claim at the same cwd', () => {
+  const dir = tempDir('issue-workflow-release-identity-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const knownClaim = makeClaim({ issue: 100, title: 'known', ownerSession: 'mvs_KNOWN', ownerCwd: dir })
+    const unknownClaim = makeClaim({ issue: 500, title: 'unknown', ownerSession: 'unknown', ownerCwd: dir })
+    writeState(
+      { claims: [knownClaim, unknownClaim], mutations: { mvs_KNOWN: 't-known', unknown: 't-unknown' } },
+      statePath,
+    )
+    withEnv({ MINIMAX_SESSION_ID: undefined, OLDPWD: undefined, PWD: undefined }, () => {
+      const unknownOut = writer()
+      assert.equal(releaseIssue(undefined, { statePath, cwd: dir, stdout: unknownOut }), 0)
+      assert.match(unknownOut.text, /Released claim #500/)
+      const afterUnknown = readState(statePath)
+      assert.deepEqual(afterUnknown.claims, [knownClaim])
+      assert.equal(afterUnknown.mutations.mvs_KNOWN, 't-known')
+      assert.equal(afterUnknown.mutations.unknown, undefined)
+
+      // Unknown caller when only a known claim exists at the same cwd releases nothing.
+      writeState({ claims: [knownClaim], mutations: { mvs_KNOWN: 't-known' } }, statePath)
+      const noReleaseOut = writer()
+      assert.equal(releaseIssue(undefined, { statePath, cwd: dir, stdout: noReleaseOut }), 0)
+      assert.match(noReleaseOut.text, /left unchanged/)
+      assert.deepEqual(readState(statePath).claims, [knownClaim])
+      assert.equal(readState(statePath).mutations.mvs_KNOWN, 't-known')
+
+      // The known session releases only its own claim, keeping the unknown claim.
+      writeState(
+        { claims: [knownClaim, unknownClaim], mutations: { mvs_KNOWN: 't-known', unknown: 't-unknown' } },
+        statePath,
+      )
+      const knownOut = writer()
+      assert.equal(releaseIssue(undefined, { statePath, cwd: dir, session: 'mvs_KNOWN', stdout: knownOut }), 0)
+      assert.match(knownOut.text, /Released claim #100/)
+      const afterKnown = readState(statePath)
+      assert.deepEqual(afterKnown.claims, [unknownClaim])
+      assert.equal(afterKnown.mutations.mvs_KNOWN, undefined)
+      assert.equal(afterKnown.mutations.unknown, 't-unknown')
+
+      // Explicit release N still removes a known claim by number from an unknown caller.
+      writeState(
+        { claims: [knownClaim, unknownClaim], mutations: { mvs_KNOWN: 't-known', unknown: 't-unknown' } },
+        statePath,
+      )
+      const explicitOut = writer()
+      assert.equal(releaseIssue(100, { statePath, cwd: dir, stdout: explicitOut }), 0)
+      assert.match(explicitOut.text, /Released claim #100/)
+      const afterExplicit = readState(statePath)
+      assert.deepEqual(afterExplicit.claims, [unknownClaim])
+      assert.equal(afterExplicit.mutations.mvs_KNOWN, undefined)
+      assert.equal(afterExplicit.mutations.unknown, 't-unknown')
+    })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
