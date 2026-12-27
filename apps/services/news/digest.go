@@ -890,7 +890,8 @@ func (s *service) digestEnabled() bool {
 }
 
 func (s *service) digestDayTimeout() time.Duration {
-	return time.Duration(digestMaxAttempts)*s.cfg.DigestTimeout + 5*time.Second
+	articleBudget := time.Duration(articleFetchWaves(s.cfg.MaxItems)) * articleFetchTimeout
+	return articleBudget + time.Duration(digestMaxAttempts)*s.cfg.DigestTimeout + 5*time.Second
 }
 
 func (s *service) digestPassTimeout() time.Duration {
@@ -932,8 +933,10 @@ func pruneDigestRetries(current *state, batches []digestBatch) bool {
 
 // digestIfNeeded generates full-coverage bilingual briefs for up to the newest
 // seven days with items, newest first, backfilling days that are missing or
-// stale. Each day has independent retry state and is saved as soon as it
-// succeeds so a slow or failing day never discards finished work.
+// stale. Missing article excerpts are fetched and saved before the writer runs
+// so they survive a failed model call. Each day has independent retry state and
+// is saved as soon as it succeeds so a slow or failing day never discards
+// finished work.
 func (s *service) digestIfNeeded(ctx context.Context) error {
 	if !s.digestEnabled() {
 		return nil
@@ -972,7 +975,22 @@ func (s *service) digestIfNeeded(ctx context.Context) error {
 		}
 
 		dayCtx, cancel := context.WithTimeout(ctx, s.digestDayTimeout())
-		digest, usage, err := s.generateDigest(dayCtx, day, items, now)
+		enriched, articlesChanged, articleErr := s.ensureArticleTexts(dayCtx, items, now)
+		if articlesChanged {
+			next := current
+			next.Items = applyArticleTexts(current.Items, enriched)
+			if saveErr := s.replaceState(next); saveErr != nil {
+				log.Printf("news: save article excerpts for day=%s failed: %v", day, saveErr)
+			}
+			current = next
+			items = enriched
+		}
+		var digest DailyDigest
+		var usage digestUsage
+		err := articleErr
+		if err == nil {
+			digest, usage, err = s.generateDigest(dayCtx, day, items, now)
+		}
 		cancel()
 		if err != nil && errors.Is(ctx.Err(), context.Canceled) {
 			if firstErr == nil {

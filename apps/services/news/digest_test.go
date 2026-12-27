@@ -273,6 +273,7 @@ func newDigestTestService(t *testing.T, feeds *httptest.Server, mockURL string, 
 	cfg.DigestTimeout = 2 * time.Second
 	svc := newService(cfg)
 	svc.now = func() time.Time { return fixedNow }
+	stubArticleFetcherSuccess(svc)
 	return svc
 }
 
@@ -614,6 +615,7 @@ func TestDigestWaitsForTranslationAndRequiresKey(t *testing.T) {
 	}
 	svc := newService(cfg)
 	svc.now = func() time.Time { return fixedNow }
+	stubArticleFetcherSuccess(svc)
 	svc.state.Items = []NewsItem{{
 		ID: "u", Title: "Untranslated item", URL: "https://example.com/u", Source: "Example",
 		Category: "models", PublishedAt: fixedNow, Language: "en",
@@ -1170,6 +1172,7 @@ func TestDigestBackfillsNewestFirstAcrossDays(t *testing.T) {
 	}
 	svc := newService(cfg)
 	svc.now = func() time.Time { return fixedNow }
+	stubArticleFetcherSuccess(svc)
 	items := make([]NewsItem, 0)
 	for day := 10; day <= 20; day++ {
 		count := 1
@@ -1271,6 +1274,7 @@ func TestDigestPerDayBackoffAndChangedItemsRetryImmediately(t *testing.T) {
 	}
 	svc := newService(cfg)
 	svc.now = func() time.Time { return fixedNow }
+	stubArticleFetcherSuccess(svc)
 	svc.state.Items = []NewsItem{
 		translatedDigestItem("a", time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC), "Source A"),
 		translatedDigestItem("b", time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC), "Source B"),
@@ -1417,6 +1421,7 @@ func TestDigestRejectsTruncatedCompletion(t *testing.T) {
 	}
 	svc := newService(cfg)
 	svc.now = func() time.Time { return fixedNow }
+	stubArticleFetcherSuccess(svc)
 	svc.state.Items = []NewsItem{translatedDigestItem("one", fixedNow, "Test Source")}
 	if err := svc.digestIfNeeded(context.Background()); err == nil {
 		t.Fatal("expected truncated completion to fail")
@@ -1519,12 +1524,208 @@ func TestDigestPrunesStaleRetryEntries(t *testing.T) {
 
 func TestDigestTimeoutsScaleWithDays(t *testing.T) {
 	svc := newService(Config{DataFile: filepath.Join(t.TempDir(), "news.json"), DigestTimeout: 120 * time.Second})
-	wantDay := time.Duration(digestMaxAttempts)*120*time.Second + 5*time.Second
+	wantDay := time.Duration(articleFetchWaves(defaultMaxItems))*articleFetchTimeout +
+		time.Duration(digestMaxAttempts)*120*time.Second + 5*time.Second
 	if got := svc.digestDayTimeout(); got != wantDay {
 		t.Fatalf("digestDayTimeout=%s, want %s", got, wantDay)
 	}
 	wantPass := time.Duration(digestMaxDigests)*wantDay + 10*time.Second
 	if got := svc.digestPassTimeout(); got != wantPass {
 		t.Fatalf("digestPassTimeout=%s, want %s", got, wantPass)
+	}
+
+	small := newService(Config{
+		DataFile:      filepath.Join(t.TempDir(), "news.json"),
+		DigestTimeout: 120 * time.Second,
+		MaxItems:      10,
+	})
+	wantSmallDay := 3*articleFetchTimeout + time.Duration(digestMaxAttempts)*120*time.Second + 5*time.Second
+	if got := small.digestDayTimeout(); got != wantSmallDay {
+		t.Fatalf("digestDayTimeout with MaxItems=10 = %s, want %s", got, wantSmallDay)
+	}
+}
+
+func TestDigestFetchesArticlesBeforeGenerationAndPersistsOnModelFailure(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		fetchCalls = map[string]int{}
+		events     []string
+		failModel  = true
+	)
+	server, mock := newDigestMock(t, func(_ int, req digestMockRequest) (int, string) {
+		mu.Lock()
+		events = append(events, "digest")
+		fail := failModel
+		mu.Unlock()
+		if fail {
+			return http.StatusInternalServerError, "model down"
+		}
+		return validDigestReplyForRequest(req)
+	})
+	cfg := Config{
+		DataFile:         filepath.Join(t.TempDir(), "news.json"),
+		DeepSeekAPIKey:   "test-key",
+		DeepSeekBaseURL:  server.URL,
+		DeepSeekModel:    "deepseek-v4-flash",
+		TranslateTimeout: 2 * time.Second,
+		DigestTimeout:    2 * time.Second,
+		MaxItems:         10,
+	}
+	svc := newService(cfg)
+	svc.now = func() time.Time { return fixedNow }
+	svc.articleFetcher = func(_ context.Context, rawURL string) (string, error) {
+		mu.Lock()
+		fetchCalls[rawURL]++
+		events = append(events, "fetch")
+		mu.Unlock()
+		return articleTestExcerpt, nil
+	}
+	svc.state.Items = []NewsItem{
+		translatedDigestItem("a", time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC), "Source A"),
+		translatedDigestItem("b", time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC), "Source B"),
+	}
+	if err := svc.digestIfNeeded(context.Background()); err == nil {
+		t.Fatal("expected model failure to be returned")
+	}
+	snap := svc.snapshot()
+	if len(snap.Digests) != 0 || snap.DigestFailures != 1 {
+		t.Fatalf("unexpected state after model failure: %+v", snap)
+	}
+	if mock.digestCalls != digestMaxAttempts {
+		t.Fatalf("expected %d digest attempts, got %d", digestMaxAttempts, mock.digestCalls)
+	}
+	mu.Lock()
+	if fetchCalls["https://example.com/a"] != 1 || fetchCalls["https://example.com/b"] != 1 || len(fetchCalls) != 2 {
+		mu.Unlock()
+		t.Fatalf("unexpected article fetch calls: %+v", fetchCalls)
+	}
+	if len(events) != digestMaxAttempts+2 {
+		mu.Unlock()
+		t.Fatalf("unexpected event order: %v", events)
+	}
+	for i := 0; i < 2; i++ {
+		if events[i] != "fetch" {
+			mu.Unlock()
+			t.Fatalf("article fetch should run before digest writing: %v", events)
+		}
+	}
+	for i := 2; i < len(events); i++ {
+		if events[i] != "digest" {
+			mu.Unlock()
+			t.Fatalf("unexpected event order: %v", events)
+		}
+	}
+	mu.Unlock()
+
+	for _, item := range snap.Items {
+		if item.ArticleText != articleTestExcerpt {
+			t.Fatalf("item %s missing excerpt: %q", item.ID, item.ArticleText)
+		}
+		if item.ArticleFetchedAt == nil || !item.ArticleFetchedAt.Equal(fixedNow) {
+			t.Fatalf("item %s missing article timestamp: %v", item.ID, item.ArticleFetchedAt)
+		}
+		if item.ArticleError != "" {
+			t.Fatalf("item %s has unexpected article error: %q", item.ID, item.ArticleError)
+		}
+	}
+
+	reloaded := newService(cfg)
+	reloadedItems := reloaded.snapshot().Items
+	if len(reloadedItems) != 2 {
+		t.Fatalf("reloaded items = %d, want 2", len(reloadedItems))
+	}
+	for _, item := range reloadedItems {
+		if item.ArticleText != articleTestExcerpt || item.ArticleFetchedAt == nil {
+			t.Fatalf("article excerpt did not survive failed model call: %+v", item)
+		}
+	}
+
+	mu.Lock()
+	failModel = false
+	mu.Unlock()
+	svc.now = func() time.Time { return fixedNow.Add(16 * time.Minute) }
+	if err := svc.digestIfNeeded(context.Background()); err != nil {
+		t.Fatalf("digestIfNeeded after backoff: %v", err)
+	}
+	snap = svc.snapshot()
+	if len(snap.Digests) != 1 || snap.Digests[0].ItemCount != 2 {
+		t.Fatalf("expected digest after recovery: %+v", snap.Digests)
+	}
+	if mock.digestCalls != digestMaxAttempts+1 {
+		t.Fatalf("expected one more digest call after backoff, got %d", mock.digestCalls)
+	}
+	mu.Lock()
+	if fetchCalls["https://example.com/a"] != 1 || fetchCalls["https://example.com/b"] != 1 || len(fetchCalls) != 2 {
+		mu.Unlock()
+		t.Fatalf("cached excerpts should not be fetched again: %+v", fetchCalls)
+	}
+	mu.Unlock()
+	if err := svc.digestIfNeeded(context.Background()); err != nil {
+		t.Fatalf("digestIfNeeded with current digest: %v", err)
+	}
+	mu.Lock()
+	if len(fetchCalls) != 2 || fetchCalls["https://example.com/a"] != 1 || mock.digestCalls != digestMaxAttempts+1 {
+		mu.Unlock()
+		t.Fatalf("current digest should not trigger fetches or calls: fetches=%+v calls=%d", fetchCalls, mock.digestCalls)
+	}
+	mu.Unlock()
+}
+
+func TestDigestArticleFetchFailureFallsBackToSummary(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		fetchCalls int
+	)
+	server, mock := newDigestMock(t, func(_ int, req digestMockRequest) (int, string) {
+		return validDigestReplyForRequest(req)
+	})
+	cfg := Config{
+		DataFile:         filepath.Join(t.TempDir(), "news.json"),
+		DeepSeekAPIKey:   "test-key",
+		DeepSeekBaseURL:  server.URL,
+		DeepSeekModel:    "deepseek-v4-flash",
+		TranslateTimeout: 2 * time.Second,
+		DigestTimeout:    2 * time.Second,
+		MaxItems:         10,
+	}
+	svc := newService(cfg)
+	svc.now = func() time.Time { return fixedNow }
+	svc.articleFetcher = func(_ context.Context, rawURL string) (string, error) {
+		mu.Lock()
+		fetchCalls++
+		mu.Unlock()
+		if strings.HasSuffix(rawURL, "/broken") {
+			return "", errors.New("upstream article unavailable")
+		}
+		return "too short", nil
+	}
+	svc.state.Items = []NewsItem{
+		translatedDigestItem("broken", time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC), "Source A"),
+		translatedDigestItem("short", time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC), "Source B"),
+	}
+	if err := svc.digestIfNeeded(context.Background()); err != nil {
+		t.Fatalf("article failures must not fail the day: %v", err)
+	}
+	snap := svc.snapshot()
+	if len(snap.Digests) != 1 || mock.digestCalls != 1 {
+		t.Fatalf("expected digest from title and summary: digests=%d calls=%d", len(snap.Digests), mock.digestCalls)
+	}
+	if snap.LastDigestError != "" || snap.DigestFailures != 0 {
+		t.Fatalf("article failures should not record digest failure: %+v", snap)
+	}
+	byID := map[string]NewsItem{}
+	for _, item := range snap.Items {
+		byID[item.ID] = item
+	}
+	if item := byID["broken"]; item.ArticleText != "" || !strings.Contains(item.ArticleError, "upstream article unavailable") || item.ArticleFetchedAt == nil {
+		t.Fatalf("unexpected broken item article state: %+v", item)
+	}
+	if item := byID["short"]; item.ArticleText != "" || !strings.Contains(item.ArticleError, "article text too short") || item.ArticleFetchedAt == nil {
+		t.Fatalf("unexpected short item article state: %+v", item)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if fetchCalls != 2 {
+		t.Fatalf("expected 2 article fetches, got %d", fetchCalls)
 	}
 }

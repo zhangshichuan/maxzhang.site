@@ -68,6 +68,11 @@ type NewsItem struct {
 	TitleEn     string    `json:"titleEn,omitempty"`
 	SummaryZh   string    `json:"summaryZh,omitempty"`
 	SummaryEn   string    `json:"summaryEn,omitempty"`
+
+	// Internal article-grounding fields; never returned by GET /api/news.
+	ArticleText      string     `json:"articleText,omitempty"`
+	ArticleFetchedAt *time.Time `json:"articleFetchedAt,omitempty"`
+	ArticleError     string     `json:"articleError,omitempty"`
 }
 
 type feedError struct {
@@ -95,12 +100,13 @@ type state struct {
 }
 
 type service struct {
-	cfg       Config
-	client    *http.Client
-	now       func() time.Time
-	mu        sync.RWMutex
-	refreshMu sync.Mutex
-	state     state
+	cfg            Config
+	client         *http.Client
+	now            func() time.Time
+	articleFetcher articleFetcherFunc
+	mu             sync.RWMutex
+	refreshMu      sync.Mutex
+	state          state
 }
 
 func newService(cfg Config) *service {
@@ -135,6 +141,7 @@ func newService(cfg Config) *service {
 		client: newHTTPClient(cfg.FetchTimeout),
 		now:    time.Now,
 	}
+	svc.articleFetcher = svc.fetchArticleExcerpt
 	if removed := purgeTempFiles(cfg.DataFile); removed > 0 {
 		log.Printf("news: removed %d stale temp state files", removed)
 	}
@@ -142,6 +149,11 @@ func newService(cfg Config) *service {
 	if err != nil {
 		log.Printf("news: ignore unreadable state %s: %v", cfg.DataFile, err)
 	} else {
+		for i := range loaded.Items {
+			if loaded.Items[i].ArticleError != "" {
+				loaded.Items[i].ArticleError = clipArticleError(svc.redact(loaded.Items[i].ArticleError))
+			}
+		}
 		svc.state = loaded
 	}
 	return svc
@@ -321,6 +333,11 @@ func mergeItems(existing, incoming []NewsItem, now time.Time, retention time.Dur
 				if item.SummaryEn == "" {
 					item.SummaryEn = previous.SummaryEn
 				}
+				if item.ArticleText == "" && item.ArticleFetchedAt == nil && item.ArticleError == "" {
+					item.ArticleText = previous.ArticleText
+					item.ArticleFetchedAt = previous.ArticleFetchedAt
+					item.ArticleError = previous.ArticleError
+				}
 				item.FetchedAt = previous.FetchedAt
 				byID[item.ID] = item
 			} else if previous.Summary == "" && item.Summary != "" {
@@ -384,6 +401,10 @@ func loadState(path string) (state, error) {
 	}
 	if loaded.Items == nil {
 		loaded.Items = []NewsItem{}
+	}
+	for i := range loaded.Items {
+		loaded.Items[i].ArticleText = capArticleRunes(cleanText(loaded.Items[i].ArticleText, articleMaxRunes))
+		loaded.Items[i].ArticleError = clipArticleError(cleanText(loaded.Items[i].ArticleError, 0))
 	}
 	validDigests := make([]DailyDigest, 0, len(loaded.Digests))
 	for _, digest := range loaded.Digests {
@@ -489,6 +510,15 @@ type newsResponse struct {
 	LastAttemptAt *time.Time    `json:"lastAttemptAt,omitempty"`
 }
 
+// publicNewsItem strips internal article-grounding fields before an item is
+// written to GET /api/news; the stored item keeps its excerpt.
+func publicNewsItem(item NewsItem) NewsItem {
+	item.ArticleText = ""
+	item.ArticleFetchedAt = nil
+	item.ArticleError = ""
+	return item
+}
+
 func (s *service) handleNews(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	limit := 50
@@ -513,7 +543,7 @@ func (s *service) handleNews(w http.ResponseWriter, r *http.Request) {
 	filtered := make([]NewsItem, 0, len(current.Items))
 	for _, item := range current.Items {
 		if category == "" || item.Category == category {
-			filtered = append(filtered, item)
+			filtered = append(filtered, publicNewsItem(item))
 		}
 	}
 	total := len(filtered)
