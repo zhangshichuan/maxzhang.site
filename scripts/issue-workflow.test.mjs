@@ -3531,6 +3531,139 @@ test('unknown-session release only removes its own claim and never a known claim
   }
 })
 
+test('classifyRunCode treats this as a global alias root while unrelated this stays none', () => {
+  const blocked = [
+    `await this.tools.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `await this.tools.write({ path: '${ROOT}/README.md', content: '' })`,
+    `await this.tools.bash({ command: 'cd ${ROOT} && pnpm lint' })`,
+    `await this['tools'].bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `const root = this\nawait root.tools.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `const root = this\nawait root['tools'].bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `(function () { return this })()['tools'].bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+  ]
+  for (const program of blocked) {
+    assert.deepEqual(pick(classifyRunCode(program, '/tmp')), { related: true, mutation: 'source' }, program)
+    assert.deepEqual(pick(classifyRunCode(program, ROOT)), { related: true, mutation: 'source' }, program)
+  }
+  const ordinaryThis = [
+    `const state = { count: 1, read() { return this.count } }\nreturn state.read()`,
+    `const alias = this\nreturn Boolean(alias)`,
+    `function readThis() { return this }\nreturn typeof readThis()`,
+  ]
+  for (const program of ordinaryThis) {
+    assert.deepEqual(pick(classifyRunCode(program, '/tmp')), { related: false, mutation: 'none' }, program)
+  }
+  const dir = tempDir('issue-workflow-guard-this-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    for (const program of ordinaryThis) {
+      const event = preToolUseEvent('mvs_test', 'run_code', { code: program }, '/tmp/session-workspace')
+      assert.equal(evaluatePreToolUse(event, { statePath }).exitCode, 0, program)
+    }
+    for (const program of blocked) {
+      const event = preToolUseEvent('mvs_test', 'run_code', { code: program }, '/tmp/session-workspace')
+      assert.equal(evaluatePreToolUse(event, { statePath }).exitCode, 2, program)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('classifyRunCode normalizes unicode escapes without breaking strings or direct calls', () => {
+  const blocked = [
+    String.raw`const t = \u0074ools
+await t.write({ path: '${ROOT}/README.md', content: '' })`,
+    String.raw`await \u0074ools['\u0062ash']({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    String.raw`await \u0052eflect.get(globalThis, 'tools').write({ path: '${ROOT}/README.md', content: '' })`,
+    String.raw`\u0065val('tools.bash({ command: "rm -rf ${ROOT}/apps/web" })')`,
+    String.raw`const f = \u0046unction('return tools')
+const t = f()
+await t.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    String.raw`const g = \u0067lobalThis
+const key = 'tools'
+await g[key].bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    String.raw`const t = ({}).\u0063onstructor.\u0063onstructor('return tools')()
+await t.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    String.raw`const t = \u{74}ools
+await t.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+  ]
+  for (const program of blocked) {
+    assert.deepEqual(pick(classifyRunCode(program, '/tmp')), { related: true, mutation: 'source' }, program)
+  }
+  const verifyPrograms = [
+    String.raw`await tools.\u0062ash({ command: 'cd ${ROOT} && pnpm lint' })`,
+    String.raw`await tools['\u0062ash']({ command: 'cd ${ROOT} && pnpm lint' })`,
+  ]
+  for (const program of verifyPrograms) {
+    assert.deepEqual(pick(classifyRunCode(program, '/tmp')), { related: true, mutation: 'verify' }, program)
+  }
+  const stringEscapes = String.raw`const text = 'quote \' and \u0065val [\'constructor\'] \\ path'
+const result = await tools.read({ path: '${ROOT}/README.md' })
+return { text, result }`
+  assert.deepEqual(pick(classifyRunCode(stringEscapes, '/tmp')), { related: true, mutation: 'none' })
+  const dir = tempDir('issue-workflow-guard-unicode-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    for (const program of blocked) {
+      const event = preToolUseEvent('mvs_test', 'run_code', { code: program }, '/tmp/session-workspace')
+      assert.equal(evaluatePreToolUse(event, { statePath }).exitCode, 2, program)
+    }
+    for (const program of [...verifyPrograms, stringEscapes]) {
+      const event = preToolUseEvent('mvs_test', 'run_code', { code: program }, '/tmp/session-workspace')
+      assert.equal(evaluatePreToolUse(event, { statePath }).exitCode, 0, program)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('classifyRunCode blocks bracket-string access to dangerous properties', () => {
+  const blocked = [
+    `const t = [].sort['constructor']('return tools')()\nawait t.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `const t = []["constructor"]('return tools')()\nawait t.bash({ command: 'rm -rf ${ROOT}/apps/web' })`,
+    `const c = [].sort['constructor']\nawait tools.read({ path: '${ROOT}/README.md' })\nreturn Boolean(c)`,
+    `const p = ({})['__proto__']\nawait tools.read({ path: '${ROOT}/README.md' })\nreturn Boolean(p)`,
+    `const p = [].sort['prototype']\nawait tools.read({ path: '${ROOT}/README.md' })\nreturn Boolean(p)`,
+    String.raw`const c = [].sort['constr\u0075ctor']
+await tools.read({ path: '${ROOT}/README.md' })
+return Boolean(c)`,
+    `const x = { read: tools.read }\nconst t = (x)['tools']\nawait x.read({ path: '${ROOT}/README.md' })\nreturn Boolean(t)`,
+    `await this['tools'].bash({ command: 'cd ${ROOT} && pnpm lint' })`,
+  ]
+  for (const program of blocked) {
+    assert.deepEqual(pick(classifyRunCode(program, '/tmp')), { related: true, mutation: 'source' }, program)
+  }
+  for (const program of [
+    `[].sort['constructor']('return tools')()`,
+    `[]["constructor"]`,
+    `({})['__proto__']`,
+    `[].sort['prototype']`,
+  ]) {
+    assert.deepEqual(pick(classifyRunCode(program, ROOT)), { related: true, mutation: 'source' }, program)
+  }
+  const ordinary = `const names = ['alpha', 'beta']\nconst joined = names.join(',')\nconst plain = { value: joined, list: names }\nconst read = await tools.read({ path: '${ROOT}/README.md' })\nreturn { plain, read }`
+  assert.deepEqual(pick(classifyRunCode(ordinary, '/tmp')), { related: true, mutation: 'none' })
+  const directVerify = `await tools.bash({ command: 'cd ${ROOT} && pnpm lint' })`
+  const directBracketVerify = `await tools['bash']({ command: 'cd ${ROOT} && pnpm lint' })`
+  for (const program of [directVerify, directBracketVerify]) {
+    assert.deepEqual(pick(classifyRunCode(program, '/tmp')), { related: true, mutation: 'verify' }, program)
+  }
+  const dir = tempDir('issue-workflow-guard-bracket-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    for (const program of blocked) {
+      const event = preToolUseEvent('mvs_test', 'run_code', { code: program }, '/tmp/session-workspace')
+      assert.equal(evaluatePreToolUse(event, { statePath }).exitCode, 2, program)
+    }
+    for (const program of [ordinary, directVerify, directBracketVerify]) {
+      const event = preToolUseEvent('mvs_test', 'run_code', { code: program }, '/tmp/session-workspace')
+      assert.equal(evaluatePreToolUse(event, { statePath }).exitCode, 0, program)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 function pick(result) {
   return { related: result.related, mutation: result.mutation }
 }

@@ -2282,6 +2282,172 @@ function maskCode(source) {
   return chars.join('')
 }
 
+function readUnicodeEscape(text, index) {
+  if (text[index] !== '\\' || text[index + 1] !== 'u') return null
+  if (text[index + 2] === '{') {
+    let end = index + 3
+    while (end < text.length && /[0-9a-fA-F]/.test(text[end])) end += 1
+    const hex = text.slice(index + 3, end)
+    if (!hex || hex.length > 6 || text[end] !== '}') return null
+    const code = parseInt(hex, 16)
+    if (!Number.isFinite(code) || code > 0x10ffff) return null
+    return { code, end: end + 1 }
+  }
+  const hex = text.slice(index + 2, index + 6)
+  if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null
+  return { code: parseInt(hex, 16), end: index + 6 }
+}
+
+function unicodeEscapeIsSafeIdentifierChar(code) {
+  if (code === 0x2028 || code === 0x2029) return false
+  if (code < 0x80) return /[A-Za-z0-9_$]/.test(String.fromCharCode(code))
+  return code >= 0xa0
+}
+
+/**
+ * Normalize \uXXXX and \u{XXXX} identifier escapes in a copy of a run_code
+ * program so masked/static analysis sees the decoded names. Comments, string
+ * literals, and template raw text are copied verbatim to preserve masking and
+ * normal escape sequences.
+ */
+function normalizeUnicodeEscapes(source) {
+  const text = String(source ?? '')
+  if (!text.includes('\\u')) return text
+  const out = []
+  const scan = (start, end) => {
+    let i = start
+    while (i < end) {
+      const ch = text[i]
+      if (ch === '/' && text[i + 1] === '/') {
+        let j = i + 2
+        while (j < end && text[j] !== '\n') j += 1
+        out.push(text.slice(i, j))
+        i = j
+        continue
+      }
+      if (ch === '/' && text[i + 1] === '*') {
+        let j = i + 2
+        while (j < end && !(text[j] === '*' && text[j + 1] === '/')) j += 1
+        j = Math.min(end, j + 2)
+        out.push(text.slice(i, j))
+        i = j
+        continue
+      }
+      if (ch === "'" || ch === '"') {
+        let j = i + 1
+        while (j < end && text[j] !== ch) {
+          if (text[j] === '\\') j += 2
+          else j += 1
+        }
+        j = Math.min(end, j + 1)
+        out.push(text.slice(i, j))
+        i = j
+        continue
+      }
+      if (ch === '`') {
+        out.push('`')
+        let j = i + 1
+        while (j < end && text[j] !== '`') {
+          if (text[j] === '\\') {
+            out.push(text.slice(j, Math.min(end, j + 2)))
+            j += 2
+            continue
+          }
+          if (text[j] === '$' && text[j + 1] === '{') {
+            let depth = 1
+            let k = j + 2
+            while (k < end && depth > 0) {
+              if (text[k] === '{') depth += 1
+              else if (text[k] === '}') depth -= 1
+              k += 1
+            }
+            const codeStart = j + 2
+            out.push('${')
+            if (depth === 0 && k - 1 >= codeStart && text[k - 1] === '}') {
+              scan(codeStart, k - 1)
+              out.push('}')
+            } else {
+              scan(codeStart, Math.max(codeStart, k))
+            }
+            j = k
+            continue
+          }
+          out.push(text[j])
+          j += 1
+        }
+        if (j < end) {
+          out.push('`')
+          j += 1
+        }
+        i = j
+        continue
+      }
+      if (ch === '\\') {
+        const escaped = readUnicodeEscape(text, i)
+        if (escaped && unicodeEscapeIsSafeIdentifierChar(escaped.code)) {
+          out.push(String.fromCodePoint(escaped.code))
+          i = escaped.end
+          continue
+        }
+        out.push(ch)
+        i += 1
+        continue
+      }
+      out.push(ch)
+      i += 1
+    }
+  }
+  scan(0, text.length)
+  return out.join('')
+}
+
+function readStaticBracketString(text, start) {
+  const quote = text[start]
+  if (quote !== "'" && quote !== '"' && quote !== '`') return null
+  let i = start + 1
+  let value = ''
+  while (i < text.length) {
+    const ch = text[i]
+    if (ch === '\\') {
+      if (i + 1 >= text.length) return null
+      const next = text[i + 1]
+      if (next === 'u') {
+        const escaped = readUnicodeEscape(text, i)
+        if (!escaped) return null
+        value += String.fromCodePoint(escaped.code)
+        i = escaped.end
+        continue
+      }
+      if (next === 'x') {
+        const hex = text.slice(i + 2, i + 4)
+        if (!/^[0-9a-fA-F]{2}$/.test(hex)) return null
+        value += String.fromCharCode(parseInt(hex, 16))
+        i += 4
+        continue
+      }
+      const simple = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', 0: '\0' }
+      value += simple[next] ?? next
+      i += 2
+      continue
+    }
+    if (quote === '`' && ch === '$' && text[i + 1] === '{') return null
+    if (ch === quote) return { value, end: i + 1 }
+    if (ch === '\n' && quote !== '`') return null
+    value += ch
+    i += 1
+  }
+  return null
+}
+
+function parseStaticStringExpression(text) {
+  const start = skipWhitespace(text, 0)
+  if (start >= text.length) return null
+  const parsed = readStaticBracketString(text, start)
+  if (!parsed) return null
+  if (skipWhitespace(text, parsed.end) !== text.length) return null
+  return parsed.value
+}
+
 const TOOL_MUTATOR_NAMES = new Set(['write', 'edit', 'bash'])
 
 const REFLECTION_IDENTIFIERS = new Set([
@@ -2289,6 +2455,7 @@ const REFLECTION_IDENTIFIERS = new Set([
   'window',
   'self',
   'global',
+  'this',
   'Reflect',
   'eval',
   'Function',
@@ -2315,6 +2482,35 @@ function hasReflectionOrDynamicAccess(masked) {
   let match = pattern.exec(masked)
   while (match) {
     if (REFLECTION_IDENTIFIERS.has(match[0])) return true
+    match = pattern.exec(masked)
+  }
+  return false
+}
+
+const DANGEROUS_BRACKET_PROPERTIES = new Set([...REFLECTION_IDENTIFIERS, 'prototype', 'tools'])
+
+/** Bracket-string access to reflection, prototype, or tools property names. */
+function hasDangerousBracketAccess(program, masked) {
+  const pattern = /\[/g
+  let match = pattern.exec(masked)
+  while (match) {
+    const openIndex = match.index
+    let closeIndex = -1
+    let depth = 0
+    for (let i = openIndex; i < masked.length; i += 1) {
+      if (masked[i] === '[') depth += 1
+      else if (masked[i] === ']') {
+        depth -= 1
+        if (depth === 0) {
+          closeIndex = i
+          break
+        }
+      }
+    }
+    if (closeIndex > openIndex) {
+      const value = parseStaticStringExpression(program.slice(openIndex + 1, closeIndex))
+      if (value !== null && DANGEROUS_BRACKET_PROPERTIES.has(value)) return true
+    }
     match = pattern.exec(masked)
   }
   return false
@@ -2390,7 +2586,7 @@ function destructuringIsSafe(content) {
 
 /** Collect identifiers that alias a global object (`const g = globalThis`, ...). */
 function findGlobalObjectAliases(masked) {
-  const names = new Set(['globalThis', 'window', 'self', 'global'])
+  const names = new Set(['globalThis', 'window', 'self', 'global', 'this'])
   const pattern = /\b([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)\b/g
   let changed = true
   while (changed) {
@@ -2487,9 +2683,7 @@ function analyzeToolReferences(program, masked) {
         advance()
         continue
       }
-      const raw = program.slice(next.index + 1, closeIndex)
-      const literal = /^\s*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")\s*$/.exec(raw)
-      const value = literal ? (literal[1] ?? literal[2] ?? '') : null
+      const value = parseStaticStringExpression(program.slice(next.index + 1, closeIndex))
       const afterBracket = nextSignificantChar(masked, closeIndex + 1)
       if (value !== null && !TOOL_MUTATOR_NAMES.has(value)) {
         advance()
@@ -2610,20 +2804,23 @@ export function classifyRunCode(program, cwd = process.cwd()) {
     return { related: false, mutation: 'none', reason: 'run_code program is empty or not a string' }
   }
   const workDir = path.resolve(cwd || process.cwd())
-  const masked = maskCode(program)
-  const vars = extractDeclarations(program, masked)
-  const literalSignal = textHasRepoSignal(program)
+  const normalized = normalizeUnicodeEscapes(program)
+  const masked = maskCode(normalized)
+  const vars = extractDeclarations(normalized, masked)
+  const literalSignal = textHasRepoSignal(program) || textHasRepoSignal(normalized)
   const variableSignal = [...vars.values()].some((entry) => entry.mentionsRepo)
   const cwdInsideRepo = isInside(ROOT, workDir)
   const signal = literalSignal || variableSignal || cwdInsideRepo
-  const analysis = analyzeToolReferences(program, masked)
-  if (hasReflectionOrDynamicAccess(masked)) analysis.indirect = true
+  const analysis = analyzeToolReferences(normalized, masked)
+  if (hasReflectionOrDynamicAccess(masked) || hasDangerousBracketAccess(normalized, masked)) {
+    analysis.indirect = true
+  }
 
   let best = null
   let related = signal
 
   for (const call of analysis.calls) {
-    const argsText = extractCallArguments(program, call.openParenIndex)
+    const argsText = extractCallArguments(normalized, call.openParenIndex)
     if (call.name === 'bash') {
       const expression = extractBashCommandExpression(argsText)
       if (expression === null) {
