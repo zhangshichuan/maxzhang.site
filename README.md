@@ -1,6 +1,6 @@
 # Max Zhang — Personal Website
 
-Max Zhang's personal site: bilingual technical writing, article annotations with AI replies, a records / screen / books collection, a daily AI news feed with one-click guest takes, and on-demand article narration.
+Max Zhang's personal site: bilingual technical writing, article annotations with AI replies, a records / screen / books collection, a daily AI news brief, and on-demand article narration.
 
 Live site: <https://maxzhang.site>
 
@@ -8,7 +8,7 @@ Live site: <https://maxzhang.site>
 
 - **Web**: TanStack Start (TanStack Router + Vite + Nitro), React 19, TypeScript, Tailwind CSS 4, Prisma + SQLite.
 - **Design**: Night Instrument (dark + light), defined in [DESIGN.md](DESIGN.md).
-- **Services**: four Go 1.27 services under `apps/services/`: `chat` (:9000, DeepSeek SSE relay, comment replies and moderation), `tts` (:8001, edge-tts streaming), `storage` (:9001, legacy image processing), and `news` (:9002, RSS/Atom AI news with translation and on-demand guest takes).
+- **Services**: four Go 1.27 services under `apps/services/`: `chat` (:9000, DeepSeek comment replies and moderation), `tts` (:8001, edge-tts streaming), `storage` (:9001, legacy image processing), and `news` (:9002, RSS/Atom AI news with translation and a daily seven-day brief).
 - **Content**: build-time MDX with per-article React/MDX figures; English unprefixed and Chinese under `/zh`.
 - **Delivery**: Docker Compose stack behind host Nginx; GitHub Actions verifies, builds multi-arch images only for changed services, and deploys exact per-service commit tags (manual dispatch rebuilds and redeploys everything).
 
@@ -55,7 +55,7 @@ For Go services, run `go test ./...`, `go vet ./...`, and `go build ./...` insid
 - **Articles**: 64 MDX articles each in English and Chinese, shared content components, article-specific figures, and on-demand narration.
 - **Collection**: `/taste` presents records, screen works with cast plates, and books, with per-work and per-cast comments.
 - **Comments and moderation**: quoted article annotations trigger AI replies; all comments pass through the asynchronous moderation queue in the chat service.
-- **AI news**: `/news` groups the daily feed into models, tools, embodied AI, and industry. Clicking `One-click takes` asks the news service to fetch and read the original article and have two guests from distinct fields each write a short take of 2–3 sentences (200–300 Chinese characters per guest); if the original article cannot be read, no take is generated. Results are cached per item.
+- **AI news**: `/news` opens on the day's AI daily brief. The news service fetches models, tools, embodied AI, and industry items, translates them into Chinese and English, summarizes each day's items into one bilingual report, and keeps the latest seven days. The homepage still lists the latest five items; `/news` renders only the brief archive.
 
 ## Contributing Workflow
 

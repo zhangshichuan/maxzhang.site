@@ -6,8 +6,8 @@ All four services are Go 1.27, standard library first, and internal-only: only `
 
 | Service    | Port | Description                                                                                                                                                                                                                                                                                           |
 | ---------- | ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `chat/`    | 9000 | Round Table chat (twenty seated guests, host-routed replies) and comment moderation: standard-library SSE relay to DeepSeek, global budget/quota, AI comment replies; state file on `chat_data`. Persona prompts live in `chat/personas/`.                                                                                      |
-| `news/`    | 9002 | AI news: standard-library RSS/Atom fetch scheduler + DeepSeek translation; state on `news_data`.                                                                                                                                                                                                      |
+| `chat/`    | 9000 | Comment service: DeepSeek comment replies and moderation, global budget/quota/concurrency; state file on `chat_data`.                                                                                                                                                     |
+| `news/`    | 9002 | AI news: standard-library RSS/Atom fetch scheduler + DeepSeek translation and one bilingual daily brief per CST day, keeping the latest seven; state on `news_data`.                                                                                                                    |
 | `storage/` | 9001 | Photography storage: image processing with `disintegration/imaging` (Lanczos), `gen2brain/webp` (pure-Go libwebp), `rwcarlsen/goexif`; WebP display copies, EXIF stripping, metadata extraction; `StorageProvider` local disk (default) / Qiniu REST adapter; writes display copies to `photos_data`. |
 | `tts/`     | 8001 | Article narration: `edge-tts-go` client (pinned pseudo-version), content-hash cache (30 days / 1 GiB cleanup), Range requests, 409 while generating, sentence-chunked MP3 streaming; cache on `tts_cache`.                                                                                             |
 
@@ -21,7 +21,7 @@ All four services are Go 1.27, standard library first, and internal-only: only `
 - Configuration via environment variables. Commit a `.env.example` documenting the keys; never commit `.env`.
 - Required checks: `go vet ./... && go test -race ./...` (CI also runs `go build ./...`).
 - Surface auth is fail-closed when a service secret is required: for example, `storage` returns 503 when `STORAGE_API_KEY` is empty.
-- Add `THIRD_PARTY_NOTICES.md` when third-party code (not just modules) is vendored or adapted, as with the persona prompts in `chat/`.
+- Add `THIRD_PARTY_NOTICES.md` when third-party code (not just modules) is vendored or adapted; delete it when that code is removed.
 - Service images are built in CI and pushed to GHCR (`ghcr.io/zhangshichuan/maxzhang-site-<service>`); the production host only pulls them.
 
 ## Service Layout

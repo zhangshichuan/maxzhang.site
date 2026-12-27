@@ -24,7 +24,7 @@
 ## 1. Product Context
 
 - **What this is:** Max Zhang's personal site, a TanStack Start monolith with
-  writing (`/posts`), AI news with one-click guest takes (`/news`), the collection
+  writing (`/posts`), a daily AI news brief (`/news`), the collection
   (`/taste`), and about.
 - **Who it is for:** hiring teams, AI product peers, readers of product writing,
   and photography/design peers.
@@ -246,14 +246,13 @@ html[data-theme='light'] {
 - **Floating controls:** the article TOC trigger and back-to-top sit 14px above
   the tab bar on the left and right edges. TOC sheets, selection comments, quote
   popovers, and dialogs keep their z-index above the tab bar (z-index 50).
-- **News takes:** the static two-column take block stacks to one column at
-  620px and below; the one-click trigger is a compact muted text control with a
-  44px transparent hit area and the title is the only outbound link. Tapping a
-  title jumps to the source; summaries and takes never do.
+- **Daily brief:** the report sits in one column inside the content gutter;
+  date archive buttons stay compact mono labels with 44px touch targets, and the
+  report never relies on hover. The page has no item list or category filters;
+  the only outbound links are the source credits at the foot of the brief.
 - **Horizontal strips:** at 700px and below the homepage collection shelf becomes
-  a full-bleed scroll-snap row of cards sized `min(42vw, 156px)`. Hub tabs and
-  news filters are full-bleed single-row scroll strips on the app shell, with
-  44px touch targets.
+  a full-bleed scroll-snap row of cards sized `min(42vw, 156px)`. Hub tabs are
+  full-bleed single-row scroll strips on the app shell, with 44px touch targets.
 - **Footer:** the app shell tightens footer spacing into a single line and drops
   what the shell already shows: the brand line (app bar), the nav links (tab
   bar), and the location (home hero). The row keeps only the GitHub and email
@@ -560,83 +559,13 @@ separate visual systems.
 
 ### News (`/news`)
 
-1. Compact page head: kicker `News 003 / Daily sweep`, H1 `News` (zh `资讯`),
-   and the mono update/status label on the right. No perspective count is
-   appended; takes are generated only on demand.
-2. `NewsFeed` renders directly below with no second heading: category filters
-   (`All`, `Models`, `Tools`, `Embodied AI`, `Industry`) with counts and a
-   hairline-divided list.
-3. Each item wraps its original content in `.ni-news-body`: category tag,
-   source, timestamp, external title link with a mint arrow
-   (`rel="nofollow noopener noreferrer"`), and optional summary. Empty and
-   unavailable states render inside the same section frame. The title is the
-   only outbound link: the summary is plain text, and on the app shell the title
-   itself holds a 44px touch height instead of stretching a hit area over
-   `.ni-news-body`, so tapping the summary or takes never leaves the site.
-4. Below the summary sits `.ni-news-take-cta` with one native `<button>`
-   (`.ni-news-take-trigger`) that reads `One-click takes` / `一键点评`; when that
-   item already has cached takes it reads `View takes` / `查看点评`. The trigger
-   stays deliberately quiet: no fill or border, muted 10px mono label (12px in
-   Chinese) with a hairline underline, turning mint only on hover/focus and ink
-   on press; a transparent pseudo-element keeps a 44px touch target. The button
-   is the only interactive element near a take. Nothing is generated or shown on
-   load.
-5. Clicking a cached item reveals the take block immediately. Clicking an
-   uncached item disables the button and shows `Reading the article and asking
-   two guests…` / `正在读原文并请两位嘉宾点评…`; the server fetches the original
-   article, extracts its body text, and asks two guests to write one short take
-   each. If the original article cannot be fetched or extracted, no
-   model call is made and the row keeps the button with `Could not read the
-   original article, so no takes were generated. Please try again.` /
-   `原文读取失败，未生成点评，请稍后再试。` plus `Try again` / `重试点评`. Other
-   failures show `Could not generate takes. Please try again.` /
-   `点评生成失败，请稍后再试。`. The next click retries, and the result is cached
-   per item so later clicks open it without another model call.
-6. The static result block (`.ni-news-takes`, `role="region"` labelled
-   `Guest takes` / `嘉宾点评`) replaces the button in place. It is an inset
-   card with a subtle `--ni-panel-2` fill, a 2px mint left rule, and 12–14px
-   inset padding, clearly separate from the news body. One small mono label
-   `Guest takes` / `嘉宾点评` sits above a two-column grid (one column at 620px
-   and below with a hairline divider). Each cell shows a 22px circular hairline
-   monogram, guest short name, 8.5px mono field, and one substantive take
-   paragraph in 13px ink (2–3 sentences; Chinese 200–300 characters with
-   target 230–280, English 400–1100 characters with target 700–850, grounded in
-   concrete facts from the fetched article and ending on a clear judgement
-   rather than adjective padding). The block has no button, link, chevron,
-   expand/collapse state, reasoning, change condition, disclaimer, or animation,
-   and never looks clickable.
-7. Deep links `#news-<id>` scroll to the item only; they never open or generate
-   takes. Motion is limited to the trigger's hover, focus, and pressed states;
-   `prefers-reduced-motion: reduce` leaves all states static. Focus uses the
-   standard 2px mint outline.
-8. Backend contract: refresh and scheduler never pre-generate takes. The
-   on-demand endpoint always fetches the item URL and extracts body text (capped
-   at about 6000 Latin or 3000 Chinese characters) before generating; if the
-   article cannot be fetched or yields no body text it returns `article
-   unavailable` (HTTP 502) without calling the model, consuming quota, or
-   caching, and it never substitutes the title and summary. The model receives
-   the extracted `originalText`, titles for subject context, and two guests from
-   distinct fields; summaries are not sent. Each guest writes one compact
-   paragraph of 2–3 sentences from the article facts that names the mechanism,
-   number, incentive, or trade-off and its consequence. If a model call fails,
-   the service retries up to twice with the retry instruction appended to the
-   system prompt; if the output fails validation (missing or duplicate guest
-   ids, out-of-range lengths, or identical takes), it sends the previous JSON
-   back as an assistant message followed by a user message naming the observed
-   problems and the target lengths. Token totals accumulate every call, while
-   the daily attempt count increments once per reader request. Each item
-   stores at most one cached pair with `takesVersion: 4`; older or out-of-range
-   cached takes are ignored and regenerated. Other failures return a generic
-   HTTP 502 with an optional safe `reason` diagnostic (per-attempt character
-   counts or model-error codes, never article text or echoed model guest ids);
-   the web layer passes that `reason` through (capped at 1200 characters) and
-   maps 429, 503, and 404 to `daily_limit`, `takes_disabled`, and `not_found`
-   for diagnosis, while the interface keeps its generic error copy. A
-   configurable daily limit
-   (default 30 items) bounds cost, and each generation logs prompt and
-   completion tokens. The API request timeout is 85s (15s fetch + 60s model +
-   10s margin) and the web server function waits 90s; nginx allows up to 120s
-   for the app location.
+1. Compact page head: kicker `Feed 003 / Daily brief`, H1 `Daily brief` (zh `日报`), and the mono update/status label on the right. The page opens directly on the day's AI brief; there is no item list, category filter, or per-item action.
+2. `NewsBrief` renders directly below: an inset report card (`.ni-brief`) with a `--ni-panel-2` surface, a hairline border, a 2px mint left rule, and 16–20px inset padding. Its header row holds a small mono label `Daily brief` / `每日日报` and, on the right, a compact archive of date buttons (`.ni-brief-dates`, newest first). Each button shows `MM.DD` in 10px mono, carries the full ISO date as its accessible name, uses `aria-pressed`, and sits inside a `role="group"` labelled `Brief dates` / `日报日期`; the newest date is selected by default. Buttons stay quiet (transparent, `--ni-muted`) and turn mint border/background on hover, focus, or selection; they wrap on narrow screens instead of overflowing.
+3. The report body shows a mono meta row with the full date (`YYYY.MM.DD`) and `{count} items summarized` / `汇总 {count} 条资讯`, then the display headline (`.ni-brief-title`, clamp 22–30px, 1.25 line-height) and 2–5 prose paragraphs (`.ni-brief-p`, 14.5px/1.75, max-width 78ch, ink). A hairline-separated footer closes the report. Its source line (`.ni-brief-sources`) starts with `Sources:` / `数据源：` in 10px muted mono and lists each distinct outlet used that day as a quiet link (`name ↗`, `rel="nofollow noopener noreferrer"`, separated by `·`, wrapping on narrow screens, turning mint on hover/focus); outlets without a valid http(s) origin show as plain text. Below it a 10px muted mono note states `AI summary of the day's news items.` / `AI 据当日资讯标题与摘要总结。`. The report contains no per-item cards and no interactive elements besides the date buttons and source links.
+4. Empty and unavailable states replace the report card with a quiet hairline block (`.ni-news-empty`) directly below the page head: when the service is reachable but no brief exists yet, show `The daily brief is still being prepared. Check back shortly.` / `今日日报还在生成，稍后再来看看。`; when the service is unavailable, show `The news service is temporarily unavailable. The next refresh will restore the brief.` / `资讯服务暂时不可用，下次刷新后恢复。`. No placeholder title, fake paragraphs, sources, or item list is shown.
+5. State and routing: `/news` has no filters, hashes, or item list; all switching happens in place through the date buttons, and the newest brief is present in the SSR HTML. Client state only tracks the selected date; it never fetches.
+6. Motion: the brief is static; only date buttons transition border-color, color, and background over 200ms, and source links change color. `prefers-reduced-motion: reduce` leaves all states static. Focus uses the standard 2px mint outline.
+7. Backend contract: the news service keeps fetching daily RSS/Atom items with the existing 24-hour refresh, 30-day / 120-item retention, category classification, and Chinese/English translation. Each newly fetched item records the Beijing-time (CST) day it was first fetched. After translation completes for a day's batch, the scheduler sends up to 40 newest items of the newest day (titles and summaries in both languages) to DeepSeek and asks for one JSON object: `titleZh`, `titleEn`, `paragraphsZh`, `paragraphsEn`. The prompt requires one synthesized bilingual brief (2–5 paragraphs, Chinese 250–900 characters, English 500–2400 characters) grounded only in the supplied titles and summaries, bans em dashes, markdown, emoji, and the site's AI-style sentence patterns, and treats source text as untrusted data. Output validation rejects empty or out-of-range fields, too few or too many paragraphs, missing languages, and banned AI-style patterns; retries send concrete feedback with the previous draft, up to three attempts. Generated briefs store `version: 1`, the CST date, item count and ids, generation time, and the distinct outlet sources (`name`, origin URL) derived on the server from the batch items so attribution never depends on model output. A day's brief is replaced when its item set changes, and storage keeps at most the newest seven dates. Failures retry with 15-minute exponential backoff capped at 6 hours; without `DEEPSEEK_API_KEY` no brief is generated and the feed keeps working. `GET /api/news` returns `digests` (newest first) alongside `items`; `/healthz` reports digest count, latest date, and the last safe error. The legacy `/api/news/takes` endpoint, article fetching, persona prompts, and round-table stream are removed. Nginx keeps default proxy timeouts because the web layer serves stored briefs and never waits on a model call.
 
 ### Collection (`/taste`)
 
@@ -800,8 +729,8 @@ Legacy `/photos` and `/photos/<slug>` URLs 302 to `/taste`. The photo upload
 admin, sign-in pages, and `/api/photos/*` are retired with the upload flow.
 
 The retired Round Table pages `/chat` and `/zh/chat` 301 to `/news` and
-`/zh/news`. The chat Go service stays for article comment replies and
-moderation.
+`/zh/news`. The chat Go service now serves only article comment replies and
+moderation; its stream endpoint, host routing, and persona prompts are removed.
 
 ### 404
 
@@ -836,9 +765,9 @@ moderation.
   dragging the sheet drag bar moves the sheet 1:1, and release eases back over
   0.24s or dismisses over 0.2s. Category tabs switch panels with an 8px rise
   and fade over 0.25s; reduced motion shows the new panel instantly.
-- News takes appear in place with no motion; only the trigger's hover, focus,
-  and pressed states change color. `prefers-reduced-motion: reduce` keeps the
-  same static result.
+- The daily brief is static after load; only its date buttons transition
+  border-color, color, and background over 200ms.
+  `prefers-reduced-motion: reduce` keeps them static.
 - Under `prefers-reduced-motion: reduce`, all transforms and reveals are
   disabled, hero spotlight/echo/sheen layers are hidden, taste discs stay
   hidden and still, and content is fully visible immediately.
@@ -861,18 +790,18 @@ moderation.
 - Theme toggle is a single real `<button>` with a destination label; it shares
   the locale switch's size and interaction.
 - Minimum 44px touch targets on the app shell, including top-bar controls,
-  bottom tabs, hub chips, news filters, track play buttons, cast viewer
+  bottom tabs, hub chips, brief date buttons, track play buttons, cast viewer
   controls, and the viewer close button. Small inline targets (section links,
-  the article category and comment links, the contact email, footer links, and
-  the compact news take trigger, which grows a transparent hit area around its
-  label) keep their type size and grow a transparent hit area to 44px; each
-  news title is the only outbound link and holds its own 44px touch height
-  without covering the summary or take trigger. The audio speed select and
-  every text field use 16px type on touch so iOS never zooms.
-- News take triggers are real `<button>` elements with `aria-busy` while
-  loading and `aria-controls` pointing at the result; the static result is a
-  `role="region"` labelled `Guest takes` / `嘉宾点评`, and loading or error
-  copy sits in an `aria-live="polite"` status.
+  the article category and comment links, the contact email, footer links) keep
+  their type size and grow a transparent hit area to 44px; each homepage news
+  title is the only outbound link and holds its own 44px touch height without
+  covering the summary. The audio speed select and every text field use 16px
+  type on touch so iOS never zooms.
+- Daily brief date buttons are real `<button>` elements with `aria-pressed`
+  inside a `role="group"` labelled `Brief dates` / `日报日期`; each carries
+  the full ISO date as its accessible name, and the report is an `<article>`
+  labelled by its headline. Selection is never conveyed by color alone: it also
+  changes border and fill.
 - Hover is never the only way to reach an action: hover-only reveals are
   gated behind fine pointers, and touch gestures always keep button
   alternatives (thumbnail strip, close button, play buttons).
@@ -903,17 +832,15 @@ moderation.
   devices hide cast viewer arrows in favour of swipe, drag the sheet header to
   dismiss, and get pressed states where desktop gets hover; fine pointers keep
   arrows, hover reveals, and keyboard shortcuts.
-- News take blocks stack to a single column at 620px and below inside the
-  content column without horizontal overflow; the compact trigger keeps a 44px
-  transparent hit area and the block never relies on hover. Summaries and takes
-  never trigger the outbound link; only the title does. The existing horizontal
-  category strip keeps its 44px targets.
+- The daily brief fills the content column without horizontal overflow; date
+  buttons wrap and keep 44×44px touch targets, paragraphs read at 14.5px/1.75,
+  and the page has no outbound item links.
 - The text-selection quote trigger floats above the tab bar on phones, clear of
   the TOC trigger and back-to-top controls, instead of covering it; the
   annotation panel, quote sheet, and selection textarea follow the same 16px and
   44px rules as other touch forms.
-- The homepage collection shelf, hub tabs, and news filters become horizontal
-  scroll strips on narrow screens instead of wrapping into tall grids.
+- The homepage collection shelf and hub tabs become horizontal scroll strips
+  on narrow screens instead of wrapping into tall grids.
 - Wide-screen back-to-top aligns to the content column, not the viewport edge.
 
 ---
@@ -939,9 +866,7 @@ moderation.
 | Homepage news/collection/invite | `apps/web/src/features/home/components/`                                                        |
 | Notes index                     | `apps/web/src/features/posts/components/posts-client.tsx`                                       |
 | Article                         | `apps/web/src/features/posts/components/post-page.tsx`                                          |
-| AI news                         | `apps/web/src/features/news/components/news-feed.tsx` + `news-take.tsx` + `news-page.tsx`       |
-| Guest roster                    | `apps/web/src/shared/guests.ts`                                                                 |
-| Guest mark                      | `apps/web/src/shared/components/night/guest-mark.tsx`                                           |
+| AI news                         | `apps/web/src/features/news/components/news-brief.tsx` + `news-page.tsx`                        |
 | MDX article components          | `apps/web/src/shared/components/mdx/` + `src/styles/mdx.css`                                    |
 | Article figures                 | `apps/web/src/shared/components/mdx/article-figures/` + `article-figures.css`                   |
 | About                           | `apps/web/src/features/about/components/about-page.tsx`                                         |
