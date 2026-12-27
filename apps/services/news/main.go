@@ -85,7 +85,7 @@ func loadConfig() Config {
 		}
 	}
 	if raw := strings.TrimSpace(os.Getenv("NEWS_DIGEST_TIMEOUT_SECONDS")); raw != "" {
-		if seconds, err := strconv.Atoi(raw); err == nil && seconds >= 10 && seconds <= 180 {
+		if seconds, err := strconv.Atoi(raw); err == nil && seconds >= 10 && seconds <= 300 {
 			cfg.DigestTimeout = time.Duration(seconds) * time.Second
 		} else {
 			log.Printf("news: ignore invalid NEWS_DIGEST_TIMEOUT_SECONDS=%q", raw)

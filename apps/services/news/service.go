@@ -24,11 +24,11 @@ import (
 const (
 	defaultRefreshInterval  = 24 * time.Hour
 	defaultRetention        = 30 * 24 * time.Hour
-	defaultMaxItems         = 120
+	defaultMaxItems         = 400
 	defaultFetchTimeout     = 15 * time.Second
 	minRetryInterval        = 15 * time.Minute
 	defaultTranslateTimeout = 30 * time.Second
-	defaultDigestTimeout    = 60 * time.Second
+	defaultDigestTimeout    = 120 * time.Second
 	defaultDeepSeekBaseURL  = "https://api.deepseek.com"
 	defaultDeepSeekModel    = "deepseek-v4-flash"
 )
@@ -76,21 +76,22 @@ type feedError struct {
 }
 
 type state struct {
-	Items                  []NewsItem    `json:"items"`
-	LastAttemptAt          *time.Time    `json:"lastAttemptAt,omitempty"`
-	LastSuccessAt          *time.Time    `json:"lastSuccessAt,omitempty"`
-	LastError              string        `json:"lastError,omitempty"`
-	LastTranslateAttemptAt *time.Time    `json:"lastTranslateAttemptAt,omitempty"`
-	TranslateFailures      int           `json:"translateFailures,omitempty"`
-	LastTranslateError     string        `json:"lastTranslateError,omitempty"`
-	Digests                []DailyDigest `json:"digests,omitempty"`
-	LastDigestAttemptAt    *time.Time    `json:"lastDigestAttemptAt,omitempty"`
-	DigestAttemptDay       string        `json:"digestAttemptDay,omitempty"`
-	DigestFailures         int           `json:"digestFailures,omitempty"`
-	LastDigestError        string        `json:"lastDigestError,omitempty"`
-	DigestPromptTokens     int64         `json:"digestPromptTokens,omitempty"`
-	DigestCompletionTokens int64         `json:"digestCompletionTokens,omitempty"`
-	FailedFeeds            []feedError   `json:"failedFeeds,omitempty"`
+	Items                  []NewsItem                  `json:"items"`
+	LastAttemptAt          *time.Time                  `json:"lastAttemptAt,omitempty"`
+	LastSuccessAt          *time.Time                  `json:"lastSuccessAt,omitempty"`
+	LastError              string                      `json:"lastError,omitempty"`
+	LastTranslateAttemptAt *time.Time                  `json:"lastTranslateAttemptAt,omitempty"`
+	TranslateFailures      int                         `json:"translateFailures,omitempty"`
+	LastTranslateError     string                      `json:"lastTranslateError,omitempty"`
+	Digests                []DailyDigest               `json:"digests,omitempty"`
+	LastDigestAttemptAt    *time.Time                  `json:"lastDigestAttemptAt,omitempty"`
+	DigestAttemptDay       string                      `json:"digestAttemptDay,omitempty"`
+	DigestRetries          map[string]digestRetryState `json:"digestRetries,omitempty"`
+	DigestFailures         int                         `json:"digestFailures,omitempty"`
+	LastDigestError        string                      `json:"lastDigestError,omitempty"`
+	DigestPromptTokens     int64                       `json:"digestPromptTokens,omitempty"`
+	DigestCompletionTokens int64                       `json:"digestCompletionTokens,omitempty"`
+	FailedFeeds            []feedError                 `json:"failedFeeds,omitempty"`
 }
 
 type service struct {
@@ -153,6 +154,7 @@ func (s *service) snapshot() state {
 	current.Items = append([]NewsItem(nil), s.state.Items...)
 	current.FailedFeeds = append([]feedError(nil), s.state.FailedFeeds...)
 	current.Digests = cloneDigests(s.state.Digests)
+	current.DigestRetries = cloneDigestRetries(s.state.DigestRetries)
 	return current
 }
 
@@ -222,6 +224,7 @@ func (s *service) refreshLocked(ctx context.Context) error {
 	next := previous
 	next.Items = append([]NewsItem(nil), previous.Items...)
 	next.Digests = cloneDigests(previous.Digests)
+	next.DigestRetries = cloneDigestRetries(previous.DigestRetries)
 	next.LastAttemptAt = &attempt
 	next.FailedFeeds = failures
 	if len(incoming) > 0 {
@@ -390,6 +393,13 @@ func loadState(path string) (state, error) {
 		validDigests = append(validDigests, digest)
 	}
 	loaded.Digests = pruneDigests(validDigests, digestMaxDigests)
+	loaded.DigestRetries = sanitizeDigestRetries(loaded.DigestRetries)
+	loaded.DigestFailures = 0
+	if len(loaded.DigestRetries) > 0 {
+		recalcDigestFailures(&loaded)
+	} else {
+		loaded.LastDigestError = ""
+	}
 	return loaded, nil
 }
 
