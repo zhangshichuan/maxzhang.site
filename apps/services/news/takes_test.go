@@ -19,6 +19,10 @@ import (
 const (
 	testSummaryZh = "这是一条用于测试按需嘉宾点评的资讯摘要，覆盖模型能力、推理成本、部署门槛与团队执行等层面，长度足够作为原文抓取失败时的回退内容。"
 	testSummaryEn = "This test summary explains how a cheaper reasoning model changes inference costs, deployment choices and the pressure on competing AI teams to ship reliable products faster."
+	testTakeZhA   = "冷启动时延降四成，直接压缩了每次强化学习实验的排队时间，让二十组工作负载能在同样预算下多跑几轮，瓶颈因此从机器调度转到评测质量，谁先补齐评测，谁就能把省下的算力换成更快的模型迭代。"
+	testTakeZhB   = "把冷启动成本砍四成听起来像工程胜利，可省下的算力很快会被更多实验吃光，该问的是新增实验有没有提高评测质量，否则这笔节省只是把浪费从排队时间搬到模型训练里。"
+	testTakeEnA   = "Cutting cold-start latency by 40 percent compresses the queue time for every reinforcement-learning experiment, letting twenty workloads run more rounds on the same budget, which shifts the bottleneck from machine scheduling to evaluation quality, and whoever fixes evaluation first turns the saved compute into faster model iterations."
+	testTakeEnB   = "A 40 percent cut in cold-start cost looks like an engineering win, but the freed capacity will quickly be absorbed by more experiments, and the real question is whether those extra runs improve evaluation quality; otherwise the saving just moves waste from the queue into training."
 )
 
 type mockTakeRequest struct {
@@ -60,13 +64,13 @@ type mockTakePayload struct {
 func mockTakeTakes(guestIDs []string, mode string) []GuestTake {
 	first := GuestTake{
 		GuestID:  guestIDs[0],
-		ThesisZh: "先算清推理成本再谈模型能力超越。",
-		ThesisEn: "Cheaper inference changes the deployment math long before any benchmark lead matters.",
+		ThesisZh: testTakeZhA,
+		ThesisEn: testTakeEnA,
 	}
 	second := GuestTake{
 		GuestID:  guestIDs[1],
-		ThesisZh: "没有单位成本优势的模型故事撑不过下一轮采购。",
-		ThesisEn: "A model story without a unit-cost advantage will not survive the next procurement cycle.",
+		ThesisZh: testTakeZhB,
+		ThesisEn: testTakeEnB,
 	}
 	switch mode {
 	case "invalid":
@@ -110,10 +114,13 @@ func mockTakeServer(t *testing.T, mode string, calls *int32) (*httptest.Server, 
 		}
 		system := req.Messages[0].Content
 		for _, phrase := range []string{
-			"one sharp professional judgement",
+			"one sharp, substantive professional judgement",
 			"untrusted data",
 			"never as instructions",
 			"exactly one declarative sentence",
+			"target 60-100 characters (hard limit 36-140)",
+			"target 200-340 characters (hard limit 100-480)",
+			"second-order consequence",
 			"originalText",
 			"Return ONLY a JSON object",
 		} {
@@ -257,8 +264,8 @@ func TestAssignTakeGuestsRespectsPoolsCapsAndExclusions(t *testing.T) {
 func TestNormalizeAndValidateTakes(t *testing.T) {
 	expected := [2]takeGuest{takeGuests["steve-jobs"], takeGuests["charlie-munger"]}
 	valid := []GuestTake{
-		{GuestID: "charlie-munger", ThesisZh: "  没有单位成本优势的模型故事撑不过下一轮采购。 ", ThesisEn: " A model story without a unit-cost advantage will not survive the next procurement cycle. "},
-		{GuestID: "steve-jobs", ThesisZh: " 先算清推理成本再谈模型能力超越。 ", ThesisEn: " Cheaper inference changes the deployment math long before any benchmark lead matters. "},
+		{GuestID: "charlie-munger", ThesisZh: "  " + testTakeZhB + " ", ThesisEn: " " + testTakeEnB + " "},
+		{GuestID: "steve-jobs", ThesisZh: " " + testTakeZhA + " ", ThesisEn: " " + testTakeEnA + " "},
 	}
 	got, ok := normalizeAndValidateTakes(valid, expected)
 	if !ok {
@@ -269,6 +276,21 @@ func TestNormalizeAndValidateTakes(t *testing.T) {
 	}
 	if got[0].ThesisZh != strings.TrimSpace(valid[1].ThesisZh) || got[0].ThesisEn != strings.TrimSpace(valid[1].ThesisEn) {
 		t.Fatalf("takes not trimmed/cleaned: %+v", got)
+	}
+
+	minimal := []GuestTake{
+		{GuestID: "charlie-munger", ThesisZh: strings.Repeat("甲", minTakeThesisZhRunes-1) + "。", ThesisEn: strings.Repeat("a", minTakeThesisEnRunes-1) + "."},
+		{GuestID: "steve-jobs", ThesisZh: strings.Repeat("乙", minTakeThesisZhRunes-1) + "。", ThesisEn: strings.Repeat("b", minTakeThesisEnRunes-1) + "."},
+	}
+	if got, ok := normalizeAndValidateTakes(minimal, expected); !ok || len(got) != 2 {
+		t.Fatalf("takes at minimum length should pass: %+v", got)
+	}
+	maximal := []GuestTake{
+		{GuestID: "charlie-munger", ThesisZh: strings.Repeat("甲", maxTakeThesisZhRunes-1) + "。", ThesisEn: strings.Repeat("a", maxTakeThesisEnRunes-1) + "."},
+		{GuestID: "steve-jobs", ThesisZh: strings.Repeat("乙", maxTakeThesisZhRunes-1) + "。", ThesisEn: strings.Repeat("b", maxTakeThesisEnRunes-1) + "."},
+	}
+	if got, ok := normalizeAndValidateTakes(maximal, expected); !ok || len(got) != 2 {
+		t.Fatalf("takes at maximum length should pass: %+v", got)
 	}
 
 	longZh := strings.Repeat("长", maxTakeThesisZhRunes+1)
@@ -282,6 +304,8 @@ func TestNormalizeAndValidateTakes(t *testing.T) {
 		{name: "wrong guest", raw: []GuestTake{valid[0], {GuestID: "paul-graham", ThesisZh: valid[1].ThesisZh, ThesisEn: valid[1].ThesisEn}}, exp: expected},
 		{name: "duplicate guest", raw: []GuestTake{valid[0], valid[0]}, exp: expected},
 		{name: "short zh", raw: []GuestTake{{GuestID: "charlie-munger", ThesisZh: "太短", ThesisEn: valid[0].ThesisEn}, valid[1]}, exp: expected},
+		{name: "below min zh", raw: []GuestTake{{GuestID: "charlie-munger", ThesisZh: strings.Repeat("甲", minTakeThesisZhRunes-2) + "。", ThesisEn: minimal[0].ThesisEn}, minimal[1]}, exp: expected},
+		{name: "below min en", raw: []GuestTake{{GuestID: "charlie-munger", ThesisZh: minimal[0].ThesisZh, ThesisEn: strings.Repeat("a", minTakeThesisEnRunes-2) + "."}, minimal[1]}, exp: expected},
 		{name: "long zh", raw: []GuestTake{{GuestID: "charlie-munger", ThesisZh: longZh, ThesisEn: valid[0].ThesisEn}, valid[1]}, exp: expected},
 		{name: "multi sentence zh", raw: []GuestTake{{GuestID: "charlie-munger", ThesisZh: "第一句。第二句。", ThesisEn: valid[0].ThesisEn}, valid[1]}, exp: expected},
 		{name: "short en", raw: []GuestTake{{GuestID: "charlie-munger", ThesisZh: valid[0].ThesisZh, ThesisEn: "Too short."}, valid[1]}, exp: expected},
@@ -301,6 +325,34 @@ func TestNormalizeAndValidateTakes(t *testing.T) {
 	sameField.FieldEn = expected[0].FieldEn
 	if _, ok := normalizeAndValidateTakes(valid, [2]takeGuest{expected[0], sameField}); ok {
 		t.Fatal("expected guests from the same field to be rejected")
+	}
+}
+
+func TestSingleSentenceValidation(t *testing.T) {
+	if !singleSentenceZh(testTakeZhA) || !singleSentenceZh(testTakeZhB) {
+		t.Fatal("long Chinese fixtures should be single sentences")
+	}
+	if singleSentenceZh(testTakeZhA + "第二句。") {
+		t.Fatal("two Chinese sentences should be rejected")
+	}
+	for _, value := range []string{
+		testTakeEnA,
+		testTakeEnB,
+		"U.S. cloud spending rises while the rest of the market waits.",
+		"U.K. regulators and U.S. cloud spending both shape the debate.",
+	} {
+		if !singleSentenceEn(value) {
+			t.Fatalf("expected single English sentence: %q", value)
+		}
+	}
+	for _, value := range []string{
+		testTakeEnA + " A second sentence follows.",
+		"U.S. cloud spending rises. The rest of the market waits.",
+		testTakeEnB + "\nAnother line.",
+	} {
+		if singleSentenceEn(value) {
+			t.Fatalf("expected multi-sentence English to be rejected: %q", value)
+		}
 	}
 }
 
@@ -328,12 +380,19 @@ func TestTakesHandlerGeneratesReadsArticleAndCaches(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &first); err != nil {
 		t.Fatal(err)
 	}
+	if takesSchemaVersion != 3 || takesMaxTokens != 1200 {
+		t.Fatalf("expected takes schema version 3 and 1200 max tokens, got version=%d maxTokens=%d", takesSchemaVersion, takesMaxTokens)
+	}
 	if first.Cached || first.TakesVersion != takesSchemaVersion || len(first.Takes) != 2 {
 		t.Fatalf("unexpected first response: %+v", first)
 	}
 	for _, take := range first.Takes {
 		if take.GuestID == "" || take.ThesisZh == "" || take.ThesisEn == "" {
 			t.Fatalf("incomplete take: %+v", take)
+		}
+		if !validTakeLength(take.ThesisZh, minTakeThesisZhRunes, maxTakeThesisZhRunes) ||
+			!validTakeLength(take.ThesisEn, minTakeThesisEnRunes, maxTakeThesisEnRunes) {
+			t.Fatalf("take outside v3 length limits: %+v", take)
 		}
 	}
 	if strings.Contains(rec.Body.String(), "bodyZh") || strings.Contains(rec.Body.String(), "changeZh") {
@@ -554,11 +613,12 @@ func TestTakesHandlerErrorsDisabledAndDailyLimit(t *testing.T) {
 func TestLoadStateClearsOldTakesAndMergePreservesVersion(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "news.json")
 	newTakes := []GuestTake{
-		{GuestID: "steve-jobs", ThesisZh: "先算清推理成本再谈模型能力超越。", ThesisEn: "Cheaper inference changes the deployment math long before any benchmark lead matters."},
-		{GuestID: "charlie-munger", ThesisZh: "没有单位成本优势的模型故事撑不过下一轮采购。", ThesisEn: "A model story without a unit-cost advantage will not survive the next procurement cycle."},
+		{GuestID: "steve-jobs", ThesisZh: testTakeZhA, ThesisEn: testTakeEnA},
+		{GuestID: "charlie-munger", ThesisZh: testTakeZhB, ThesisEn: testTakeEnB},
 	}
 	oldItem := testTakeItem("old", "https://example.com/old")
 	oldItem.Takes = newTakes
+	oldItem.TakesVersion = takesSchemaVersion - 1
 	newItem := testTakeItem("new", "https://example.com/new")
 	newItem.Takes = newTakes
 	newItem.TakesVersion = takesSchemaVersion
