@@ -107,7 +107,36 @@ func mockTakeServer(t *testing.T, mode string, calls *int32) (*httptest.Server, 
 			http.Error(w, "unexpected request", http.StatusBadRequest)
 			return
 		}
-		if len(req.Messages) != 2 || req.Messages[0].Role != "system" || req.Messages[1].Role != "user" {
+		requestAttempt := attempt
+		if mode == "invalid" {
+			requestAttempt = (attempt-1)%int32(takesMaxAttempts) + 1
+		}
+		wantValidationRetry := (mode == "fix-on-retry" || mode == "invalid") && requestAttempt > 1
+		wantTransportRetry := (mode == "fail" || mode == "fail-once") && requestAttempt > 1
+		if wantValidationRetry {
+			if len(req.Messages) != 4 ||
+				req.Messages[0].Role != "system" || req.Messages[1].Role != "user" ||
+				req.Messages[2].Role != "assistant" || req.Messages[3].Role != "user" {
+				http.Error(w, "expected corrective retry messages", http.StatusBadRequest)
+				return
+			}
+			if !strings.Contains(req.Messages[2].Content, "第一句。第二句。") {
+				http.Error(w, "assistant message must carry the previous JSON", http.StatusBadRequest)
+				return
+			}
+			for _, phrase := range []string{
+				"previous JSON failed validation",
+				"characters, must be 200-300",
+				"200-300 characters",
+				"400-1100 characters",
+				"keeping the same two guestId values",
+			} {
+				if !strings.Contains(req.Messages[3].Content, phrase) {
+					http.Error(w, "missing corrective feedback: "+phrase, http.StatusBadRequest)
+					return
+				}
+			}
+		} else if len(req.Messages) != 2 || req.Messages[0].Role != "system" || req.Messages[1].Role != "user" {
 			http.Error(w, "bad messages", http.StatusBadRequest)
 			return
 		}
@@ -143,20 +172,14 @@ func mockTakeServer(t *testing.T, mode string, calls *int32) (*httptest.Server, 
 				return
 			}
 		}
-		if mode == "fix-on-retry" {
-			hasFeedback := strings.Contains(system, "previous JSON failed validation")
-			if attempt == 1 && hasFeedback {
-				http.Error(w, "unexpected feedback on first attempt", http.StatusBadRequest)
+		if wantTransportRetry {
+			if !strings.Contains(system, "previous model call failed") {
+				http.Error(w, "missing transport retry feedback", http.StatusBadRequest)
 				return
 			}
-			if attempt > 1 && !hasFeedback {
-				http.Error(w, "missing retry feedback", http.StatusBadRequest)
-				return
-			}
-			if attempt > 1 && !strings.Contains(system, "characters, must be 200-300") {
-				http.Error(w, "missing length feedback", http.StatusBadRequest)
-				return
-			}
+		} else if strings.Contains(system, "previous model call failed") || strings.Contains(system, "previous JSON failed validation") {
+			http.Error(w, "unexpected retry feedback", http.StatusBadRequest)
+			return
 		}
 		if strings.Contains(req.Messages[1].Content, "summaryZh") || strings.Contains(req.Messages[1].Content, "summaryEn") {
 			http.Error(w, "summary fields must not be sent", http.StatusBadRequest)
@@ -190,7 +213,7 @@ func mockTakeServer(t *testing.T, mode string, calls *int32) (*httptest.Server, 
 		responseMode := mode
 		if mode == "fix-on-retry" {
 			responseMode = "invalid"
-			if attempt > 1 {
+			if requestAttempt > 1 {
 				responseMode = "ok"
 			}
 		}

@@ -75,8 +75,9 @@ export async function getHomeNews(locale: NewsLocale = 'en'): Promise<NewsFeed> 
  * 按需请资讯服务读原文并生成两位嘉宾的点评。
  *
  * 生成需要抓取原文并调用模型，耗时明显长于列表请求；这里给足超时并限制响应体上限。
- * 原文不可用单独标记为 failure=article，其他失败标记为 failed；任何失败都不抛错，
- * 由界面保留按钮并提示对应重试文案。
+ * 原文不可用单独标记为 failure=article，其他失败标记为 failed，并把上游的安全失败状态
+ * （daily_limit、takes_disabled、not_found 或 502 的 reason）透传为诊断字段；任何失败
+ * 都不抛错，由界面保留按钮并提示对应重试文案。
  */
 export async function requestNewsTakes(id: string, locale: NewsLocale = 'en'): Promise<NewsTakesResult> {
   const itemId = id.trim()
@@ -94,26 +95,31 @@ export async function requestNewsTakes(id: string, locale: NewsLocale = 'en'): P
     })
     if (!response.ok) {
       const text = await readLimitedText(response, 4096)
-      let articleUnavailable = false
-      let failureReason: string | undefined
+      let error = ''
+      let upstreamReason: string | undefined
       if (text !== null) {
         try {
           const payload: unknown = JSON.parse(text)
           if (typeof payload === 'object' && payload !== null && !Array.isArray(payload)) {
             const record = payload as { error?: unknown; reason?: unknown }
-            articleUnavailable = record.error === 'article unavailable'
-            if (!articleUnavailable && record.error === 'takes failed' && typeof record.reason === 'string') {
-              failureReason = record.reason.slice(0, 1200)
-            }
+            if (typeof record.error === 'string') error = record.error
+            if (typeof record.reason === 'string') upstreamReason = record.reason
           }
         } catch {
-          articleUnavailable = false
+          error = ''
         }
       }
-      return emptyNewsTakesResult(
-        articleUnavailable ? 'article' : 'failed',
-        articleUnavailable ? undefined : failureReason,
-      )
+      if (error === 'article unavailable') return emptyNewsTakesResult('article')
+      let failureReason: string | undefined
+      if (error === 'daily limit reached') failureReason = 'daily_limit'
+      else if (error === 'takes disabled') failureReason = 'takes_disabled'
+      else if (error === 'not found') failureReason = 'not_found'
+      else if (error === 'takes failed' && upstreamReason !== undefined) {
+        failureReason = upstreamReason.slice(0, 1200)
+      } else if (response.status === 429) failureReason = 'daily_limit'
+      else if (response.status === 503) failureReason = 'takes_disabled'
+      else if (response.status === 404) failureReason = 'not_found'
+      return emptyNewsTakesResult('failed', failureReason)
     }
     const text = await readLimitedText(response, NEWS_TAKES_MAX_BYTES)
     if (text === null) return emptyNewsTakesResult('failed')

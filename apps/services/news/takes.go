@@ -515,7 +515,7 @@ Style rules: first person when natural; keep each guest's bias and tone from the
 Return ONLY a JSON object with this exact shape and no commentary, markdown, or code fences:
 {"takes":[{"guestId":"...","thesisZh":"...","thesisEn":"..."},{"guestId":"...","thesisZh":"...","thesisEn":"..."}]}`
 
-const takesRetryFeedback = `The previous JSON failed validation. Return the corrected JSON object only: exactly two takes matching the two guestId values, each with thesisZh as one cohesive paragraph of 2-3 sentences inside 200-300 characters (target 230-280) and thesisEn as one cohesive paragraph of 2-3 sentences inside 400-1100 characters (target 700-850), no line breaks, no markdown, all facts grounded in originalText.`
+const takesRetryFeedback = `The previous model call failed. Return the JSON object only: exactly two takes matching the two guestId values, each with thesisZh as one cohesive paragraph of 2-3 sentences inside 200-300 characters (target 230-280) and thesisEn as one cohesive paragraph of 2-3 sentences inside 400-1100 characters (target 700-850), no line breaks, no markdown, all facts grounded in originalText.`
 
 func takeValidationIssues(rawTakes []GuestTake, expected [2]takeGuest) string {
 	byID := make(map[string]GuestTake, len(rawTakes))
@@ -570,7 +570,7 @@ func takeValidationIssues(rawTakes []GuestTake, expected [2]takeGuest) string {
 
 func buildTakeRetryFeedback(rawTakes []GuestTake, expected [2]takeGuest) string {
 	return fmt.Sprintf(
-		"The previous JSON failed validation: %s. Return the corrected JSON object only with exactly two takes for %s and %s, each thesisZh 200-300 characters (target 230-280) and thesisEn 400-1100 characters (target 700-850), one cohesive paragraph of 2-3 sentences with no line breaks, all facts grounded in originalText.",
+		"The previous JSON failed validation: %s. Return the corrected JSON object only, keeping the same two guestId values (%s and %s). Each thesisZh must be one cohesive paragraph of 2-3 sentences in Simplified Chinese inside 200-300 characters (target 230-280), and each thesisEn must be one cohesive paragraph of 2-3 sentences in English inside 400-1100 characters (target 700-850). If a take is too short, add concrete mechanisms, numbers, or consequences from originalText instead of filler; if it is too long, cut repetition and keep the strongest facts. No line breaks, no markdown, and every fact must come from originalText.",
 		takeValidationIssues(rawTakes, expected),
 		expected[0].ID,
 		expected[1].ID,
@@ -604,7 +604,12 @@ type takeResponse struct {
 	Takes []GuestTake `json:"takes"`
 }
 
-func (s *service) callTakeWriter(ctx context.Context, item NewsItem, guests [2]takeGuest, articleText, feedback string) ([]GuestTake, takeUsage, error) {
+type takeRetry struct {
+	previousRaw string
+	feedback    string
+}
+
+func (s *service) callTakeWriter(ctx context.Context, item NewsItem, guests [2]takeGuest, articleText string, retry takeRetry) ([]GuestTake, string, takeUsage, error) {
 	requestGuests := make([]takesRequestGuest, 0, len(guests))
 	for _, guest := range guests {
 		requestGuests = append(requestGuests, takesRequestGuest{
@@ -626,18 +631,29 @@ func (s *service) callTakeWriter(ctx context.Context, item NewsItem, guests [2]t
 	}
 	userContent, err := json.Marshal(map[string]any{"item": payloadItem})
 	if err != nil {
-		return nil, takeUsage{}, err
+		return nil, "", takeUsage{}, err
 	}
-	systemPrompt := takesSystemPrompt
-	if strings.TrimSpace(feedback) != "" {
-		systemPrompt += "\n\n" + feedback
-	}
-	payload := map[string]any{
-		"model": s.cfg.DeepSeekModel,
-		"messages": []map[string]string{
+	messages := make([]map[string]string, 0, 4)
+	if strings.TrimSpace(retry.previousRaw) != "" && strings.TrimSpace(retry.feedback) != "" {
+		messages = []map[string]string{
+			{"role": "system", "content": takesSystemPrompt},
+			{"role": "user", "content": string(userContent)},
+			{"role": "assistant", "content": retry.previousRaw},
+			{"role": "user", "content": retry.feedback},
+		}
+	} else {
+		systemPrompt := takesSystemPrompt
+		if strings.TrimSpace(retry.feedback) != "" {
+			systemPrompt += "\n\n" + retry.feedback
+		}
+		messages = []map[string]string{
 			{"role": "system", "content": systemPrompt},
 			{"role": "user", "content": string(userContent)},
-		},
+		}
+	}
+	payload := map[string]any{
+		"model":       s.cfg.DeepSeekModel,
+		"messages":    messages,
 		"stream":      false,
 		"temperature": 0.65,
 		"max_tokens":  takesMaxTokens,
@@ -648,11 +664,11 @@ func (s *service) callTakeWriter(ctx context.Context, item NewsItem, guests [2]t
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return nil, takeUsage{}, err
+		return nil, "", takeUsage{}, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.DeepSeekBaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return nil, takeUsage{}, err
+		return nil, "", takeUsage{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+s.cfg.DeepSeekAPIKey)
 	req.Header.Set("Content-Type", "application/json")
@@ -660,18 +676,18 @@ func (s *service) callTakeWriter(ctx context.Context, item NewsItem, guests [2]t
 	client := newHTTPClient(s.cfg.TakesTimeout)
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, takeUsage{}, fmt.Errorf("takes request failed: %w", err)
+		return nil, "", takeUsage{}, fmt.Errorf("takes request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, takesMaxResponseBytes+1))
 	if err != nil {
-		return nil, takeUsage{}, fmt.Errorf("takes read failed: %w", err)
+		return nil, "", takeUsage{}, fmt.Errorf("takes read failed: %w", err)
 	}
 	if len(respBody) > takesMaxResponseBytes {
-		return nil, takeUsage{}, errors.New("takes response too large")
+		return nil, "", takeUsage{}, errors.New("takes response too large")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, takeUsage{}, fmt.Errorf("takes api http %d: %s", resp.StatusCode, extractAPIError(respBody))
+		return nil, "", takeUsage{}, fmt.Errorf("takes api http %d: %s", resp.StatusCode, extractAPIError(respBody))
 	}
 
 	var completion struct {
@@ -683,18 +699,18 @@ func (s *service) callTakeWriter(ctx context.Context, item NewsItem, guests [2]t
 		Usage takeUsage `json:"usage"`
 	}
 	if err := json.Unmarshal(respBody, &completion); err != nil {
-		return nil, takeUsage{}, fmt.Errorf("takes api response invalid: %w", err)
+		return nil, "", takeUsage{}, fmt.Errorf("takes api response invalid: %w", err)
 	}
 	usage := completion.Usage
 	if len(completion.Choices) == 0 {
-		return nil, usage, errors.New("takes api returned no choices")
+		return nil, "", usage, errors.New("takes api returned no choices")
 	}
 	content := stripJSONFence(completion.Choices[0].Message.Content)
 	var parsed takeResponse
 	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
-		return nil, usage, fmt.Errorf("takes json invalid: %w", err)
+		return nil, "", usage, fmt.Errorf("takes json invalid: %w", err)
 	}
-	return parsed.Takes, usage, nil
+	return parsed.Takes, content, usage, nil
 }
 
 // generateTakesForItem 按需抓取并读取原文后生成两位嘉宾的点评；已有当前版本缓存直接返回。
@@ -764,12 +780,12 @@ func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestT
 	var (
 		normalized     []GuestTake
 		tokens         takeUsage
-		feedback       string
+		retry          takeRetry
 		attemptReasons []string
 	)
 	expected := [2]takeGuest{first, second}
 	for attempt := 1; attempt <= takesMaxAttempts; attempt++ {
-		rawTakes, attemptTokens, callErr := s.callTakeWriter(ctx, item, expected, articleText, feedback)
+		rawTakes, rawContent, attemptTokens, callErr := s.callTakeWriter(ctx, item, expected, articleText, retry)
 		tokens.PromptTokens += attemptTokens.PromptTokens
 		tokens.CompletionTokens += attemptTokens.CompletionTokens
 		if callErr != nil {
@@ -786,7 +802,7 @@ func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestT
 			if ctx.Err() != nil {
 				break
 			}
-			feedback = takesRetryFeedback
+			retry = takeRetry{feedback: takesRetryFeedback}
 			continue
 		}
 		candidate, valid := normalizeAndValidateTakes(rawTakes, expected)
@@ -802,7 +818,10 @@ func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestT
 			attemptTokens.CompletionTokens,
 		)
 		attemptReasons = append(attemptReasons, fmt.Sprintf("attempt %d: %s", attempt, takeValidationIssues(rawTakes, expected)))
-		feedback = buildTakeRetryFeedback(rawTakes, expected)
+		retry = takeRetry{
+			previousRaw: rawContent,
+			feedback:    buildTakeRetryFeedback(rawTakes, expected),
+		}
 	}
 
 	nextState.TakesPromptTokens += int64(tokens.PromptTokens)

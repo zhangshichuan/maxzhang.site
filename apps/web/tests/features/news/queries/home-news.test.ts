@@ -189,7 +189,7 @@ describe('首页资讯查询', () => {
     expect(fetchMock).not.toHaveBeenCalled()
 
     fetchMock.mockResolvedValue(new Response('busy', { status: 429 }))
-    expect(await requestNewsTakes('item-1')).toEqual(failed)
+    expect(await requestNewsTakes('item-1')).toEqual({ ...failed, reason: 'daily_limit' })
 
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: 'article unavailable' }), { status: 502 }))
     expect(await requestNewsTakes('item-1')).toEqual(articleFailed)
@@ -260,6 +260,29 @@ describe('首页资讯查询', () => {
     expect(await requestNewsTakes('item-1')).toEqual(failed)
 
     fetchMock.mockRejectedValue(new DOMException('The operation was aborted', 'AbortError'))
+    expect(await requestNewsTakes('item-1')).toEqual(failed)
+  })
+
+  it('点评接口透传安全失败状态用于诊断', async () => {
+    const { requestNewsTakes } = await import('@/src/features/news/queries/home-news.server')
+    const failed = { takes: [], failure: 'failed' }
+
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: 'daily limit reached' }), { status: 429 }))
+    expect(await requestNewsTakes('item-1')).toEqual({ ...failed, reason: 'daily_limit' })
+
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: 'takes disabled' }), { status: 503 }))
+    expect(await requestNewsTakes('item-1')).toEqual({ ...failed, reason: 'takes_disabled' })
+
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: 'not found' }), { status: 404 }))
+    expect(await requestNewsTakes('item-1')).toEqual({ ...failed, reason: 'not_found' })
+
+    fetchMock.mockResolvedValue(new Response('<html>bad gateway</html>', { status: 502 }))
+    expect(await requestNewsTakes('item-1')).toEqual(failed)
+
+    fetchMock.mockResolvedValue(new Response('unavailable', { status: 503 }))
+    expect(await requestNewsTakes('item-1')).toEqual({ ...failed, reason: 'takes_disabled' })
+
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: 'invalid id' }), { status: 400 }))
     expect(await requestNewsTakes('item-1')).toEqual(failed)
   })
 })

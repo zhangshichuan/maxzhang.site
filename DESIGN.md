@@ -618,16 +618,21 @@ separate visual systems.
    the extracted `originalText`, titles for subject context, and two guests from
    distinct fields; summaries are not sent. Each guest writes one compact
    paragraph of 2–3 sentences from the article facts that names the mechanism,
-   number, incentive, or trade-off and its consequence. If a model call fails
-   or its output fails validation (missing or duplicate guest ids, out-of-range
-   lengths, or identical takes), the service retries up to twice and feeds the
-   observed problem back into the prompt; token totals accumulate every call,
-   while the daily attempt count increments once per reader request. Each item
+   number, incentive, or trade-off and its consequence. If a model call fails,
+   the service retries up to twice with the retry instruction appended to the
+   system prompt; if the output fails validation (missing or duplicate guest
+   ids, out-of-range lengths, or identical takes), it sends the previous JSON
+   back as an assistant message followed by a user message naming the observed
+   problems and the target lengths. Token totals accumulate every call, while
+   the daily attempt count increments once per reader request. Each item
    stores at most one cached pair with `takesVersion: 4`; older or out-of-range
    cached takes are ignored and regenerated. Other failures return a generic
    HTTP 502 with an optional safe `reason` diagnostic (per-attempt character
    counts or model-error codes, never article text or echoed model guest ids);
-   the interface keeps its generic error copy. A configurable daily limit
+   the web layer passes that `reason` through (capped at 1200 characters) and
+   maps 429, 503, and 404 to `daily_limit`, `takes_disabled`, and `not_found`
+   for diagnosis, while the interface keeps its generic error copy. A
+   configurable daily limit
    (default 30 items) bounds cost, and each generation logs prompt and
    completion tokens. The API request timeout is 85s (15s fetch + 60s model +
    10s margin) and the web server function waits 90s; nginx allows up to 120s
