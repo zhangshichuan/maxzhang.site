@@ -92,7 +92,7 @@ those rules and adds rules specific to the brief; see Section 6.
   questions.
 - **Lead** (`leadZh`, `leadEn`): 1–2 paragraphs. Open with the day's most
   consequential development or thread and give the day's overall picture.
-- **Sections** (`sections`): 1–6 thematic groups (normally 2–5 on busy days).
+- **Sections** (`sections`): 1–8 thematic groups (normally 3–6 on busy days).
   Each section has paired `headingZh` and `headingEn`, plus 1–4 paragraphs in
   each language.
   - A heading is a short noun phrase or topic label: Chinese 2–18 characters,

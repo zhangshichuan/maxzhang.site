@@ -170,7 +170,7 @@ function normalizeDigestSections(value: unknown, locale: NewsLocale): NewsDigest
   if (!Array.isArray(value)) return []
   const sections: NewsDigestSection[] = []
   for (const raw of value) {
-    if (sections.length >= 6) break
+    if (sections.length >= 8) break
     if (!isRecord(raw)) continue
     const heading = clip(cleanString(locale === 'zh' ? raw.headingZh : raw.headingEn), 80)
     const paragraphs = cleanParagraphList(locale === 'zh' ? raw.paragraphsZh : raw.paragraphsEn, 4)
@@ -184,7 +184,7 @@ function normalizeDigestSections(value: unknown, locale: NewsLocale): NewsDigest
  * 归一化上游 /api/news 响应里的日报列表。
  *
  * 只接受 version 2、合法 CST 日期、导语与主题小节、条目数完整的条目，按日期倒序保留最近 7 篇；
- * 导语最多 2 段、小节 1–6 个、每节段落最多 4 段，数据源链接只保留 http(s) 来源站 origin，
+ * 导语最多 2 段、小节 1–8 个、每节段落最多 4 段，数据源链接只保留 http(s) 来源站 origin，
  * 异常结构一律跳过。
  */
 export function normalizeNewsDigests(value: unknown, locale: NewsLocale = 'en'): NewsDigest[] {

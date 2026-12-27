@@ -990,10 +990,10 @@ func TestDigestValidationAndStyleRejection(t *testing.T) {
 		{"title exclamation", func(c *digestCandidate) { c.TitleZh = "模型降价与机器人落地进展！" }, []string{"titleZh must not contain exclamation marks"}},
 		{"missing lead zh", func(c *digestCandidate) { c.LeadZh = nil }, []string{"leadZh had 0 paragraphs, must be 1-2"}},
 		{"too many lead en", func(c *digestCandidate) { c.LeadEn = append(c.LeadEn, c.LeadEn[0], c.LeadEn[0]) }, []string{"leadEn had 3 paragraphs, must be 1-2"}},
-		{"no sections", func(c *digestCandidate) { c.Sections = nil }, []string{"sections had 0 sections, must be 1-6", "zh coverage missing item indices: 1, 2", "en coverage missing item indices: 1, 2"}},
+		{"no sections", func(c *digestCandidate) { c.Sections = nil }, []string{"sections had 0 sections, must be 1-8", "zh coverage missing item indices: 1, 2", "en coverage missing item indices: 1, 2"}},
 		{"too many sections", func(c *digestCandidate) {
-			c.Sections = append(c.Sections, c.Sections[0], c.Sections[0], c.Sections[0], c.Sections[0], c.Sections[0])
-		}, []string{"sections had 7 sections, must be 1-6"}},
+			c.Sections = append(c.Sections, c.Sections[0], c.Sections[0], c.Sections[0], c.Sections[0], c.Sections[0], c.Sections[0], c.Sections[0])
+		}, []string{"sections had 9 sections, must be 1-8"}},
 		{"too many section paragraphs", func(c *digestCandidate) {
 			c.Sections[0].ParagraphsZh = append(c.Sections[0].ParagraphsZh, c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0])
 		}, []string{"sections[1].paragraphsZh had 5 paragraphs, must be 1-4"}},
