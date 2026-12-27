@@ -593,20 +593,26 @@ func (s *service) handleNews(w http.ResponseWriter, r *http.Request) {
 
 func (s *service) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	current := s.snapshot()
+	retryFailures := make(map[string]int, len(current.DigestRetries))
+	for day, entry := range current.DigestRetries {
+		retryFailures[day] = entry.Failures
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                 true,
-		"items":              len(current.Items),
-		"feeds":              len(s.cfg.Feeds),
-		"lastUpdated":        current.LastSuccessAt,
-		"lastAttemptAt":      current.LastAttemptAt,
-		"translationEnabled": s.translationEnabled(),
-		"untranslatedItems":  countUntranslated(current.Items),
-		"digestEnabled":      s.digestEnabled(),
-		"digests":            len(current.Digests),
-		"latestDigest":       latestDigestDate(current.Digests),
-		"digestFailures":     current.DigestFailures,
-		"lastDigestError":    current.LastDigestError,
+		"ok":                   true,
+		"items":                len(current.Items),
+		"feeds":                len(s.cfg.Feeds),
+		"lastUpdated":          current.LastSuccessAt,
+		"lastAttemptAt":        current.LastAttemptAt,
+		"translationEnabled":   s.translationEnabled(),
+		"untranslatedItems":    countUntranslated(current.Items),
+		"digestEnabled":        s.digestEnabled(),
+		"digests":              len(current.Digests),
+		"latestDigest":         latestDigestDate(current.Digests),
+		"digestFailures":       current.DigestFailures,
+		"lastDigestAttemptDay": current.DigestAttemptDay,
+		"digestRetryFailures":  retryFailures,
+		"lastDigestError":      current.LastDigestError,
 	})
 }
 

@@ -948,9 +948,9 @@ func TestDigestValidationAndStyleRejection(t *testing.T) {
 		{2, digestLengthBounds{Min: 300, Target: 1500, Max: 2400}, digestLengthBounds{Min: 640, Target: 3000, Max: 4500}},
 		{6, digestLengthBounds{Min: 900, Target: 1500, Max: 2400}, digestLengthBounds{Min: 1920, Target: 3240, Max: 6000}},
 		{15, digestLengthBounds{Min: 2250, Target: 3600, Max: 5000}, digestLengthBounds{Min: 4800, Target: 8100, Max: 12500}},
-		{30, digestLengthBounds{Min: 3000, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 10000, Max: 12500}},
-		{45, digestLengthBounds{Min: 3000, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 10000, Max: 12500}},
-		{60, digestLengthBounds{Min: 3000, Target: 4200, Max: 5000}, digestLengthBounds{Min: 6500, Target: 10000, Max: 12500}},
+		{30, digestLengthBounds{Min: 3000, Target: 3600, Max: 5000}, digestLengthBounds{Min: 6500, Target: 8500, Max: 12500}},
+		{45, digestLengthBounds{Min: 3000, Target: 3600, Max: 5000}, digestLengthBounds{Min: 6500, Target: 8500, Max: 12500}},
+		{60, digestLengthBounds{Min: 3000, Target: 3600, Max: 5000}, digestLengthBounds{Min: 6500, Target: 8500, Max: 12500}},
 	}
 	for _, tc := range boundCases {
 		if got := digestBoundsZh(tc.n); got != tc.zh {
@@ -995,8 +995,8 @@ func TestDigestValidationAndStyleRejection(t *testing.T) {
 			c.Sections = append(c.Sections, c.Sections[0], c.Sections[0], c.Sections[0], c.Sections[0], c.Sections[0], c.Sections[0], c.Sections[0])
 		}, []string{"sections had 9 sections, must be 1-8"}},
 		{"too many section paragraphs", func(c *digestCandidate) {
-			c.Sections[0].ParagraphsZh = append(c.Sections[0].ParagraphsZh, c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0])
-		}, []string{"sections[1].paragraphsZh had 5 paragraphs, must be 1-4"}},
+			c.Sections[0].ParagraphsZh = append(c.Sections[0].ParagraphsZh, c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0], c.Sections[0].ParagraphsZh[0])
+		}, []string{"sections[1].paragraphsZh had 7 paragraphs, must be 1-6"}},
 		{"empty paragraph", func(c *digestCandidate) { c.LeadZh[0].Text = "   " }, []string{"leadZh paragraph 1 is empty"}},
 		{"markdown bullet", func(c *digestCandidate) { c.LeadEn[0].Text = "- " + c.LeadEn[0].Text }, []string{"leadEn paragraph 1 must be plain prose without markdown"}},
 		{"code fence", func(c *digestCandidate) { c.LeadEn[0].Text = "```" + c.LeadEn[0].Text }, []string{"leadEn paragraph 1 must be plain prose without markdown"}},
@@ -2019,6 +2019,9 @@ func TestDigestLaterAttemptsRegenerateWithoutPreviousDraft(t *testing.T) {
 	third := validDigestCandidateFor(2)
 	third.LeadZh[0].Text = "又太短。"
 	thirdJSON, _ := json.Marshal(third)
+	fourth := validDigestCandidateFor(2)
+	fourth.LeadEn[0].Text = "Still too short."
+	fourthJSON, _ := json.Marshal(fourth)
 	server, mock := newDigestMock(t, func(call int, req digestMockRequest) (int, string) {
 		switch call {
 		case 1:
@@ -2027,6 +2030,8 @@ func TestDigestLaterAttemptsRegenerateWithoutPreviousDraft(t *testing.T) {
 			return 0, string(secondJSON)
 		case 3:
 			return 0, string(thirdJSON)
+		case 4:
+			return 0, string(fourthJSON)
 		default:
 			return validDigestReplyForRequest(req)
 		}
@@ -2045,7 +2050,7 @@ func TestDigestLaterAttemptsRegenerateWithoutPreviousDraft(t *testing.T) {
 	if got := len(mock.requests[1].Messages); got != 4 {
 		t.Fatalf("second attempt should carry the previous draft, got %d messages", got)
 	}
-	for _, idx := range []int{2, 3} {
+	for _, idx := range []int{2, 3, 4} {
 		later := mock.requests[idx]
 		if len(later.Messages) != 2 {
 			t.Fatalf("attempt %d should regenerate from system and user only, got %d messages", idx+1, len(later.Messages))
@@ -2054,13 +2059,16 @@ func TestDigestLaterAttemptsRegenerateWithoutPreviousDraft(t *testing.T) {
 			t.Fatalf("attempt %d system prompt missing validation feedback: %s", idx+1, later.System)
 		}
 	}
-	for _, want := range []string{"not X but Y", "merge related items", "at most 4 paragraphs"} {
+	for _, want := range []string{"not X but Y", "merge related items", "at most 6 paragraphs"} {
 		if !strings.Contains(mock.requests[2].System, want) {
 			t.Fatalf("third attempt system prompt missing %q: %s", want, mock.requests[2].System)
 		}
 	}
 	if !strings.Contains(mock.requests[3].System, "leadZh paragraph 1 was") {
 		t.Fatalf("fourth attempt system prompt missing third draft feedback: %s", mock.requests[3].System)
+	}
+	if !strings.Contains(mock.requests[4].System, "leadEn paragraph 1 was") {
+		t.Fatalf("fifth attempt system prompt missing fourth draft feedback: %s", mock.requests[4].System)
 	}
 	snap := svc.snapshot()
 	if len(snap.Digests) != 1 || !digestValid(snap.Digests[0]) || snap.DigestFailures != 0 {
