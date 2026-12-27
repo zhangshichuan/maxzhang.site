@@ -55,7 +55,7 @@ For Go services, run `go test ./...`, `go vet ./...`, and `go build ./...` insid
 - **Articles**: 64 MDX articles each in English and Chinese, shared content components, article-specific figures, and on-demand narration.
 - **Collection**: `/taste` presents records, screen works with cast plates, and books, with per-work and per-cast comments.
 - **Comments and moderation**: quoted article annotations trigger AI replies; all comments pass through the asynchronous moderation queue in the chat service.
-- **AI news**: `/news` opens on the day's AI daily brief. The news service fetches models, tools, embodied AI, and industry items, translates them into Chinese and English, and turns every item of each Beijing-time day into one full bilingual report with a lead and thematic sections, following [docs/daily-brief-guide.md](docs/daily-brief-guide.md); it keeps the latest seven days. The homepage still lists the latest five items; `/news` renders only the brief archive.
+- **AI news**: `/news` opens on the day's AI daily brief. The news service fetches models, tools, embodied AI, industry, AI-builder, product/design, and insider sources, grounds each item in its linked article's main text when available (title and summary when fetching fails), translates items into Chinese and English, and turns every item of each Beijing-time day into one full bilingual report with a lead and thematic sections, following [docs/daily-brief-guide.md](docs/daily-brief-guide.md); it keeps the latest seven days and its footer shows only the source credits. The homepage still lists the latest five items; `/news` renders only the brief archive.
 
 ## Contributing Workflow
 

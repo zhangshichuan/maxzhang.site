@@ -179,20 +179,24 @@ html[data-theme='light'] {
 
 ### Scale in use
 
-| Role               | Size                        | Weight    | Tracking   | Notes                                                                                                |
-| ------------------ | --------------------------- | --------- | ---------- | ---------------------------------------------------------------------------------------------------- |
-| Hero H1            | `clamp(42px, 5.45vw, 80px)` | 450 / 340 | `-0.038em` | Two-line uppercase slogan; line 2 mint and 340; line-height 0.97; mobile `clamp(34px, 10.8vw, 54px)` |
-| Hero H1 (zh pages) | same                        | same      | same       | Slogan stays Latin with `lang="en"`; Chinese chrome never shrinks the hero                           |
-| Page H1            | `clamp(42px, 5.4vw, 70px)`  | 470       | `-0.055em` | Detail pages, max 16ch, line-height 1.02; zh `clamp(32px, 4.2vw, 54px)`                              |
-| Compact page H1    | `clamp(26px, 2.6vw, 34px)`  | 470       | `-0.045em` | Notes, News, Collection, About mastheads; zh `clamp(22px, 2.2vw, 28px)`                              |
-| Section title      | `clamp(22px, 2.3vw, 29px)`  | 470       | `-0.035em` | Section header, line-height 1.1                                                                      |
-| Case H3            | `clamp(34px, 3.8vw, 50px)`  | 450       | `-0.055em` | Max 10ch                                                                                             |
-| Metric value       | `clamp(34px, 3.3vw, 50px)`  | 430       | `-0.06em`  | Tabular numerals                                                                                     |
-| Body               | `15.5px`                    | 400       | `-0.012em` | Line-height 1.55                                                                                     |
-| Secondary body     | `12.5–13px`                 | 400       | 0          | Line-height 1.55                                                                                     |
-| Mono label         | `9–10px`                    | 400       | `0.12em`   | Uppercase, JetBrains Mono; zh tracking `0.04em`                                                      |
-| Article prose (zh) | `19px`                      | 400       | `0`        | Line-height 1.8, max 1120px                                                                          |
-| Article prose (en) | `18px`                      | 400       | `0`        | Line-height 1.75, max 1040px                                                                         |
+| Role                       | Size                        | Weight    | Tracking   | Notes                                                                                                               |
+| -------------------------- | --------------------------- | --------- | ---------- | ------------------------------------------------------------------------------------------------------------------- |
+| Hero H1                    | `clamp(42px, 5.7vw, 84px)`  | 450 / 330 | `-0.042em` | Two-line uppercase slogan; line 2 mint and 330; line-height 0.95; mobile `clamp(34px, 10.8vw, 54px)`                |
+| Hero H1 (zh pages)         | same                        | same      | same       | Slogan stays Latin with `lang="en"`; Chinese chrome never shrinks the hero                                          |
+| Homepage section title     | `clamp(24px, 2.5vw, 32px)`  | 480       | `-0.04em`  | Homepage 2.0 `.ni-home .ni-section-head` title; 32px max                                                            |
+| Lead note title            | `clamp(26px, 2.9vw, 38px)`  | 470       | —          | Homepage lead story title; line-height 1.15; zh line-height 1.24, tracking 0; max 30ch (zh 22em)                    |
+| Index-row / dispatch title | `clamp(17px, 1.55vw, 21px)` | 470       | —          | Homepage index rows and numbered dispatch ledger; dispatch `letter-spacing: -0.02em`, zh 0; 17px at 700px and below |
+| Homepage mono count/meta   | `9.5–10px`                  | 400       | `0.12em`   | JetBrains Mono in `--ni-muted-2`; contents-index counts, section counts, and meta rows                              |
+| Page H1                    | `clamp(42px, 5.4vw, 70px)`  | 470       | `-0.055em` | Detail pages, max 16ch, line-height 1.02; zh `clamp(32px, 4.2vw, 54px)`                                             |
+| Compact page H1            | `clamp(26px, 2.6vw, 34px)`  | 470       | `-0.045em` | Notes, News, Collection, About mastheads; zh `clamp(22px, 2.2vw, 28px)`                                             |
+| Section title              | `clamp(22px, 2.3vw, 29px)`  | 470       | `-0.035em` | Section header, line-height 1.1                                                                                     |
+| Case H3                    | `clamp(34px, 3.8vw, 50px)`  | 450       | `-0.055em` | Max 10ch                                                                                                            |
+| Metric value               | `clamp(34px, 3.3vw, 50px)`  | 430       | `-0.06em`  | Tabular numerals                                                                                                    |
+| Body                       | `15.5px`                    | 400       | `-0.012em` | Line-height 1.55                                                                                                    |
+| Secondary body             | `12.5–13px`                 | 400       | 0          | Line-height 1.55                                                                                                    |
+| Mono label                 | `9–10px`                    | 400       | `0.12em`   | Uppercase, JetBrains Mono; zh tracking `0.04em`                                                                     |
+| Article prose (zh)         | `19px`                      | 400       | `0`        | Line-height 1.8, max 1120px                                                                                         |
+| Article prose (en)         | `18px`                      | 400       | `0`        | Line-height 1.75, max 1040px                                                                                        |
 
 - Mono labels are always uppercase in English and keep `0.04em` tracking in
   Chinese.
@@ -303,49 +307,117 @@ status text is shown.
 
 ## 6. Homepage Anatomy (reference implementation)
 
-Homepage renders four numbered blocks inside the shell, then the shared footer:
+**Homepage 2.0** composes `/` and `/zh` as a premium editorial cover inside the
+Night Instrument shell. The homepage wraps its blocks in `<div class="ni-home">`;
+every homepage-only rule is scoped under `.ni-home` so inner pages keep their
+current section headers and lists. The page renders five numbered blocks inside
+the shell, then the shared footer:
 
-1. **Hero** — two-column cover, `minmax(0, 1fr) clamp(280px, 33%, 356px)`,
-   vertically centered, gap `clamp(24px, 3.2vw, 48px)`, padding
-   `clamp(34px, 4.2vw, 56px)` top and `clamp(30px, 3.4vw, 46px)` bottom.
-   - **Left copy column:** two-line uppercase slogan `BUILD HARDER.` (ink,
-     weight 450) and `GLITCH LOUDER.` (mint, weight 340), `lang="en"` in both
-     locales. No kicker, lede, Chinese subline, or secondary buttons.
-   - **Single CTA:** outline mint hairline with a 7% mint wash, mono 11px
-     uppercase, 48px minimum height, `44px` arrow compartment separated by a
-     hairline; hover/focus fills mint with page-colored text, the arrow nudges
-     3px up-right, and a one-shot sheen sweeps across. A hairline extends to the
-     right of the CTA row.
-   - **Right personnel card:** 1px hairline panel, full-bleed full-color portrait
-     in a 4 / 4.85 crop (mobile 4 / 4.15, `object-position: 50% 22%`). A dark
-     top/bottom scrim carries the overlay text: top row `● Based in Chengdu` and
-     `Fig. 01`; bottom caption with `Max Zhang`, role, location in mono white,
-     and a white hairline tag such as `Open to AI PM roles`.
-   - **Pointer-reactive details (fine pointers only):** the page grid lights up
-     inside a 240px mint spotlight following the cursor; a mint/red chromatic
-     echo appears around the title inside a 170px circle; the portrait shifts up
-     to 7px against the pointer and catches a 210px white spotlight inside the
-     photo. All of it resets on pointer leave or window blur.
-   - **Entrance:** slogan lines reveal with a blur + 28px rise (1s), CTA fades
-     and its hairline draws (0.9s), portrait frame reveals (1.05s).
-   - At `700px` and below the grid collapses to one column; the CTA hairline
-     hides; slogan becomes `clamp(34px, 10.8vw, 54px)`.
-2. **Selected notes (`#notes`)** — section header with index `02`, title
-   `Selected notes` (localized), and right link `All notes ↗` to `/posts`.
-   Below is the shared `PostItem` list: index, title, category, date, mint
-   arrow; hover shifts the row 8px and turns the title mint. Section index `01`
-   is reserved for the hero.
-3. **Latest news (`#dispatches`)** — section header with index `03`, local
-   title `Latest dispatches`, and right link `All news ↗` to `/news`. The
-   newest five items reuse the news row grammar (category tag, source, time,
-   external title link with mint arrow, one-line summary). When the news service
-   has no items, this block is omitted entirely instead of showing an error.
-4. **Collection (`#collection`)** — section header with index `04`, title
-   `Collection`, and right link `Browse collection ↗` to `/taste`. Five
-   curated works (mixed album, screen and book) sit in one hairline shelf:
-   evenly sized 4 / 5 mats holding each uncropped cover, with title and one
-   muted meta line underneath. Covers stay full color; hover turns the mat
-   border and title mint.
+1. **Hero cover** — a composed cover with a left copy column, a framed portrait
+   on the right, and a hairline contents index across the bottom.
+   - **Grid:** `minmax(0, 1fr) clamp(280px, 32%, 348px)`, align center, gap
+     `clamp(24px, 3.2vw, 46px)`; padding `clamp(34px, 4.2vw, 56px)` top and `0`
+     bottom.
+   - **Left copy column:** the kicker (reuse `.ni-kicker`: 28px mint rule plus
+     mono 10px muted label) reads `{role} · {location}`; below it the two-line
+     uppercase slogan `BUILD HARDER.` (ink, weight 450) and `GLITCH LOUDER.`
+     (mint, weight 330), `lang="en"` in both locales, at the Homepage 2.0 Hero
+     H1 scale (`clamp(42px, 5.7vw, 84px)`, line-height 0.95, tracking
+     `-0.042em`). The CTA row is unchanged: the outline mint contact button (7%
+     mint wash, mono 11px uppercase, 48px minimum height, 44px arrow
+     compartment) with the hairline extending to its right.
+   - **Right portrait:** `<div class="ni-personnel-wrap">` wraps the animated
+     `.ni-personnel` card. The wrapper carries an offset hairline plaque
+     (`::before`, 1px `--ni-line`, 10px out on top/left and 10px in on
+     right/bottom). The portrait crop is `4 / 5.15` on desktop and `4 / 4.3` on
+     mobile (`object-position: 50% 22%`); caption name 26px desktop and 20px
+     mobile. The existing dark top/bottom scrim, top row (`● Based in Chengdu`,
+     `Fig. 01`), white hairline tag, pointer spotlight, and pointer-reactive
+     details stay.
+   - **Contents index strip:** `<nav class="ni-hero-index"
+     aria-label="{HomePage.hero.indexLabel}">` spans both columns as a third
+     grid row with `margin-top: clamp(26px, 3vw, 38px)`. Three equal cells are
+     bounded by 1px `--ni-line` top and bottom rules with 1px `--ni-line` left
+     dividers. Each cell is an anchor to `#notes`, `#dispatches`, or
+     `#collection` and holds a mint mono index (`02`), a 15px ink title, a
+     right-aligned mono count in `--ni-muted-2`, and a mint `↗`. Cells have
+     `min-height: 62px` and padding `12px 18px` (first cell flush left);
+     hover/focus applies a 6% mint wash and nudges the arrow 3px up-right.
+     Zero-count cells are omitted. At `700px` and below the strip switches to
+     `auto 1fr` columns, hides the count and arrow, wraps the title at 12.5px,
+     and sets `min-height: 54px`.
+2. **Section header system** — every homepage block opens with
+   `.ni-home .ni-section-head`.
+   - A top hairline `--ni-line-2` carries a 5px tick ruler hanging below it
+     (`repeating-linear-gradient(90deg, var(--ni-line) 0 1px, transparent 1px 12px)`,
+     masked to fade out toward the right); the header closes with a 1px
+     `--ni-line` bottom rule and padding `20px 0 18px`.
+   - Order: mint mono index, title in the homepage section-title scale (32px
+     max), the mono count (`{count} 篇/则/件`; EN `entries/items/works`) pushed
+     right with `margin-left: auto`, then the section link (`全部笔记 ↗`) with
+     `margin-left: 0`. At `700px` and below the count stays inline before the
+     link, and the link may wrap to its own line.
+3. **Selected notes (`#notes`) — lead story plus numbered index rows** — header
+   index `02`, local title `Selected notes`, count `{count} 篇`, link
+   `全部笔记 ↗` to `/posts`. Section index `01` is reserved for the hero.
+   - **Lead story (first post):** one `<Link>` block with grid areas
+     `"meta title arrow" "meta summary arrow" "meta more arrow"`, columns
+     `92px minmax(0, 1fr) 26px`, gap `8px 22px`, padding `26px 0 30px`, and a
+     1px `--ni-line` bottom rule. The meta column stacks mono 10px lines (`01`
+     in mint, date, reading time). The title uses the lead-note scale
+     (`clamp(26px, 2.9vw, 38px)`, weight 470, line-height 1.15; zh line-height
+     1.24, tracking 0), max-width 30ch (zh 22em), turning mint on hover. The
+     summary is 15px muted, line-height 1.68, max 64ch, clamped to 3 lines. The
+     read link is mono 10px `阅读全文 ↗` with a 1px bottom hairline, turning
+     mint on hover. The arrow cell holds a top-aligned mint `↗` that nudges 3px
+     up-right on hover. At `760px` and below the grid becomes one content column
+     with the meta row horizontal above the title, the summary clamped to 3
+     lines, and the arrow beside the title.
+   - **Index rows (remaining posts, 02–06):** an `<ol>` of links. Each row uses
+     grid columns `44px minmax(0, 1fr) 16px`, `17px 0` padding, a 1px
+     `--ni-line-2` bottom rule, and no border on the last row. The middle column
+     is a flex row with a baseline-aligned title in the index-row scale
+     (`clamp(17px, 1.55vw, 21px)`, weight 470) and mono meta
+     (`date · reading time`). The title turns mint on hover/focus, and on
+     hover/focus the row shifts 6px right. At `700px` and below the index
+     column is 28px, the middle column stacks title above meta, and the arrow
+     is 14px.
+4. **Latest dispatches (`#dispatches`) — numbered ledger** — header index `03`,
+   local title `Latest dispatches`, count `{count} 则`, link `全部资讯 ↗` to
+   `/news`.
+   - **Ledger rows:** an `<ol>` grid `40px minmax(0, 1fr)` with 16px gap,
+     padding `18px 0 19px`, a 1px `--ni-line-2` bottom rule, and no border on
+     the last row. The left column is the mono index `01`–`05` in
+     `--ni-muted-2`.
+   - **Main column:** a mono 10px meta row holds the existing category tag
+     chip, the source in ink, and the timestamp right-aligned in
+     `--ni-muted-2`; below it the dispatch title link at
+     `clamp(17px, 1.55vw, 21px)` weight 470 with `letter-spacing: -0.02em` (zh
+     `0`) and a mint `↗` at the right that nudges up-right on hover; then a
+     13.5px muted summary clamped to 1 line on desktop and 2 lines at `700px`
+     and below. The title link keeps a 44px touch height on the app shell. At
+     `700px` and below the index column is 26px, the gap 10px, and the title
+     17px. An empty feed still hides the whole block.
+5. **Collection (`#collection`) — labelled plinth shelf** — header index `04`,
+   title `Collection`, count `{count} 件`, link `浏览书影音 ↗` to `/taste`.
+   - **Works:** each work opens with a mono 9px head row holding the index
+     `01`–`05` on the left and the localized kind label from
+     `TasteDetail.kind` on the right. The mat is `aspect-ratio: 4 / 5.35` with
+     12px padding, a 1px `--ni-line` border, a `--ni-panel-2` ground,
+     `overflow: hidden`, and the cover at `object-fit: contain`. Below: the
+     title at 14.5px / weight 500 and a 12px muted meta line. Hover/focus turns
+     the mat border mint, scales the cover 1.035 inside the mat over 0.45s
+     `cubic-bezier(0.22, 0.61, 0.36, 1)`, and turns the title mint.
+   - **Grid:** five columns on desktop, three columns from `701px` to `900px`,
+     and the existing full-bleed scroll-snap row at `700px` and below with a
+     card basis of `min(42vw, 156px)`. Covers and artwork stay full color.
+
+New homepage copy keys live under `HomePage` in `apps/web/messages/zh.json` and
+`apps/web/messages/en.json` with aligned placeholders: `hero.indexLabel`
+(`首页目录` / `Homepage contents`), `sections.notesRead` (`阅读全文` /
+`Read note`), `sections.notesCount` (`{count} 篇` / `{count} entries`),
+`sections.newsCount` (`{count} 则` / `{count} items`), and
+`sections.collectionCount` (`{count} 件` / `{count} works`).
 
 No metrics, case panel, principles, method, writing list, or contact block live
 on the homepage; the contact CTA stays in the hero.
@@ -561,11 +633,11 @@ separate visual systems.
 
 1. Compact page head: kicker `Feed 003 / Daily brief`, H1 `Daily brief` (zh `日报`), and the mono update/status label on the right. The page opens directly on the day's AI brief; there is no item list, category filter, or per-item action.
 2. `NewsBrief` renders directly below: an inset report card (`.ni-brief`) with a `--ni-panel-2` surface, a hairline border, a 2px mint left rule, and 16–20px inset padding. Its header row holds a small mono label `Daily brief` / `每日日报` and, on the right, a compact archive of date buttons (`.ni-brief-dates`, newest first). Each button shows `MM.DD` in 10px mono, carries the full ISO date as its accessible name, uses `aria-pressed`, and sits inside a `role="group"` labelled `Brief dates` / `日报日期`; the newest date is selected by default. Buttons stay quiet (transparent, `--ni-muted`) and turn mint border/background on hover, focus, or selection; they wrap on narrow screens instead of overflowing.
-3. The report body shows a mono meta row with the full date (`YYYY.MM.DD`) and `{count} items summarized` / `汇总 {count} 条资讯`, then the display headline (`.ni-brief-title`, clamp 22–30px, 1.25 line-height), 1–2 lead paragraphs (`.ni-brief-lead`, 15px/1.75, max-width 78ch, ink), and 1–6 thematic sections. Each section (`.ni-brief-section`) starts with a 24px top gap and a hairline top rule, followed by a 15px ink section heading (`.ni-brief-section-title`, weight 500, 1.4 line-height) and 1–4 prose paragraphs (`.ni-brief-p`, 14.5px/1.75, max-width 78ch, ink). The brief is a full daily report covering every item of the day, not a summary card; it has no per-item cards or lists. A hairline-separated footer closes the report. Its source line (`.ni-brief-sources`) starts with `Sources:` / `数据源：` in 10px muted mono and lists each distinct outlet used that day as a quiet link (`name ↗`, `rel="nofollow noopener noreferrer"`, separated by `·`, wrapping on narrow screens, turning mint on hover/focus); outlets without a valid http(s) origin show as plain text. Below it a 10px muted mono note states `AI summary of the day's news items.` / `AI 据当日资讯标题与摘要总结。`. The report contains no interactive elements besides the date buttons and source links.
+3. The report body shows a mono meta row with the full date (`YYYY.MM.DD`) and `{count} items summarized` / `汇总 {count} 条资讯`, then the display headline (`.ni-brief-title`, clamp 22–30px, 1.25 line-height), 1–2 lead paragraphs (`.ni-brief-lead`, 15px/1.75, max-width 78ch, ink), and 1–6 thematic sections. Each section (`.ni-brief-section`) starts with a 24px top gap and a hairline top rule, followed by a 15px ink section heading (`.ni-brief-section-title`, weight 500, 1.4 line-height) and 1–4 prose paragraphs (`.ni-brief-p`, 14.5px/1.75, max-width 78ch, ink). The brief is a full daily report covering every item of the day, not a summary card; it has no per-item cards or lists. A hairline-separated footer closes the report. Its source line (`.ni-brief-sources`) starts with `Sources:` / `数据源：` in 10px muted mono and lists each distinct outlet used that day as a quiet link (`name ↗`, `rel="nofollow noopener noreferrer"`, separated by `·`, wrapping on narrow screens, turning mint on hover/focus); outlets without a valid http(s) origin show as plain text. The report contains no interactive elements besides the date buttons and source links.
 4. Empty and unavailable states replace the report card with a quiet hairline block (`.ni-news-empty`) directly below the page head: when the service is reachable but no brief exists yet, show `The daily brief is still being prepared. Check back shortly.` / `今日日报还在生成，稍后再来看看。`; when the service is unavailable, show `The news service is temporarily unavailable. The next refresh will restore the brief.` / `资讯服务暂时不可用，下次刷新后恢复。`. No placeholder title, fake paragraphs, sources, or item list is shown.
 5. State and routing: `/news` has no filters, hashes, or item list; all switching happens in place through the date buttons, and the newest brief is present in the SSR HTML. Client state only tracks the selected date; it never fetches.
 6. Motion: the brief is static; only date buttons transition border-color, color, and background over 200ms, and source links change color. `prefers-reduced-motion: reduce` leaves all states static. Focus uses the standard 2px mint outline.
-7. Backend contract (`docs/daily-brief-guide.md`): the news service refreshes RSS/Atom feeds every 6 hours in production (`NEWS_REFRESH_HOURS`, default 24 in the process), keeps 30 days / 400 items by default (`NEWS_MAX_ITEMS`), classifies items, and translates them into Chinese and English. An item belongs to the Beijing-time (CST) calendar day of its publication time. Once every item in a day's batch has both translations, the scheduler generates one brief per day for up to the newest seven days that have items, newest first; all items of the day are sent to DeepSeek with 1-based indices and nothing is truncated. The prompt follows `docs/daily-brief-guide.md`: bilingual headline, lead (1–2 paragraphs), and 1–6 thematic sections with paired headings and 1–4 paragraphs per language; model paragraphs are `{text, covers}` objects and every item index must be covered in Chinese and English. Validation rejects missing or unknown indices, wrong structure or paragraph counts, out-of-range lengths scaled with item count, markdown, lists, links, em dashes, emoji, exclamation marks, and banned AI-style patterns; retries send concrete feedback with the previous draft, up to three attempts, and truncated completions are rejected. Generated briefs store `version: 2`, the CST date, titles, lead and sections (Chinese and English separately), item count and ids, generation time, and the distinct outlet sources (`name`, origin URL) derived on the server from the batch items so attribution never depends on model output. A day's brief is replaced when its item set changes, and storage keeps at most the newest seven dates. Failures back off from 15 minutes exponentially to 6 hours per day; without `DEEPSEEK_API_KEY` no brief is generated and the feed keeps working. `GET /api/news` returns `digests` (newest first) alongside `items`; `/healthz` reports digest count, latest date, and the last safe error. Nginx keeps default proxy timeouts because the web layer serves stored briefs and never waits on a model call.
+7. Backend contract (`docs/daily-brief-guide.md`): the news service refreshes an expanded registry of public RSS/Atom feeds (the existing models, tools, embodied AI, and industry sources plus AI builders and engineers, product/design voices, and insider/gossip outlets; general non-AI outlets contribute only AI-topic items) every 6 hours in production (`NEWS_REFRESH_HOURS`, default 24 in the process), with the refresh timeout scaling with feed count; it keeps 30 days / 400 items by default (`NEWS_MAX_ITEMS`), classifies items, and translates them into Chinese and English. Before digest generation it fetches each linked article's public page (public `http(s)` URLs only; private, loopback, and link-local addresses blocked; 512 KiB response cap; 8-second per-article timeout; same-host redirects only), extracts the main text by stripping scripts, styles, nav, header, footer, aside, and forms and preferring `article`/`main` content, treats extracted text under 200 runes as unavailable, and stores a bounded excerpt of at most 1600 runes with an attempted timestamp; fetch failures never block the brief, title plus summary is the fallback, and stored article text is never returned by `/api/news`. An item belongs to the Beijing-time (CST) calendar day of its publication time. Once every item in a day's batch has both translations, the scheduler generates one brief per day for up to the newest seven days that have items, newest first; all items of the day are sent to DeepSeek with 1-based indices and nothing is truncated, each item carrying `content` (the original-language excerpt) truncated to `min(1600, max(500, 24000 / itemCount))` runes and treated as untrusted data. The prompt follows `docs/daily-brief-guide.md`: bilingual headline, lead (1–2 paragraphs), and 1–6 thematic sections with paired headings and 1–4 paragraphs per language; writers prefer `content` for mechanisms, numbers, names, people moves, funding, feuds, and org changes, highlight people/insider chatter as a thematic thread when supported, and never invent facts; model paragraphs are `{text, covers}` objects and every item index must be covered in Chinese and English. Validation rejects missing or unknown indices, wrong structure or paragraph counts, out-of-range lengths scaled with item count (Chinese minimum `max(1000, min(3500, 150n))`, target `max(1500, min(4200, 240n))`, maximum `max(2400, min(5000, 400n))`; English minimum `max(2200, min(6500, 320n))`, target `max(3000, min(7500, 460n))`, maximum `max(4500, min(9000, 850n))`), markdown, lists, links, em dashes, emoji, exclamation marks, and banned AI-style patterns; retries send concrete feedback with the previous draft, up to three attempts, and truncated completions are rejected. Generated briefs store `version: 2`, the CST date, titles, lead and sections (Chinese and English separately), item count and ids, generation time, and the distinct outlet sources (`name`, origin URL) derived on the server from the batch items so attribution never depends on model output; the brief footer keeps only these source credits above its hairline. A day's brief is replaced when its item set changes, and storage keeps at most the newest seven dates. Failures back off from 15 minutes exponentially to 6 hours per day; without `DEEPSEEK_API_KEY` no brief is generated and the feed keeps working. `GET /api/news` returns `digests` (newest first) alongside `items`; `/healthz` reports digest count, latest date, and the last safe error. Nginx keeps default proxy timeouts because the web layer serves stored briefs and never waits on a model call.
 
 ### Collection (`/taste`)
 
@@ -750,6 +822,22 @@ moderation; its stream endpoint, host routing, and persona prompts are removed.
 - Hero pointer details: 72px grid spotlight (240px radius), title chromatic
   echo (170px radius, mint/red 3px text-shadow), portrait ±7px parallax and
   210px white spotlight. No touch, no autoplay; resets on pointer leave/blur.
+- Homepage hero contents index: the `.ni-hero-index` strip fades in with the
+  hero entrance.
+- Homepage scroll-driven reveals (Homepage 2.0): guarded by
+  `@supports (animation-timeline: view())` and
+  `@media (prefers-reduced-motion: no-preference)`, `.ni-home .ni-section-head`,
+  `.ni-home-lead`, `.ni-home-row`, `.ni-home-dispatch`, and `.ni-home-work`
+  animate `opacity 0 → 1` and `translateY(14px → 0)`, linear, with
+  `animation-range: entry 0% entry 24%`. List items 2–6 shift the range by +2%
+  per position for a quiet stagger. No JavaScript, no scroll listeners, no
+  parallax.
+- Homepage hover rules (fine pointers only): index rows shift 6px right on
+  hover/focus; contents-index and dispatch arrows nudge 3px up-right; a
+  dispatch title link and collection work turn their title mint; a collection
+  cover scales 1.035 inside its mat over 0.45s
+  `cubic-bezier(0.22, 0.61, 0.36, 1)`; contents-index cells take a 6% mint wash.
+  Touch/coarse pointers keep the existing no-hover behavior.
 - Bars draw from 0 to their width once on first paint, 500ms, ease-out.
 - No scroll parallax, scroll-jacking, particles, or looping background
   animation. The portrait offset is pointer-reactive only.
@@ -770,7 +858,10 @@ moderation; its stream endpoint, host routing, and persona prompts are removed.
   `prefers-reduced-motion: reduce` keeps them static.
 - Under `prefers-reduced-motion: reduce`, all transforms and reveals are
   disabled, hero spotlight/echo/sheen layers are hidden, taste discs stay
-  hidden and still, and content is fully visible immediately.
+  hidden and still, and content is fully visible immediately. Homepage 2.0
+  scroll-driven reveals are not applied, new hover transforms (row shift,
+  arrow nudge, cover scale) and the hero index fade are disabled, and all
+  homepage content is fully visible.
 - Focus states are always visible: 2px mint outline, 2px offset, square corners.
 
 ### Figure motion
@@ -791,12 +882,21 @@ moderation; its stream endpoint, host routing, and persona prompts are removed.
   the locale switch's size and interaction.
 - Minimum 44px touch targets on the app shell, including top-bar controls,
   bottom tabs, hub chips, brief date buttons, track play buttons, cast viewer
-  controls, and the viewer close button. Small inline targets (section links,
-  the article category and comment links, the contact email, footer links) keep
-  their type size and grow a transparent hit area to 44px; each homepage news
-  title is the only outbound link and holds its own 44px touch height without
-  covering the summary. The audio speed select and every text field use 16px
-  type on touch so iOS never zooms.
+  controls, the viewer close button, and homepage contents-index links. Small
+  inline targets (section links, the article category and comment links, the
+  contact email, footer links) keep their type size and grow a transparent hit
+  area to 44px; each homepage dispatch title is the only outbound link and holds
+  its own 44px touch height without covering the summary. The audio speed select
+  and every text field use 16px type on touch so iOS never zooms.
+- The homepage contents index is a real `<nav>` labelled by
+  `{HomePage.hero.indexLabel}` (`首页目录` / `Homepage contents`) with anchor
+  links to `#notes`, `#dispatches`, and `#collection`. Every cell keeps at
+  least a 44px touch target (`min-height: 62px` desktop, `54px` at `700px` and
+  below), and zero-count cells are omitted from both the strip and the DOM.
+- Under `prefers-reduced-motion: reduce`, homepage scroll-driven reveals are not
+  applied, homepage hover transforms (row shift, arrow nudge, cover scale) and
+  the hero index fade are disabled, and all homepage content is fully visible
+  immediately.
 - Daily brief date buttons are real `<button>` elements with `aria-pressed`
   inside a `role="group"` labelled `Brief dates` / `日报日期`; each carries
   the full ISO date as its accessible name, and the report is an `<article>`
@@ -847,32 +947,34 @@ moderation; its stream endpoint, host routing, and persona prompts are removed.
 
 ## 11. Implementation Map
 
-| Concern                         | File                                                                                            |
-| ------------------------------- | ----------------------------------------------------------------------------------------------- |
-| Tokens, shell, homepage         | `apps/web/src/styles/instrument.css`                                                            |
-| Inner-page primitives           | `apps/web/src/styles/instrument-pages.css`                                                      |
-| Theme boot + toggle             | `apps/web/src/shared/components/night/theme.ts`                                                 |
-| Language boot + choice          | `apps/web/src/shared/components/night/locale.ts`                                                |
-| Rail + top app bar              | `apps/web/src/shared/components/night/night-rail.tsx`                                           |
-| Navigation model + active key   | `apps/web/src/shared/components/night/nav.ts`                                                   |
-| Bottom tab bar                  | `apps/web/src/shared/components/night/night-tabbar.tsx`                                         |
-| Meta row                        | `apps/web/src/shared/components/night/night-meta.tsx`                                           |
-| Shell + footer                  | `apps/web/src/shared/components/night/night-shell.tsx`                                          |
-| App shell CSS                   | `apps/web/src/styles/instrument-pages.css` (App shell section)                                  |
-| PWA manifest + icons            | `apps/web/public/manifest.webmanifest`, `icon-192.png`, `icon-512.png`, `icon-maskable-512.png` |
-| Nav avatar                      | `apps/web/public/media/avatar-nav.jpg`                                                          |
-| Homepage hero                   | `apps/web/src/features/home/components/night-home.tsx`                                          |
-| Homepage selected notes         | `apps/web/src/features/home/components/featured-notes.tsx`                                      |
-| Homepage news/collection/invite | `apps/web/src/features/home/components/`                                                        |
-| Notes index                     | `apps/web/src/features/posts/components/posts-client.tsx`                                       |
-| Article                         | `apps/web/src/features/posts/components/post-page.tsx`                                          |
-| AI news                         | `apps/web/src/features/news/components/news-brief.tsx` + `news-page.tsx`                        |
-| MDX article components          | `apps/web/src/shared/components/mdx/` + `src/styles/mdx.css`                                    |
-| Article figures                 | `apps/web/src/shared/components/mdx/article-figures/` + `article-figures.css`                   |
-| About                           | `apps/web/src/features/about/components/about-page.tsx`                                         |
-| Taste                           | `apps/web/src/features/taste/components/` + `src/styles/instrument-pages.css`                   |
-| Compact page head               | `apps/web/src/styles/instrument-pages.css` + page components                                    |
-| 404                             | `apps/web/src/shared/components/not-found.tsx`                                                  |
+| Concern                       | File                                                                                            |
+| ----------------------------- | ----------------------------------------------------------------------------------------------- |
+| Tokens, shell, homepage       | `apps/web/src/styles/instrument.css`                                                            |
+| Inner-page primitives         | `apps/web/src/styles/instrument-pages.css`                                                      |
+| Theme boot + toggle           | `apps/web/src/shared/components/night/theme.ts`                                                 |
+| Language boot + choice        | `apps/web/src/shared/components/night/locale.ts`                                                |
+| Rail + top app bar            | `apps/web/src/shared/components/night/night-rail.tsx`                                           |
+| Navigation model + active key | `apps/web/src/shared/components/night/nav.ts`                                                   |
+| Bottom tab bar                | `apps/web/src/shared/components/night/night-tabbar.tsx`                                         |
+| Meta row                      | `apps/web/src/shared/components/night/night-meta.tsx`                                           |
+| Shell + footer                | `apps/web/src/shared/components/night/night-shell.tsx`                                          |
+| App shell CSS                 | `apps/web/src/styles/instrument-pages.css` (App shell section)                                  |
+| PWA manifest + icons          | `apps/web/public/manifest.webmanifest`, `icon-192.png`, `icon-512.png`, `icon-maskable-512.png` |
+| Nav avatar                    | `apps/web/public/media/avatar-nav.jpg`                                                          |
+| Homepage hero cover           | `apps/web/src/features/home/components/night-home.tsx`                                          |
+| Homepage selected notes       | `apps/web/src/features/home/components/featured-notes.tsx`                                      |
+| Homepage latest dispatches    | `apps/web/src/features/home/components/home-news.tsx`                                           |
+| Homepage collection shelf     | `apps/web/src/features/home/components/home-collection.tsx`                                     |
+| Homepage 2.0 CSS              | `apps/web/src/styles/instrument.css`                                                            |
+| Notes index                   | `apps/web/src/features/posts/components/posts-client.tsx`                                       |
+| Article                       | `apps/web/src/features/posts/components/post-page.tsx`                                          |
+| AI news                       | `apps/web/src/features/news/components/news-brief.tsx` + `news-page.tsx`                        |
+| MDX article components        | `apps/web/src/shared/components/mdx/` + `src/styles/mdx.css`                                    |
+| Article figures               | `apps/web/src/shared/components/mdx/article-figures/` + `article-figures.css`                   |
+| About                         | `apps/web/src/features/about/components/about-page.tsx`                                         |
+| Taste                         | `apps/web/src/features/taste/components/` + `src/styles/instrument-pages.css`                   |
+| Compact page head             | `apps/web/src/styles/instrument-pages.css` + page components                                    |
+| 404                           | `apps/web/src/shared/components/not-found.tsx`                                                  |
 
 ### Rules for changes
 
