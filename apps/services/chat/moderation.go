@@ -145,6 +145,17 @@ func buildModerationMessages(req moderationRequest) []map[string]string {
 	}
 }
 
+// extractJSONObject 从模型输出里截出第一个 { 到最后一个 } 之间的文本，
+// 兼容模型无视要求包上 Markdown 代码块的情况。
+func extractJSONObject(raw string) (string, bool) {
+	start := strings.Index(raw, "{")
+	end := strings.LastIndex(raw, "}")
+	if start < 0 || end <= start {
+		return "", false
+	}
+	return raw[start : end+1], true
+}
+
 func parseModerationVerdict(raw string) (moderationResponse, error) {
 	payloadText, found := extractJSONObject(raw)
 	if !found {

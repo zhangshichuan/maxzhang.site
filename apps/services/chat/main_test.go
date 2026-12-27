@@ -13,7 +13,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "round-table-test-*")
+	dir, err := os.MkdirTemp("", "comment-service-test-*")
 	if err != nil {
 		panic(err)
 	}
@@ -37,23 +37,31 @@ func TestHealthz(t *testing.T) {
 	}
 }
 
-func TestPersonasLoaded(t *testing.T) {
-	for _, id := range guestOrder {
-		profile, ok := guestProfiles[id]
-		if !ok {
-			t.Fatalf("guest %q is not registered", id)
-		}
-		if profile.NameZh == "" || profile.NameEn == "" || profile.ShortZh == "" || profile.ShortEn == "" {
-			t.Fatalf("guest %q has no name", id)
-		}
-		if profile.FieldZh == "" || profile.FieldEn == "" {
-			t.Fatalf("guest %q has no field", id)
-		}
-		if strings.TrimSpace(profile.Prompt) == "" {
-			t.Fatalf("guest %q has an empty prompt", id)
-		}
-		if !strings.HasPrefix(profile.Prompt, "# ") {
-			t.Fatalf("guest %q prompt should start with a title", id)
+func TestStreamEndpointRemoved(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/chat/stream", strings.NewReader(`{"messages":[]}`))
+	newMux().ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusNotFound)
+	}
+}
+
+func TestMuxKeepsCommentRoutes(t *testing.T) {
+	mux := newMux()
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("healthz status = %d, want %d", recorder.Code, http.StatusOK)
+	}
+	for _, route := range []struct{ method, path string }{
+		{http.MethodPost, "/api/v1/comment/reply"},
+		{http.MethodPost, "/api/v1/comment/moderate"},
+	} {
+		req := httptest.NewRequest(route.method, route.path, strings.NewReader("{"))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code == http.StatusNotFound || rec.Code == http.StatusMethodNotAllowed {
+			t.Fatalf("%s %s not registered: %d", route.method, route.path, rec.Code)
 		}
 	}
 }

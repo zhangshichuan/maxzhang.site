@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -300,4 +301,84 @@ func TestModerationTimeoutReturnsBadGateway(t *testing.T) {
 	if recorder.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want %d; body = %s", recorder.Code, http.StatusBadGateway, recorder.Body.String())
 	}
+}
+
+type upstreamCall struct {
+	stream  bool
+	payload map[string]any
+}
+
+type fakeUpstream struct {
+	mu           sync.Mutex
+	calls        []upstreamCall
+	routerReply  string
+	routerStatus int
+}
+
+func (f *fakeUpstream) start(t *testing.T) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		stream, _ := payload["stream"].(bool)
+
+		f.mu.Lock()
+		f.calls = append(f.calls, upstreamCall{stream: stream, payload: payload})
+		routerReply := f.routerReply
+		routerStatus := f.routerStatus
+		f.mu.Unlock()
+
+		if routerStatus != 0 && routerStatus != http.StatusOK {
+			http.Error(w, "upstream boom", routerStatus)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, completionJSON(routerReply))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func (f *fakeUpstream) snapshot() []upstreamCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]upstreamCall(nil), f.calls...)
+}
+
+func completionJSON(content string) string {
+	payload, _ := json.Marshal(map[string]any{
+		"choices": []any{map[string]any{"message": map[string]string{"content": content}}},
+	})
+	return string(payload)
+}
+
+func systemPrompt(t *testing.T, payload map[string]any) string {
+	t.Helper()
+	messages := messagesOf(t, payload)
+	if len(messages) == 0 {
+		t.Fatal("no messages in payload")
+	}
+	if messages[0]["role"] != "system" {
+		t.Fatalf("first message is not system: %v", messages[0])
+	}
+	return messages[0]["content"]
+}
+
+func messagesOf(t *testing.T, payload map[string]any) []map[string]string {
+	t.Helper()
+	raw, ok := payload["messages"].([]any)
+	if !ok {
+		t.Fatalf("messages = %v", payload["messages"])
+	}
+	out := make([]map[string]string, 0, len(raw))
+	for _, item := range raw {
+		message, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("message = %v", item)
+		}
+		role, _ := message["role"].(string)
+		content, _ := message["content"].(string)
+		out = append(out, map[string]string{"role": role, "content": content})
+	}
+	return out
 }

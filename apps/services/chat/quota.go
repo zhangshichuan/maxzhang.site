@@ -9,11 +9,11 @@ import (
 	"time"
 )
 
-// quotaState 是长桌的全局预算状态，用来兜住整站额度的硬上限。
+// quotaState 是批注回复的全局预算状态，用来兜住整站额度的硬上限。
 //
-// 它按「估算字符数」记账，而不是只数请求：群聊一轮会调用多次模型，
-// 长上下文也比短问题贵得多。估算值在请求开始前预留，结束后按实际
-// 用量结算；即使进程重启，也会从 CHAT_STATE_FILE 恢复当天的累计值。
+// 它按「估算字符数」记账，而不是只数请求：长对话与多轮追问的输入更长，
+// 成本也更高。估算值在请求开始前预留，结束后按实际用量结算；即使进程
+// 重启，也会从 CHAT_STATE_FILE 恢复当天的累计值。
 type quotaState struct {
 	Date       string `json:"date"`
 	SpentChars int64  `json:"spentChars"`

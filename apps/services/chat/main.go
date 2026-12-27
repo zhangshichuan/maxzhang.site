@@ -1,23 +1,12 @@
-// 长桌聊天服务
+// 评论服务
 //
-// 接收 web 端的完整消息历史与宾客名单（{messages, guests}），按顺序让每位
-// 宾客调用 DeepSeek（deepseek-v4-flash，关闭思考模式），把上游 SSE 中的
-// delta.content 翻译成长桌自己的事件流，交给 web 端逐段渲染。
-//
-// 事件格式（每行一条 data: JSON）：
-//
-//	{"type":"guest_start","guest":"steve-jobs"}
-//	{"type":"delta","guest":"steve-jobs","text":"..."}
-//	{"type":"guest_end","guest":"steve-jobs"}
-//	{"type":"done"}
-//	{"type":"error","code":"UPSTREAM_ERROR"}
+// 给网站文章批注提供 AI 回复，并对评论内容做合规审核。两条路由都只调用
+// DeepSeek 的非流式补全（deepseek-v4-flash，关闭思考模式），返回普通 JSON。
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,28 +26,10 @@ const (
 	defaultPort           = "9000"
 	defaultModel          = "deepseek-v4-flash"
 	defaultBaseURL        = "https://api.deepseek.com"
-	defaultTimeout        = 180 * time.Second
 	defaultCommentTimeout = 30 * time.Second
-
-	// 圆桌上下文上限：主持人、每位发言者都会读同一份历史，30k 字符是
-	// 成本和回答质量之间的折中；再长就应该换个话题。
-	maxMessages        = 120
-	maxUserRunes       = 2000
-	maxAssistantRunes  = 4_000
-	maxTotalRunes      = 30_000
-	maxRoundResponders = 2
 
 	defaultDailyBudgetChars = 5_000_000
 	defaultMaxConcurrency   = 6
-	defaultRouterTimeout    = 8 * time.Second
-
-	// 单轮发言与主持人路由的上限：主持人只输出一小段 JSON，每位宾客只说
-	// 1–3 段短话，避免长篇报告拖慢整桌、抬高成本。
-	guestReplyTokens         = 520
-	routerMaxTokens          = 80
-	routerTemperature        = 0.2
-	maxRouterTranscriptRunes = 6000
-	maxRouterMessages        = 10
 
 	// 单条 AI 批注回复的硬上限。300 个字符足够正常讨论，
 	// 同时仍能挡住长文/长代码这类刷 token 的任务。
@@ -78,28 +49,10 @@ const (
 const (
 	errInvalidMessage    = "INVALID_MESSAGE"
 	errMessageTooLong    = "MESSAGE_TOO_LONG"
-	errInvalidGuest      = "INVALID_GUEST"
 	errUpstreamError     = "UPSTREAM_ERROR"
 	errServiceDailyLimit = "SERVICE_DAILY_LIMIT"
 	errServiceBusy       = "SERVICE_BUSY"
 )
-
-type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-	Guest   string `json:"guest,omitempty"`
-}
-
-type chatRequest struct {
-	Messages []chatMessage `json:"messages"`
-}
-
-type streamEvent struct {
-	Type  string `json:"type"`
-	Guest string `json:"guest,omitempty"`
-	Text  string `json:"text,omitempty"`
-	Code  string `json:"code,omitempty"`
-}
 
 type commentReplyArticle struct {
 	Title   string   `json:"title"`
@@ -130,8 +83,6 @@ type config struct {
 	apiKey                string
 	model                 string
 	baseURL               string
-	timeout               time.Duration
-	routerTimeout         time.Duration
 	commentTimeout        time.Duration
 	moderationTimeout     time.Duration
 	dailyLimit            int
@@ -150,18 +101,6 @@ func envOr(name, fallback string) string {
 }
 
 func loadConfig() config {
-	timeout := defaultTimeout
-	if seconds := os.Getenv("DEEPSEEK_TIMEOUT_SECONDS"); seconds != "" {
-		if parsed, err := time.ParseDuration(seconds + "s"); err == nil {
-			timeout = parsed
-		}
-	}
-	routerTimeout := defaultRouterTimeout
-	if seconds := os.Getenv("CHAT_ROUTER_TIMEOUT_SECONDS"); seconds != "" {
-		if parsed, err := time.ParseDuration(seconds + "s"); err == nil && parsed > 0 {
-			routerTimeout = parsed
-		}
-	}
 	commentTimeout := defaultCommentTimeout
 	if seconds := os.Getenv("COMMENT_REPLY_TIMEOUT_SECONDS"); seconds != "" {
 		if parsed, err := time.ParseDuration(seconds + "s"); err == nil && parsed > 0 {
@@ -178,8 +117,6 @@ func loadConfig() config {
 		apiKey:                os.Getenv("DEEPSEEK_API_KEY"),
 		model:                 envOr("DEEPSEEK_MODEL", defaultModel),
 		baseURL:               strings.TrimRight(envOr("DEEPSEEK_BASE_URL", defaultBaseURL), "/"),
-		timeout:               timeout,
-		routerTimeout:         routerTimeout,
 		commentTimeout:        commentTimeout,
 		moderationTimeout:     moderationTimeout,
 		dailyLimit:            envInt("DEEPSEEK_DAILY_LIMIT", 1000),
@@ -187,7 +124,7 @@ func loadConfig() config {
 		maxConcurrency:        envInt("CHAT_MAX_CONCURRENCY", defaultMaxConcurrency),
 		moderationDailyLimit:  envInt("MODERATION_DAILY_LIMIT", defaultModerationDailyLimit),
 		moderationConcurrency: envInt("MODERATION_MAX_CONCURRENCY", defaultModerationConcurrency),
-		stateFile:             envOr("CHAT_STATE_FILE", filepath.Join(os.TempDir(), "night-banquet-quota.json")),
+		stateFile:             envOr("CHAT_STATE_FILE", filepath.Join(os.TempDir(), "comment-quota.json")),
 	}
 }
 
@@ -246,86 +183,17 @@ func messagesRunes(messages []map[string]string) int64 {
 	return total
 }
 
-// estimateRoundChars 是「最坏情况」的成本估算：主持人一次 + 最多两位宾客的
-// 系统提示词、完整历史、前面宾客按 token 上限估算的发言和输出上限。
-// 它只用于预算预留，宁高勿低；请求结束后按实际字符数结算。
-func estimateRoundChars(messages []chatMessage) int64 {
-	historyChars := int64(0)
-	for _, message := range messages {
-		historyChars += messageRunes(message.Content)
-	}
-	routerEstimate := int64(runeLen(buildRouterSystemPrompt())) + min(historyChars, int64(maxRouterTranscriptRunes)) + int64(routerMaxTokens*3)
-	outputEstimate := int64(guestReplyTokens * 3)
-	guestSystem := maxGuestSystemRunes()
-	total := routerEstimate
-	for index := 0; index < maxRoundResponders; index++ {
-		input := guestSystem + historyChars + int64(index)*(outputEstimate+200) + int64(len(messages))*20
-		total += input + outputEstimate
-	}
-	return total
-}
-
-// validateMessages 返回错误码与错误详情；仅校验结构，不记录消息内容。
-func validateMessages(messages []chatMessage) (string, error) {
-	if len(messages) == 0 {
-		return errInvalidMessage, errors.New("empty messages")
-	}
-	if len(messages) > maxMessages {
-		return errInvalidMessage, fmt.Errorf("too many messages: %d", len(messages))
-	}
-	total := 0
-	for _, message := range messages {
-		runes := len([]rune(message.Content))
-		switch message.Role {
-		case "user":
-			if message.Guest != "" {
-				return errInvalidMessage, errors.New("user message must not carry guest")
-			}
-			if strings.TrimSpace(message.Content) == "" {
-				return errInvalidMessage, errors.New("empty user content")
-			}
-			if runes > maxUserRunes {
-				return errMessageTooLong, fmt.Errorf("user message too long: %d runes", runes)
-			}
-		case "assistant":
-			if strings.TrimSpace(message.Content) == "" {
-				return errInvalidMessage, errors.New("empty assistant content")
-			}
-			if message.Guest == "" {
-				return errInvalidMessage, errors.New("assistant message missing guest")
-			}
-			if _, ok := guestProfiles[message.Guest]; !ok {
-				return errInvalidMessage, fmt.Errorf("unknown guest: %q", message.Guest)
-			}
-			if runes > maxAssistantRunes {
-				return errMessageTooLong, fmt.Errorf("assistant message too long: %d runes", runes)
-			}
-		default:
-			return errInvalidMessage, fmt.Errorf("invalid role: %q", message.Role)
-		}
-		total += runes
-		if total > maxTotalRunes {
-			return errMessageTooLong, errors.New("history too long")
-		}
-	}
-	if messages[len(messages)-1].Role != "user" {
-		return errInvalidMessage, errors.New("last message must be user")
-	}
-	return "", nil
-}
-
 func openDeepSeek(
 	ctx context.Context,
 	cfg config,
 	messages []map[string]string,
 	maxTokens int,
-	stream bool,
 	temperature float64,
 ) (*http.Response, error) {
 	payload := map[string]any{
 		"model":       cfg.model,
 		"messages":    messages,
-		"stream":      stream,
+		"stream":      false,
 		"thinking":    map[string]string{"type": "disabled"},
 		"temperature": temperature,
 		"max_tokens":  maxTokens,
@@ -347,64 +215,6 @@ func writeError(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": code})
-}
-
-func writeStreamEvent(w http.ResponseWriter, flusher http.Flusher, event streamEvent) error {
-	data, err := json.Marshal(event)
-	if err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
-		return err
-	}
-	if flusher != nil {
-		flusher.Flush()
-	}
-	return nil
-}
-
-// streamDeepSeek 把一条上游 SSE 转成 delta 事件，并返回完整文本。
-func streamDeepSeek(w http.ResponseWriter, flusher http.Flusher, response *http.Response, guestID string) (string, error) {
-	var content strings.Builder
-	scanner := bufio.NewScanner(response.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" {
-			continue
-		}
-		if data == "[DONE]" {
-			break
-		}
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content string `json:"content"`
-				} `json:"delta"`
-			} `json:"choices"`
-		}
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			log.Printf("skip malformed deepseek chunk: %v", err)
-			continue
-		}
-		if len(chunk.Choices) == 0 {
-			continue
-		}
-		delta := chunk.Choices[0].Delta.Content
-		if delta == "" {
-			continue
-		}
-		content.WriteString(delta)
-		if err := writeStreamEvent(w, flusher, streamEvent{Type: "delta", Guest: guestID, Text: delta}); err != nil {
-			return content.String(), err
-		}
-	}
-	return content.String(), scanner.Err()
 }
 
 func runeLen(value string) int {
@@ -689,7 +499,7 @@ func writeCommentReply(w http.ResponseWriter, reply string) {
 
 var errCommentReplyBudget = errors.New("comment reply daily budget exhausted")
 
-// 批注回复和长桌共用 CHAT_DAILY_BUDGET_CHARS、DEEPSEEK_DAILY_LIMIT 与并发闸门。
+// 批注回复使用 CHAT_DAILY_BUDGET_CHARS、DEEPSEEK_DAILY_LIMIT 与并发闸门。
 // 先按最坏情况预留，再按输入加实际输出结算。
 func estimateCommentReplyChars(messages []map[string]string) int64 {
 	return messagesRunes(messages) + int64(maxCommentReplyTokens*3)
@@ -714,7 +524,7 @@ func callCommentReplyWithBudget(
 	return reply, err
 }
 
-// requestCompletion 是通用的非流式补全调用，主持人路由、审核和批注回复共用。
+// requestCompletion 是通用的非流式补全调用，审核和批注回复共用。
 func requestCompletion(
 	ctx context.Context,
 	cfg config,
@@ -722,7 +532,7 @@ func requestCompletion(
 	maxTokens int,
 	temperature float64,
 ) (string, error) {
-	response, err := openDeepSeek(ctx, cfg, messages, maxTokens, false, temperature)
+	response, err := openDeepSeek(ctx, cfg, messages, maxTokens, temperature)
 	if err != nil {
 		return "", err
 	}
@@ -834,144 +644,6 @@ func handleCommentReply(w http.ResponseWriter, r *http.Request) {
 	writeCommentReply(w, reply)
 }
 
-func handleStream(w http.ResponseWriter, r *http.Request) {
-	cfg := loadConfig()
-	if cfg.apiKey == "" {
-		log.Print("DEEPSEEK_API_KEY is not set")
-		writeError(w, http.StatusServiceUnavailable, errUpstreamError)
-		return
-	}
-
-	var request chatRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-	if err := decoder.Decode(&request); err != nil {
-		writeError(w, http.StatusBadRequest, errInvalidMessage)
-		return
-	}
-
-	if code, err := validateMessages(request.Messages); err != nil {
-		log.Printf("invalid chat request: %v", err)
-		status := http.StatusBadRequest
-		if code == errMessageTooLong {
-			status = http.StatusRequestEntityTooLarge
-		}
-		writeError(w, status, code)
-		return
-	}
-
-	if !acquireConcurrency(cfg.maxConcurrency) {
-		log.Print("chat concurrency limit reached")
-		writeError(w, http.StatusTooManyRequests, errServiceBusy)
-		return
-	}
-	defer releaseConcurrency()
-
-	// 先按最坏情况（主持人一次 + 两位宾客）占住全局预算；如果今天已经不够，
-	// 直接在调用上游前拒绝。
-	estimate := estimateRoundChars(request.Messages)
-	if !quota.reserve(cfg.stateFile, estimate, cfg.dailyBudgetChars, cfg.dailyLimit) {
-		log.Printf("daily chat budget exhausted: estimate=%d budget=%d", estimate, cfg.dailyBudgetChars)
-		writeError(w, http.StatusTooManyRequests, errServiceDailyLimit)
-		return
-	}
-	actualChars := int64(0)
-	defer func() {
-		quota.settle(estimate, actualChars)
-	}()
-
-	ctx, cancel := context.WithTimeout(r.Context(), cfg.timeout)
-	defer cancel()
-
-	// 主持人先决定这一轮由谁接话。主持人调用失败或输出非法时退回本地规则，
-	// 不阻塞整桌对话。
-	routerMessages := buildRouterMessages(request.Messages)
-	actualChars += messagesRunes(routerMessages)
-	routerCtx, routerCancel := context.WithTimeout(ctx, cfg.routerTimeout)
-	routerRaw, routerErr := requestCompletion(routerCtx, cfg, routerMessages, routerMaxTokens, routerTemperature)
-	routerCancel()
-	if routerRaw != "" {
-		actualChars += messageRunes(routerRaw)
-	}
-	if routerErr != nil {
-		log.Printf("round table host failed, using local fallback: %v", routerErr)
-	}
-	responders := chooseResponders(request.Messages, routerRaw, routerErr)
-	if len(responders) == 0 {
-		log.Print("round table has no responder")
-		writeError(w, http.StatusBadGateway, errUpstreamError)
-		return
-	}
-
-	// 第一位宾客的上游连接先建立：如果 DeepSeek 一开始就失败，还能返回普通
-	// JSON 错误，而不是一个已经开始的 SSE 流。
-	first := responders[0]
-	firstMessages := buildGuestMessages(first, request.Messages, nil)
-	actualChars += messagesRunes(firstMessages)
-	firstResponse, err := openDeepSeek(ctx, cfg, firstMessages, guestReplyTokens, true, 0.8)
-	if err != nil {
-		log.Printf("deepseek request failed: %v", err)
-		writeError(w, http.StatusBadGateway, errUpstreamError)
-		return
-	}
-	defer firstResponse.Body.Close()
-	if firstResponse.StatusCode != http.StatusOK {
-		detail, _ := io.ReadAll(io.LimitReader(firstResponse.Body, 4096))
-		log.Printf("deepseek returned %d: %s", firstResponse.StatusCode, strings.TrimSpace(string(detail)))
-		writeError(w, http.StatusBadGateway, errUpstreamError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-
-	flusher, _ := w.(http.Flusher)
-	generated := make([]chatMessage, 0, len(responders))
-
-	for index, profile := range responders {
-		response := firstResponse
-		if index > 0 {
-			guestMessages := buildGuestMessages(profile, request.Messages, generated)
-			actualChars += messagesRunes(guestMessages)
-			response, err = openDeepSeek(ctx, cfg, guestMessages, guestReplyTokens, true, 0.8)
-			if err != nil {
-				log.Printf("deepseek request failed for %s: %v", profile.ID, err)
-				_ = writeStreamEvent(w, flusher, streamEvent{Type: "error", Code: errUpstreamError})
-				return
-			}
-			defer response.Body.Close()
-			if response.StatusCode != http.StatusOK {
-				detail, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-				log.Printf("deepseek returned %d for %s: %s", response.StatusCode, profile.ID, strings.TrimSpace(string(detail)))
-				_ = writeStreamEvent(w, flusher, streamEvent{Type: "error", Code: errUpstreamError})
-				return
-			}
-		}
-
-		if err := writeStreamEvent(w, flusher, streamEvent{Type: "guest_start", Guest: profile.ID}); err != nil {
-			return
-		}
-		content, streamErr := streamDeepSeek(w, flusher, response, profile.ID)
-		actualChars += messageRunes(content)
-		if streamErr != nil {
-			if !errors.Is(streamErr, context.Canceled) {
-				log.Printf("read deepseek stream for %s: %v", profile.ID, streamErr)
-			}
-			_ = writeStreamEvent(w, flusher, streamEvent{Type: "error", Code: errUpstreamError})
-			return
-		}
-		if strings.TrimSpace(content) != "" {
-			generated = append(generated, chatMessage{Role: "assistant", Content: content, Guest: profile.ID})
-		}
-		if err := writeStreamEvent(w, flusher, streamEvent{Type: "guest_end", Guest: profile.ID}); err != nil {
-			return
-		}
-	}
-
-	_ = writeStreamEvent(w, flusher, streamEvent{Type: "done"})
-}
-
 func healthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	state := quota.snapshot()
@@ -985,18 +657,22 @@ func healthz(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func main() {
+func newMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthz)
-	mux.HandleFunc("POST /api/v1/chat/stream", handleStream)
 	mux.HandleFunc("POST /api/v1/comment/reply", handleCommentReply)
 	mux.HandleFunc("POST /api/v1/comment/moderate", handleCommentModerate)
+	return mux
+}
+
+func main() {
+	mux := newMux()
 
 	cfg := loadConfig()
 	quota.load(cfg.stateFile)
 	port := envOr("PORT", defaultPort)
 	log.Printf(
-		"圆桌聊天服务 listening on :%s (budget=%d chars/day, concurrency=%d)",
+		"评论服务 listening on :%s (budget=%d chars/day, concurrency=%d)",
 		port,
 		cfg.dailyBudgetChars,
 		cfg.maxConcurrency,
