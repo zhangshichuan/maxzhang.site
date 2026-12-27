@@ -35,6 +35,66 @@ var (
 	errTakesFailed             = errors.New("takes generation failed")
 )
 
+type takesFailureError struct {
+	reason string
+}
+
+func (e *takesFailureError) Error() string {
+	if e.reason == "" {
+		return errTakesFailed.Error()
+	}
+	return errTakesFailed.Error() + ": " + e.reason
+}
+
+func (e *takesFailureError) Unwrap() error {
+	return errTakesFailed
+}
+
+func clipTakesFailureReason(value string) string {
+	const maxRunes = 1000
+	runes := []rune(value)
+	if len(runes) <= maxRunes {
+		return value
+	}
+	return string(runes[:maxRunes-1]) + "…"
+}
+
+func takesCallFailureReason(err error) string {
+	if err == nil {
+		return "model_error"
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return "model_timeout"
+	}
+	var timeoutErr interface{ Timeout() bool }
+	if errors.As(err, &timeoutErr) && timeoutErr.Timeout() {
+		return "model_timeout"
+	}
+	message := err.Error()
+	switch {
+	case strings.HasPrefix(message, "takes api http "):
+		rest := strings.TrimPrefix(message, "takes api http ")
+		if idx := strings.IndexByte(rest, ':'); idx > 0 {
+			rest = rest[:idx]
+		}
+		rest = strings.TrimSpace(rest)
+		if rest != "" {
+			return "model_http_" + rest
+		}
+		return "model_http"
+	case strings.HasPrefix(message, "takes api response invalid"),
+		strings.HasPrefix(message, "takes json invalid"),
+		strings.Contains(message, "no choices"):
+		return "model_parse"
+	case strings.HasPrefix(message, "takes response too large"):
+		return "model_response_too_large"
+	case strings.HasPrefix(message, "takes request failed"),
+		strings.HasPrefix(message, "takes read failed"):
+		return "model_network"
+	}
+	return "model_error"
+}
+
 // GuestTake 是挂在一条资讯上的单个嘉宾点评，中英文各是一段紧凑的点评。
 type GuestTake struct {
 	GuestID  string `json:"guestId"`
@@ -457,7 +517,7 @@ Return ONLY a JSON object with this exact shape and no commentary, markdown, or 
 
 const takesRetryFeedback = `The previous JSON failed validation. Return the corrected JSON object only: exactly two takes matching the two guestId values, each with thesisZh as one cohesive paragraph of 2-3 sentences inside 200-300 characters (target 230-280) and thesisEn as one cohesive paragraph of 2-3 sentences inside 400-1100 characters (target 700-850), no line breaks, no markdown, all facts grounded in originalText.`
 
-func buildTakeRetryFeedback(rawTakes []GuestTake, expected [2]takeGuest) string {
+func takeValidationIssues(rawTakes []GuestTake, expected [2]takeGuest) string {
 	byID := make(map[string]GuestTake, len(rawTakes))
 	order := make([]string, 0, len(rawTakes))
 	for _, take := range rawTakes {
@@ -486,7 +546,7 @@ func buildTakeRetryFeedback(rawTakes []GuestTake, expected [2]takeGuest) string 
 			}
 		}
 		if !found {
-			issues = append(issues, fmt.Sprintf("unexpected guestId %s", id))
+			issues = append(issues, "unexpected guestId")
 		}
 	}
 	for _, guest := range expected {
@@ -505,9 +565,13 @@ func buildTakeRetryFeedback(rawTakes []GuestTake, expected [2]takeGuest) string 
 	if len(issues) == 0 {
 		issues = append(issues, "the two takes must use different guest ids and different texts")
 	}
+	return strings.Join(issues, "; ")
+}
+
+func buildTakeRetryFeedback(rawTakes []GuestTake, expected [2]takeGuest) string {
 	return fmt.Sprintf(
 		"The previous JSON failed validation: %s. Return the corrected JSON object only with exactly two takes for %s and %s, each thesisZh 200-300 characters (target 230-280) and thesisEn 400-1100 characters (target 700-850), one cohesive paragraph of 2-3 sentences with no line breaks, all facts grounded in originalText.",
-		strings.Join(issues, "; "),
+		takeValidationIssues(rawTakes, expected),
 		expected[0].ID,
 		expected[1].ID,
 	)
@@ -681,7 +745,7 @@ func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestT
 	cursors := map[string]int{}
 	first, second, ok := assignTakeGuests(item, usage, cursors, articleText)
 	if !ok {
-		return nil, false, errTakesFailed
+		return nil, false, &takesFailureError{reason: "guest_assignment"}
 	}
 
 	nextState := current
@@ -698,9 +762,10 @@ func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestT
 	}
 
 	var (
-		normalized []GuestTake
-		tokens     takeUsage
-		feedback   string
+		normalized     []GuestTake
+		tokens         takeUsage
+		feedback       string
+		attemptReasons []string
 	)
 	expected := [2]takeGuest{first, second}
 	for attempt := 1; attempt <= takesMaxAttempts; attempt++ {
@@ -717,6 +782,7 @@ func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestT
 				attemptTokens.CompletionTokens,
 				message,
 			)
+			attemptReasons = append(attemptReasons, fmt.Sprintf("attempt %d: %s", attempt, takesCallFailureReason(callErr)))
 			if ctx.Err() != nil {
 				break
 			}
@@ -735,6 +801,7 @@ func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestT
 			attemptTokens.PromptTokens,
 			attemptTokens.CompletionTokens,
 		)
+		attemptReasons = append(attemptReasons, fmt.Sprintf("attempt %d: %s", attempt, takeValidationIssues(rawTakes, expected)))
 		feedback = buildTakeRetryFeedback(rawTakes, expected)
 	}
 
@@ -742,7 +809,11 @@ func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestT
 	nextState.TakesCompletionTokens += int64(tokens.CompletionTokens)
 	if normalized == nil {
 		persist()
-		return nil, false, errTakesFailed
+		reason := strings.Join(attemptReasons, " | ")
+		if reason == "" {
+			reason = "unknown"
+		}
+		return nil, false, &takesFailureError{reason: clipTakesFailureReason(reason)}
 	}
 
 	item.Takes = normalized
@@ -795,7 +866,12 @@ func (s *service) handleTakes(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, errTakesArticleUnavailable):
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "article unavailable"})
 		default:
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "takes failed"})
+			body := map[string]string{"error": "takes failed"}
+			var failure *takesFailureError
+			if errors.As(err, &failure) && failure.reason != "" {
+				body["reason"] = failure.reason
+			}
+			writeJSON(w, http.StatusBadGateway, body)
 		}
 		return
 	}

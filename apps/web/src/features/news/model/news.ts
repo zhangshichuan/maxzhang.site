@@ -18,6 +18,8 @@ export type NewsTakesFailure = 'article' | 'failed'
 export interface NewsTakesResult {
   takes: NewsTake[]
   failure: NewsTakesFailure | null
+  /** 上游返回的安全失败原因；仅用于诊断，界面不展示具体内容。 */
+  reason?: string
 }
 
 export interface NewsItem {
@@ -44,8 +46,8 @@ export function emptyNewsFeed(): NewsFeed {
   return { items: [], lastUpdated: null, available: false }
 }
 
-export function emptyNewsTakesResult(failure: NewsTakesFailure | null = null): NewsTakesResult {
-  return { takes: [], failure }
+export function emptyNewsTakesResult(failure: NewsTakesFailure | null = null, reason?: string): NewsTakesResult {
+  return reason ? { takes: [], failure, reason } : { takes: [], failure }
 }
 
 export function isNewsCategory(value: unknown): value is NewsCategory {

@@ -624,7 +624,10 @@ separate visual systems.
    observed problem back into the prompt; token totals accumulate every call,
    while the daily attempt count increments once per reader request. Each item
    stores at most one cached pair with `takesVersion: 4`; older or out-of-range
-   cached takes are ignored and regenerated. A configurable daily limit
+   cached takes are ignored and regenerated. Other failures return a generic
+   HTTP 502 with an optional safe `reason` diagnostic (per-attempt character
+   counts or model-error codes, never article text or echoed model guest ids);
+   the interface keeps its generic error copy. A configurable daily limit
    (default 30 items) bounds cost, and each generation logs prompt and
    completion tokens. The API request timeout is 85s (15s fetch + 60s model +
    10s margin) and the web server function waits 90s; nginx allows up to 120s

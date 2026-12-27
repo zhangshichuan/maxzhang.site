@@ -95,17 +95,25 @@ export async function requestNewsTakes(id: string, locale: NewsLocale = 'en'): P
     if (!response.ok) {
       const text = await readLimitedText(response, 4096)
       let articleUnavailable = false
+      let failureReason: string | undefined
       if (text !== null) {
         try {
           const payload: unknown = JSON.parse(text)
           if (typeof payload === 'object' && payload !== null && !Array.isArray(payload)) {
-            articleUnavailable = (payload as { error?: unknown }).error === 'article unavailable'
+            const record = payload as { error?: unknown; reason?: unknown }
+            articleUnavailable = record.error === 'article unavailable'
+            if (!articleUnavailable && record.error === 'takes failed' && typeof record.reason === 'string') {
+              failureReason = record.reason.slice(0, 1200)
+            }
           }
         } catch {
           articleUnavailable = false
         }
       }
-      return emptyNewsTakesResult(articleUnavailable ? 'article' : 'failed')
+      return emptyNewsTakesResult(
+        articleUnavailable ? 'article' : 'failed',
+        articleUnavailable ? undefined : failureReason,
+      )
     }
     const text = await readLimitedText(response, NEWS_TAKES_MAX_BYTES)
     if (text === null) return emptyNewsTakesResult('failed')

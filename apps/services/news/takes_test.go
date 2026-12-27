@@ -593,6 +593,18 @@ func TestTakesHandlerRequiresOriginalArticle(t *testing.T) {
 	}
 }
 
+func TestTakeValidationIssuesDoNotEchoUnexpectedGuestIDs(t *testing.T) {
+	expected := [2]takeGuest{takeGuests["andrej-karpathy"], takeGuests["charlie-munger"]}
+	raw := []GuestTake{
+		{GuestID: "secret article text", ThesisZh: testTakeZhA, ThesisEn: testTakeEnA},
+		{GuestID: "charlie-munger", ThesisZh: testTakeZhB, ThesisEn: testTakeEnB},
+	}
+	issues := takeValidationIssues(raw, expected)
+	if !strings.Contains(issues, "unexpected guestId") || strings.Contains(issues, "secret article text") {
+		t.Fatalf("unexpected guest ids must not be echoed: %s", issues)
+	}
+}
+
 func TestTakesHandlerInvalidOutputCountsAttemptsAndEnforcesDailyLimit(t *testing.T) {
 	articleServer := mockArticleServer(t)
 	defer articleServer.Close()
@@ -607,6 +619,11 @@ func TestTakesHandlerInvalidOutputCountsAttemptsAndEnforcesDailyLimit(t *testing
 		rec := postTakes(t, handler, `{"id":"item-1"}`)
 		if rec.Code != http.StatusBadGateway {
 			t.Fatalf("attempt %d status=%d body=%s", attempt, rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "takes failed") || !strings.Contains(body, "attempt 1:") ||
+			!strings.Contains(body, "attempt 3:") || strings.Count(body, "characters, must be 200-300") != 3 {
+			t.Fatalf("attempt %d should expose aggregated safe validation reasons: %s", attempt, body)
 		}
 		snap := svc.snapshot()
 		if snap.TakesDayCount != attempt || snap.TakesPromptTokens != int64(963*attempt) || snap.TakesCompletionTokens != int64(135*attempt) {
@@ -733,8 +750,9 @@ func TestTakesHandlerErrorsDisabledAndDailyLimit(t *testing.T) {
 	failingSvc := newTakesTestService(t, failing.URL, 30)
 	setServiceItems(failingSvc, testTakeItem("item-1", articleServer.URL+"/article"))
 	rec = postTakes(t, failingSvc.handler(), `{"id":"item-1"}`)
-	if rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), "upstream down") {
-		t.Fatalf("model failure should return generic 502, got status=%d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), "upstream down") ||
+		!strings.Contains(rec.Body.String(), "attempt 1: model_http_500") || !strings.Contains(rec.Body.String(), "attempt 3: model_http_500") {
+		t.Fatalf("model failure should return generic 502 with safe reason codes, got status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	if snap := failingSvc.snapshot(); snap.TakesDayCount != 1 || len(snap.Items[0].Takes) != 0 {
 		t.Fatalf("failed model call should count attempt without cache: %+v", snap)

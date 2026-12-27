@@ -200,6 +200,28 @@ describe('首页资讯查询', () => {
     fetchMock.mockResolvedValue(
       new Response(
         JSON.stringify({
+          error: 'takes failed',
+          reason: 'thesisZh for charlie-munger was 185 characters, must be 200-300',
+        }),
+        { status: 502 },
+      ),
+    )
+    expect(await requestNewsTakes('item-1')).toEqual({
+      takes: [],
+      failure: 'failed',
+      reason: 'thesisZh for charlie-munger was 185 characters, must be 200-300',
+    })
+
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ error: 'takes failed', reason: 'x'.repeat(1300) }), { status: 502 }),
+    )
+    const truncated = await requestNewsTakes('item-1')
+    expect(truncated.failure).toBe('failed')
+    expect(truncated.reason).toHaveLength(1200)
+
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({
           takesVersion: 3,
           takes: [
             {
