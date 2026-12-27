@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -20,6 +19,7 @@ const (
 	takesMaxResponseBytes    = 1 << 20
 	takesMaxTokens           = 2400
 	maxTakesRequestBodyBytes = 4 << 10
+	takesMaxAttempts         = 2
 	maxGuestTakesPerDay      = 3
 	minTakeThesisZhRunes     = 180
 	maxTakeThesisZhRunes     = 340
@@ -33,10 +33,9 @@ var (
 	errTakesNotFound           = errors.New("news item not found")
 	errTakesArticleUnavailable = errors.New("article unavailable")
 	errTakesFailed             = errors.New("takes generation failed")
-	englishSentenceBreak       = regexp.MustCompile(`[.!?](\s|$)`)
 )
 
-// GuestTake 是挂在一条资讯上的单个嘉宾点评，中英文各一句陈述句。
+// GuestTake 是挂在一条资讯上的单个嘉宾点评，中英文各是一段紧凑的点评。
 type GuestTake struct {
 	GuestID  string `json:"guestId"`
 	ThesisZh string `json:"thesisZh,omitempty"`
@@ -366,69 +365,11 @@ func validTakeLength(value string, minRunes, maxRunes int) bool {
 	return count >= minRunes && count <= maxRunes
 }
 
-func singleSentenceZh(value string) bool {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return false
-	}
-	core := strings.TrimRight(trimmed, "。！？.!?")
-	if core == "" {
-		return false
-	}
-	return !strings.ContainsAny(core, "。！？\n\r")
-}
-
-var englishAbbreviations = map[string]bool{
-	"e.g.":  true,
-	"i.e.":  true,
-	"u.s.":  true,
-	"u.k.":  true,
-	"u.n.":  true,
-	"vs.":   true,
-	"mr.":   true,
-	"mrs.":  true,
-	"ms.":   true,
-	"dr.":   true,
-	"prof.": true,
-	"st.":   true,
-}
-
-func englishAbbreviationAt(value string, punct int) bool {
-	start := punct
-	for start > 0 {
-		c := value[start-1]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' {
-			start--
-			continue
-		}
-		break
-	}
-	return englishAbbreviations[strings.ToLower(value[start:punct+1])]
-}
-
-func singleSentenceEn(value string) bool {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" || strings.ContainsAny(trimmed, "\n\r") {
-		return false
-	}
-	breaks := 0
-	for _, match := range englishSentenceBreak.FindAllStringIndex(trimmed, -1) {
-		if englishAbbreviationAt(trimmed, match[0]) {
-			continue
-		}
-		breaks++
-	}
-	return breaks <= 1
-}
-
 func normalizeGuestTake(raw GuestTake, guest takeGuest) (GuestTake, bool) {
 	thesisZh := cleanText(raw.ThesisZh, 0)
 	thesisEn := cleanText(raw.ThesisEn, 0)
 	if !validTakeLength(thesisZh, minTakeThesisZhRunes, maxTakeThesisZhRunes) ||
 		!validTakeLength(thesisEn, minTakeThesisEnRunes, maxTakeThesisEnRunes) {
-		return GuestTake{}, false
-	}
-	if !singleSentenceZh(thesisZh) || !singleSentenceEn(thesisEn) {
 		return GuestTake{}, false
 	}
 	return GuestTake{
@@ -482,13 +423,15 @@ Read originalText in full and ground both takes only in concrete facts from it: 
 
 For each take produce:
 - guestId: copy the guest id from the guest entry.
-- thesisZh: exactly one declarative sentence in Simplified Chinese, target 200-300 characters (hard limit 180-340), with one Chinese full stop. Count the characters carefully: the sentence must be 200-300 Chinese characters including punctuation, built from facts in originalText. Name the specific mechanism, number, incentive, trade-off, or cost in the article and carry it to a second-order consequence or clear judgement. Develop one argument with concrete details and reasoning instead of padding with adjectives, restating the title, repeating the same point, or piling up empty praise.
-- thesisEn: the same judgement as exactly one declarative sentence in natural English, target 600-900 characters (hard limit 400-1100). Count the characters carefully: the sentence must be 600-900 characters including spaces and punctuation. Meet the same factual and argumentative bar in natural English rather than a literal translation, and keep all details grounded in originalText.
+- thesisZh: one cohesive paragraph of 2-3 sentences in Simplified Chinese, target 230-280 characters (hard limit 180-340), with no line breaks. Count the characters carefully: the paragraph must be 230-280 Chinese characters including punctuation, built from facts in originalText. Name the specific mechanism, number, incentive, trade-off, or cost in the article and carry it to a second-order consequence or clear judgement. Develop one argument with concrete details and reasoning instead of padding with adjectives, restating the title, repeating the same point, or piling up empty praise.
+- thesisEn: the same judgement as one cohesive paragraph of 2-3 sentences in natural English, target 700-850 characters (hard limit 400-1100), with no line breaks. Count the characters carefully: the paragraph must be 700-850 characters including spaces and punctuation. Meet the same factual and argumentative bar in natural English rather than a literal translation, and keep all details grounded in originalText.
 
 Style rules: first person when natural; keep each guest's bias and tone from the voice brief; concrete, direct, opinionated; no customer-service politeness, no emojis, no markdown, no name prefixes, no hashtags, no em dash. Avoid AI clichés and these patterns: "不是……而是……", "真正的", "值得注意的是", "综上所述", "首先/其次/最后", "核心在于", "不难发现", "这意味着", "not X but Y", "It's not just X, it's Y", "In today's fast-paced world". Do not write political advocacy, personal attacks, or claims that a real person endorsed this take. Critique ideas, incentives, companies and mechanisms.
 
 Return ONLY a JSON object with this exact shape and no commentary, markdown, or code fences:
 {"takes":[{"guestId":"...","thesisZh":"...","thesisEn":"..."},{"guestId":"...","thesisZh":"...","thesisEn":"..."}]}`
+
+const takesRetryFeedback = `The previous JSON failed validation. Return the corrected JSON object only: exactly two takes matching the two guestId values, each with thesisZh as one cohesive paragraph of 2-3 sentences inside 180-340 characters (target 230-280) and thesisEn as one cohesive paragraph of 2-3 sentences inside 400-1100 characters (target 700-850), no line breaks, no markdown, all facts grounded in originalText.`
 
 type takesRequestGuest struct {
 	GuestID string `json:"guestId"`
@@ -517,7 +460,7 @@ type takeResponse struct {
 	Takes []GuestTake `json:"takes"`
 }
 
-func (s *service) callTakeWriter(ctx context.Context, item NewsItem, guests [2]takeGuest, articleText string) ([]GuestTake, takeUsage, error) {
+func (s *service) callTakeWriter(ctx context.Context, item NewsItem, guests [2]takeGuest, articleText, feedback string) ([]GuestTake, takeUsage, error) {
 	requestGuests := make([]takesRequestGuest, 0, len(guests))
 	for _, guest := range guests {
 		requestGuests = append(requestGuests, takesRequestGuest{
@@ -541,10 +484,14 @@ func (s *service) callTakeWriter(ctx context.Context, item NewsItem, guests [2]t
 	if err != nil {
 		return nil, takeUsage{}, err
 	}
+	systemPrompt := takesSystemPrompt
+	if strings.TrimSpace(feedback) != "" {
+		systemPrompt += "\n\n" + feedback
+	}
 	payload := map[string]any{
 		"model": s.cfg.DeepSeekModel,
 		"messages": []map[string]string{
-			{"role": "system", "content": takesSystemPrompt},
+			{"role": "system", "content": systemPrompt},
 			{"role": "user", "content": string(userContent)},
 		},
 		"stream":      false,
@@ -606,8 +553,8 @@ func (s *service) callTakeWriter(ctx context.Context, item NewsItem, guests [2]t
 	return parsed.Takes, usage, nil
 }
 
-// generateTakesForItem 按需抓取并读取原文后生成两位嘉宾的单句点评；已有当前版本缓存直接返回。
-// 原文抓取或正文抽取失败时直接返回错误，绝不回退到标题或摘要。
+// generateTakesForItem 按需抓取并读取原文后生成两位嘉宾的点评；已有当前版本缓存直接返回。
+// 原文抓取或正文抽取失败时直接返回错误，绝不回退到标题或摘要。模型输出未通过校验时携带纠正提示重试一次。
 func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestTake, bool, error) {
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
@@ -657,13 +604,10 @@ func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestT
 		return nil, false, errTakesFailed
 	}
 
-	rawTakes, tokens, callErr := s.callTakeWriter(ctx, item, [2]takeGuest{first, second}, articleText)
 	nextState := current
 	nextState.Items = append([]NewsItem(nil), current.Items...)
 	nextState.TakesDay = today
 	nextState.TakesDayCount = count + 1
-	nextState.TakesPromptTokens += int64(tokens.PromptTokens)
-	nextState.TakesCompletionTokens += int64(tokens.CompletionTokens)
 	persist := func() {
 		s.mu.Lock()
 		s.state = nextState
@@ -673,27 +617,48 @@ func (s *service) generateTakesForItem(ctx context.Context, id string) ([]GuestT
 		}
 	}
 
-	if callErr != nil {
-		persist()
-		message := s.redact(callErr.Error())
+	var (
+		normalized []GuestTake
+		tokens     takeUsage
+	)
+	for attempt := 1; attempt <= takesMaxAttempts; attempt++ {
+		feedback := ""
+		if attempt > 1 {
+			feedback = takesRetryFeedback
+		}
+		rawTakes, attemptTokens, callErr := s.callTakeWriter(ctx, item, [2]takeGuest{first, second}, articleText, feedback)
+		tokens.PromptTokens += attemptTokens.PromptTokens
+		tokens.CompletionTokens += attemptTokens.CompletionTokens
+		if callErr != nil {
+			message := s.redact(callErr.Error())
+			log.Printf(
+				"news: takes failed id=%s attempt=%d prompt_tokens=%d completion_tokens=%d error=%q",
+				item.ID,
+				attempt,
+				attemptTokens.PromptTokens,
+				attemptTokens.CompletionTokens,
+				message,
+			)
+			break
+		}
+		candidate, valid := normalizeAndValidateTakes(rawTakes, [2]takeGuest{first, second})
+		if valid {
+			normalized = candidate
+			break
+		}
 		log.Printf(
-			"news: takes failed id=%s prompt_tokens=%d completion_tokens=%d error=%q",
+			"news: takes invalid output id=%s attempt=%d prompt_tokens=%d completion_tokens=%d",
 			item.ID,
-			tokens.PromptTokens,
-			tokens.CompletionTokens,
-			message,
+			attempt,
+			attemptTokens.PromptTokens,
+			attemptTokens.CompletionTokens,
 		)
-		return nil, false, errTakesFailed
 	}
-	normalized, valid := normalizeAndValidateTakes(rawTakes, [2]takeGuest{first, second})
-	if !valid {
+
+	nextState.TakesPromptTokens += int64(tokens.PromptTokens)
+	nextState.TakesCompletionTokens += int64(tokens.CompletionTokens)
+	if normalized == nil {
 		persist()
-		log.Printf(
-			"news: takes invalid output id=%s prompt_tokens=%d completion_tokens=%d",
-			item.ID,
-			tokens.PromptTokens,
-			tokens.CompletionTokens,
-		)
 		return nil, false, errTakesFailed
 	}
 

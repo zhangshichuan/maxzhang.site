@@ -72,7 +72,7 @@ export async function getHomeNews(locale: NewsLocale = 'en'): Promise<NewsFeed> 
 }
 
 /**
- * 按需请资讯服务读原文并生成两位嘉宾的单句点评。
+ * 按需请资讯服务读原文并生成两位嘉宾的点评。
  *
  * 生成需要抓取原文并调用模型，耗时明显长于列表请求；这里给足超时并限制响应体上限。
  * 原文不可用单独标记为 failure=article，其他失败标记为 failed；任何失败都不抛错，

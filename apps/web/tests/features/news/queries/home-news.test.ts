@@ -116,7 +116,7 @@ describe('首页资讯查询', () => {
     expect(feed).toEqual({ items: [], lastUpdated: null, available: false })
   })
 
-  it('按需点评通过 POST 请求内网接口并返回单句点评', async () => {
+  it('按需点评通过 POST 请求内网接口并返回点评', async () => {
     const takesPayload = {
       takesVersion: 4,
       cached: false,

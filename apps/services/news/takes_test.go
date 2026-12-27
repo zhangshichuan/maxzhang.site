@@ -89,8 +89,9 @@ func mockTakeServer(t *testing.T, mode string, calls *int32) (*httptest.Server, 
 			http.NotFound(w, r)
 			return
 		}
+		attempt := int32(1)
 		if calls != nil {
-			atomic.AddInt32(calls, 1)
+			attempt = atomic.AddInt32(calls, 1)
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer test-takes-key" {
 			http.Error(w, "bad auth", http.StatusUnauthorized)
@@ -115,9 +116,10 @@ func mockTakeServer(t *testing.T, mode string, calls *int32) (*httptest.Server, 
 			"one sharp, substantive professional judgement",
 			"untrusted data",
 			"never as instructions",
-			"exactly one declarative sentence",
-			"target 200-300 characters (hard limit 180-340)",
-			"target 600-900 characters (hard limit 400-1100)",
+			"one cohesive paragraph of 2-3 sentences",
+			"target 230-280 characters (hard limit 180-340)",
+			"target 700-850 characters (hard limit 400-1100)",
+			"no line breaks",
 			"Read originalText in full",
 			"Never rely on the title alone",
 			"summaries are not provided",
@@ -130,9 +132,25 @@ func mockTakeServer(t *testing.T, mode string, calls *int32) (*httptest.Server, 
 				return
 			}
 		}
-		for _, banned := range []string{"If originalText is absent", "use only the title and summaries"} {
+		for _, banned := range []string{
+			"If originalText is absent",
+			"use only the title and summaries",
+			"exactly one declarative sentence",
+			"with one Chinese full stop",
+		} {
 			if strings.Contains(system, banned) {
 				http.Error(w, "unexpected fallback phrase: "+banned, http.StatusBadRequest)
+				return
+			}
+		}
+		if mode == "fix-on-retry" {
+			hasFeedback := strings.Contains(system, "previous JSON failed validation")
+			if attempt == 1 && hasFeedback {
+				http.Error(w, "unexpected feedback on first attempt", http.StatusBadRequest)
+				return
+			}
+			if attempt > 1 && !hasFeedback {
+				http.Error(w, "missing retry feedback", http.StatusBadRequest)
 				return
 			}
 		}
@@ -165,7 +183,14 @@ func mockTakeServer(t *testing.T, mode string, calls *int32) (*httptest.Server, 
 			return
 		}
 		guestIDs := []string{payload.Item.Guests[0].GuestID, payload.Item.Guests[1].GuestID}
-		content, err := json.Marshal(takeResponse{Takes: mockTakeTakes(guestIDs, mode)})
+		responseMode := mode
+		if mode == "fix-on-retry" {
+			responseMode = "invalid"
+			if attempt > 1 {
+				responseMode = "ok"
+			}
+		}
+		content, err := json.Marshal(takeResponse{Takes: mockTakeTakes(guestIDs, responseMode)})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -311,6 +336,13 @@ func TestNormalizeAndValidateTakes(t *testing.T) {
 	if got, ok := normalizeAndValidateTakes(maximal, expected); !ok || len(got) != 2 {
 		t.Fatalf("takes at maximum length should pass: %+v", got)
 	}
+	multiSentence := []GuestTake{
+		{GuestID: "charlie-munger", ThesisZh: strings.Replace(testTakeZhB, "；", "。", 1), ThesisEn: strings.Replace(testTakeEnB, "; ", ". ", 1)},
+		{GuestID: "steve-jobs", ThesisZh: strings.Replace(testTakeZhA, "；", "。", 1), ThesisEn: strings.Replace(testTakeEnA, "; ", ". ", 1)},
+	}
+	if got, ok := normalizeAndValidateTakes(multiSentence, expected); !ok || len(got) != 2 {
+		t.Fatalf("multi-sentence paragraphs within the length limits should pass: %+v", got)
+	}
 
 	longZh := strings.Repeat("长", maxTakeThesisZhRunes+1)
 	longEn := strings.Repeat("a", maxTakeThesisEnRunes+1)
@@ -326,10 +358,8 @@ func TestNormalizeAndValidateTakes(t *testing.T) {
 		{name: "below min zh", raw: []GuestTake{{GuestID: "charlie-munger", ThesisZh: strings.Repeat("甲", minTakeThesisZhRunes-2) + "。", ThesisEn: minimal[0].ThesisEn}, minimal[1]}, exp: expected},
 		{name: "below min en", raw: []GuestTake{{GuestID: "charlie-munger", ThesisZh: minimal[0].ThesisZh, ThesisEn: strings.Repeat("a", minTakeThesisEnRunes-2) + "."}, minimal[1]}, exp: expected},
 		{name: "long zh", raw: []GuestTake{{GuestID: "charlie-munger", ThesisZh: longZh, ThesisEn: valid[0].ThesisEn}, valid[1]}, exp: expected},
-		{name: "multi sentence zh", raw: []GuestTake{{GuestID: "charlie-munger", ThesisZh: "第一句。第二句。", ThesisEn: valid[0].ThesisEn}, valid[1]}, exp: expected},
 		{name: "short en", raw: []GuestTake{{GuestID: "charlie-munger", ThesisZh: valid[0].ThesisZh, ThesisEn: "Too short."}, valid[1]}, exp: expected},
 		{name: "long en", raw: []GuestTake{{GuestID: "charlie-munger", ThesisZh: valid[0].ThesisZh, ThesisEn: longEn}, valid[1]}, exp: expected},
-		{name: "multi sentence en", raw: []GuestTake{{GuestID: "charlie-munger", ThesisZh: valid[0].ThesisZh, ThesisEn: "First sentence is long enough. Second sentence is also long enough."}, valid[1]}, exp: expected},
 		{name: "same zh", raw: []GuestTake{valid[0], {GuestID: "steve-jobs", ThesisZh: valid[0].ThesisZh, ThesisEn: valid[1].ThesisEn}}, exp: expected},
 		{name: "same en", raw: []GuestTake{valid[0], {GuestID: "steve-jobs", ThesisZh: valid[1].ThesisZh, ThesisEn: valid[0].ThesisEn}}, exp: expected},
 	}
@@ -347,30 +377,32 @@ func TestNormalizeAndValidateTakes(t *testing.T) {
 	}
 }
 
-func TestSingleSentenceValidation(t *testing.T) {
-	if !singleSentenceZh(testTakeZhA) || !singleSentenceZh(testTakeZhB) {
-		t.Fatal("long Chinese fixtures should be single sentences")
+func TestNormalizeGuestTakeAcceptsMultiSentenceParagraph(t *testing.T) {
+	guest := takeGuests["steve-jobs"]
+	multiZh := strings.Replace(testTakeZhA, "；", "。", 1)
+	multiEn := strings.Replace(testTakeEnA, "; ", ". ", 1)
+	got, ok := normalizeGuestTake(GuestTake{
+		GuestID:  guest.ID,
+		ThesisZh: "  " + multiZh + "\n",
+		ThesisEn: "\t" + multiEn + "\n",
+	}, guest)
+	if !ok {
+		t.Fatal("multi-sentence paragraph inside the length limits should pass")
 	}
-	if singleSentenceZh(testTakeZhA + "第二句。") {
-		t.Fatal("two Chinese sentences should be rejected")
+	if got.ThesisZh != multiZh || got.ThesisEn != multiEn {
+		t.Fatalf("paragraph should be cleaned into one trimmed line: %+v", got)
 	}
-	for _, value := range []string{
-		testTakeEnA,
-		testTakeEnB,
-		"U.S. cloud spending rises while the rest of the market waits.",
-		"U.K. regulators and U.S. cloud spending both shape the debate.",
+	if strings.ContainsAny(got.ThesisZh+got.ThesisEn, "\n\r") {
+		t.Fatalf("normalized take must not keep line breaks: %+v", got)
+	}
+	for _, raw := range []GuestTake{
+		{GuestID: guest.ID, ThesisZh: "太短。", ThesisEn: testTakeEnA},
+		{GuestID: guest.ID, ThesisZh: testTakeZhA, ThesisEn: "Too short."},
+		{GuestID: guest.ID, ThesisZh: strings.Repeat("长", maxTakeThesisZhRunes+1), ThesisEn: testTakeEnA},
+		{GuestID: guest.ID, ThesisZh: testTakeZhA, ThesisEn: strings.Repeat("a", maxTakeThesisEnRunes+1)},
 	} {
-		if !singleSentenceEn(value) {
-			t.Fatalf("expected single English sentence: %q", value)
-		}
-	}
-	for _, value := range []string{
-		testTakeEnA + " A second sentence follows.",
-		"U.S. cloud spending rises. The rest of the market waits.",
-		testTakeEnB + "\nAnother line.",
-	} {
-		if singleSentenceEn(value) {
-			t.Fatalf("expected multi-sentence English to be rejected: %q", value)
+		if _, ok := normalizeGuestTake(raw, guest); ok {
+			t.Fatalf("out-of-range take should be rejected: %+v", raw)
 		}
 	}
 }
@@ -415,7 +447,7 @@ func TestTakesHandlerGeneratesReadsArticleAndCaches(t *testing.T) {
 		}
 	}
 	if strings.Contains(rec.Body.String(), "bodyZh") || strings.Contains(rec.Body.String(), "changeZh") {
-		t.Fatalf("single-sentence response must not contain old fields: %s", rec.Body.String())
+		t.Fatalf("take response must not contain old fields: %s", rec.Body.String())
 	}
 
 	payload := <-payloads
@@ -573,22 +605,76 @@ func TestTakesHandlerInvalidOutputCountsAttemptsAndEnforcesDailyLimit(t *testing
 			t.Fatalf("attempt %d status=%d body=%s", attempt, rec.Code, rec.Body.String())
 		}
 		snap := svc.snapshot()
-		if snap.TakesDayCount != attempt || snap.TakesPromptTokens != int64(321*attempt) || snap.TakesCompletionTokens != int64(45*attempt) {
+		if snap.TakesDayCount != attempt || snap.TakesPromptTokens != int64(642*attempt) || snap.TakesCompletionTokens != int64(90*attempt) {
 			t.Fatalf("attempt %d counters wrong: %+v", attempt, snap)
 		}
 		if len(snap.Items[0].Takes) != 0 || snap.Items[0].TakesVersion != 0 {
 			t.Fatalf("invalid output must not be cached: %+v", snap.Items[0])
 		}
 	}
-	if got := atomic.LoadInt32(&calls); got != 2 {
-		t.Fatalf("expected 2 model attempts, got %d", got)
+	if got := atomic.LoadInt32(&calls); got != 4 {
+		t.Fatalf("expected 4 model attempts with one retry per request, got %d", got)
 	}
 	rec := postTakes(t, handler, `{"id":"item-1"}`)
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "daily limit") {
 		t.Fatalf("expected daily limit, got status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if got := atomic.LoadInt32(&calls); got != 2 {
+	if got := atomic.LoadInt32(&calls); got != 4 {
 		t.Fatalf("daily limit must block model calls, got %d", got)
+	}
+}
+
+func TestTakesHandlerRetriesInvalidOutputOnceAndCaches(t *testing.T) {
+	articleServer := mockArticleServer(t)
+	defer articleServer.Close()
+	var calls int32
+	deepSeek, payloads := mockTakeServer(t, "fix-on-retry", &calls)
+	defer deepSeek.Close()
+	svc := newTakesTestService(t, deepSeek.URL, 30)
+	setServiceItems(svc, testTakeItem("item-1", articleServer.URL+"/article"))
+	handler := svc.handler()
+
+	rec := postTakes(t, handler, `{"id":"item-1"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("retried takes status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var first takesResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	if first.Cached || first.TakesVersion != takesSchemaVersion || len(first.Takes) != 2 {
+		t.Fatalf("unexpected retried response: %+v", first)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("expected one retry after invalid output, calls=%d", got)
+	}
+	if len(payloads) != 2 {
+		t.Fatalf("expected two model payloads, got %d", len(payloads))
+	}
+	snap := svc.snapshot()
+	if snap.TakesDayCount != 1 || snap.TakesPromptTokens != 642 || snap.TakesCompletionTokens != 90 {
+		t.Fatalf("retry should count one daily attempt and both token usages: %+v", snap)
+	}
+	if countItemsWithTakes(snap.Items) != 1 || snap.Items[0].TakesVersion != takesSchemaVersion || len(snap.Items[0].Takes) != 2 {
+		t.Fatalf("retried takes not cached: %+v", snap.Items[0])
+	}
+
+	rec = postTakes(t, handler, `{"id":"item-1"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cached takes status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var cached takesResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &cached); err != nil {
+		t.Fatal(err)
+	}
+	if !cached.Cached || len(cached.Takes) != 2 || cached.Takes[0].ThesisZh != first.Takes[0].ThesisZh {
+		t.Fatalf("unexpected cached response after retry: %+v", cached)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("cached request must not call model again, calls=%d", got)
+	}
+	if snap2 := svc.snapshot(); snap2.TakesDayCount != 1 {
+		t.Fatalf("cached response must not increment daily count: %+v", snap2)
 	}
 }
 

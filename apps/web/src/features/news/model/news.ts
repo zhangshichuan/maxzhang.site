@@ -130,17 +130,7 @@ function runeLength(value: string): number {
   return Array.from(value).length
 }
 
-function isSingleSentence(value: string, locale: NewsLocale): boolean {
-  if (locale === 'zh') {
-    const trimmed = value.replace(/[。！？.!?]+$/u, '')
-    return trimmed.length > 0 && !/[。！？\n\r]/u.test(trimmed)
-  }
-  if (/[\n\r]/.test(value)) return false
-  const endings = value.match(/[.!?](?:\s|$)/g)
-  return (endings?.length ?? 0) <= 1
-}
-
-/** 归一化两位嘉宾的单句点评；只接受 takesVersion 4 的完整结果。 */
+/** 归一化两位嘉宾的点评段落；只接受 takesVersion 4 的完整结果。 */
 export function normalizeTakes(value: unknown, version: unknown, locale: NewsLocale): NewsTake[] {
   if (version !== NEWS_TAKES_VERSION || !Array.isArray(value)) return []
   const limits = TAKE_LIMITS[locale]
@@ -153,7 +143,7 @@ export function normalizeTakes(value: unknown, version: unknown, locale: NewsLoc
     const guestId = typeof raw.guestId === 'string' ? raw.guestId.trim() : ''
     if (!isGuestId(guestId) || seen.has(guestId)) continue
     const thesis = cleanString(raw[thesisKey])
-    if (!thesis || !isSingleSentence(thesis, locale)) continue
+    if (!thesis) continue
     const length = runeLength(thesis)
     if (length < limits.min || length > limits.max) continue
     seen.add(guestId)

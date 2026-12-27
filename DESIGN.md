@@ -584,8 +584,8 @@ separate visual systems.
 5. Clicking a cached item reveals the take block immediately. Clicking an
    uncached item disables the button and shows `Reading the article and asking
    two guests…` / `正在读原文并请两位嘉宾点评…`; the server fetches the original
-   article, extracts its body text, and asks two guests to write one declarative
-   sentence each. If the original article cannot be fetched or extracted, no
+   article, extracts its body text, and asks two guests to write one short take
+   each. If the original article cannot be fetched or extracted, no
    model call is made and the row keeps the button with `Could not read the
    original article, so no takes were generated. Please try again.` /
    `原文读取失败，未生成点评，请稍后再试。` plus `Try again` / `重试点评`. Other
@@ -598,13 +598,13 @@ separate visual systems.
    inset padding, clearly separate from the news body. One small mono label
    `Guest takes` / `嘉宾点评` sits above a two-column grid (one column at 620px
    and below with a hairline divider). Each cell shows a 22px circular hairline
-   monogram, guest short name, 8.5px mono field, and one substantive declarative
-   sentence in 13px ink (Chinese 180–340 characters with target 200–300,
-   English 400–1100 characters with target 600–900, grounded in concrete facts
-   from the fetched article and ending on a clear judgement rather than
-   adjective padding). The block has no button, link, chevron, expand/collapse
-   state, reasoning, change condition, disclaimer, or animation, and never
-   looks clickable.
+   monogram, guest short name, 8.5px mono field, and one substantive take
+   paragraph in 13px ink (2–3 sentences; Chinese 180–340 characters with
+   target 200–300, English 400–1100 characters with target 600–900, grounded in
+   concrete facts from the fetched article and ending on a clear judgement
+   rather than adjective padding). The block has no button, link, chevron,
+   expand/collapse state, reasoning, change condition, disclaimer, or animation,
+   and never looks clickable.
 7. Deep links `#news-<id>` scroll to the item only; they never open or generate
    takes. Motion is limited to the trigger's hover, focus, and pressed states;
    `prefers-reduced-motion: reduce` leaves all states static. Focus uses the
@@ -616,10 +616,14 @@ separate visual systems.
    unavailable` (HTTP 502) without calling the model, consuming quota, or
    caching, and it never substitutes the title and summary. The model receives
    the extracted `originalText`, titles for subject context, and two guests from
-   distinct fields; summaries are not sent. Each guest writes one sentence from
-   the article facts that names the mechanism, number, incentive, or trade-off
-   and its consequence. Each item stores at most one cached pair with
-   `takesVersion: 4`; older takes are ignored. A configurable daily limit
+   distinct fields; summaries are not sent. Each guest writes one compact
+   paragraph of 2–3 sentences from the article facts that names the mechanism,
+   number, incentive, or trade-off and its consequence. If the model output
+   fails validation (missing or duplicate guest ids, out-of-range lengths, or
+   identical takes), the service retries once with corrective feedback; both
+   calls are logged and counted in token totals, while the daily attempt count
+   increments once per reader request. Each item stores at most one cached pair
+   with `takesVersion: 4`; older takes are ignored. A configurable daily limit
    (default 30 items) bounds cost, and each generation logs prompt and
    completion tokens. The API request timeout is 85s (15s fetch + 60s model +
    10s margin) and the web server function waits 90s; nginx allows up to 120s

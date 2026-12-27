@@ -199,7 +199,7 @@ const validTakes = [
 ]
 
 describe('资讯嘉宾点评归一化', () => {
-  it('按语言选取单句并清洗空白', () => {
+  it('按语言选取点评并清洗空白', () => {
     const zh = normalizeNewsFeed({ items: [takeItem(validTakes)] }, 10, 'zh')
     expect(zh.items[0].takes).toEqual([
       { guestId: 'charlie-munger', thesis: takeZhJobs },
@@ -233,7 +233,7 @@ describe('资讯嘉宾点评归一化', () => {
     expect(normalizeTakesResponse(null, 'en')).toEqual([])
   })
 
-  it('丢弃未知嘉宾、重复嘉宾与缺句子的点评', () => {
+  it('丢弃未知嘉宾、重复嘉宾与缺失点评', () => {
     const unknown = normalizeNewsFeed(
       { items: [takeItem([validTakes[0], { ...validTakes[1], guestId: 'nobody' }])] },
       10,
@@ -275,18 +275,20 @@ describe('资讯嘉宾点评归一化', () => {
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], aboveMaxEn])] }, 10, 'en').items[0].takes).toEqual([])
   })
 
-  it('拒绝多句、过短、超长文本并过滤非法字符', () => {
+  it('接受多句段落，拒绝过短、超长文本并过滤非法字符', () => {
     const twoSentencesZh = { ...validTakes[1], thesisZh: takeZhTaleb.replace('，该追问', '。该追问') }
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], twoSentencesZh])] }, 10, 'zh').items[0].takes).toEqual(
-      [],
-    )
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], twoSentencesZh])] }, 10, 'zh').items[0].takes).toEqual([
+      { guestId: 'charlie-munger', thesis: takeZhJobs },
+      { guestId: 'nassim-taleb', thesis: twoSentencesZh.thesisZh },
+    ])
     const twoSentencesEn = {
       ...validTakes[1],
       thesisEn: takeEnTaleb.replace(', and the important question', '. The important question'),
     }
-    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], twoSentencesEn])] }, 10, 'en').items[0].takes).toEqual(
-      [],
-    )
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], twoSentencesEn])] }, 10, 'en').items[0].takes).toEqual([
+      { guestId: 'charlie-munger', thesis: takeEnJobs },
+      { guestId: 'nassim-taleb', thesis: twoSentencesEn.thesisEn },
+    ])
     const shortZh = { ...validTakes[1], thesisZh: '先看机制' }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], shortZh])] }, 10, 'zh').items[0].takes).toEqual([])
     const shortEn = { ...validTakes[1], thesisEn: 'Risk first.' }
