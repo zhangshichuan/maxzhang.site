@@ -161,7 +161,7 @@ describe('资讯响应归一化', () => {
   })
 })
 
-const takeItem = (takes: unknown, takesVersion = 2) => ({
+const takeItem = (takes: unknown, takesVersion = 3) => ({
   id: 'with-takes',
   title: 'OpenAI ships model',
   summary: 'English summary',
@@ -176,16 +176,25 @@ const takeItem = (takes: unknown, takesVersion = 2) => ({
   takesVersion,
 })
 
+const takeZhJobs =
+  '冷启动时延降四成，直接压缩了每次强化学习实验的排队时间，让二十组工作负载能在同样预算下多跑几轮，瓶颈因此从机器调度转到评测质量，谁先补齐评测，谁就能把省下的算力换成更快的模型迭代。'
+const takeEnJobs =
+  'Cutting cold-start latency by 40 percent compresses the queue time for every reinforcement-learning experiment, letting twenty workloads run more rounds on the same budget, which shifts the bottleneck from machine scheduling to evaluation quality, and whoever fixes evaluation first turns the saved compute into faster model iterations.'
+const takeZhTaleb =
+  '冷启动时延砍掉四成，省下的算力很快会被更多实验吃光，风险在于评测没跟上却让模型迭代加速，把原本可见的排队成本变成更难发现的质量漏洞。'
+const takeEnTaleb =
+  'Cutting sandbox cold-start latency by 40 percent frees capacity that will quickly be absorbed by more experiments, and the risk is that evaluation quality lags while model iteration speeds up, turning a visible queue cost into a much harder-to-detect quality failure.'
+
 const validTakes = [
   {
     guestId: 'charlie-munger',
-    thesisZh: '  先看成本结构和激励机制是否真的改变  ',
-    thesisEn: '  Look at whether the cost structure and incentives actually change.  ',
+    thesisZh: `  ${takeZhJobs}  `,
+    thesisEn: `  ${takeEnJobs}  `,
   },
   {
     guestId: 'nassim-taleb',
-    thesisZh: '先看下行风险和脆弱环节藏在哪里',
-    thesisEn: 'Look at where the downside risk and fragile parts are hiding first.',
+    thesisZh: takeZhTaleb,
+    thesisEn: takeEnTaleb,
   },
 ]
 
@@ -193,27 +202,31 @@ describe('资讯嘉宾点评归一化', () => {
   it('按语言选取单句并清洗空白', () => {
     const zh = normalizeNewsFeed({ items: [takeItem(validTakes)] }, 10, 'zh')
     expect(zh.items[0].takes).toEqual([
-      { guestId: 'charlie-munger', thesis: '先看成本结构和激励机制是否真的改变' },
-      { guestId: 'nassim-taleb', thesis: '先看下行风险和脆弱环节藏在哪里' },
+      { guestId: 'charlie-munger', thesis: takeZhJobs },
+      { guestId: 'nassim-taleb', thesis: takeZhTaleb },
     ])
     const en = normalizeNewsFeed({ items: [takeItem(validTakes)] }, 10, 'en')
     expect(en.items[0].takes).toEqual([
       {
         guestId: 'charlie-munger',
-        thesis: 'Look at whether the cost structure and incentives actually change.',
+        thesis: takeEnJobs,
       },
       {
         guestId: 'nassim-taleb',
-        thesis: 'Look at where the downside risk and fragile parts are hiding first.',
+        thesis: takeEnTaleb,
       },
     ])
   })
 
-  it('只接受 takesVersion 2，忽略旧版本与缺失版本', () => {
+  it('只接受 takesVersion 3，忽略旧版本与缺失版本', () => {
+    expect(normalizeNewsFeed({ items: [takeItem(validTakes, 2)] }, 10, 'en').items[0].takes).toEqual([])
     expect(normalizeNewsFeed({ items: [takeItem(validTakes, 1)] }, 10, 'en').items[0].takes).toEqual([])
     expect(normalizeNewsFeed({ items: [takeItem(validTakes, 0)] }, 10, 'en').items[0].takes).toEqual([])
     expect(normalizeTakes(validTakes, undefined, 'en')).toEqual([])
-    expect(normalizeTakesResponse({ takes: validTakes, takesVersion: 2 }, 'en')).toHaveLength(2)
+    expect(normalizeTakes(validTakes, 2, 'en')).toEqual([])
+    expect(normalizeTakes(validTakes, 3, 'en')).toHaveLength(2)
+    expect(normalizeTakesResponse({ takes: validTakes, takesVersion: 3 }, 'en')).toHaveLength(2)
+    expect(normalizeTakesResponse({ takes: validTakes, takesVersion: 2 }, 'en')).toEqual([])
     expect(normalizeTakesResponse({ takes: validTakes, takesVersion: 1 }, 'en')).toEqual([])
     expect(normalizeTakesResponse(null, 'en')).toEqual([])
   })
@@ -241,14 +254,33 @@ describe('资讯嘉宾点评归一化', () => {
     expect(sameLine.items[0].takes).toEqual([])
   })
 
+  it('接受新长度区间的边界并拒绝越界文本', () => {
+    const minZh = { ...validTakes[1], thesisZh: `${'长'.repeat(35)}。` }
+    const maxZh = { ...validTakes[1], thesisZh: `${'长'.repeat(139)}。` }
+    const minEn = { ...validTakes[1], thesisEn: `${'x'.repeat(99)}.` }
+    const maxEn = { ...validTakes[1], thesisEn: `${'y'.repeat(479)}.` }
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], minZh])] }, 10, 'zh').items[0].takes).toHaveLength(2)
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], maxZh])] }, 10, 'zh').items[0].takes).toHaveLength(2)
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], minEn])] }, 10, 'en').items[0].takes).toHaveLength(2)
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], maxEn])] }, 10, 'en').items[0].takes).toHaveLength(2)
+    const belowMinZh = { ...validTakes[1], thesisZh: `${'长'.repeat(34)}。` }
+    const aboveMaxZh = { ...validTakes[1], thesisZh: `${'长'.repeat(140)}。` }
+    const belowMinEn = { ...validTakes[1], thesisEn: `${'x'.repeat(98)}.` }
+    const aboveMaxEn = { ...validTakes[1], thesisEn: `${'y'.repeat(480)}.` }
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], belowMinZh])] }, 10, 'zh').items[0].takes).toEqual([])
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], aboveMaxZh])] }, 10, 'zh').items[0].takes).toEqual([])
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], belowMinEn])] }, 10, 'en').items[0].takes).toEqual([])
+    expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], aboveMaxEn])] }, 10, 'en').items[0].takes).toEqual([])
+  })
+
   it('拒绝多句、过短、超长文本并过滤非法字符', () => {
-    const twoSentencesZh = { ...validTakes[1], thesisZh: '先看成本结构。再看激励是否真的改变' }
+    const twoSentencesZh = { ...validTakes[1], thesisZh: takeZhTaleb.replace('，风险', '。风险') }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], twoSentencesZh])] }, 10, 'zh').items[0].takes).toEqual(
       [],
     )
     const twoSentencesEn = {
       ...validTakes[1],
-      thesisEn: 'Look at the cost structure first. Then check the incentives behind it.',
+      thesisEn: takeEnTaleb.replace(', and the risk', '. The risk'),
     }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], twoSentencesEn])] }, 10, 'en').items[0].takes).toEqual(
       [],
@@ -257,13 +289,16 @@ describe('资讯嘉宾点评归一化', () => {
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], shortZh])] }, 10, 'zh').items[0].takes).toEqual([])
     const shortEn = { ...validTakes[1], thesisEn: 'Risk first.' }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], shortEn])] }, 10, 'en').items[0].takes).toEqual([])
-    const longZh = { ...validTakes[1], thesisZh: '长'.repeat(61) }
+    const longZh = { ...validTakes[1], thesisZh: '长'.repeat(141) }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], longZh])] }, 10, 'zh').items[0].takes).toEqual([])
-    const longEn = { ...validTakes[1], thesisEn: `Look at cost ${'x'.repeat(240)}.` }
+    const longEn = { ...validTakes[1], thesisEn: `Look at cost ${'x'.repeat(480)}.` }
     expect(normalizeNewsFeed({ items: [takeItem([validTakes[0], longEn])] }, 10, 'en').items[0].takes).toEqual([])
-    const dirty = { ...validTakes[0], thesisZh: '先\u202e看机制和成本结构是否改变' }
+    const dirty = {
+      ...validTakes[0],
+      thesisZh: validTakes[0].thesisZh.replace('冷启动', '冷\u202e启动'),
+    }
     const cleaned = normalizeNewsFeed({ items: [takeItem([dirty, validTakes[1]])] }, 10, 'zh')
-    expect(cleaned.items[0].takes[0].thesis).toBe('先 看机制和成本结构是否改变')
+    expect(cleaned.items[0].takes[0].thesis).toBe(takeZhJobs.replace('冷启动', '冷 启动'))
     const third = { ...validTakes[1], guestId: 'paul-graham' }
     const three = normalizeNewsFeed({ items: [takeItem([validTakes[0], validTakes[1], third])] }, 10, 'zh')
     expect(three.items[0].takes.map((take) => take.guestId)).toEqual(['charlie-munger', 'nassim-taleb'])

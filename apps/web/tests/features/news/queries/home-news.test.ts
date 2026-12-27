@@ -2,6 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const fetchMock = vi.fn()
 
+const takeZhJobs =
+  '冷启动时延降四成，直接压缩了每次强化学习实验的排队时间，让二十组工作负载能在同样预算下多跑几轮，瓶颈因此从机器调度转到评测质量，谁先补齐评测，谁就能把省下的算力换成更快的模型迭代。'
+const takeEnJobs =
+  'Cutting cold-start latency by 40 percent compresses the queue time for every reinforcement-learning experiment, letting twenty workloads run more rounds on the same budget, which shifts the bottleneck from machine scheduling to evaluation quality, and whoever fixes evaluation first turns the saved compute into faster model iterations.'
+const takeZhTaleb =
+  '冷启动时延砍掉四成，省下的算力很快会被更多实验吃光，风险在于评测没跟上却让模型迭代加速，把原本可见的排队成本变成更难发现的质量漏洞。'
+const takeEnTaleb =
+  'Cutting sandbox cold-start latency by 40 percent frees capacity that will quickly be absorbed by more experiments, and the risk is that evaluation quality lags while model iteration speeds up, turning a visible queue cost into a much harder-to-detect quality failure.'
+
 describe('首页资讯查询', () => {
   beforeEach(() => {
     vi.resetModules()
@@ -108,26 +117,28 @@ describe('首页资讯查询', () => {
   })
 
   it('按需点评通过 POST 请求内网接口并返回单句点评', async () => {
-    fetchMock.mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          takesVersion: 2,
-          cached: false,
-          takes: [
-            {
-              guestId: 'charlie-munger',
-              thesisZh: '先看成本结构和激励机制是否真的改变',
-              thesisEn: 'Look at whether the cost structure and incentives actually change.',
-            },
-            {
-              guestId: 'nassim-taleb',
-              thesisZh: '先看下行风险和脆弱环节藏在哪里',
-              thesisEn: 'Look at where the downside risk and fragile parts are hiding first.',
-            },
-          ],
+    const takesPayload = {
+      takesVersion: 3,
+      cached: false,
+      takes: [
+        {
+          guestId: 'charlie-munger',
+          thesisZh: takeZhJobs,
+          thesisEn: takeEnJobs,
+        },
+        {
+          guestId: 'nassim-taleb',
+          thesisZh: takeZhTaleb,
+          thesisEn: takeEnTaleb,
+        },
+      ],
+    }
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(JSON.stringify(takesPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
         }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
     )
     const { requestNewsTakes } = await import('@/src/features/news/queries/home-news.server')
     const takes = await requestNewsTakes('item-1', 'en')
@@ -142,11 +153,23 @@ describe('首页资讯查询', () => {
     expect(takes).toEqual([
       {
         guestId: 'charlie-munger',
-        thesis: 'Look at whether the cost structure and incentives actually change.',
+        thesis: takeEnJobs,
       },
       {
         guestId: 'nassim-taleb',
-        thesis: 'Look at where the downside risk and fragile parts are hiding first.',
+        thesis: takeEnTaleb,
+      },
+    ])
+
+    const zhTakes = await requestNewsTakes('item-1', 'zh')
+    expect(zhTakes).toEqual([
+      {
+        guestId: 'charlie-munger',
+        thesis: takeZhJobs,
+      },
+      {
+        guestId: 'nassim-taleb',
+        thesis: takeZhTaleb,
       },
     ])
   })
@@ -163,15 +186,35 @@ describe('首页资讯查询', () => {
     fetchMock.mockResolvedValue(
       new Response(
         JSON.stringify({
-          takesVersion: 1,
+          takesVersion: 2,
           takes: [
             {
               guestId: 'charlie-munger',
-              thesisEn: 'Look at whether the cost structure and incentives actually change.',
+              thesisEn: takeEnJobs,
             },
             {
               guestId: 'nassim-taleb',
-              thesisEn: 'Look at where the downside risk and fragile parts are hiding first.',
+              thesisEn: takeEnTaleb,
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+    )
+    expect(await requestNewsTakes('item-1')).toEqual([])
+
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          takesVersion: 3,
+          takes: [
+            {
+              guestId: 'charlie-munger',
+              thesisEn: 'Too short.',
+            },
+            {
+              guestId: 'nassim-taleb',
+              thesisEn: takeEnTaleb,
             },
           ],
         }),

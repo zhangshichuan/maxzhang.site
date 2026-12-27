@@ -6,7 +6,7 @@ export type NewsCategory = (typeof NEWS_CATEGORIES)[number]
 
 export type NewsLocale = 'en' | 'zh'
 
-export const NEWS_TAKES_VERSION = 2
+export const NEWS_TAKES_VERSION = 3
 
 export interface NewsTake {
   guestId: GuestId
@@ -111,8 +111,8 @@ function safeIsoString(value: unknown): string | null {
 }
 
 const TAKE_LIMITS = {
-  zh: { min: 12, max: 60 },
-  en: { min: 30, max: 240 },
+  zh: { min: 36, max: 140 },
+  en: { min: 100, max: 480 },
 } as const
 
 function runeLength(value: string): number {
@@ -129,7 +129,7 @@ function isSingleSentence(value: string, locale: NewsLocale): boolean {
   return (endings?.length ?? 0) <= 1
 }
 
-/** 归一化两位嘉宾的单句点评；只接受 takesVersion 2 的完整结果。 */
+/** 归一化两位嘉宾的单句点评；只接受 takesVersion 3 的完整结果。 */
 export function normalizeTakes(value: unknown, version: unknown, locale: NewsLocale): NewsTake[] {
   if (version !== NEWS_TAKES_VERSION || !Array.isArray(value)) return []
   const limits = TAKE_LIMITS[locale]
