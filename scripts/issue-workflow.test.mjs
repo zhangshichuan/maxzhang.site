@@ -15,7 +15,9 @@ import {
   defaultState,
   detectSession,
   detectSessionId,
+  findOwnedClaim,
   hasIssueRef,
+  isClaimObject,
   isExemptCommit,
   isInsideRepo,
   isOwnerSession,
@@ -27,12 +29,13 @@ import {
   parseIssueRefs,
   parseSections,
   readState,
+  sameClaimIdentity,
   stateFilePath,
   stripCommitComments,
   validateCommitMessage,
   writeState,
 } from './issue-workflow.mjs'
-import { checkIssue, claimIssue, releaseIssue, validateIssue } from './issue.mjs'
+import { checkIssue, claimIssue, issueStatus, releaseIssue, validateIssue } from './issue.mjs'
 import {
   evaluateHookEvent,
   evaluatePostToolUse,
@@ -966,29 +969,63 @@ test('classifyToolInput handles write, edit, bash, run_code, and other tools', (
 // State and session detection
 // ---------------------------------------------------------------------------
 
-test('workflow state round-trips through temp state paths and clears claims', () => {
+test('workflow state round-trips claims as a list and migrates the legacy single claim', () => {
   const dir = tempDir('issue-workflow-state-')
   try {
     const statePath = path.join(dir, 'nested', 'state.json')
     assert.deepEqual(readState(statePath), defaultState())
+    assert.deepEqual(defaultState().claims, [])
 
     const claim = makeClaim({ children: [60, 61], mode: 'orchestrated' })
     const written = writeState({ claim, mutations: {} }, statePath)
     assert.equal(written.version, 1)
     assert.ok(written.updatedAt)
+    assert.deepEqual(written.claims, [claim])
+    assert.equal(Object.prototype.hasOwnProperty.call(written, 'claim'), false)
 
     const loaded = readState(statePath)
-    assert.deepEqual(loaded.claim, claim)
+    assert.deepEqual(loaded.claims, [claim])
     assert.equal(loaded.version, 1)
     assert.deepEqual(loaded.mutations, {})
 
-    writeState({ claim, mutations: { mvs_owner: '2026-01-01T00:00:01.000Z' } }, statePath)
+    const second = makeClaim({ issue: 72, ownerSession: 'mvs_other', claimedAt: '2026-01-02T00:00:00.000Z' })
+    writeState({ claims: [claim, second], mutations: { mvs_owner: '2026-01-01T00:00:01.000Z' } }, statePath)
+    assert.deepEqual(readState(statePath).claims, [claim, second])
     assert.equal(readState(statePath).mutations.mvs_owner, '2026-01-01T00:00:01.000Z')
+    const raw = JSON.parse(readFileSync(statePath, 'utf8'))
+    assert.equal(Array.isArray(raw.claims), true)
+    assert.equal(raw.claims.length, 2)
+    assert.equal(Object.prototype.hasOwnProperty.call(raw, 'claim'), false)
+
+    // Legacy single-claim state is migrated into the claims list on read.
+    writeFileSync(
+      statePath,
+      JSON.stringify({ version: 1, claim, mutations: { mvs_owner: '2026-01-01T00:00:02.000Z' } }),
+    )
+    const migrated = readState(statePath)
+    assert.deepEqual(migrated.claims, [claim])
+    assert.equal(migrated.mutations.mvs_owner, '2026-01-01T00:00:02.000Z')
+    assert.equal(Object.prototype.hasOwnProperty.call(migrated, 'claim'), false)
+
+    // Reading a legacy file does not rewrite it; the next write stores the list shape.
+    const beforeWrite = JSON.parse(readFileSync(statePath, 'utf8'))
+    assert.equal(Object.prototype.hasOwnProperty.call(beforeWrite, 'claim'), true)
+    writeState({ claims: migrated.claims, mutations: migrated.mutations }, statePath)
+    const afterWrite = JSON.parse(readFileSync(statePath, 'utf8'))
+    assert.equal(Array.isArray(afterWrite.claims), true)
+    assert.equal(Object.prototype.hasOwnProperty.call(afterWrite, 'claim'), false)
 
     const cleared = clearClaim(statePath)
-    assert.equal(cleared.claim, null)
-    assert.equal(readState(statePath).claim, null)
+    assert.deepEqual(cleared.claims, [])
+    assert.deepEqual(readState(statePath).claims, [])
     assert.deepEqual(readState(statePath).mutations, {})
+
+    // Malformed entries are dropped and duplicates by identity are collapsed.
+    writeFileSync(
+      statePath,
+      JSON.stringify({ version: 1, claims: [claim, claim, null, 'bad', { issue: 1 }], mutations: {} }),
+    )
+    assert.equal(readState(statePath).claims.length, 2)
 
     writeFileSync(statePath, '{not valid json')
     assert.deepEqual(readState(statePath), defaultState())
@@ -1006,9 +1043,9 @@ test('ISSUE_WORKFLOW_STATE overrides the state path at call time', () => {
     withEnv({ ISSUE_WORKFLOW_STATE: statePath }, () => {
       assert.equal(stateFilePath(), statePath)
       writeState({ claim: makeClaim(), mutations: {} })
-      assert.equal(readState().claim.issue, 60)
+      assert.equal(readState().claims[0].issue, 60)
       clearClaim()
-      assert.equal(readState().claim, null)
+      assert.equal(readState().claims.length, 0)
     })
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -1064,6 +1101,19 @@ test('isOwnerSession prefers session_id, falls back to cwd, and only rejects pre
   assert.equal(isOwnerSession(unknownOwner, { sessionId: 'mvs_any', cwd: '/tmp/other' }), false)
   assert.equal(isOwnerSession(claim, { sessionId: 'unknown', cwd: '/tmp/owner-workspace' }), true)
   assert.equal(isOwnerSession(null, { sessionId: 'mvs_owner', cwd: '/tmp/owner-workspace' }), false)
+
+  const second = makeClaim({ issue: 72, ownerSession: 'mvs_second', ownerCwd: '/tmp/second-workspace' })
+  const claims = [claim, second]
+  assert.equal(findOwnedClaim(claims, { sessionId: 'mvs_owner', cwd: '/tmp/other' }), claim)
+  assert.equal(findOwnedClaim(claims, { sessionId: 'mvs_second', cwd: '/tmp/other' }), second)
+  assert.equal(findOwnedClaim(claims, { sessionId: 'mvs_nobody', cwd: '/tmp/other' }), null)
+  assert.equal(findOwnedClaim(claims, { sessionId: 'mvs_owner', cwd: '/tmp/other', agentType: 'worker' }), null)
+  assert.equal(findOwnedClaim([unknownOwner], { sessionId: 'mvs_any', cwd: '/tmp/owner-workspace' }), unknownOwner)
+  assert.equal(isClaimObject(claim), true)
+  assert.equal(isClaimObject(null), false)
+  assert.equal(sameClaimIdentity(claim, { ...claim }), true)
+  assert.equal(sameClaimIdentity(claim, { ...claim, claimedAt: '2026-02-01T00:00:00.000Z' }), false)
+  assert.equal(sameClaimIdentity(claim, { ...claim, ownerSession: 'mvs_other' }), false)
 })
 
 // ---------------------------------------------------------------------------
@@ -1235,7 +1285,7 @@ test('claimIssue refuses closed or invalid issues and leaves the existing state 
     })
     assert.equal(closedCode, 1)
     assert.match(closedErr.text, /CLOSED/)
-    assert.deepEqual(readState(statePath).claim, before.claim)
+    assert.deepEqual(readState(statePath).claims, before.claims)
     assert.deepEqual(readState(statePath).mutations, before.mutations)
 
     const invalidErr = writer()
@@ -1263,18 +1313,29 @@ test('claimIssue refuses closed or invalid issues and leaves the existing state 
     })
     assert.equal(brokenCode, 1)
     assert.match(brokenErr.text, /not ready to claim/)
-    assert.equal(readState(statePath).claim.issue, 58)
-    assert.equal(readState(statePath).claim.mode, 'solo')
+    assert.equal(readState(statePath).claims[0].issue, 58)
+    assert.equal(readState(statePath).claims[0].mode, 'solo')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('claimIssue writes orchestrated/solo claims, replaces previous state, and resets mutations', () => {
+test('claimIssue upserts the calling session claim, preserves other sessions, and keeps per-session mutations', () => {
   const dir = tempDir('issue-workflow-claim-ok-')
   try {
     const statePath = path.join(dir, 'state.json')
-    writeState({ claim: makeClaim({ issue: 99 }), mutations: { mvs_old: '2026-01-01T00:00:00.000Z' } }, statePath)
+    const oldClaim = makeClaim({ issue: 99, ownerSession: 'mvs_old' })
+    writeState(
+      {
+        claims: [oldClaim],
+        mutations: {
+          mvs_old: '2026-01-01T00:00:00.000Z',
+          mvs_owner: 'old-owner',
+          mvs_keep: '2026-01-01T00:00:01.000Z',
+        },
+      },
+      statePath,
+    )
 
     const out = writer()
     const code = claimIssue(58, {
@@ -1287,16 +1348,38 @@ test('claimIssue writes orchestrated/solo claims, replaces previous state, and r
     })
     assert.equal(code, 0)
     const state = readState(statePath)
-    assert.equal(state.claim.issue, 58)
-    assert.equal(state.claim.parent, null)
-    assert.equal(state.claim.mode, 'orchestrated')
-    assert.equal(state.claim.ownerSession, 'mvs_owner')
-    assert.equal(state.claim.ownerCwd, '/tmp/owner-workspace')
-    assert.deepEqual(state.claim.children, [60, 61])
-    assert.deepEqual(state.mutations, {})
-    assert.ok(Date.parse(state.claim.claimedAt) > 0)
+    assert.equal(state.claims.length, 2)
+    const ownerClaim = state.claims.find((claim) => claim.ownerSession === 'mvs_owner')
+    assert.ok(ownerClaim)
+    assert.equal(ownerClaim.issue, 58)
+    assert.equal(ownerClaim.parent, null)
+    assert.equal(ownerClaim.mode, 'orchestrated')
+    assert.equal(ownerClaim.ownerCwd, '/tmp/owner-workspace')
+    assert.deepEqual(ownerClaim.children, [60, 61])
+    assert.ok(Date.parse(ownerClaim.claimedAt) > 0)
+    assert.deepEqual(
+      state.claims.find((claim) => claim.ownerSession === 'mvs_old'),
+      oldClaim,
+    )
+    assert.equal(state.mutations.mvs_old, '2026-01-01T00:00:00.000Z')
+    assert.equal(state.mutations.mvs_owner, undefined)
+    assert.equal(state.mutations.mvs_keep, '2026-01-01T00:00:01.000Z')
     assert.match(out.text, /orchestrated/)
     assert.match(out.text, /task tool/)
+
+    // Re-claiming as the same session replaces only that session's claim and resets its own mutation.
+    const ownerAgain = claimIssue(58, {
+      session: 'mvs_owner',
+      cwd: '/tmp/owner-workspace',
+      statePath,
+      fetch: (number) => (number === 58 ? parentIssue() : childIssue({ number })),
+      stdout: writer(),
+      stderr: writer(),
+    })
+    assert.equal(ownerAgain, 0)
+    const afterUpsert = readState(statePath)
+    assert.equal(afterUpsert.claims.filter((claim) => claim.ownerSession === 'mvs_owner').length, 1)
+    assert.equal(afterUpsert.claims.filter((claim) => claim.ownerSession === 'mvs_old').length, 1)
 
     const soloOut = writer()
     const soloCode = claimIssue(60, {
@@ -1309,57 +1392,108 @@ test('claimIssue writes orchestrated/solo claims, replaces previous state, and r
     })
     assert.equal(soloCode, 0)
     const soloState = readState(statePath)
-    assert.equal(soloState.claim.issue, 60)
-    assert.equal(soloState.claim.parent, 58)
-    assert.equal(soloState.claim.mode, 'solo')
-    assert.deepEqual(soloState.claim.children, [])
+    const workerClaim = soloState.claims.find((claim) => claim.ownerSession === 'mvs_worker')
+    assert.ok(workerClaim)
+    assert.equal(workerClaim.issue, 60)
+    assert.equal(workerClaim.parent, 58)
+    assert.equal(workerClaim.mode, 'solo')
+    assert.deepEqual(workerClaim.children, [])
+    assert.ok(soloState.claims.some((claim) => claim.ownerSession === 'mvs_owner'))
+    assert.ok(soloState.claims.some((claim) => claim.ownerSession === 'mvs_old'))
     assert.match(soloOut.text, /mode: solo/)
 
     // Session id falls back to the workspace path when --session is omitted.
+    const detectedPath = path.join(dir, 'detect-state.json')
     const detected = claimIssue(60, {
       cwd: '/Users/max/.minimax/sessions/mvs_detect1/workspace',
-      statePath,
+      statePath: detectedPath,
       fetch: () => childIssue(),
       stdout: writer(),
       stderr: writer(),
     })
     assert.equal(detected, 0)
-    assert.equal(readState(statePath).claim.ownerSession, 'mvs_detect1')
-    assert.equal(readState(statePath).claim.ownerCwd, '/Users/max/.minimax/sessions/mvs_detect1/workspace')
+    const detectedClaim = readState(detectedPath).claims[0]
+    assert.equal(detectedClaim.ownerSession, 'mvs_detect1')
+    assert.equal(detectedClaim.ownerCwd, '/Users/max/.minimax/sessions/mvs_detect1/workspace')
 
     // Auto-detection via OLDPWD stores the session workspace, not the repository cwd.
-    withEnv({ MINIMAX_SESSION_ID: undefined, OLDPWD: '/Users/max/.minimax/sessions/mvs_old/workspace' }, () => {
+    const oldpwdPath = path.join(dir, 'oldpwd-state.json')
+    withEnv({ MINIMAX_SESSION_ID: undefined, OLDPWD: '/Users/max/.minimax/sessions/mvs_old2/workspace' }, () => {
       const oldpwdClaim = claimIssue(60, {
         cwd: ROOT,
-        statePath,
+        statePath: oldpwdPath,
         fetch: () => childIssue(),
         stdout: writer(),
         stderr: writer(),
       })
       assert.equal(oldpwdClaim, 0)
-      assert.equal(readState(statePath).claim.ownerSession, 'mvs_old')
-      assert.equal(readState(statePath).claim.ownerCwd, '/Users/max/.minimax/sessions/mvs_old/workspace')
+      const claim = readState(oldpwdPath).claims[0]
+      assert.equal(claim.ownerSession, 'mvs_old2')
+      assert.equal(claim.ownerCwd, '/Users/max/.minimax/sessions/mvs_old2/workspace')
     })
 
     // An environment session id is not a path match, so ownerCwd stays the working directory.
+    const envPath = path.join(dir, 'env-state.json')
     withEnv({ MINIMAX_SESSION_ID: 'mvs_env', OLDPWD: undefined }, () => {
       const envClaim = claimIssue(60, {
         cwd: '/tmp/env-cwd',
-        statePath,
+        statePath: envPath,
         fetch: () => childIssue(),
         stdout: writer(),
         stderr: writer(),
       })
       assert.equal(envClaim, 0)
-      assert.equal(readState(statePath).claim.ownerSession, 'mvs_env')
-      assert.equal(readState(statePath).claim.ownerCwd, '/tmp/env-cwd')
+      const claim = readState(envPath).claims[0]
+      assert.equal(claim.ownerSession, 'mvs_env')
+      assert.equal(claim.ownerCwd, '/tmp/env-cwd')
     })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('releaseIssue clears the claim only when the number matches', () => {
+test('claimIssue migrates a legacy single-claim file and keeps the other session claim and mutation', () => {
+  const dir = tempDir('issue-workflow-claim-legacy-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const otherClaim = makeClaim({
+      issue: 72,
+      title: 'other session issue',
+      ownerSession: 'mvs_other',
+      ownerCwd: '/tmp/other-workspace',
+      claimedAt: '2026-01-02T00:00:00.000Z',
+    })
+    writeFileSync(statePath, JSON.stringify({ version: 1, claim: otherClaim, mutations: { mvs_other: 't-other' } }))
+
+    const out = writer()
+    const code = claimIssue(60, {
+      session: 'mvs_owner',
+      cwd: '/tmp/owner-workspace',
+      statePath,
+      fetch: () => childIssue(),
+      stdout: out,
+      stderr: writer(),
+    })
+    assert.equal(code, 0)
+    assert.match(out.text, /Claimed #60/)
+    const raw = JSON.parse(readFileSync(statePath, 'utf8'))
+    assert.equal(Array.isArray(raw.claims), true)
+    assert.equal(raw.claims.length, 2)
+    assert.equal(Object.prototype.hasOwnProperty.call(raw, 'claim'), false)
+    assert.deepEqual(
+      raw.claims.find((claim) => claim.ownerSession === 'mvs_other'),
+      otherClaim,
+    )
+    const mine = raw.claims.find((claim) => claim.ownerSession === 'mvs_owner')
+    assert.equal(mine.issue, 60)
+    assert.equal(mine.mode, 'solo')
+    assert.equal(raw.mutations.mvs_other, 't-other')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('releaseIssue releases the matching or own claim and keeps other sessions claims', () => {
   const dir = tempDir('issue-workflow-release-')
   try {
     const statePath = path.join(dir, 'state.json')
@@ -1367,17 +1501,60 @@ test('releaseIssue clears the claim only when the number matches', () => {
     assert.equal(releaseIssue(undefined, { statePath, stdout: emptyOut }), 0)
     assert.match(emptyOut.text, /No active issue claim/)
 
-    writeState({ claim: makeClaim({ issue: 60 }), mutations: { mvs_owner: 'x' } }, statePath)
-    const mismatchOut = writer()
-    assert.equal(releaseIssue(58, { statePath, stdout: mismatchOut }), 0)
-    assert.match(mismatchOut.text, /left unchanged/)
-    assert.equal(readState(statePath).claim.issue, 60)
+    const claimA = makeClaim({ issue: 58, title: 'parent A', ownerSession: 'mvs_a' })
+    const claimB = makeClaim({
+      issue: 72,
+      title: 'other issue',
+      ownerSession: 'mvs_b',
+      ownerCwd: '/tmp/b-workspace',
+      claimedAt: '2026-01-02T00:00:00.000Z',
+    })
 
-    const matchOut = writer()
-    assert.equal(releaseIssue(60, { statePath, stdout: matchOut }), 0)
-    assert.match(matchOut.text, /Released claim #60/)
-    assert.equal(readState(statePath).claim, null)
-    assert.deepEqual(readState(statePath).mutations, {})
+    // A number that matches no active claim leaves every claim untouched.
+    writeState({ claims: [claimA, claimB], mutations: { mvs_a: 't-a', mvs_b: 't-b', mvs_worker: 't-w' } }, statePath)
+    const mismatchOut = writer()
+    assert.equal(releaseIssue(99, { statePath, session: 'mvs_a', stdout: mismatchOut }), 0)
+    assert.match(mismatchOut.text, /left unchanged/)
+    assert.equal(readState(statePath).claims.length, 2)
+
+    // Releasing by matching number removes only that claim and keeps other sessions' claims.
+    const ownByNumber = writer()
+    assert.equal(releaseIssue(58, { statePath, session: 'mvs_a', stdout: ownByNumber }), 0)
+    assert.match(ownByNumber.text, /Released claim #58/)
+    const afterOwn = readState(statePath)
+    assert.deepEqual(afterOwn.claims, [claimB])
+    assert.equal(afterOwn.mutations.mvs_a, undefined)
+    assert.equal(afterOwn.mutations.mvs_b, 't-b')
+    assert.equal(afterOwn.mutations.mvs_worker, 't-w')
+
+    // With no argument the calling session's own claim is released while others stay.
+    writeState({ claims: [claimA, claimB], mutations: { mvs_a: 't-a', mvs_b: 't-b', mvs_worker: 't-w' } }, statePath)
+    const ownOut = writer()
+    assert.equal(releaseIssue(undefined, { statePath, session: 'mvs_b', stdout: ownOut }), 0)
+    assert.match(ownOut.text, /Released claim #72/)
+    const afterNoArg = readState(statePath)
+    assert.deepEqual(afterNoArg.claims, [claimA])
+    assert.equal(afterNoArg.mutations.mvs_b, undefined)
+    assert.equal(afterNoArg.mutations.mvs_a, 't-a')
+    assert.equal(afterNoArg.mutations.mvs_worker, 't-w')
+
+    // A calling session that owns nothing is left unchanged when no number is given.
+    writeState({ claims: [claimA, claimB], mutations: { mvs_a: 't-a' } }, statePath)
+    const strangerOut = writer()
+    assert.equal(releaseIssue(undefined, { statePath, session: 'mvs_stranger', stdout: strangerOut }), 0)
+    assert.match(strangerOut.text, /left unchanged/)
+    assert.deepEqual(readState(statePath).claims, [claimA, claimB])
+    assert.equal(readState(statePath).mutations.mvs_a, 't-a')
+
+    // Releasing by number still works when the caller session is unresolved (legacy single claim).
+    writeState({ claims: [claimA], mutations: { mvs_a: 't-a' } }, statePath)
+    withEnv({ MINIMAX_SESSION_ID: undefined, OLDPWD: undefined, PWD: undefined }, () => {
+      const legacyOut = writer()
+      assert.equal(releaseIssue(58, { statePath, cwd: '/tmp', stdout: legacyOut }), 0)
+      assert.match(legacyOut.text, /Released claim #58/)
+      assert.deepEqual(readState(statePath).claims, [])
+      assert.deepEqual(readState(statePath).mutations, {})
+    })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -1409,13 +1586,55 @@ test('issue.mjs CLI prints help, status, and release output with a temp state ov
     assert.equal(status.status, 0)
     assert.match(status.stdout, /Active claim: #60 my issue/)
     assert.match(status.stdout, /mode: solo/)
+    assert.match(status.stdout, /owner session: mvs_owner/)
     assert.match(status.stdout, /mutations: mvs_owner/)
     assert.match(status.stdout, /working tree:/)
 
     const release = spawnSync(process.execPath, [ISSUE_CLI, 'release', '60'], { encoding: 'utf8', env })
     assert.equal(release.status, 0)
     assert.match(release.stdout, /Released claim #60/)
-    assert.equal(readState(statePath).claim, null)
+    assert.equal(readState(statePath).claims.length, 0)
+
+    // Concurrent sessions: status lists every claim, release removes only the matching/own claim.
+    const claimA = makeClaim({ issue: 58, title: 'parent A', ownerSession: 'mvs_a' })
+    const claimB = makeClaim({
+      issue: 72,
+      title: 'other issue',
+      ownerSession: 'mvs_b',
+      ownerCwd: '/tmp/b-workspace',
+      claimedAt: '2026-01-02T00:00:00.000Z',
+    })
+    writeState({ claims: [claimA, claimB], mutations: { mvs_a: 't-a', mvs_b: 't-b' } }, statePath)
+    const multiStatus = spawnSync(process.execPath, [ISSUE_CLI, 'status'], { encoding: 'utf8', env })
+    assert.equal(multiStatus.status, 0)
+    assert.match(multiStatus.stdout, /Active claims: 2/)
+    assert.match(multiStatus.stdout, /Active claim: #58 parent A/)
+    assert.match(multiStatus.stdout, /Active claim: #72 other issue/)
+    assert.match(multiStatus.stdout, /owner session: mvs_a/)
+    assert.match(multiStatus.stdout, /owner session: mvs_b/)
+
+    const releaseNumber = spawnSync(process.execPath, [ISSUE_CLI, 'release', '72'], { encoding: 'utf8', env })
+    assert.equal(releaseNumber.status, 0)
+    assert.match(releaseNumber.stdout, /Released claim #72/)
+    assert.deepEqual(readState(statePath).claims, [claimA])
+
+    const releaseOwn = spawnSync(process.execPath, [ISSUE_CLI, 'release'], {
+      encoding: 'utf8',
+      env: { ...env, MINIMAX_SESSION_ID: 'mvs_a' },
+    })
+    assert.equal(releaseOwn.status, 0)
+    assert.match(releaseOwn.stdout, /Released claim #58/)
+    assert.equal(readState(statePath).claims.length, 0)
+
+    // A --session option on release targets the named session's claim.
+    writeState({ claims: [claimA] }, statePath)
+    const releaseSession = spawnSync(process.execPath, [ISSUE_CLI, 'release', '--session', 'mvs_other'], {
+      encoding: 'utf8',
+      env,
+    })
+    assert.equal(releaseSession.status, 0)
+    assert.match(releaseSession.stdout, /left unchanged/)
+    assert.equal(readState(statePath).claims.length, 1)
 
     const badClaim = spawnSync(process.execPath, [ISSUE_CLI, 'claim'], { encoding: 'utf8', env })
     assert.equal(badClaim.status, 1)
@@ -1423,6 +1642,14 @@ test('issue.mjs CLI prints help, status, and release output with a temp state ov
 
     const badSession = spawnSync(process.execPath, [ISSUE_CLI, 'claim', '60', '--session'], { encoding: 'utf8', env })
     assert.equal(badSession.status, 1)
+
+    // issueStatus also prints every claim programmatically.
+    writeState({ claims: [claimA, claimB] }, statePath)
+    const out = writer()
+    assert.equal(issueStatus({ statePath, cwd: dir, stdout: out }), 0)
+    assert.match(out.text, /Active claims: 2/)
+    assert.match(out.text, /Active claim: #58 parent A/)
+    assert.match(out.text, /Active claim: #72 other issue/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -1757,7 +1984,7 @@ test('PostToolUse records allowed repository mutations per session only', () => 
       { statePath },
     )
     assert.equal(noClaim.exitCode, 0)
-    assert.equal(readState(statePath).claim, null)
+    assert.deepEqual(readState(statePath).claims, [])
 
     guardState(statePath, makeClaim({ mode: 'solo' }))
     evaluatePostToolUse(
@@ -1781,7 +2008,7 @@ test('PostToolUse records allowed repository mutations per session only', () => 
       },
       { statePath },
     )
-    assert.equal(readState(statePath).claim.mode, 'solo')
+    assert.equal(readState(statePath).claims[0].mode, 'solo')
     assert.deepEqual(Object.keys(readState(statePath).mutations), ['mvs_worker'])
 
     // Orchestrated owner source edits would have been denied, so they are not recorded.
@@ -1822,20 +2049,20 @@ test('PostToolUse does not resurrect a released or replaced claim after evaluati
     // The state file holds a different claim than the state used for the gate: no write happens.
     guardState(statePath, claimB, {})
     evaluatePostToolUse(event, { statePath, state: { claim: claimA, mutations: {} } })
-    assert.deepEqual(readState(statePath).claim, claimB)
+    assert.deepEqual(readState(statePath).claims, [claimB])
     assert.deepEqual(readState(statePath).mutations, {})
 
     // The claim was released while the tool ran: it must not be resurrected.
     clearClaim(statePath)
     evaluatePostToolUse(event, { statePath, state: { claim: claimA, mutations: {} } })
-    assert.equal(readState(statePath).claim, null)
+    assert.deepEqual(readState(statePath).claims, [])
     assert.deepEqual(readState(statePath).mutations, {})
 
     // A matching fresh claim merges the mutation with entries already in the file.
     guardState(statePath, claimA, { mvs_prev: '2026-01-01T00:00:05.000Z' })
     evaluatePostToolUse(event, { statePath, state: { claim: claimA, mutations: {} } })
     const merged = readState(statePath)
-    assert.deepEqual(merged.claim, claimA)
+    assert.deepEqual(merged.claims, [claimA])
     assert.equal(merged.mutations.mvs_prev, '2026-01-01T00:00:05.000Z')
     assert.ok(merged.mutations.mvs_worker)
   } finally {
@@ -2080,6 +2307,668 @@ test('issue-guard CLI appends one audit line per invocation when ISSUE_GUARD_AUD
       env: quietEnv,
     })
     assert.equal(existsSync(path.join(quietDir, 'issue-guard-audit.jsonl')), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('classifyBashCommand enforces the pnpm exec allowlist and rejects other exec/dlx forms', () => {
+  const repo = ROOT
+  const allowed = [
+    `cd ${repo} && pnpm exec oxlint`,
+    `cd ${repo} && pnpm exec oxlint apps/web`,
+    `cd ${repo} && pnpm --filter web exec oxlint --deny-warnings`,
+    `cd ${repo} && pnpm exec oxfmt --check README.md`,
+    `cd ${repo} && pnpm --filter web exec oxfmt --check .`,
+    `cd ${repo} && pnpm exec tsc --noEmit`,
+    `cd ${repo} && pnpm --filter web exec tsc --noEmit -p tsconfig.json`,
+    `cd ${repo} && pnpm exec vitest run`,
+    `cd ${repo} && pnpm exec vitest run scripts/issue-workflow.test.mjs`,
+    `cd ${repo} && pnpm exec prisma validate`,
+    `cd ${repo} && pnpm exec prisma format --check`,
+    `cd ${repo} && pnpm --filter web exec prisma validate --schema prisma/schema.prisma`,
+  ]
+  for (const command of allowed) {
+    assert.deepEqual(pick(classifyBashCommand(command)), { related: true, mutation: 'verify' }, command)
+  }
+  const blocked = [
+    `cd ${repo} && pnpm exec oxlint --fix`,
+    `cd ${repo} && pnpm exec oxlint --fix-suggestions`,
+    `cd ${repo} && pnpm exec oxfmt --write README.md`,
+    `cd ${repo} && pnpm exec oxfmt --check --write README.md`,
+    `cd ${repo} && pnpm exec oxfmt README.md`,
+    `cd ${repo} && pnpm exec tsc`,
+    `cd ${repo} && pnpm exec tsc --outDir dist`,
+    `cd ${repo} && pnpm exec tsc --noEmit --outDir dist`,
+    `cd ${repo} && pnpm exec tsc --noEmit=false`,
+    `cd ${repo} && pnpm exec vitest`,
+    `cd ${repo} && pnpm exec vitest run --update`,
+    `cd ${repo} && pnpm exec vitest run -u`,
+    `cd ${repo} && pnpm exec vitest run --watch`,
+    `cd ${repo} && pnpm exec vitest run -w`,
+    `cd ${repo} && pnpm exec prisma migrate dev`,
+    `cd ${repo} && pnpm exec prisma format`,
+    `cd ${repo} && pnpm exec prisma format --write`,
+    `cd ${repo} && pnpm --filter web exec prisma migrate dev`,
+    `cd ${repo} && pnpm exec prisma generate`,
+    `cd ${repo} && pnpm exec node -e "require('fs').writeFileSync('README.md','x')"`,
+    `cd ${repo} && pnpm exec sh -c "rm README.md"`,
+    `cd ${repo} && pnpm exec pnpm install`,
+    `cd ${repo} && pnpm dlx cowsay hi`,
+    `cd ${repo} && pnpm --filter web dlx create-next-app`,
+    `cd ${repo} && pnpm exec`,
+  ]
+  for (const command of blocked) {
+    assert.deepEqual(pick(classifyBashCommand(command)), { related: true, mutation: 'source' }, command)
+  }
+  assert.deepEqual(pick(classifyBashCommand('pnpm exec oxfmt --write README.md', { cwd: repo })), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyBashCommand('pnpm exec oxlint', { cwd: repo })), {
+    related: true,
+    mutation: 'verify',
+  })
+})
+
+test('classifyBashCommand inspects process substitution recursively like command substitution', () => {
+  const repo = ROOT
+  assert.deepEqual(pick(classifyBashCommand(`cat <(rm -f ${repo}/README.md)`)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && cat <(rm -f README.md)`)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && cat <(git commit -m x)`)), {
+    related: true,
+    mutation: 'integration',
+  })
+  const commit = classifyBashCommand(`cat <(git -C ${repo} commit -m x)`)
+  assert.deepEqual(pick(commit), { related: true, mutation: 'integration' })
+  assert.equal(commit.allowPreClaim, undefined)
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && echo <(rm -f README.md)`)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && tee >(rm -f README.md)`)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && cat <(cat <(rm -rf apps/web))`)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && cat <(echo $(rm -f README.md))`)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && cat <(git log -1)`)), {
+    related: true,
+    mutation: 'none',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && cat <(pnpm lint)`)), {
+    related: true,
+    mutation: 'verify',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo}/tmp && cat <(rm -f scratch.txt)`)), {
+    related: true,
+    mutation: 'none',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && cat <(echo "a)b")`)), {
+    related: true,
+    mutation: 'none',
+  })
+})
+
+test('classifyBashCommand only verifies node --test for repository test files', () => {
+  const repo = ROOT
+  const allowed = [
+    `cd ${repo} && node --test scripts/issue-workflow.test.mjs`,
+    `cd ${repo} && node --test scripts/a.test.mjs scripts/b.test.js apps/web/c.test.ts`,
+    `cd ${repo} && node --test --test-reporter spec scripts/issue-workflow.test.mjs`,
+    `cd ${repo} && node --test --test-reporter=spec scripts/issue-workflow.test.mjs`,
+    `cd ${repo} && node --test --test-reporter-destination=stdout scripts/issue-workflow.test.mjs`,
+    `cd ${repo} && node --test --test-reporter=spec --test-reporter-destination stderr scripts/issue-workflow.test.mjs`,
+    `node --test ${repo}/scripts/issue-workflow.test.mjs`,
+    `cd ${repo}/apps/web && node --test scripts/unit.test.mjs`,
+    `cd ${repo} && node --test --test-name-pattern "task gate" scripts/issue-workflow.test.mjs`,
+  ]
+  for (const command of allowed) {
+    assert.deepEqual(pick(classifyBashCommand(command)), { related: true, mutation: 'verify' }, command)
+  }
+  const blocked = [
+    `cd ${repo} && node --test`,
+    `cd ${repo}/tmp && node --test`,
+    `cd ${repo} && node --test --test-reporter spec`,
+    `cd ${repo} && node --test tmp/evil.test.mjs`,
+    `cd ${repo} && node --test tmp/issue-workflow/evil.test.mjs`,
+    `cd ${repo} && node --test ./tmp/evil.test.mjs`,
+    `cd ${repo} && node --test scripts/../tmp/evil.test.mjs`,
+    `cd ${repo} && node --test /tmp/evil.test.mjs`,
+    `cd ${repo}/tmp && node --test evil.test.mjs`,
+    `cd ${repo} && node --test scripts/evil.mjs`,
+    `cd ${repo} && node --test scripts/evil.test.mjs.bak`,
+    `cd ${repo} && node --test scripts/good.test.mjs tmp/evil.test.mjs`,
+    `cd ${repo} && node --test --test-reporter spec tmp/evil.test.mjs`,
+    `cd ${repo} && node --test --test-reporter-destination=README.md scripts/issue-workflow.test.mjs`,
+    `cd ${repo} && node --test --test-reporter-destination README.md scripts/issue-workflow.test.mjs`,
+    `cd ${repo} && node --test --test-reporter-destination=/tmp/out.txt scripts/issue-workflow.test.mjs`,
+    `cd ${repo} && node --test --test-reporter-destination= scripts/issue-workflow.test.mjs`,
+    `cd ${repo} && node --test --test-reporter-destination=stdout --test-reporter-destination=README.md scripts/issue-workflow.test.mjs`,
+    `cd ${repo} && node --test-reporter-destination=README.md --test scripts/issue-workflow.test.mjs`,
+    `cd ${repo} && node --test $HOME/evil.test.mjs`,
+    `node --test ${repo}/tmp/evil.test.mjs`,
+    `cd ${repo} && node --test scripts/evil.test.mjs extra`,
+  ]
+  for (const command of blocked) {
+    assert.deepEqual(pick(classifyBashCommand(command)), { related: true, mutation: 'source' }, command)
+  }
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && node --test -e "console.log(1)"`)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && node tmp/scripts/issue.mjs status`)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && node scripts/../tmp/scripts/check-x.mjs`)), {
+    related: true,
+    mutation: 'source',
+  })
+  assert.deepEqual(pick(classifyBashCommand(`cd ${repo} && node apps/web/scripts/generate-mdx.mjs`)), {
+    related: true,
+    mutation: 'verify',
+  })
+})
+
+test('classifyBashCommand rejects pnpm script forms with trailing arguments', () => {
+  const repo = ROOT
+  const allowed = [
+    `cd ${repo} && pnpm lint`,
+    `cd ${repo} && pnpm test`,
+    `cd ${repo} && pnpm build`,
+    `cd ${repo} && pnpm typecheck`,
+    `cd ${repo} && pnpm lint:oxlint`,
+    `cd ${repo} && pnpm lint:oxfmt`,
+    `cd ${repo} && pnpm --filter web test`,
+    `cd ${repo} && pnpm --filter web lint:tsc`,
+    `cd ${repo} && pnpm run test`,
+    `cd ${repo} && pnpm -s lint`,
+  ]
+  for (const command of allowed) {
+    assert.deepEqual(pick(classifyBashCommand(command)), { related: true, mutation: 'verify' }, command)
+  }
+  const blocked = [
+    `cd ${repo} && pnpm lint:oxlint --fix`,
+    `cd ${repo} && pnpm lint:oxfmt --write README.md`,
+    `cd ${repo} && pnpm test -u`,
+    `cd ${repo} && pnpm --filter web test -u`,
+    `cd ${repo} && pnpm test -- -u`,
+    `cd ${repo} && pnpm run test --update`,
+    `cd ${repo} && pnpm build -- --foo`,
+    `cd ${repo} && pnpm typecheck --watch`,
+    `cd ${repo} && pnpm lint --fix`,
+    `cd ${repo} && pnpm --filter web lint:oxlint --fix`,
+  ]
+  for (const command of blocked) {
+    assert.deepEqual(pick(classifyBashCommand(command)), { related: true, mutation: 'source' }, command)
+  }
+  assert.deepEqual(pick(classifyBashCommand('pnpm test -u', { cwd: repo })), { related: true, mutation: 'source' })
+  assert.deepEqual(pick(classifyBashCommand('pnpm test', { cwd: repo })), { related: true, mutation: 'verify' })
+})
+
+test('classifyBashCommand rejects git read-only output options and branch mutations', () => {
+  const repo = ROOT
+  const blocked = [
+    `git -C ${repo} diff --output=README.md`,
+    `git -C ${repo} diff --output README.md`,
+    `git -C ${repo} log -o README.md`,
+    `git -C ${repo} log -oREADME.md`,
+    `git -C ${repo} show --output=README.md HEAD`,
+    `git -C ${repo} show --output README.md HEAD`,
+    `cd ${repo} && git diff --output=README.md`,
+    `cd ${repo} && git diff --output README.md`,
+    `cd ${repo} && git log -o README.md`,
+    `cd ${repo} && git show --output=README.md HEAD`,
+    `git -C ${repo} branch newbranch`,
+    `git -C ${repo} branch -d old`,
+    `git -C ${repo} branch -D old`,
+    `git -C ${repo} branch -m old new`,
+    `git -C ${repo} branch -M old new`,
+    `git -C ${repo} branch -c old new`,
+    `git -C ${repo} branch -C old new`,
+    `git -C ${repo} branch -f new HEAD`,
+    `git -C ${repo} branch -u origin/main`,
+    `git -C ${repo} branch --delete old`,
+    `git -C ${repo} branch --move old new`,
+    `git -C ${repo} branch --copy old new`,
+    `git -C ${repo} branch --force new HEAD`,
+    `git -C ${repo} branch --set-upstream-to=origin/main`,
+    `git -C ${repo} branch --unset-upstream`,
+    `git -C ${repo} branch --edit-description`,
+    `cd ${repo} && git branch newbranch`,
+    `cd ${repo} && git branch -D old`,
+  ]
+  for (const command of blocked) {
+    assert.deepEqual(pick(classifyBashCommand(command)), { related: true, mutation: 'source' }, command)
+  }
+  const allowed = [
+    `git -C ${repo} diff`,
+    `git -C ${repo} diff --stat`,
+    `git -C ${repo} log --oneline -5`,
+    `git -C ${repo} show --stat HEAD`,
+    `git -C ${repo} branch`,
+    `git -C ${repo} branch -a`,
+    `git -C ${repo} branch -r`,
+    `git -C ${repo} branch -l`,
+    `git -C ${repo} branch -vv`,
+    `git -C ${repo} branch --list`,
+    `git -C ${repo} branch --show-current`,
+    `git -C ${repo} branch --contains HEAD`,
+    `git -C ${repo} branch --merged main`,
+    `git -C ${repo} branch --sort=-committerdate`,
+    `git -C ${repo} branch --format=%(refname:short)`,
+  ]
+  for (const command of allowed) {
+    assert.deepEqual(pick(classifyBashCommand(command)), { related: true, mutation: 'none' }, command)
+  }
+})
+
+test('PreToolUse blocks unsafe pnpm exec, process substitution, and node --test paths before a claim', () => {
+  const dir = tempDir('issue-workflow-guard-adversarial-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const runBash = (command) => evaluatePreToolUse(preToolUseEvent('mvs_test', 'bash', { command }), { statePath })
+    const allowed = [
+      `cd ${ROOT} && pnpm exec oxlint`,
+      `cd ${ROOT} && pnpm exec oxfmt --check README.md`,
+      `cd ${ROOT} && pnpm exec tsc --noEmit`,
+      `cd ${ROOT} && pnpm exec vitest run`,
+      `cd ${ROOT} && pnpm exec prisma validate`,
+      `cd ${ROOT} && pnpm exec prisma format --check`,
+      `cd ${ROOT} && node --test scripts/issue-workflow.test.mjs`,
+      `cd ${ROOT} && node --test --test-reporter spec scripts/issue-workflow.test.mjs`,
+      `cd ${ROOT} && node --test --test-reporter-destination=stdout scripts/issue-workflow.test.mjs`,
+      `cd ${ROOT} && pnpm --filter web test`,
+      `cd ${ROOT} && git -C ${ROOT} branch --show-current`,
+      `cd ${ROOT} && git -C ${ROOT} diff --stat`,
+      `cd ${ROOT} && cat <(git log -1)`,
+    ]
+    for (const command of allowed) {
+      const result = runBash(command)
+      assert.equal(result.exitCode, 0, command + ' -> ' + result.stderr)
+    }
+    const blocked = [
+      `cd ${ROOT} && pnpm exec oxfmt --write README.md`,
+      `cd ${ROOT} && pnpm exec oxlint --fix`,
+      `cd ${ROOT} && pnpm exec node -e "require('fs').writeFileSync('README.md','x')"`,
+      `cd ${ROOT} && pnpm exec sh -c "rm README.md"`,
+      `cd ${ROOT} && pnpm --filter web exec prisma migrate dev`,
+      `cd ${ROOT} && pnpm dlx create-next-app`,
+      `cd ${ROOT} && node --test`,
+      `cd ${ROOT} && node --test --test-reporter-destination=README.md scripts/issue-workflow.test.mjs`,
+      `cd ${ROOT} && node --test tmp/evil.test.mjs`,
+      `cd ${ROOT} && node --test scripts/../tmp/evil.test.mjs`,
+      `cd ${ROOT} && node --test /tmp/evil.test.mjs`,
+      `cd ${ROOT} && pnpm test -u`,
+      `cd ${ROOT} && pnpm lint:oxlint --fix`,
+      `cd ${ROOT} && pnpm test -- -u`,
+      `cd ${ROOT} && git diff --output=README.md`,
+      `cd ${ROOT} && git log -o README.md`,
+      `cd ${ROOT} && git branch newbranch`,
+      `cd ${ROOT} && git branch -D old`,
+      `cat <(rm -f ${ROOT}/README.md)`,
+      `cd ${ROOT} && cat <(git commit -m x)`,
+      `cd ${ROOT} && cat <(git add README.md)`,
+    ]
+    for (const command of blocked) {
+      const result = runBash(command)
+      assert.equal(result.exitCode, 2, command + ' -> ' + result.stdout)
+      assert.match(result.stderr, /issue claim/)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('PreToolUse task gate only allows the claimed issue or its children, or the union when caller owns none', () => {
+  const dir = tempDir('issue-workflow-guard-task-allowed-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const claimA = makeClaim({
+      issue: 58,
+      parent: null,
+      mode: 'orchestrated',
+      ownerSession: 'mvs_a',
+      children: [59, 60],
+    })
+    const claimB = makeClaim({
+      issue: 72,
+      parent: null,
+      mode: 'orchestrated',
+      ownerSession: 'mvs_b',
+      ownerCwd: '/tmp/b-workspace',
+      claimedAt: '2026-01-02T00:00:00.000Z',
+      children: [73],
+    })
+    writeState({ claims: [claimA, claimB], mutations: {} }, statePath)
+    const task = (sessionId, prompt, cwd = '/tmp/session-workspace') =>
+      evaluatePreToolUse(preToolUseEvent(sessionId, 'task', { agent_name: 'worker', prompt }, cwd), { statePath })
+
+    assert.equal(task('mvs_a', 'handle #58').exitCode, 0)
+    assert.equal(task('mvs_a', 'handle #59 and #60: run gh issue view 59').exitCode, 0)
+    const foreign = task('mvs_a', 'handle #72')
+    assert.equal(foreign.exitCode, 2)
+    assert.match(foreign.stderr, /#72/)
+    assert.match(foreign.stderr, /#58/)
+    assert.match(foreign.stderr, /#59/)
+    const mixed = task('mvs_a', 'handle #59 then #72')
+    assert.equal(mixed.exitCode, 2)
+    assert.match(mixed.stderr, /#72/)
+    assert.equal(task('mvs_b', 'handle #72 and #73').exitCode, 0)
+    assert.equal(task('mvs_b', 'handle #58').exitCode, 2)
+
+    // A session owning no claim may reference the union of all active claims and their children.
+    assert.equal(task('mvs_stranger', 'handle #58 and #59').exitCode, 0)
+    assert.equal(task('mvs_stranger', 'handle #72 and #73').exitCode, 0)
+    const outsideUnion = task('mvs_stranger', 'handle #99')
+    assert.equal(outsideUnion.exitCode, 2)
+    assert.match(outsideUnion.stderr, /#99/)
+    assert.match(outsideUnion.stderr, /#58/)
+    assert.match(outsideUnion.stderr, /#72/)
+    assert.match(outsideUnion.stderr, /#73/)
+
+    // Arbitrary #digits are rejected; a real reference plus an arbitrary one is rejected too.
+    assert.equal(task('mvs_a', 'handle issue number sixty').exitCode, 2)
+    assert.equal(task('mvs_a', 'handle #59 and #999').exitCode, 2)
+
+    // Sub-agent markers on the event make the caller own no claim, so the union applies.
+    const subagentEvent = {
+      ...preToolUseEvent('mvs_a', 'task', { agent_name: 'worker', prompt: 'handle #72' }),
+      agent_id: 'agent-1',
+      agent_type: 'worker',
+    }
+    assert.equal(evaluatePreToolUse(subagentEvent, { statePath }).exitCode, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('PreToolUse evaluates each session claim and lets any active claim cover workers', () => {
+  const dir = tempDir('issue-workflow-guard-multiclaim-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const claimA = makeClaim({
+      issue: 58,
+      parent: null,
+      mode: 'orchestrated',
+      ownerSession: 'mvs_a',
+      ownerCwd: '/tmp/a-workspace',
+      children: [59, 60],
+    })
+    const claimB = makeClaim({
+      issue: 72,
+      parent: null,
+      mode: 'solo',
+      ownerSession: 'mvs_b',
+      ownerCwd: '/tmp/b-workspace',
+      claimedAt: '2026-01-02T00:00:00.000Z',
+      children: [],
+    })
+    writeState({ claims: [claimA, claimB], mutations: {} }, statePath)
+    const write = (sessionId, cwd) =>
+      evaluatePreToolUse(preToolUseEvent(sessionId, 'write', { path: `${ROOT}/scripts/x.mjs` }, cwd), { statePath })
+
+    // Owner A is gated by its own orchestrated claim; the denial lists every active claim.
+    const ownerABlocked = write('mvs_a', '/tmp/a-workspace')
+    assert.equal(ownerABlocked.exitCode, 2)
+    assert.match(ownerABlocked.stderr, /orchestrated/)
+    assert.match(ownerABlocked.stderr, /#58/)
+    assert.match(ownerABlocked.stderr, /#72/)
+    assert.match(ownerABlocked.stderr, /mvs_b/)
+
+    // Owner B has a solo claim, so the same edit is allowed even though A's claim exists.
+    assert.equal(write('mvs_b', '/tmp/b-workspace').exitCode, 0)
+
+    // A session owning no claim is a non-owner worker covered by any active claim.
+    assert.equal(write('mvs_worker', '/tmp/worker-workspace').exitCode, 0)
+    assert.equal(write('mvs_worker', '/tmp/a-workspace').exitCode, 0)
+
+    // Replacing B's claim with an orchestrated one gates B on it.
+    const claimBOrch = { ...claimB, mode: 'orchestrated', children: [74] }
+    writeState({ claims: [claimA, claimBOrch], mutations: {} }, statePath)
+    const ownerBBlocked = write('mvs_b', '/tmp/b-workspace')
+    assert.equal(ownerBBlocked.exitCode, 2)
+    assert.match(ownerBBlocked.stderr, /#72/)
+    assert.match(ownerBBlocked.stderr, /#74/)
+    assert.match(ownerBBlocked.stderr, /#58/)
+    assert.match(ownerBBlocked.stderr, /#59/)
+
+    // Removing A's claim leaves B gated by its own claim and workers still allowed.
+    writeState({ claims: [claimBOrch], mutations: {} }, statePath)
+    assert.equal(write('mvs_b', '/tmp/b-workspace').exitCode, 2)
+    assert.equal(write('mvs_a', '/tmp/a-workspace').exitCode, 0)
+    assert.equal(write('mvs_worker', '/tmp/worker-workspace').exitCode, 0)
+
+    // Cwd fallback identifies the owner when session ids are missing on either side.
+    writeState(
+      { claims: [{ ...claimA, ownerSession: 'unknown', ownerCwd: '/tmp/a-workspace' }], mutations: {} },
+      statePath,
+    )
+    assert.equal(write('unknown', '/tmp/a-workspace').exitCode, 2)
+    assert.equal(write('mvs_worker', '/tmp/worker-workspace').exitCode, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('PostToolUse keeps every active claim and skips writes when a tracked claim disappears', () => {
+  const dir = tempDir('issue-workflow-guard-post-multi-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const claimA = makeClaim({
+      issue: 58,
+      parent: null,
+      mode: 'solo',
+      ownerSession: 'mvs_a',
+      ownerCwd: '/tmp/a-workspace',
+    })
+    const claimB = makeClaim({
+      issue: 72,
+      parent: null,
+      mode: 'solo',
+      ownerSession: 'mvs_b',
+      ownerCwd: '/tmp/b-workspace',
+      claimedAt: '2026-01-02T00:00:00.000Z',
+    })
+    const event = {
+      ...preToolUseEvent('mvs_worker', 'write', { path: `${ROOT}/scripts/x.mjs` }, '/tmp/worker-workspace'),
+      hook_event_name: 'PostToolUse',
+    }
+    writeState({ claims: [claimA, claimB], mutations: {} }, statePath)
+    evaluatePostToolUse(event, { statePath })
+    const recorded = readState(statePath)
+    assert.deepEqual(recorded.claims, [claimA, claimB])
+    assert.ok(recorded.mutations.mvs_worker)
+
+    // Legacy injected state still matches the fresh list and merges mutations.
+    writeState({ claims: [claimA, claimB], mutations: { mvs_prev: '2026-01-01T00:00:05.000Z' } }, statePath)
+    evaluatePostToolUse(event, { statePath, state: { claim: claimA, mutations: {} } })
+    const merged = readState(statePath)
+    assert.deepEqual(merged.claims, [claimA, claimB])
+    assert.equal(merged.mutations.mvs_prev, '2026-01-01T00:00:05.000Z')
+    assert.ok(merged.mutations.mvs_worker)
+
+    // If a claim present in the evaluated state is released while the tool runs, skip the write.
+    writeState({ claims: [claimB], mutations: { mvs_prev: 'keep' } }, statePath)
+    evaluatePostToolUse(event, { statePath, state: { claims: [claimA], mutations: {} } })
+    const untouched = readState(statePath)
+    assert.deepEqual(untouched.claims, [claimB])
+    assert.deepEqual(untouched.mutations, { mvs_prev: 'keep' })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Stop evaluates the claim owned by the calling session and lists active claims', () => {
+  const dir = tempDir('issue-workflow-guard-stop-multi-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const claimA = makeClaim({
+      issue: 58,
+      parent: null,
+      title: 'parent A',
+      mode: 'solo',
+      ownerSession: 'mvs_a',
+      ownerCwd: '/tmp/a-workspace',
+      claimedAt: '2026-01-01T00:00:00.000Z',
+    })
+    const claimB = makeClaim({
+      issue: 72,
+      parent: null,
+      title: 'homepage',
+      mode: 'solo',
+      ownerSession: 'mvs_b',
+      ownerCwd: '/tmp/b-workspace',
+      claimedAt: '2026-01-02T00:00:00.000Z',
+    })
+    writeState({ claims: [claimA, claimB], mutations: { mvs_a: 't-a' } }, statePath)
+    const stop = (sessionId, cwd) =>
+      evaluateStop(
+        { hook_event_name: 'Stop', session_id: sessionId, cwd, stop_hook_active: false },
+        { statePath, statusProvider: () => ' M README.md\n' },
+      )
+    const blockedB = stop('mvs_b', '/tmp/b-workspace')
+    assert.equal(blockedB.exitCode, 2)
+    assert.match(blockedB.stderr, /issue #72/)
+    assert.match(blockedB.stderr, /Closes #72/)
+    assert.match(blockedB.stderr, /node scripts\/issue\.mjs release 72/)
+    assert.match(blockedB.stderr, /#58/)
+    assert.match(blockedB.stderr, /#72/)
+    assert.equal(stop('mvs_worker', '/tmp/worker-workspace').exitCode, 0)
+    const blockedA = stop('mvs_a', '/tmp/a-workspace')
+    assert.equal(blockedA.exitCode, 2)
+    assert.match(blockedA.stderr, /issue #58/)
+    assert.match(blockedA.stderr, /node scripts\/issue\.mjs release 58/)
+
+    // Releasing B's claim stops B's nudge but leaves A's nudge intact.
+    releaseIssue(72, { statePath, session: 'mvs_b', stdout: writer() })
+    assert.equal(stop('mvs_b', '/tmp/b-workspace').exitCode, 0)
+    assert.equal(stop('mvs_a', '/tmp/a-workspace').exitCode, 2)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Hook context messages list every active claim', () => {
+  const dir = tempDir('issue-workflow-guard-context-multi-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const claimA = makeClaim({
+      issue: 58,
+      parent: null,
+      title: 'parent A',
+      mode: 'orchestrated',
+      ownerSession: 'mvs_a',
+      ownerCwd: '/tmp/a-workspace',
+      children: [59, 60],
+    })
+    const claimB = makeClaim({
+      issue: 72,
+      parent: null,
+      title: 'homepage',
+      mode: 'solo',
+      ownerSession: 'mvs_b',
+      ownerCwd: '/tmp/b-workspace',
+      claimedAt: '2026-01-02T00:00:00.000Z',
+    })
+    writeState({ claims: [claimA, claimB], mutations: {} }, statePath)
+
+    const start = evaluateSessionStart({ hook_event_name: 'SessionStart' }, { statePath })
+    assert.equal(start.exitCode, 0)
+    assert.match(start.stdout, /#58/)
+    assert.match(start.stdout, /#72/)
+    assert.match(start.stdout, /gh issue view 58/)
+    assert.match(start.stdout, /gh issue view 72/)
+    assert.match(start.stdout, /release 58/)
+    assert.match(start.stdout, /release 72/)
+
+    const prompt = evaluateUserPromptSubmit({ hook_event_name: 'UserPromptSubmit' }, { statePath })
+    assert.equal(prompt.exitCode, 0)
+    assert.match(prompt.stdout, /#58/)
+    assert.match(prompt.stdout, /#72/)
+    assert.match(prompt.stdout, /mvs_a/)
+    assert.match(prompt.stdout, /mvs_b/)
+    assert.match(prompt.stdout, /gh issue view 58/)
+    assert.match(prompt.stdout, /gh issue view 72/)
+
+    const subagent = evaluateSubagentStart(
+      {
+        hook_event_name: 'SubagentStart',
+        session_id: 'mvs_a',
+        cwd: '/tmp/a-workspace',
+        agent_id: 'a1',
+        agent_type: 'worker',
+      },
+      { statePath },
+    )
+    assert.equal(subagent.exitCode, 0)
+    const payload = JSON.parse(subagent.stdout)
+    const context = payload.hookSpecificOutput.additionalContext
+    assert.match(context, /#58/)
+    assert.match(context, /#72/)
+    assert.match(context, /gh issue view 58/)
+    assert.match(context, /#59/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Legacy single-claim state is migrated by readState and rewritten as claims by guard mutations', () => {
+  const dir = tempDir('issue-workflow-legacy-guard-')
+  try {
+    const statePath = path.join(dir, 'state.json')
+    const claim = makeClaim({
+      issue: 58,
+      parent: null,
+      mode: 'orchestrated',
+      ownerSession: 'mvs_owner',
+      children: [59, 60],
+    })
+    writeFileSync(
+      statePath,
+      `${JSON.stringify({ version: 1, claim, mutations: { mvs_old: 't' }, updatedAt: '2026-01-01T00:00:00.000Z' }, null, 2)}\n`,
+    )
+
+    const loaded = readState(statePath)
+    assert.deepEqual(loaded.claims, [claim])
+    assert.equal(loaded.mutations.mvs_old, 't')
+
+    const ownerDenied = evaluatePreToolUse(
+      preToolUseEvent('mvs_owner', 'write', { path: `${ROOT}/scripts/x.mjs` }, '/tmp/owner-workspace'),
+      { statePath },
+    )
+    assert.equal(ownerDenied.exitCode, 2)
+    const workerAllowed = evaluatePreToolUse(
+      preToolUseEvent('mvs_worker', 'write', { path: `${ROOT}/scripts/x.mjs` }, '/tmp/worker-workspace'),
+      { statePath },
+    )
+    assert.equal(workerAllowed.exitCode, 0)
+
+    evaluatePostToolUse(
+      {
+        ...preToolUseEvent('mvs_worker', 'write', { path: `${ROOT}/scripts/x.mjs` }, '/tmp/worker-workspace'),
+        hook_event_name: 'PostToolUse',
+      },
+      { statePath },
+    )
+    const raw = JSON.parse(readFileSync(statePath, 'utf8'))
+    assert.deepEqual(raw.claims, [claim])
+    assert.equal(Object.prototype.hasOwnProperty.call(raw, 'claim'), false)
+    assert.ok(raw.mutations.mvs_worker)
+    assert.equal(raw.mutations.mvs_old, 't')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

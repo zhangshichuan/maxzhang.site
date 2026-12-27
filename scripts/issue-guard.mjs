@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import { ROOT, classifyToolInput, isOwnerSession, readState, writeState } from './issue-workflow.mjs'
+import { ROOT, classifyToolInput, findOwnedClaim, readState, sameClaimIdentity, writeState } from './issue-workflow.mjs'
 
 export const WORKFLOW_DOC = `${ROOT}/docs/issue-workflow.md`
 
@@ -39,16 +39,30 @@ export function claimSummary(claim) {
   return `#${claim.issue}「${claim.title ?? ''}」mode=${claim.mode} session=${claim.ownerSession} children=${children}`
 }
 
+function activeClaims(state) {
+  if (!state || typeof state !== 'object') return []
+  if (Array.isArray(state.claims)) return state.claims.filter((claim) => claim && typeof claim === 'object')
+  if (state.claim && typeof state.claim === 'object') return [state.claim]
+  return []
+}
+
+/** One-line summary of every active claim. */
+export function claimsSummary(claims) {
+  const list = Array.isArray(claims) ? claims.filter((claim) => claim && typeof claim === 'object') : []
+  return list.map((claim) => claimSummary(claim)).join('；')
+}
+
 /** `SessionStart`: short workflow reminder plus the active claim when present. */
 export function evaluateSessionStart(event = {}, options = {}) {
   const state = options.state ?? readState(options.statePath)
+  const claims = activeClaims(state)
   const lines = [
     `maxzhang.site（${ROOT}）工作流提醒：任何修改都必须按 ${WORKFLOW_DOC} 执行——先建父 issue 和关联子 issue（gh issue create --parent <N>），再运行 \`node scripts/issue.mjs claim <N>\`；多子 issue 用 task 工具委派 worker。`,
     '未 claim 的仓库修改会被 issue-guard 拦截；tmp/ 和会话 workspace 里的临时文件不受限。',
   ]
-  if (state.claim) {
+  for (const claim of claims) {
     lines.push(
-      `当前生效 claim：${claimSummary(state.claim)}；先运行 gh issue view ${state.claim.issue} 读需求；完成后 node scripts/issue.mjs release ${state.claim.issue}。`,
+      `当前生效 claim：${claimSummary(claim)}；先运行 gh issue view ${claim.issue} 读需求；完成后 node scripts/issue.mjs release ${claim.issue}。`,
     )
   }
   return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
@@ -57,11 +71,13 @@ export function evaluateSessionStart(event = {}, options = {}) {
 /** `UserPromptSubmit`: inject the active claim summary, or stay quiet. */
 export function evaluateUserPromptSubmit(event = {}, options = {}) {
   const state = options.state ?? readState(options.statePath)
-  const claim = state.claim
-  if (!claim) return allow()
+  const claims = activeClaims(state)
+  if (claims.length === 0) return allow()
+  const reads = claims.map((claim) => `gh issue view ${claim.issue}`).join('；')
+  const releases = claims.map((claim) => `node scripts/issue.mjs release ${claim.issue}`).join('；')
   const text = [
-    `当前生效 issue claim：${claimSummary(claim)}。`,
-    `先 gh issue view ${claim.issue} 读需求；完成后 release：node scripts/issue.mjs release ${claim.issue}`,
+    `当前生效 issue claim：${claimsSummary(claims)}。`,
+    `先 ${reads} 读需求；完成后 release：${releases}`,
   ].join('\n')
   return { exitCode: 0, stdout: `${text}\n`, stderr: '' }
 }
@@ -69,18 +85,20 @@ export function evaluateUserPromptSubmit(event = {}, options = {}) {
 /** `SubagentStart`: add the worker contract when a claim is active. */
 export function evaluateSubagentStart(event = {}, options = {}) {
   const state = options.state ?? readState(options.statePath)
-  const claim = state.claim
-  if (!claim) return allow()
+  const claims = activeClaims(state)
+  if (claims.length === 0) return allow()
+  const primary = findOwnedClaim(claims, { sessionId: event.session_id, cwd: event.cwd }) ?? claims[0]
   const children =
-    Array.isArray(claim.children) && claim.children.length > 0
-      ? claim.children.map((n) => `#${n}`).join(', ')
+    Array.isArray(primary.children) && primary.children.length > 0
+      ? primary.children.map((n) => `#${n}`).join(', ')
       : '#<child>'
-  const exampleChild = Array.isArray(claim.children) && claim.children.length > 0 ? claim.children[0] : claim.issue
+  const exampleChild =
+    Array.isArray(primary.children) && primary.children.length > 0 ? primary.children[0] : primary.issue
   const agent = event.agent_type ?? event.agent_id ?? 'worker'
   const context = [
-    `当前生效 claim：${claimSummary(claim)}。`,
+    `当前生效 claim：${claimsSummary(claims)}。`,
     `你是本 claim 下的 worker 子代理（agent=${agent}）：`,
-    `1. 先运行 \`gh issue view <child>\` 和 \`gh issue view ${claim.issue}\`，子 issue 正文是唯一契约（候选子 issue：${children}，例如 gh issue view ${exampleChild}）。`,
+    `1. 先运行 \`gh issue view <child>\` 和 \`gh issue view ${primary.issue}\`，子 issue 正文是唯一契约（候选子 issue：${children}，例如 gh issue view ${exampleChild}）。`,
     '2. 只修改子 issue "Write set" 列出的文件；需要越界就停下并在报告里说明，不要改其他 worker 的文件。',
     '3. 完成前运行子 issue "Verification" 里的全部命令，并记录真实输出。',
     '4. 完成后用 `gh issue comment <child> --body "..."` 留下证据（改动文件、验证命令与结果、假设、阻塞）。',
@@ -102,7 +120,7 @@ function noClaimMessage({ sessionId, toolName, classification }) {
   ].join('\n')
 }
 
-function orchestratedMessage({ claim, toolName }) {
+function orchestratedMessage({ claim, toolName, claims = [claim] }) {
   const children =
     Array.isArray(claim.children) && claim.children.length > 0
       ? claim.children.map((n) => `#${n}`).join(', ')
@@ -110,6 +128,7 @@ function orchestratedMessage({ claim, toolName }) {
   const example = Array.isArray(claim.children) && claim.children.length > 0 ? claim.children[0] : claim.issue
   return [
     `当前 claim 的父 issue #${claim.issue} 是 orchestrated 模式（${(claim.children ?? []).length} 个未关闭子 issue：${children}），orchestrator 不能直接改仓库源码（${toolName}）。`,
+    `当前活跃 claim：${claimsSummary(claims)}。`,
     '请用 task 工具把每个子 issue 委派给 worker：agent_name 设为 "worker"，prompt 写明子 issue 编号并包含 `gh issue view <child>`，例如：',
     `  处理 #${example}：先运行 gh issue view ${example} 读需求，只改 Write set，跑 Verification，评论证据后返回报告。`,
     'orchestrator 只负责整合（git add / git commit / git push）、验证、关闭 issue 和 release；临时文件写到 tmp/。',
@@ -117,14 +136,14 @@ function orchestratedMessage({ claim, toolName }) {
   ].join('\n')
 }
 
-function evaluateTaskGate({ claim, sessionId, toolInput }) {
+function evaluateTaskGate({ claims, ownedClaim, sessionId, toolInput }) {
   const agent = String(toolInput.agent_name ?? toolInput.agent_type ?? toolInput.subagent_type ?? '')
     .trim()
     .toLowerCase()
   if (FREE_AGENTS.has(agent)) return allow()
   const prompt = typeof toolInput.prompt === 'string' ? toolInput.prompt : ''
 
-  if (!claim) {
+  if (!claims || claims.length === 0) {
     return block(
       [
         `当前没有生效中的 issue claim，不能发起 task(${agent || 'worker'}) 委派。`,
@@ -135,12 +154,41 @@ function evaluateTaskGate({ claim, sessionId, toolInput }) {
     )
   }
 
-  if (!/#\d+/.test(prompt)) {
-    const example = Array.isArray(claim.children) && claim.children.length > 0 ? claim.children[0] : claim.issue
+  const allowed = new Set()
+  if (ownedClaim) {
+    allowed.add(Number(ownedClaim.issue))
+    for (const child of ownedClaim.children ?? []) allowed.add(Number(child))
+  } else {
+    for (const claim of claims) {
+      allowed.add(Number(claim.issue))
+      for (const child of claim.children ?? []) allowed.add(Number(child))
+    }
+  }
+  const primary = ownedClaim ?? claims[0]
+  const example = Array.isArray(primary.children) && primary.children.length > 0 ? primary.children[0] : primary.issue
+  const referenced = [...prompt.matchAll(/#(\d+)/g)].map((match) => Number(match[1]))
+
+  if (referenced.length === 0) {
     return block(
       [
         `task(agent_name: ${agent || 'worker'}) 的 prompt 必须写明子 issue 编号（例如 #${example}）。`,
         `请先运行 gh issue view ${example} 确认子 issue，并在 prompt 里要求 worker 先 \`gh issue view ${example}\` 读需求。`,
+        `当前活跃 claim：${claimsSummary(claims)}。`,
+        `参考 ${WORKFLOW_DOC}`,
+      ].join('\n'),
+    )
+  }
+
+  const disallowed = [...new Set(referenced.filter((value) => !allowed.has(value)))]
+  if (disallowed.length > 0) {
+    const allowedList = [...allowed].map((value) => `#${value}`).join('、')
+    const badList = disallowed.map((value) => `#${value}`).join('、')
+    const scope = ownedClaim ? '当前 claim 的 issue 或其子 issue' : '当前活跃 claim 的 issue 或其子 issue'
+    return block(
+      [
+        `task(agent_name: ${agent || 'worker'}) 的 prompt 只能引用${scope}（允许：${allowedList}），不能引用 ${badList}。`,
+        `请改写 prompt，只委派允许的 issue（例如 #${example}），并要求 worker 先 \`gh issue view <child>\` 读需求。`,
+        `当前活跃 claim：${claimsSummary(claims)}。`,
         `参考 ${WORKFLOW_DOC}`,
       ].join('\n'),
     )
@@ -151,21 +199,27 @@ function evaluateTaskGate({ claim, sessionId, toolInput }) {
 /** `PreToolUse`: gate task delegation and repository-mutating tool calls. */
 export function evaluatePreToolUse(event = {}, options = {}) {
   const state = options.state ?? readState(options.statePath)
-  const claim = state.claim
+  const claims = activeClaims(state)
   const sessionId = String(event.session_id ?? 'unknown')
   const cwd = event.cwd ?? process.cwd()
   const toolName = String(event.tool_name ?? '')
     .trim()
     .toLowerCase()
   const toolInput = event.tool_input && typeof event.tool_input === 'object' ? event.tool_input : {}
+  const ownedClaim = findOwnedClaim(claims, {
+    sessionId,
+    cwd,
+    agentId: event.agent_id,
+    agentType: event.agent_type,
+  })
 
-  if (toolName === 'task') return evaluateTaskGate({ claim, sessionId, toolInput })
+  if (toolName === 'task') return evaluateTaskGate({ claims, ownedClaim, sessionId, toolInput })
   if (!GUARDED_TOOLS.has(toolName)) return allow()
 
   const classification = classifyToolInput(toolName, toolInput, cwd)
   if (!classification.related || classification.mutation === 'none') return allow()
 
-  if (!claim) {
+  if (claims.length === 0) {
     // Verification commands (lint/test/build/check scripts) are read-only checks and stay allowed.
     if (classification.mutation === 'verify') return allow()
     // Workflow control (node scripts/issue.mjs ...) and GitHub operations are allowed before a claim.
@@ -173,32 +227,18 @@ export function evaluatePreToolUse(event = {}, options = {}) {
     return block(noClaimMessage({ sessionId, toolName, classification }))
   }
 
-  const owner = isOwnerSession(claim, {
-    sessionId,
-    cwd,
-    agentId: event.agent_id,
-    agentType: event.agent_type,
-  })
-  if (owner && claim.mode === 'orchestrated' && classification.mutation === 'source') {
-    return block(orchestratedMessage({ claim, toolName }))
+  if (ownedClaim && ownedClaim.mode === 'orchestrated' && classification.mutation === 'source') {
+    return block(orchestratedMessage({ claim: ownedClaim, toolName, claims }))
   }
   return allow()
 }
 
 /** `PostToolUse`: record allowed repository mutations per session so Stop can nudge. */
-function sameClaim(left, right) {
-  if (!left || !right) return false
-  return (
-    Number(left.issue) === Number(right.issue) &&
-    String(left.ownerSession ?? '') === String(right.ownerSession ?? '') &&
-    String(left.claimedAt ?? '') === String(right.claimedAt ?? '')
-  )
-}
-
 export function evaluatePostToolUse(event = {}, options = {}) {
   try {
     const state = options.state ?? readState(options.statePath)
-    if (!state.claim) return allow()
+    const claims = activeClaims(state)
+    if (claims.length === 0) return allow()
     const toolName = String(event.tool_name ?? '')
       .trim()
       .toLowerCase()
@@ -212,10 +252,13 @@ export function evaluatePostToolUse(event = {}, options = {}) {
 
     const sessionId = String(event.session_id ?? 'unknown')
     const fresh = readState(options.statePath)
-    if (!sameClaim(fresh.claim, state.claim)) return allow()
+    const freshClaims = activeClaims(fresh)
+    if (freshClaims.length === 0) return allow()
+    const stillActive = claims.every((claim) => freshClaims.some((current) => sameClaimIdentity(current, claim)))
+    if (!stillActive) return allow()
     writeState(
       {
-        claim: fresh.claim,
+        claims: freshClaims,
         mutations: { ...(fresh.mutations ?? {}), [sessionId]: new Date().toISOString() },
       },
       options.statePath,
@@ -243,18 +286,18 @@ export function evaluateStop(event = {}, options = {}) {
   } catch {
     return allow()
   }
-  const claim = state.claim
-  if (!claim) return allow()
+  const claims = activeClaims(state)
+  if (claims.length === 0) return allow()
 
   const sessionId = String(event.session_id ?? 'unknown')
   const cwd = event.cwd ?? process.cwd()
-  const owner = isOwnerSession(claim, {
+  const claim = findOwnedClaim(claims, {
     sessionId,
     cwd,
     agentId: event.agent_id,
     agentType: event.agent_type,
   })
-  if (!owner) return allow()
+  if (!claim) return allow()
 
   const mutations = state.mutations ?? {}
   const recordedMutation = Object.values(mutations).some((value) => Boolean(value))
@@ -276,6 +319,7 @@ export function evaluateStop(event = {}, options = {}) {
   const lines = [
     `issue #${claim.issue}「${claim.title ?? ''}」仍处于 claim 中（mode=${claim.mode}，session=${claim.ownerSession}），本轮对仓库的修改还没有收尾。`,
   ]
+  if (claims.length > 1) lines.push(`当前活跃 claim：${claimsSummary(claims)}。`)
   if (dirty.length > 0) {
     lines.push('工作区有未提交改动：')
     for (const line of dirty.slice(0, 8)) lines.push(`  ${line}`)

@@ -246,7 +246,41 @@ export function stateFilePath() {
 }
 
 export function defaultState() {
-  return { version: 1, updatedAt: null, claim: null, mutations: {} }
+  return { version: 1, updatedAt: null, claims: [], mutations: {} }
+}
+
+/** True for a plain claim object. */
+export function isClaimObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Two claims describe the same claim when issue, owner, and claimedAt match. */
+export function sameClaimIdentity(left, right) {
+  if (!isClaimObject(left) || !isClaimObject(right)) return false
+  return (
+    Number(left.issue) === Number(right.issue) &&
+    String(left.ownerSession ?? '') === String(right.ownerSession ?? '') &&
+    String(left.claimedAt ?? '') === String(right.claimedAt ?? '')
+  )
+}
+
+/**
+ * Normalise claim storage into a list. Accepts `{ claims: [...] }` and the
+ * legacy single-claim shape `{ claim: {...} }`, migrating the latter into a
+ * one-item list and dropping duplicates by claim identity.
+ */
+export function normalizeClaims(state) {
+  if (!isClaimObject(state)) return []
+  const source = []
+  if (Array.isArray(state.claims)) source.push(...state.claims)
+  if (isClaimObject(state.claim)) source.push(state.claim)
+  const claims = []
+  for (const claim of source) {
+    if (!isClaimObject(claim)) continue
+    if (claims.some((existing) => sameClaimIdentity(existing, claim))) continue
+    claims.push(claim)
+  }
+  return claims
 }
 
 export function readState(statePath = stateFilePath()) {
@@ -256,7 +290,7 @@ export function readState(statePath = stateFilePath()) {
     return {
       version: Number.isInteger(raw.version) ? raw.version : 1,
       updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
-      claim: raw.claim && typeof raw.claim === 'object' && !Array.isArray(raw.claim) ? raw.claim : null,
+      claims: normalizeClaims(raw),
       mutations:
         raw.mutations && typeof raw.mutations === 'object' && !Array.isArray(raw.mutations) ? raw.mutations : {},
     }
@@ -269,8 +303,9 @@ export function readState(statePath = stateFilePath()) {
 export function writeState(state, statePath = stateFilePath()) {
   const next = {
     version: 1,
-    claim: state?.claim ?? null,
-    mutations: state?.mutations && typeof state.mutations === 'object' ? state.mutations : {},
+    claims: normalizeClaims(state),
+    mutations:
+      state?.mutations && typeof state.mutations === 'object' && !Array.isArray(state.mutations) ? state.mutations : {},
     updatedAt: new Date().toISOString(),
   }
   const dir = path.dirname(statePath)
@@ -281,9 +316,9 @@ export function writeState(state, statePath = stateFilePath()) {
   return next
 }
 
-/** Clear the active claim and recorded mutations. */
+/** Clear every active claim and recorded mutation. */
 export function clearClaim(statePath = stateFilePath()) {
-  return writeState({ claim: null, mutations: {} }, statePath)
+  return writeState({ claims: [], mutations: {} }, statePath)
 }
 
 const SESSION_CWD_PATTERN = /\/sessions\/(mvs_[a-z0-9_-]+)\/workspace\/?$/
@@ -685,39 +720,279 @@ function stripSegmentEdges(segment) {
     .replace(/[;\s]+$/, '')
 }
 
-function classifyNode(args) {
-  const lowered = args.map((arg) => arg.toLowerCase())
-  const inlineFlags = [
-    '-e',
-    '--eval',
-    '-p',
-    '--print',
-    '-r',
-    '--require',
-    '--import',
-    '--loader',
-    '--experimental-loader',
-  ]
-  if (lowered.some((arg) => inlineFlags.includes(arg))) {
+const NODE_INLINE_FLAGS = [
+  '-e',
+  '--eval',
+  '-p',
+  '--print',
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+]
+
+function hasNodeInlineFlag(args) {
+  return args.some((arg) => {
+    const lowered = String(arg).toLowerCase()
+    if (NODE_INLINE_FLAGS.includes(lowered)) return true
+    return /^(?:--(?:eval|print|require|import|loader|experimental-loader)|-[epr].+)/i.test(String(arg))
+  })
+}
+
+const NODE_TEST_VALUE_FLAGS = new Set([
+  '--test-reporter',
+  '--test-reporter-destination',
+  '--test-name-pattern',
+  '--test-skip-pattern',
+  '--test-concurrency',
+  '--test-timeout',
+  '--test-isolation',
+  '--test-shard',
+  '--test-rerun-failures',
+  '--test-coverage-include',
+  '--test-coverage-exclude',
+  '--test-coverage-branches',
+  '--test-coverage-functions',
+  '--test-coverage-lines',
+  '--test-global-setup',
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '--input-type',
+  '--conditions',
+  '-C',
+  '--env-file',
+  '--env-file-if-exists',
+])
+
+/**
+ * A `node --test` file argument must be a repository test file: ends with
+ * `.test.mjs`/`.test.js`/`.test.ts`, has no `tmp/` segment, no `..`, and
+ * resolves inside the repository (not absolute outside it).
+ */
+function isRepoTestFileArg(arg, currentDir) {
+  const value = String(arg ?? '')
+  if (!value || value.startsWith('-')) return false
+  if (value.includes('..')) return false
+  if (value.includes('$') || value.includes('`')) return false
+  if (!/\.test\.(?:mjs|js|ts)$/i.test(value)) return false
+  const segments = value
+    .split(/[\\/]+/)
+    .filter((segment) => segment && segment !== '.')
+    .map((segment) => segment.toLowerCase())
+  if (segments.includes('tmp')) return false
+  const absolute = resolveBashPath(value, currentDir)
+  if (isInside(REPO_SCRATCH_DIR, absolute)) return false
+  return isInside(ROOT, absolute)
+}
+
+function nodeTestUnsafeDestination(args) {
+  let i = 0
+  while (i < args.length) {
+    const token = String(args[i] ?? '')
+    const lowered = token.toLowerCase()
+    let destination = null
+    if (lowered === '--test-reporter-destination') {
+      destination = String(args[i + 1] ?? '')
+      i += 1
+    } else if (lowered.startsWith('--test-reporter-destination=')) {
+      destination = token.slice('--test-reporter-destination='.length)
+    }
+    i += 1
+    if (destination === null) continue
+    const target = destination.toLowerCase()
+    if (target !== 'stdout' && target !== 'stderr') return destination || '(missing)'
+  }
+  return null
+}
+
+function classifyNode(args, currentDir = process.cwd()) {
+  const lowered = args.map((arg) => String(arg).toLowerCase())
+  if (hasNodeInlineFlag(args)) {
     return { mutation: 'source', reason: 'node inline code can modify files' }
   }
-  if (lowered.includes('--test')) return { mutation: 'verify', reason: 'node --test' }
+  const testIndex = lowered.indexOf('--test')
+  if (testIndex !== -1) {
+    const fileArgs = []
+    let skipNext = false
+    let endOfOptions = false
+    for (const arg of args.slice(testIndex + 1)) {
+      if (skipNext) {
+        skipNext = false
+        continue
+      }
+      if (!endOfOptions && arg === '--') {
+        endOfOptions = true
+        continue
+      }
+      if (!endOfOptions && arg.startsWith('-')) {
+        const name = String(arg).toLowerCase()
+        if (!arg.includes('=') && NODE_TEST_VALUE_FLAGS.has(name)) skipNext = true
+        continue
+      }
+      fileArgs.push(arg)
+    }
+    const unsafeDestination = nodeTestUnsafeDestination(args)
+    if (unsafeDestination !== null) {
+      return {
+        mutation: 'source',
+        reason: `node --test --test-reporter-destination "${unsafeDestination}" writes a file`,
+      }
+    }
+    if (fileArgs.length === 0) {
+      return { mutation: 'source', reason: 'node --test requires explicit repository test file arguments' }
+    }
+    const badFile = fileArgs.find((arg) => !isRepoTestFileArg(arg, currentDir))
+    if (badFile) {
+      return { mutation: 'source', reason: `node --test target "${badFile}" is not a repository test file` }
+    }
+    return { mutation: 'verify', reason: 'node --test' }
+  }
   if (lowered.includes('--check')) return { mutation: 'verify', reason: 'node --check' }
   const script = args.find((arg) => !arg.startsWith('-')) ?? ''
   const scriptPath = script.replace(/^['"]|['"]$/g, '')
-  if (/(?:^|\/)scripts\/issue\.mjs$/.test(scriptPath)) {
-    return { mutation: 'integration', reason: 'node scripts/issue.mjs (workflow CLI)', allowPreClaim: true }
-  }
-  if (/(?:^|\/)scripts\/issue-guard\.mjs$/.test(scriptPath)) {
-    return { mutation: 'verify', reason: 'node scripts/issue-guard.mjs (workflow hook handler)' }
-  }
-  if (/(?:^|\/)scripts\/check-[^/]*\.mjs$/.test(scriptPath)) {
-    return { mutation: 'verify', reason: `node ${scriptPath} (repository check)` }
-  }
-  if (/(?:^|\/)scripts\/generate-mdx\.mjs$/.test(scriptPath)) {
-    return { mutation: 'verify', reason: `node ${scriptPath} (MDX generation)` }
+  if (scriptPath) {
+    const resolved = resolveBashPath(scriptPath, currentDir)
+    if (isInside(ROOT, resolved)) {
+      const relative = path.relative(ROOT, resolved).split(path.sep).join('/')
+      if (relative === 'scripts/issue.mjs') {
+        return { mutation: 'integration', reason: 'node scripts/issue.mjs (workflow CLI)', allowPreClaim: true }
+      }
+      if (relative === 'scripts/issue-guard.mjs') {
+        return { mutation: 'verify', reason: 'node scripts/issue-guard.mjs (workflow hook handler)' }
+      }
+      if (/^scripts\/check-[^/]+\.mjs$/.test(relative)) {
+        return { mutation: 'verify', reason: `node ${relative} (repository check)` }
+      }
+      if (relative === 'scripts/generate-mdx.mjs' || relative === 'apps/web/scripts/generate-mdx.mjs') {
+        return { mutation: 'verify', reason: `node ${relative} (MDX generation)` }
+      }
+    }
   }
   return { mutation: 'source', reason: `node ${scriptPath || 'command'} is not recognised as read-only` }
+}
+
+function flagName(token) {
+  const lowered = String(token ?? '').toLowerCase()
+  const index = lowered.indexOf('=')
+  return index === -1 ? lowered : lowered.slice(0, index)
+}
+
+function classifyPnpmExec(tokens) {
+  let rest = tokens.map((token) => String(token))
+  while (rest.length > 0 && rest[0] === '--') rest = rest.slice(1)
+  if (rest.length === 0) return { mutation: 'source', reason: 'pnpm exec without a command' }
+  const bin = baseName(rest[0])
+  const binArgs = rest.slice(1)
+  const lowered = binArgs.map((arg) => arg.toLowerCase())
+  if (bin === 'oxlint') {
+    const fixing = lowered.some(
+      (arg) =>
+        arg === '--fix' || arg.startsWith('--fix=') || arg === '--fix-suggestions' || arg === '--fix-dangerously',
+    )
+    if (fixing) return { mutation: 'source', reason: 'pnpm exec oxlint --fix can modify files' }
+    return { mutation: 'verify', reason: 'pnpm exec oxlint' }
+  }
+  if (bin === 'oxfmt') {
+    const check = lowered.includes('--check')
+    const write = lowered.some((arg) => arg === '--write' || arg.startsWith('--write=') || arg === '-w')
+    if (!check || write) {
+      return { mutation: 'source', reason: 'pnpm exec oxfmt is only allowed with --check and without --write' }
+    }
+    return { mutation: 'verify', reason: 'pnpm exec oxfmt --check' }
+  }
+  if (bin === 'tsc') {
+    const noEmit = lowered.some((arg) => arg === '--noemit' || arg === '--noemit=true')
+    const noEmitFalse = lowered.some((arg) => arg.startsWith('--noemit=') && arg !== '--noemit=true')
+    const emitFlags = new Set([
+      '--outdir',
+      '--outfile',
+      '--out',
+      '--declaration',
+      '-d',
+      '--emitdeclarationonly',
+      '--build',
+      '-b',
+      '--watch',
+      '-w',
+      '--incremental',
+      '-i',
+      '--tsbuildinfofile',
+      '--sourcemap',
+      '--source-map',
+      '--inlinesourcemap',
+      '--inline-source-map',
+      '--maproot',
+      '--sourceroot',
+      '--declarationmap',
+      '--declarationdir',
+      '--listemittedfiles',
+    ])
+    const emits = binArgs.some((arg) => {
+      const loweredArg = arg.toLowerCase()
+      if (emitFlags.has(flagName(loweredArg))) return true
+      return /^-[a-z]*[bdwi]/.test(loweredArg)
+    })
+    if (!noEmit || noEmitFalse || emits) {
+      return { mutation: 'source', reason: 'pnpm exec tsc requires --noEmit and no emit flags' }
+    }
+    return { mutation: 'verify', reason: 'pnpm exec tsc --noEmit' }
+  }
+  if (bin === 'vitest') {
+    const hasRun = binArgs.some((arg) => arg === 'run')
+    const writes = binArgs.some((arg) => {
+      const value = arg.toLowerCase()
+      if (
+        ['-u', '--update', '-w', '--watch', '--watchall', '--ui', '--coverage', '--browser', '--changed'].includes(
+          value,
+        )
+      ) {
+        return true
+      }
+      if (value.startsWith('--update=') || value.startsWith('--watch=') || value.startsWith('--coverage=')) return true
+      return /^-[a-z]*[uw]/.test(value)
+    })
+    if (!hasRun || writes) {
+      return {
+        mutation: 'source',
+        reason: 'pnpm exec vitest is only allowed as "vitest run" without update/watch flags',
+      }
+    }
+    return { mutation: 'verify', reason: 'pnpm exec vitest run' }
+  }
+  if (bin === 'prisma') {
+    let index = 0
+    while (index < binArgs.length) {
+      const arg = binArgs[index]
+      if (String(arg).startsWith('-')) {
+        if (['--schema', '--config'].includes(String(arg).toLowerCase()) && !arg.includes('=')) index += 2
+        else index += 1
+        continue
+      }
+      break
+    }
+    const sub = String(binArgs[index] ?? '').toLowerCase()
+    const restArgs = binArgs.slice(index + 1).map((arg) => arg.toLowerCase())
+    if (sub === 'validate') {
+      if (restArgs.some((arg) => arg === '--watch' || arg === '-w' || arg.startsWith('--watch='))) {
+        return { mutation: 'source', reason: 'pnpm exec prisma validate --watch is not allowed' }
+      }
+      return { mutation: 'verify', reason: 'pnpm exec prisma validate' }
+    }
+    if (sub === 'format') {
+      const check = restArgs.includes('--check')
+      const write = restArgs.some((arg) => arg === '--write' || arg === '-w' || arg.startsWith('--write='))
+      if (!check || write) {
+        return { mutation: 'source', reason: 'pnpm exec prisma format is only allowed with --check' }
+      }
+      return { mutation: 'verify', reason: 'pnpm exec prisma format --check' }
+    }
+    return { mutation: 'source', reason: `pnpm exec prisma ${sub || 'command'} can modify the workspace` }
+  }
+  return { mutation: 'source', reason: `pnpm exec ${bin} is not in the verify allowlist` }
 }
 
 function classifyPnpm(args) {
@@ -741,9 +1016,18 @@ function classifyPnpm(args) {
   }
   const subcommand = (args[index] ?? '').toLowerCase()
   if (!subcommand) return { mutation: 'none', reason: 'pnpm without a subcommand' }
-  if (subcommand === 'exec') return { mutation: 'verify', reason: 'pnpm exec' }
-  const script = subcommand === 'run' ? (args[index + 1] ?? '').toLowerCase() : subcommand
+  if (subcommand === 'exec') return classifyPnpmExec(args.slice(index + 1))
+  if (subcommand === 'dlx') return { mutation: 'source', reason: 'pnpm dlx can run arbitrary packages' }
+  const isRun = subcommand === 'run'
+  const script = isRun ? (args[index + 1] ?? '').toLowerCase() : subcommand
+  const trailing = isRun ? args.slice(index + 2) : args.slice(index + 1)
   if (/^(?:test|lint|build|typecheck)(?::[\w:-]+)?$/.test(script)) {
+    if (trailing.length > 0) {
+      return {
+        mutation: 'source',
+        reason: `pnpm ${script} with trailing arguments can forward unsafe flags to the script`,
+      }
+    }
     return { mutation: 'verify', reason: `pnpm ${script}` }
   }
   return { mutation: 'source', reason: `pnpm ${subcommand} can modify the workspace` }
@@ -757,6 +1041,99 @@ function classifyGo(args) {
   const sub = (args[index] ?? '').toLowerCase()
   if (['test', 'vet', 'build'].includes(sub)) return { mutation: 'verify', reason: `go ${sub}` }
   return { mutation: 'source', reason: `go ${sub || 'command'} can modify the workspace` }
+}
+
+const GIT_BRANCH_VALUE_FLAGS = new Set([
+  '--contains',
+  '--no-contains',
+  '--points-at',
+  '--merged',
+  '--no-merged',
+  '--sort',
+  '--format',
+])
+
+const GIT_BRANCH_MUTATING_LONG = new Set([
+  '--delete',
+  '--move',
+  '--copy',
+  '--force',
+  '--set-upstream-to',
+  '--set-upstream',
+  '--unset-upstream',
+  '--edit-description',
+  '--track',
+  '--no-track',
+  '--create-reflog',
+])
+
+const GIT_BRANCH_LIST_LONG = new Set([
+  '--list',
+  '--all',
+  '--remotes',
+  '--verbose',
+  '--quiet',
+  '--ignore-case',
+  '--show-current',
+  '--color',
+  '--no-color',
+  '--column',
+  '--no-column',
+  '--abbrev',
+  '--no-abbrev',
+  '--omit-empty',
+])
+
+function classifyGitBranch(rest) {
+  let index = 0
+  while (index < rest.length) {
+    const token = String(rest[index])
+    const lowered = token.toLowerCase()
+    if (token === '--') {
+      if (index + 1 < rest.length) {
+        return { mutation: 'source', reason: 'git branch positional argument creates a branch' }
+      }
+      return { mutation: 'none', reason: 'git branch (read-only)' }
+    }
+    if (token.startsWith('--')) {
+      const name = flagName(lowered)
+      if (GIT_BRANCH_MUTATING_LONG.has(name)) {
+        return { mutation: 'source', reason: `git branch ${name} mutates branches` }
+      }
+      if (GIT_BRANCH_VALUE_FLAGS.has(name)) {
+        index += lowered.includes('=') ? 1 : 2
+        continue
+      }
+      if (GIT_BRANCH_LIST_LONG.has(name)) {
+        index += 1
+        continue
+      }
+      return { mutation: 'source', reason: `git branch ${name} is not recognised as a read-only listing option` }
+    }
+    if (token.startsWith('-') && token !== '-') {
+      const chars = token.slice(1)
+      if (/[dDmMcCfut]/.test(chars)) {
+        return { mutation: 'source', reason: `git branch ${token} mutates branches` }
+      }
+      if (!/^[arlviq]+$/.test(chars)) {
+        return { mutation: 'source', reason: `git branch ${token} is not recognised as a read-only listing option` }
+      }
+      index += 1
+      continue
+    }
+    return { mutation: 'source', reason: `git branch ${token} creates a branch` }
+  }
+  return { mutation: 'none', reason: 'git branch (read-only)' }
+}
+
+function gitHasOutputOption(rest) {
+  return rest.some((token) => {
+    const value = String(token ?? '')
+    const lowered = value.toLowerCase()
+    if (lowered === '--output' || lowered.startsWith('--output=')) return true
+    if (value.startsWith('--')) return false
+    return lowered === '-o' || lowered.startsWith('-o') || /^-[a-z]*o$/.test(lowered)
+  })
 }
 
 function classifyGit(args) {
@@ -779,12 +1156,7 @@ function classifyGit(args) {
   if (!sub) return { mutation: 'none', reason: 'git without a subcommand' }
   if (GIT_INTEGRATION_SUBCOMMANDS.has(sub)) return { mutation: 'integration', reason: `git ${sub}` }
   if (GIT_SOURCE_SUBCOMMANDS.has(sub)) return { mutation: 'source', reason: `git ${sub} modifies the working tree` }
-  if (sub === 'branch') {
-    const mutating = rest.some((token) => /^-[^-]/.test(token) && /[dDmMcC]/.test(token.slice(1)))
-    return mutating
-      ? { mutation: 'source', reason: 'git branch mutation' }
-      : { mutation: 'none', reason: 'git branch (read-only)' }
-  }
+  if (sub === 'branch') return classifyGitBranch(rest)
   if (sub === 'tag') {
     if (rest.length === 0) return { mutation: 'none', reason: 'git tag (list)' }
     const listing = rest.every((token) =>
@@ -822,7 +1194,12 @@ function classifyGit(args) {
     if (positional.length <= 1) return { mutation: 'none', reason: 'git config (read)' }
     return { mutation: 'source', reason: 'git config write' }
   }
-  if (GIT_READ_ONLY_SUBCOMMANDS.has(sub)) return { mutation: 'none', reason: `git ${sub} (read-only)` }
+  if (GIT_READ_ONLY_SUBCOMMANDS.has(sub)) {
+    if (gitHasOutputOption(rest)) {
+      return { mutation: 'source', reason: `git ${sub} --output writes a file` }
+    }
+    return { mutation: 'none', reason: `git ${sub} (read-only)` }
+  }
   return { mutation: 'source', reason: `git ${sub} is not recognised as read-only` }
 }
 
@@ -898,9 +1275,9 @@ function classifyGh(args) {
   return { mutation: 'source', reason: `gh ${`${group} ${action}`.trim()} is not recognised as read-only` }
 }
 
-function classifyCommand(commandToken, args) {
+function classifyCommand(commandToken, args, currentDir = process.cwd()) {
   const base = baseName(commandToken)
-  if (base === 'node') return classifyNode(args)
+  if (base === 'node') return classifyNode(args, currentDir)
   if (base === 'pnpm') return classifyPnpm(args)
   if (base === 'go') return classifyGo(args)
   if (base === 'bash' || base === 'sh') {
@@ -1070,6 +1447,11 @@ function extractRedirectionTargets(segment) {
       i += 2
       continue
     }
+    if ((ch === '<' || ch === '>') && text[i + 1] === '(') {
+      const group = readBalancedGroup(text, i + 1)
+      i = group ? group.end : i + 2
+      continue
+    }
     if (ch === '<') {
       if (text[i + 1] === '<') {
         let j = i + 2
@@ -1190,6 +1572,96 @@ function classifyFileMutation(base, args, currentDir) {
   }
 }
 
+function readBalancedGroup(text, openIndex) {
+  if (text[openIndex] !== '(') return null
+  let depth = 0
+  let quote = null
+  for (let i = openIndex; i < text.length; i += 1) {
+    const ch = text[i]
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < text.length) {
+        i += 1
+        continue
+      }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      continue
+    }
+    if (ch === '\\' && i + 1 < text.length) {
+      i += 1
+      continue
+    }
+    if (ch === '(') depth += 1
+    else if (ch === ')') {
+      depth -= 1
+      if (depth === 0) return { content: text.slice(openIndex + 1, i), end: i + 1 }
+    }
+  }
+  return null
+}
+
+function extractNestedCommands(segment) {
+  const text = String(segment ?? '')
+  const nested = []
+  let i = 0
+  while (i < text.length) {
+    const ch = text[i]
+    if (ch === '\\') {
+      i += 2
+      continue
+    }
+    if (ch === '`') {
+      let j = i + 1
+      let value = ''
+      while (j < text.length) {
+        if (text[j] === '\\' && j + 1 < text.length) {
+          value += text[j + 1]
+          j += 2
+          continue
+        }
+        if (text[j] === '`') break
+        value += text[j]
+        j += 1
+      }
+      if (j < text.length) {
+        nested.push(value)
+        i = j + 1
+        continue
+      }
+      i += 1
+      continue
+    }
+    const isArithmetic = ch === '$' && text[i + 1] === '(' && text[i + 2] === '('
+    const isCommand = ch === '$' && text[i + 1] === '(' && text[i + 2] !== '('
+    const isProcess = (ch === '<' || ch === '>') && text[i + 1] === '('
+    if (isArithmetic) {
+      const group = readBalancedGroup(text, i + 1)
+      if (!group) {
+        i += 1
+        continue
+      }
+      nested.push(...extractNestedCommands(group.content))
+      i = group.end
+      continue
+    }
+    if (isCommand || isProcess) {
+      const group = readBalancedGroup(text, i + 1)
+      if (!group) {
+        i += 1
+        continue
+      }
+      nested.push(group.content)
+      i = group.end
+      continue
+    }
+    i += 1
+  }
+  return nested
+}
+
 function classifySnippet(rawSegment, depth = 0, currentDir = process.cwd()) {
   const segment = stripSegmentEdges(rawSegment)
   if (!segment || /^[)}\s]+$/.test(segment)) return null
@@ -1206,9 +1678,7 @@ function classifySnippet(rawSegment, depth = 0, currentDir = process.cwd()) {
   }
 
   if (depth < 5) {
-    const nested = []
-    for (const match of segment.matchAll(/\$\(([^()]*)\)/g)) nested.push(match[1])
-    for (const match of segment.matchAll(/`([^`]*)`/g)) nested.push(match[1])
+    const nested = extractNestedCommands(segment)
     for (const inner of nested) {
       for (const part of splitCommandSegments(stripHeredocBodies(inner))) {
         best = pickStronger(best, classifySnippet(part, depth + 1, currentDir))
@@ -1237,7 +1707,7 @@ function classifySnippet(rawSegment, depth = 0, currentDir = process.cwd()) {
   if (FILE_MUTATION_SPECS[base]) {
     return pickStronger(best, classifyFileMutation(base, args, currentDir))
   }
-  return pickStronger(best, classifyCommand(commandToken, args))
+  return pickStronger(best, classifyCommand(commandToken, args, currentDir))
 }
 
 /**
@@ -2058,17 +2528,34 @@ function presentAgentMarker(value) {
   return true
 }
 
-export function isOwnerSession(claim, { sessionId, cwd, agentId, agentType } = {}) {
-  if (!claim) return false
-  if (presentAgentMarker(agentId) || presentAgentMarker(agentType)) return false
-  const sid = sessionId && String(sessionId) !== 'unknown' ? String(sessionId) : ''
+function claimOwnedBy(claim, { sid, cwd }) {
+  if (!isClaimObject(claim)) return false
   const owner = claim.ownerSession && String(claim.ownerSession) !== 'unknown' ? String(claim.ownerSession) : ''
   if (sid && owner) return sid === owner
   if (!claim.ownerCwd || !cwd) return false
   return path.resolve(String(cwd)) === path.resolve(String(claim.ownerCwd))
 }
 
-/** First meaningful line of an error thrown by execFileSync or similar. */ /** First meaningful line of an error thrown by execFileSync or similar. */
+/**
+ * Find the claim owned by the calling session (session_id first, cwd fallback
+ * when either side lacks a real session id). Sub-agent calls never own a claim.
+ */
+export function findOwnedClaim(claims, { sessionId, cwd, agentId, agentType } = {}) {
+  if (!Array.isArray(claims) || claims.length === 0) return null
+  if (presentAgentMarker(agentId) || presentAgentMarker(agentType)) return null
+  const sid = sessionId && String(sessionId) !== 'unknown' ? String(sessionId) : ''
+  for (const claim of claims) {
+    if (claimOwnedBy(claim, { sid, cwd })) return claim
+  }
+  return null
+}
+
+export function isOwnerSession(claim, options = {}) {
+  if (!isClaimObject(claim)) return false
+  return findOwnedClaim([claim], options) === claim
+}
+
+/** First meaningful line of an error thrown by execFileSync or similar. */
 export function errorText(error) {
   const raw = error?.stderr ? String(error.stderr) : error?.message ? String(error.message) : String(error ?? '')
   return (

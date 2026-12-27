@@ -14,9 +14,9 @@ import { pathToFileURL } from 'node:url'
 
 import {
   ROOT,
-  clearClaim,
   detectSession,
   errorText,
+  isOwnerSession,
   isParentIssue,
   linkedChildNumbers,
   lintChildIssue,
@@ -31,9 +31,9 @@ export const WORKFLOW_DOC = `${ROOT}/docs/issue-workflow.md`
 const USAGE = [
   'Usage:',
   '  node scripts/issue.mjs check <N>                  Validate issue #N against the workflow schema',
-  '  node scripts/issue.mjs claim <N> [--session <id>]  Validate and claim issue #N (writes tmp/issue-workflow/state.json)',
-  '  node scripts/issue.mjs release [N]                 Clear the active claim (only when it matches N)',
-  '  node scripts/issue.mjs status                      Show the active claim and working tree summary',
+  '  node scripts/issue.mjs claim <N> [--session <id>]  Validate and upsert the calling session claim for issue #N (writes tmp/issue-workflow/state.json)',
+  '  node scripts/issue.mjs release [N] [--session <id>] Release the claim matching N, or the calling session claim',
+  '  node scripts/issue.mjs status                      List all active claims and working tree summary',
   '  node scripts/issue.mjs help                        Show this help',
   '',
   'Issue schema and workflow: docs/issue-workflow.md',
@@ -185,7 +185,13 @@ export function claimIssue(number, options = {}) {
     claimedAt: new Date().toISOString(),
     children: result.kind === 'parent' ? result.openChildren : [],
   }
-  writeState({ claim, mutations: {} }, options.statePath)
+  const current = readState(options.statePath)
+  const replaced = current.claims.filter((existing) => isOwnerSession(existing, { sessionId, cwd }))
+  const kept = current.claims.filter((existing) => !replaced.includes(existing))
+  const mutations = { ...(current.mutations ?? {}) }
+  delete mutations[sessionId]
+  for (const old of replaced) delete mutations[String(old.ownerSession ?? '')]
+  writeState({ claims: [...kept, claim], mutations }, options.statePath)
 
   out.write(`Claimed #${claim.issue} (${result.kind}, mode: ${claim.mode}, session: ${sessionId}).\n`)
   if (claim.mode === 'orchestrated') {
@@ -206,21 +212,46 @@ export function claimIssue(number, options = {}) {
   return 0
 }
 
-/** `release [N]`: clear the active claim (only when it matches N if given). */
+/** `release [N]`: release the claim matching N, or the calling session's own claim. */
 export function releaseIssue(number, options = {}) {
   const out = options.stdout ?? process.stdout
+  const cwd = options.cwd ?? process.cwd()
   const state = readState(options.statePath)
-  const claim = state.claim
-  if (!claim) {
+  const claims = state.claims ?? []
+  if (claims.length === 0) {
     out.write('No active issue claim.\n')
     return 0
   }
-  if (number !== undefined && number !== null && Number(number) !== Number(claim.issue)) {
-    out.write(`Active claim is #${claim.issue}, not #${number}; the claim was left unchanged.\n`)
-    return 0
+  const detected = detectSession({ explicit: options.session, cwd })
+  const sessionId = detected.sessionId
+  const activeList = claims.map((claim) => `#${claim.issue}`).join(', ')
+  let targets = []
+  if (number !== undefined && number !== null) {
+    targets = claims.filter((claim) => Number(claim.issue) === Number(number))
+    if (targets.length === 0) {
+      out.write(`No active claim for #${number}; active claims: ${activeList}; the claim was left unchanged.\n`)
+      return 0
+    }
+  } else {
+    targets = claims.filter((claim) => isOwnerSession(claim, { sessionId, cwd }))
+    if (targets.length === 0 && sessionId === 'unknown' && claims.length === 1) {
+      targets = claims
+    }
+    if (targets.length === 0) {
+      out.write(`No claim owned by this session; active claims: ${activeList}; the claims were left unchanged.\n`)
+      return 0
+    }
   }
-  clearClaim(options.statePath)
-  out.write(`Released claim #${claim.issue}${claim.title ? ` (${claim.title})` : ''}.\n`)
+  const remaining = claims.filter((claim) => !targets.includes(claim))
+  const mutations = { ...(state.mutations ?? {}) }
+  for (const target of targets) {
+    delete mutations[String(target.ownerSession ?? '')]
+    if (isOwnerSession(target, { sessionId, cwd })) delete mutations[sessionId]
+  }
+  writeState({ claims: remaining, mutations }, options.statePath)
+  for (const target of targets) {
+    out.write(`Released claim #${target.issue}${target.title ? ` (${target.title})` : ''}.\n`)
+  }
   return 0
 }
 
@@ -237,27 +268,31 @@ function gitDirtyLines(cwd) {
   }
 }
 
-/** `status`: print the active claim and a best-effort working tree summary. */
+/** `status`: list all active claims and a best-effort working tree summary. */
 export function issueStatus(options = {}) {
   const out = options.stdout ?? process.stdout
   const state = readState(options.statePath)
-  const claim = state.claim
-  if (!claim) {
+  const claims = state.claims ?? []
+  if (claims.length === 0) {
     out.write('No active issue claim.\n')
     return 0
   }
-
-  const children =
-    Array.isArray(claim.children) && claim.children.length > 0 ? claim.children.map((n) => `#${n}`).join(', ') : 'none'
   const mutations = Object.entries(state.mutations ?? {})
   const dirty = gitDirtyLines(options.cwd ?? ROOT)
-  out.write(`Active claim: #${claim.issue} ${claim.title ?? ''}\n`)
-  out.write(`  mode: ${claim.mode}\n`)
-  out.write(`  parent: ${claim.parent ? `#${claim.parent}` : 'none'}\n`)
-  out.write(`  owner session: ${claim.ownerSession}\n`)
-  out.write(`  owner cwd: ${claim.ownerCwd}\n`)
-  out.write(`  children: ${children}\n`)
-  out.write(`  claimed at: ${claim.claimedAt ?? 'unknown'}\n`)
+  if (claims.length > 1) out.write(`Active claims: ${claims.length}\n`)
+  for (const claim of claims) {
+    const children =
+      Array.isArray(claim.children) && claim.children.length > 0
+        ? claim.children.map((n) => `#${n}`).join(', ')
+        : 'none'
+    out.write(`Active claim: #${claim.issue} ${claim.title ?? ''}\n`)
+    out.write(`  mode: ${claim.mode}\n`)
+    out.write(`  parent: ${claim.parent ? `#${claim.parent}` : 'none'}\n`)
+    out.write(`  owner session: ${claim.ownerSession}\n`)
+    out.write(`  owner cwd: ${claim.ownerCwd}\n`)
+    out.write(`  children: ${children}\n`)
+    out.write(`  claimed at: ${claim.claimedAt ?? 'unknown'}\n`)
+  }
   out.write(
     `  mutations: ${mutations.length > 0 ? mutations.map(([sid, at]) => `${sid} @ ${at}`).join('; ') : 'none recorded'}\n`,
   )
@@ -293,6 +328,33 @@ function parseClaimArgs(args) {
   return { number, session }
 }
 
+function parseReleaseArgs(args) {
+  let numberToken = null
+  let session
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]
+    if (token === '--session') {
+      const value = args[i + 1]
+      if (!value || value.startsWith('--')) return { error: '--session requires a value' }
+      session = value
+      i += 1
+      continue
+    }
+    if (token.startsWith('--session=')) {
+      session = token.slice('--session='.length)
+      if (!session) return { error: '--session requires a value' }
+      continue
+    }
+    if (token.startsWith('-')) return { error: `Unknown option: ${token}` }
+    if (numberToken !== null) return { error: `Unexpected argument: ${token}` }
+    numberToken = token
+  }
+  if (numberToken === null) return { number: undefined, session }
+  const number = parseIssueNumber(numberToken)
+  if (!number) return { error: 'Usage: node scripts/issue.mjs release [N] [--session <id>]' }
+  return { number, session }
+}
+
 export function main(argv = process.argv.slice(2), io = {}) {
   const out = io.stdout ?? process.stdout
   const err = io.stderr ?? process.stderr
@@ -323,19 +385,12 @@ export function main(argv = process.argv.slice(2), io = {}) {
     return claimIssue(parsed.number, { ...io, session: parsed.session, stdout: out, stderr: err })
   }
   if (command === 'release') {
-    let number
-    if (rest.length > 1) {
-      err.write('Usage: node scripts/issue.mjs release [N]\n')
+    const parsed = parseReleaseArgs(rest)
+    if (parsed.error) {
+      err.write(`${parsed.error}\n`)
       return 1
     }
-    if (rest.length === 1) {
-      number = parseIssueNumber(rest[0])
-      if (!number) {
-        err.write('Usage: node scripts/issue.mjs release [N]\n')
-        return 1
-      }
-    }
-    return releaseIssue(number, { ...io, stdout: out, stderr: err })
+    return releaseIssue(parsed.number, { ...io, session: parsed.session, stdout: out, stderr: err })
   }
   if (command === 'status') {
     if (rest.length > 0) {
