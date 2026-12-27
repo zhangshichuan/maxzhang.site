@@ -60,6 +60,7 @@ Images are built only in CI, so the host never needs build cache; pruning before
 - **Weak ETags:** gzip turns upstream ETags into `W/"..."`. A map strips the `W/` prefix from `If-None-Match` before proxying so conditional requests still return 304.
 - **Security headers:** `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, `Strict-Transport-Security` (one year), and `Permissions-Policy` (camera, geolocation, microphone disabled), and `X-Permitted-Cross-Domain-Policies: none` (blocks legacy cross-domain policy files). `server_tokens off` hides the nginx version. CSP is intentionally omitted because the app uses inline boot and analytics scripts.
 - **Upgrades:** `Connection: upgrade` is sent upstream only when the client asks for an upgrade.
+- **Long-running take generation:** the HTTPS app `location /` sets `proxy_read_timeout 120s` and `proxy_send_timeout 120s` so article reading and two long guest takes (web timeout 90s) are not cut off at nginx's 60s default.
 
 ## Host settings outside the repository
 

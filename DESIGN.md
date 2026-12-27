@@ -247,9 +247,9 @@ html[data-theme='light'] {
   the tab bar on the left and right edges. TOC sheets, selection comments, quote
   popovers, and dialogs keep their z-index above the tab bar (z-index 50).
 - **News takes:** the static two-column take block stacks to one column at
-  620px and below; the one-click trigger is a 44px+ button and the title is the
-  only outbound link. Tapping a title jumps to the source; summaries and takes
-  never do.
+  620px and below; the one-click trigger is a compact muted text control with a
+  44px transparent hit area and the title is the only outbound link. Tapping a
+  title jumps to the source; summaries and takes never do.
 - **Horizontal strips:** at 700px and below the homepage collection shelf becomes
   a full-bleed scroll-snap row of cards sized `min(42vw, 156px)`. Hub tabs and
   news filters are full-bleed single-row scroll strips on the app shell, with
@@ -574,18 +574,24 @@ separate visual systems.
    itself holds a 44px touch height instead of stretching a hit area over
    `.ni-news-body`, so tapping the summary or takes never leaves the site.
 4. Below the summary sits `.ni-news-take-cta` with one native `<button>`
-   (`.ni-news-take-trigger`, at least 44px tall, hairline mint border and mint
-   label) that reads `One-click takes` / `一键点评`; when that item already has
-   cached takes it reads `View takes` / `查看点评`. The button is the only
-   interactive element near a take. Nothing is generated or shown on load.
+   (`.ni-news-take-trigger`) that reads `One-click takes` / `一键点评`; when that
+   item already has cached takes it reads `View takes` / `查看点评`. The trigger
+   stays deliberately quiet: no fill or border, muted 10px mono label (12px in
+   Chinese) with a hairline underline, turning mint only on hover/focus and ink
+   on press; a transparent pseudo-element keeps a 44px touch target. The button
+   is the only interactive element near a take. Nothing is generated or shown on
+   load.
 5. Clicking a cached item reveals the take block immediately. Clicking an
    uncached item disables the button and shows `Reading the article and asking
    two guests…` / `正在读原文并请两位嘉宾点评…`; the server fetches the original
    article, extracts its body text, and asks two guests to write one declarative
-   sentence each. On failure the row keeps the button, shows `Could not
-   generate takes. Please try again.` / `点评生成失败，请稍后再试。` plus
-   `Try again` / `重试点评`, and the next click retries. The result is cached
-   per item, so later clicks open it without another model call.
+   sentence each. If the original article cannot be fetched or extracted, no
+   model call is made and the row keeps the button with `Could not read the
+   original article, so no takes were generated. Please try again.` /
+   `原文读取失败，未生成点评，请稍后再试。` plus `Try again` / `重试点评`. Other
+   failures show `Could not generate takes. Please try again.` /
+   `点评生成失败，请稍后再试。`. The next click retries, and the result is cached
+   per item so later clicks open it without another model call.
 6. The static result block (`.ni-news-takes`, `role="region"` labelled
    `Guest takes` / `嘉宾点评`) replaces the button in place. It is an inset
    card with a subtle `--ni-panel-2` fill, a 2px mint left rule, and 12–14px
@@ -593,25 +599,31 @@ separate visual systems.
    `Guest takes` / `嘉宾点评` sits above a two-column grid (one column at 620px
    and below with a hairline divider). Each cell shows a 22px circular hairline
    monogram, guest short name, 8.5px mono field, and one substantive declarative
-   sentence in 13px ink (Chinese 36–140 characters, English 100–480 characters;
-   target 60–100 Chinese and 200–340 English, grounded in concrete facts from
-   the article and ending on a clear judgement rather than adjective padding). The block
-   has no button, link, chevron, expand/collapse state, reasoning, change
-   condition, disclaimer, or animation, and never looks clickable.
+   sentence in 13px ink (Chinese 180–340 characters with target 200–300,
+   English 400–1100 characters with target 600–900, grounded in concrete facts
+   from the fetched article and ending on a clear judgement rather than
+   adjective padding). The block has no button, link, chevron, expand/collapse
+   state, reasoning, change condition, disclaimer, or animation, and never
+   looks clickable.
 7. Deep links `#news-<id>` scroll to the item only; they never open or generate
    takes. Motion is limited to the trigger's hover, focus, and pressed states;
    `prefers-reduced-motion: reduce` leaves all states static. Focus uses the
    standard 2px mint outline.
 8. Backend contract: refresh and scheduler never pre-generate takes. The
-   on-demand endpoint fetches the item URL, extracts body text, and caps it at
-   about 6000 Latin or 3000 Chinese characters; when the article cannot be read
-   it falls back to the title and summary. Two guests from distinct fields
-   write the takes from the article facts: one sentence per guest that names
-   the mechanism, number, incentive, or trade-off and its consequence. Each
-   item stores at most one cached pair with `takesVersion: 3`; older takes are
-   ignored. A configurable daily
-   limit (default 30 items) bounds cost, and each generation logs prompt and
-   completion tokens.
+   on-demand endpoint always fetches the item URL and extracts body text (capped
+   at about 6000 Latin or 3000 Chinese characters) before generating; if the
+   article cannot be fetched or yields no body text it returns `article
+   unavailable` (HTTP 502) without calling the model, consuming quota, or
+   caching, and it never substitutes the title and summary. The model receives
+   the extracted `originalText`, titles for subject context, and two guests from
+   distinct fields; summaries are not sent. Each guest writes one sentence from
+   the article facts that names the mechanism, number, incentive, or trade-off
+   and its consequence. Each item stores at most one cached pair with
+   `takesVersion: 4`; older takes are ignored. A configurable daily limit
+   (default 30 items) bounds cost, and each generation logs prompt and
+   completion tokens. The API request timeout is 85s (15s fetch + 60s model +
+   10s margin) and the web server function waits 90s; nginx allows up to 120s
+   for the app location.
 
 ### Collection (`/taste`)
 
@@ -836,11 +848,12 @@ moderation.
 - Theme toggle is a single real `<button>` with a destination label; it shares
   the locale switch's size and interaction.
 - Minimum 44px touch targets on the app shell, including top-bar controls,
-  bottom tabs, hub chips, news filters, news take triggers, track play buttons,
-  cast viewer controls, and the viewer close button. Small inline targets
-  (section links, the article category and comment links, the contact email,
-  footer links) keep their type size and grow a transparent hit area to 44px;
-  each news title is the only outbound link and holds its own 44px touch height
+  bottom tabs, hub chips, news filters, track play buttons, cast viewer
+  controls, and the viewer close button. Small inline targets (section links,
+  the article category and comment links, the contact email, footer links, and
+  the compact news take trigger, which grows a transparent hit area around its
+  label) keep their type size and grow a transparent hit area to 44px; each
+  news title is the only outbound link and holds its own 44px touch height
   without covering the summary or take trigger. The audio speed select and
   every text field use 16px type on touch so iOS never zooms.
 - News take triggers are real `<button>` elements with `aria-busy` while
@@ -878,10 +891,10 @@ moderation.
   dismiss, and get pressed states where desktop gets hover; fine pointers keep
   arrows, hover reveals, and keyboard shortcuts.
 - News take blocks stack to a single column at 620px and below inside the
-  content column without horizontal overflow; the trigger is a 44px+ button
-  and the block never relies on hover. Summaries and takes never trigger the
-  outbound link; only the title does. The existing horizontal category strip
-  keeps its 44px targets.
+  content column without horizontal overflow; the compact trigger keeps a 44px
+  transparent hit area and the block never relies on hover. Summaries and takes
+  never trigger the outbound link; only the title does. The existing horizontal
+  category strip keeps its 44px targets.
 - The text-selection quote trigger floats above the tab bar on phones, clear of
   the TOC trigger and back-to-top controls, instead of covering it; the
   annotation panel, quote sheet, and selection textarea follow the same 16px and

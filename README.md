@@ -55,7 +55,7 @@ For Go services, run `go test ./...`, `go vet ./...`, and `go build ./...` insid
 - **Articles**: 64 MDX articles each in English and Chinese, shared content components, article-specific figures, and on-demand narration.
 - **Collection**: `/taste` presents records, screen works with cast plates, and books, with per-work and per-cast comments.
 - **Comments and moderation**: quoted article annotations trigger AI replies; all comments pass through the asynchronous moderation queue in the chat service.
-- **AI news**: `/news` groups the daily feed into models, tools, embodied AI, and industry. Clicking `One-click takes` asks the news service to read the original article and have two guests from distinct fields write one declarative sentence each; results are cached per item.
+- **AI news**: `/news` groups the daily feed into models, tools, embodied AI, and industry. Clicking `One-click takes` asks the news service to fetch and read the original article and have two guests from distinct fields write one declarative sentence each (200–300 Chinese characters per guest); if the original article cannot be read, no take is generated. Results are cached per item.
 
 ## Contributing Workflow
 
