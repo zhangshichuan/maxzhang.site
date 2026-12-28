@@ -614,14 +614,22 @@ separate visual systems.
 
 1. Compact page head: kicker `Personnel file 001 / Details`, H1 `About`.
 2. `01 Details`: two-column copy on the left and a full-color portrait panel
-   on the right with `Max Zhang` / `Plate 01` caption. The copy runs longer
-   than a short bio: early years, the 2016 Shulian Yixin chapter with explicit
-   ownership, the Ruisheng Tianhe AI advertising platform, and the current
-   Tencent Kaiwu work. The Qimi double-blind model review (10 reviewers: 5
-   designers and 5 video producers; 200 game-ad briefs; hidden model names and
-   parameters; randomized order; 62%→84% ship rate; 35% lower cost per usable
-   video) lives inside the Ruisheng Tianhe paragraph instead of a separate
-   numbered section. Cost reductions are stated in percent, not unit prices.
+   on the right with `Max Zhang` / `Plate 01` caption. The copy is three plain
+   first-person paragraphs: (1) base and current Tencent Kaiwu role (LLM
+   auto-grading, multi-agent evaluation and leaderboard, teaching AI assistant,
+   RAG retrieval and community content moderation); (2) 2016–2020 as a
+   full-stack engineer and product manager across healthcare, insurance and
+   sports, stating sole ownership of Shulian Yixin hospital device
+   digitisation and Yixin Cloud 2.0 delivery, then Zhongrenan and Mofangyuan;
+   (3) 2021–2025 at Ruisheng Tianhe (Meitu-owned), taking Qimi from zero to
+   production (100k videos and 30k+ images a month, 98% success rate, ~88%–90%
+   lower cost per video), with the double-blind model review inside the same
+   paragraph (10 reviewers: 5 designers and 5 video producers; 200 game-ad
+   briefs; hidden model names and parameters; randomized order; 62%→84% ship
+   rate; 35% lower cost per usable video). Keep the prose plain and factual:
+   full metrics live in `02 Record` instead of repeating here; no reflective
+   life-lesson lines, brochure descriptions, or colloquial filler. Cost
+   reductions are stated in percent, not unit prices.
 3. `02 Record`: facts list on the left (mono labels, ink values), experience
    timeline on the right (period, role, company, note). Hairline rows. The
    Shulian Yixin entry states ownership explicitly.
