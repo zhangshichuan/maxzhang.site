@@ -158,6 +158,7 @@ export {
 export { FdeEvalGateFlowFigure, FdeEvalMetricLayersFigure } from './fde-acceptance-and-evaluation'
 export { FdeNativeDeliveryLoopFigure, FdeNativeReviewGateFigure } from './fde-ai-native-delivery'
 export { FdeKitArtifactChainFigure, FdeKitNinetyDayFigure } from './fde-delivery-toolkit'
+export { FdeMfgSystemMapFigure, FdeMfgScenarioFitFigure } from './fde-manufacturing-first-lesson'
 export { FdeTroubleTriageFigure, FdeTroubleNetworkBoundaryFigure } from './fde-private-deployment-troubleshooting'
 export {
   FdeSampleArchitectureFigure,
