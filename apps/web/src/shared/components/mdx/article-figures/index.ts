@@ -157,6 +157,7 @@ export {
 } from './docker-k3d-frontend-guide'
 export { FdeEvalGateFlowFigure, FdeEvalMetricLayersFigure } from './fde-acceptance-and-evaluation'
 export { FdeNativeDeliveryLoopFigure, FdeNativeReviewGateFigure } from './fde-ai-native-delivery'
+export { FdeTrainTwelveWeekFigure, FdeTrainPortfolioEvidenceFigure } from './fde-capability-training-handbook'
 export { FdeKitArtifactChainFigure, FdeKitNinetyDayFigure } from './fde-delivery-toolkit'
 export { FdeMfgSystemMapFigure, FdeMfgScenarioFitFigure } from './fde-manufacturing-first-lesson'
 export { FdeTroubleTriageFigure, FdeTroubleNetworkBoundaryFigure } from './fde-private-deployment-troubleshooting'
