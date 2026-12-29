@@ -156,6 +156,11 @@ export {
   DockerK3dCostLedgerFigure,
 } from './docker-k3d-frontend-guide'
 export { FdeKitArtifactChainFigure, FdeKitNinetyDayFigure } from './fde-delivery-toolkit'
+export {
+  FdeSampleArchitectureFigure,
+  FdeSampleDataFlowFigure,
+  FdeSampleDeployTopologyFigure,
+} from './fde-private-rag-agent-sample'
 export { FdeCapSixAbilityFigure, FdeCapPracticeLadderFigure } from './fde-six-field-capabilities'
 export {
   FdeRoleBoundaryFigure,
