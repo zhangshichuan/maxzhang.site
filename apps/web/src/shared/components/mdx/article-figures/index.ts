@@ -155,6 +155,7 @@ export {
   DockerK3dClusterTopologyFigure,
   DockerK3dCostLedgerFigure,
 } from './docker-k3d-frontend-guide'
+export { FdeCapSixAbilityFigure, FdeCapPracticeLadderFigure } from './fde-six-field-capabilities'
 export {
   FdeRoleBoundaryFigure,
   FdeInstitutionalTimelineFigure,
