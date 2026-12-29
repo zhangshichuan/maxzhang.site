@@ -156,6 +156,12 @@ export {
   DockerK3dCostLedgerFigure,
 } from './docker-k3d-frontend-guide'
 export {
+  FdeRoleBoundaryFigure,
+  FdeInstitutionalTimelineFigure,
+  FdeEngagementLoopFigure,
+  FdeReuseBreakEvenFigure,
+} from './forward-deployed-engineer-guide'
+export {
   LivingAgentStateLifespanFigure,
   LivingAgentToolApprovalFigure,
   LivingAgentRetryBudgetFigure,
