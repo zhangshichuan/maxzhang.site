@@ -1,0 +1,372 @@
+---
+title: '把 AI 接进旧系统：FDE 的系统集成与权限设计清单'
+summary: '面向 FDE 的系统集成与权限设计清单：比较 API、只读数据库、SFTP 文件、消息队列、Webhook 与 MCP 工具六种集成模式，覆盖契约与错误处理、身份与权限、审计与密钥、网络分区与可靠调用，附 FastAPI 适配层与只读 SQL 角色的参考草稿、反模式与联调清单。'
+category: 'AI'
+tags: ['FDE', '系统集成', '权限设计', '审计', '私有化']
+author: 'Max Zhang'
+date: '2026-12-29'
+---
+
+## 0. 引言
+
+模型在演示环境里跑通，进入客户生产环境时最先卡住的往往是旧系统。ERP、CRM、OA、MES、WMS 与内部数据存储各有自己的接口形态、账号体系、权限模型和变更窗口。模型能力再强，拿不到数据、权限边界说不清、调用失败没有记录，AI 应用就无法上线。制造业现场的术语与系统版图可以先读[《制造业 FDE 的第一课：从 ERP/MES 到 AI 现场的 12 个术语与 4 个高价值场景》](/zh/posts/fde-manufacturing-first-lesson)，角色与交付循环见[《FDE 前沿部署工程师：现场交付循环、团队编制与产品回流》](/zh/posts/forward-deployed-engineer-guide)。
+
+系统集成与权限设计决定一个 AI 应用能否上线：能读到哪些数据，以谁的身份去读，数据进入模型上下文之前经过哪些过滤，每次调用留下什么记录，出错之后怎样回滚。这些问题在方案阶段看似琐碎，到了验收阶段会变成一条条必须签字的检查项。
+
+本文给出 FDE 在项目里可以直接使用的系统集成与权限设计清单，按落地顺序分成九章：第 1 章比较六种集成模式并给出选型方法，第 2 章定义契约、版本与错误处理，第 3 章讨论身份、权限与数据边界，第 4 章覆盖审计、密钥与脱敏，第 5 章讨论网络分区与传输，第 6 章处理幂等、重试、限流与降级，第 7 章给出 FastAPI 适配层与只读 SQL 角色的参考草稿，第 8 章列出反模式与联调清单，第 9 章总结。
+
+<Callout type="note" title="口径说明">
+
+第 7 章的代码片段是说明结构与检查点的参考草稿（reference sketch），没有作为完整包测试过，落地前需要按客户环境改造并做安全评审，不能直接当作生产代码使用。文中的阈值、字段、行数、耗时与角色配置均为假设示例，用于演示清单写法与计算方法，不代表行业统计或客户项目基准。公开规范与文档在文末列出，落地时以客户方的 IT 与安全团队、合同条款和系统文档为准。
+
+</Callout>
+
+<Takeaways>
+
+- 选型先看数据在哪里、多久更新一次、是否允许写回；能只读就不开放写，能走适配层就不让 AI 应用直连旧系统。
+- 权限由 SSO、服务身份、RBAC / ABAC 策略点与行级过滤共同决定；模型只生成工具参数，不做授权判断。
+- 写操作必须经过预演与人工确认，带幂等键执行并留下审计记录；失败时降级为只读或转人工。
+
+</Takeaways>
+
+## 1. 集成模式与选型
+
+旧系统的对接方式通常落在六种模式里：API、只读副本或数据库、SFTP 文件投递、消息队列、Webhook 与 MCP 工具。选型需要回答四个问题：数据在哪里、数据有多新、谁负责这套系统、这个场景是否需要写回。图 1.1 把 AI 应用、集成适配层与旧系统之间的读路径和写路径放在一张图里，并标出每一次调用都要经过的检查。
+
+<FdeIntegIntegrationFlowFigure lang="zh" />
+
+读图 1.1 时先看左侧与中间：AI 应用通过 MCP 工具调用集成适配层，适配层在每一次调用上完成认证、超时与重试、幂等键、权限过滤和审计记录，再按系统类型选择 API、只读数据库、SFTP、消息队列或 Webhook 访问 ERP、CRM、OA、MES、WMS、数据库与文件共享。图下方的琥珀色路径是写路径：模型只产出写操作草稿，经预演与人工确认后，带幂等键由适配层写回；红色区域列出被阻断的做法，包括模型绕过网关直接写旧系统、共享管理员密钥、无人工确认的批量更新与无审计写操作。
+
+六种模式的差异可以按数据新鲜度、耦合度、安全边界、落地工作量与典型失败模式来比较：
+
+| 模式              | 数据新鲜度           | 耦合度                 | 安全边界                 | 落地工作量                 | 典型失败模式                         |
+| ----------------- | -------------------- | ---------------------- | ------------------------ | -------------------------- | ------------------------------------ |
+| API（REST/SOAP）  | 实时到分钟级         | 中，依赖上游接口版本   | 好，按接口与令牌授权     | 中，需处理分页、限流、重试 | 接口变更、字段缺失、超时与限流       |
+| 只读副本 / 数据库 | 秒级到分钟级（延迟） | 低到中，依赖表结构     | 好，只读账号加行级视图   | 中，需理解表结构与口径     | 慢查询、复制延迟、schema 变更        |
+| SFTP 文件投递     | 批次级（日 / 小时）  | 低，依赖文件格式约定   | 中，目录与密钥隔离       | 低到中，需解析与对账       | 文件迟到、编码与格式漂移、重复文件   |
+| 消息队列 MQ       | 近实时事件           | 中，依赖主题与消息格式 | 中，需 ACL 与死信处理    | 中到高，需幂等消费与重放   | 重复消费、乱序、积压、死信未处理     |
+| Webhook           | 事件触发，近实时     | 高，回调地址与签名耦合 | 中，需验签与防重放       | 低，接收端要可重试         | 签名校验缺失、重放、丢失不补         |
+| MCP 工具          | 取决于后端实现       | 中，工具 schema 即契约 | 好，统一走适配层与权限点 | 中，需工具描述与版本管理   | 工具描述漂移、越权参数、直接透传 SQL |
+
+选型时可以按下面的顺序判断：
+
+- 读多写少、上游有稳定接口的场景优先 API；需要跨表聚合或大数据量分析时使用只读副本，配只读账号、语句超时与行数上限。
+- 批量对账、外部机构只提供文件的场景使用 SFTP，约定文件名、编码、到达时间、校验和与重复投递处理。
+- 需要及时响应状态变化时使用 MQ 或 Webhook；Webhook 只负责通知，失败要有补偿拉取；MQ 消费端按业务键幂等。
+- 面向前端或 Agent 的统一入口使用 MCP 工具，由适配层实现，工具内部再调用 API 或只读库，不把数据库连接暴露给模型。
+
+混合模式在项目里很常见：API 查明细、只读副本做聚合；MQ 收变更事件、API 回查详情；SFTP 每日全量对账、API 拉增量；Webhook 通知触发队列任务。
+
+假设示例：一家制造企业（假设示例）的 ERP 提供 REST API，MES 开放只读副本，WMS 每日凌晨通过 SFTP 投递库存对账文件，OA 的审批查询封装为 MCP 工具，CRM 用 Webhook 推送客户变更。AI 应用只对接适配层，五种模式在适配层后面各自隔离，任何一处上游超时或限流只影响对应工具，不会拖垮整条对话链路。
+
+## 2. 先定契约：schema、版本与错误
+
+集成模式选定之后，下一步是把接口契约写清楚。模型调用工具时输出的参数、适配层返回给模型的结果、错误的结构与提示文案，都需要在开发前定下来。
+
+结构化输出与 JSON Schema 是契约的起点。每个工具定义入参 schema 与返回 schema，服务端用同一份 schema 做校验（例如 Python 的 Pydantic 或 TypeScript 的 Zod）；模型输出只作为候选参数，校验失败直接返回可读错误，不执行下游调用。模型输出与类型边界可参考[《端到端类型安全：Prisma、TypeScript 与 Zod 的边界设计》](/zh/posts/prisma-zod-type-safety)。
+
+```json title="tool schema 示例（假设示例）"
+{
+  "name": "erp.get_order",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "order_id": { "type": "string", "pattern": "^SO-[0-9]{8}$" },
+      "dry_run": { "type": "boolean", "default": true }
+    },
+    "required": ["order_id"],
+    "additionalProperties": false
+  }
+}
+```
+
+版本与兼容需要提前约定：API 路径带版本（例如 /v1），字段只增不改，废弃字段先标记再给迁移窗口（假设示例：至少 90 天）；工具 schema 的变更同样走版本号，适配层对旧版参数保持兼容，避免模型侧与适配层同时升级时互相等待。
+
+分页与限流按上游能力设置：列表接口使用游标分页，单页上限假设示例 200 行；上游返回 429 时读取 Retry-After，不立即重试。
+
+错误分类与用户提示需要在契约里对应起来：
+
+| 类别       | 状态码示例 | 场景                   | 是否重试                 | 对用户的提示                           |
+| ---------- | ---------- | ---------------------- | ------------------------ | -------------------------------------- |
+| 参数校验   | 400        | 缺少必填字段、格式不符 | 否                       | 说明缺少或格式错误的字段，请补充后重试 |
+| 认证失效   | 401        | 令牌过期、凭据被轮换   | 刷新令牌后一次           | 会话已过期，请重新登录                 |
+| 权限不足   | 403        | 角色或数据范围不允许   | 否                       | 当前账号无权查看该数据，已转交负责人   |
+| 资源不存在 | 404        | 单号错误或记录已删除   | 否                       | 未找到对应记录，请核对单号             |
+| 状态冲突   | 409        | 重复提交、版本冲突     | 否，幂等键命中返回原结果 | 该操作已处理或记录已变更，请刷新后确认 |
+| 限流       | 429        | 上游配额用尽           | 是，按 Retry-After 退避  | 系统繁忙，稍后自动重试                 |
+| 上游超时   | 504        | 旧系统响应超时         | 是，有限次数             | 上游系统响应较慢，已记录并稍后重试     |
+| 内部错误   | 500        | 适配层或依赖异常       | 有限次重试并告警         | 服务暂时不可用，已通知值班人员         |
+
+错误信息不要暴露堆栈、SQL、表名与内网地址；对用户给出下一步动作，对日志保留 trace_id 与详细错误码。
+
+幂等键用于写操作：请求携带 Idempotency-Key（由适配层生成并落库，假设示例保存 24 小时）；同一键重复提交返回首次结果，不重复执行。
+
+超时、补偿与契约测试一起设计：为每次下游调用设置连接超时与总超时（假设示例：连接 1 秒、总超时 3 秒）；失败后按业务定义补偿动作（取消草稿、冲销、转人工）；契约测试在 CI 中校验 schema 与示例响应，上游升级前跑一遍回归。工具调用失败与权限的更多细节见[《工具调用与 MCP：失败、权限与审计》](/zh/posts/function-call-and-mcp)。
+
+## 3. 身份、权限与数据边界
+
+身份与权限是 AI 应用上线评审里最容易被追问的部分。这里需要区分三类身份：用户身份、服务身份与数据访问身份。
+
+用户认证通过客户 SSO 完成，协议通常是 OIDC 或 SAML [3]；AI 应用校验令牌的签发者、受众、过期时间与 nonce，不在前端信任未经校验的角色字段。令牌与会话 Cookie 的保存与刷新可参考[《登录与令牌：密码存储、JWT 签发与刷新轮换》](/zh/posts/nextjs-jwt-auth-guide)。
+
+服务身份用于 AI 应用访问旧系统，优先 OAuth2 客户端凭证模式 [1]，或使用限定权限的服务账号。访问令牌的受众指向目标旧系统，scope 只授予只读最小集合，令牌声明与校验遵循 JWT 规范 [2]。服务身份不与个人账号混用，人员离场或交接时单独轮换。
+
+RBAC 与 ABAC 共同决定权限范围：RBAC 把权限授予角色，ABAC 按部门、租户、数据密级、项目等属性决定可访问范围；Kubernetes RBAC 的 Role / RoleBinding 与最小权限实践可以作为角色划分的参考 [8]。策略判断集中在策略决策点（PDP），业务代码只消费决策结果。
+
+行级与文档级过滤在数据进入模型上下文之前完成：行级过滤在 SQL 查询前追加租户、部门或数据密级条件，或通过带过滤条件的只读视图访问；文档级过滤在检索前按 ACL 元数据筛选，再进入排序与召回。模型看到的行集合已经过权限裁剪。
+
+委托（delegation）把用户令牌换成带用户身份与受限 scope 的服务令牌，审计里保留真实用户；冒充（impersonation）让服务账号完全以用户身份执行，权限更大，需要限定时间窗口、审批与全量留痕。多数场景优先委托，批量后台任务采用最小权限服务账号。
+
+最小权限与职责分离落实到账号：授权配置、审批与业务调用使用不同账号；管理员操作（修改角色、扩大数据范围、轮换密钥）需要双人复核并单独审计。图 3.1 把这条链路上的信任边界、策略点、行级过滤、审计汇与密钥存储画在一起。
+
+<FdeIntegTrustBoundaryFigure lang="zh" />
+
+读图 3.1 时沿着顶部从左往右看：用户浏览器只把用户身份交给 SSO，SSO 通过 OIDC 或 SAML 签发 ID Token，AI 应用校验签发者、受众与过期时间，再通过服务身份访问旧系统 API 或只读数据库。顶部标出的三道边界分别是用户令牌、服务令牌与数据访问边界。图的下方是策略决策点、行级与文档级过滤、密钥存储与只追加的审计汇；红色区域标出模型不做授权决定，只生成工具参数与查询意图。过滤后的行才进入模型上下文，凭据由密钥存储注入服务身份，所有决策与调用写入审计汇。
+
+假设示例：某销售助理场景（假设示例）里，华东区销售与华南区销售提出同一个问题，AI 应用从 SSO 声明拿到大区属性，PDP 输出过滤条件 region = 'east' 或 'south'，行级过滤后返回各自大区的客户列表；审计记录里保留两个不同的 actor 与同一工具名。
+
+## 4. 审计、密钥与脱敏
+
+审计记录需要回答五个问题：谁在什么时间、用什么工具、对哪些数据、做了什么、结果如何。字段设计可以参考下表：
+
+| 字段        | 假设示例                          | 说明                                 |
+| ----------- | --------------------------------- | ------------------------------------ |
+| 时间戳      | 2026-12-29T10:15:03+08:00         | 统一时区与格式，服务端生成           |
+| 操作者      | user:u-2041 + svc:erp-reader      | 同时记录用户身份与服务身份           |
+| 动作 / 工具 | erp.search_orders                 | 工具名与版本                         |
+| 参数哈希    | sha256:9f2c…                      | 只存哈希或脱敏摘要，不存原文中的 PII |
+| 数据范围    | region=east; rows=42              | 实际返回或写入的范围与行数           |
+| 审批        | approved_by:u-1180                | 写操作与高权限动作必填               |
+| 结果        | ok / denied / timeout / error:429 | 统一枚举，便于统计与告警             |
+| trace_id    | tr-7c1e… · 412 ms                 | 关联调用链与监控                     |
+
+防篡改与保留按合规要求设置：审计写入只追加存储（append-only），使用对象锁或 WORM 存储、哈希链或定时签名校验；保留期假设示例 180 天，受监管场景 1 年或更长；读取与导出审计日志本身也要记录。
+
+密钥管理使用密钥管理服务或平台提供的 Secret Store，通过挂载卷或工作负载身份注入容器；凭据不写入代码仓库、镜像、配置文件明文、提示词或日志；按周期轮换（假设示例 90 天），人员离场或交接时立即轮换。Node.js 侧的密钥与输入防护可参考[《Node.js 应用安全：输入、依赖与运行时防护》](/zh/posts/nodejs-security-guide)。
+
+模型上下文里只出现工具名、参数 schema 与必要的业务字段，凭据由适配层在调用前注入；系统提示词、对话记录与调试日志都要过滤令牌、Cookie 与连接串。
+
+PII 脱敏覆盖日志、追踪与审计：手机号、身份证号、邮箱、银行卡号按规则掩码或哈希；展示层按角色决定是否展示完整字段；导出文件加密并登记。
+
+数据最小化与删除请求需要配套：只读取场景需要的字段与时间范围；向量库、缓存、日志、备份的保留期一致登记；收到删除请求时按数据地图逐项清理并留下处理记录。
+
+## 5. 网络分区与传输
+
+网络分区的目标是把 AI 应用、适配层与旧系统放在不同的信任区域，限制每一层能访问的范围：
+
+| 区域         | 放置组件                     | 允许入站           | 允许出站                       |
+| ------------ | ---------------------------- | ------------------ | ------------------------------ |
+| 用户区       | 浏览器、移动端               | 用户终端           | 仅到 SSO 与 AI 应用入口        |
+| 应用区       | AI 应用、工具编排            | 反向代理           | 仅到适配层与模型网关           |
+| 适配层 / DMZ | 集成适配层、API 网关         | 应用区与运维跳板机 | 仅到白名单内的旧系统与审计存储 |
+| 内网服务区   | ERP、CRM、OA、MES、WMS       | 适配层与既有客户端 | 按业务需要                     |
+| 数据区       | 只读副本、对象存储、文件共享 | 只读账号与备份任务 | 复制与备份链路                 |
+
+反向代理与 API 网关作为统一入口，负责 TLS 终止、认证、限流与访问日志；内部服务只监听内网地址，管理端口不对外暴露。
+
+适配层与旧系统之间启用 mTLS 或 IP 白名单；容器与主机出站只允许目标清单，默认拒绝；代理环境变量（HTTPS_PROXY、NO_PROXY）写进部署清单并验证，不依赖运行时手工设置。
+
+证书与私有 DNS 需要提前核对：内部 CA 证书链打入信任库并监控过期时间；私有域名由内部 DNS 解析，部署前用脚本核对解析结果，避免容器内 DNS 指向公网。
+
+旧系统只允许来自适配层的连接。AI 应用直连数据库或旧接口会绕过适配层的认证、权限过滤与审计，也让提示注入更容易变成真实操作；网络策略与账号权限同时收紧，才能把这条路径封住。私有化环境中的网络隔离与排障细节可参考[《私有化交付的现场排障手册：网络隔离、依赖冲突、权限与显存》](/zh/posts/fde-private-deployment-troubleshooting)，网关与反向代理的高可用拓扑见[《生产中间件高可用：拓扑、故障转移与容量》](/zh/posts/production-middleware-ha-guide)。
+
+## 6. 可靠调用：幂等、重试、限流与降级
+
+旧系统的响应时间、限流配额与可用性通常低于内部服务，适配层需要把这些差异挡在 AI 应用之外。
+
+重试只针对可重试错误（超时、429、502/503/504）；退避采用指数退避加随机抖动，公式为 delay = min(cap, base × 2^attempt) + random(0, jitter)，假设示例 base = 200 ms、cap = 5 s、最多 3 次；写操作重试必须带同一幂等键。
+
+熔断按工具统计错误率：假设示例在 30 秒窗口内错误率超过 50% 且请求数不少于 20 次时打开断路器，持续 30 秒后进入半开状态放行探测请求；打开期间直接返回降级提示并告警。
+
+长任务交给队列：超过同步超时上限的任务（假设示例 10 秒）改为提交队列，返回任务 ID，通过轮询或回调获取结果；队列消费者要幂等，失败进入重试队列与死信队列。
+
+Outbox 模式用于跨系统写入：本地数据库事务同时写业务表与 outbox 表，后台投递器按顺序发送并标记完成，保证至少一次投递；消费端按业务键去重。
+
+写操作先执行预演（dry-run），返回影响行数、变更前后差异与校验结果；审批人确认后携带幂等键执行；高权限动作（批量更新、金额调整、状态放行）要求双人复核。
+
+补偿与失败体验需要在界面上说清楚：失败时给出明确状态（未执行 / 已部分执行 / 已回滚），提供只读降级（返回上次同步结果或只读查询）与转人工入口（工单、值班群、邮件）；对话界面不能显示成功而实际未写入。
+
+可观测性记录调用量、错误率、P95 延迟、重试次数、熔断状态、队列积压与审批等待时长；trace_id 贯穿 AI 应用、适配层与旧系统；阈值告警接到值班渠道。MCP 传输、超时与生命周期细节可参考[《MCP 协议细节：JSON-RPC、生命周期与传输》](/zh/posts/mcp-technical-details)。
+
+## 7. 参考实现：FastAPI 适配层、只读 SQL 角色与审计
+
+<Callout type="warning" title="代码片段为参考草稿">
+
+下面四段代码用于说明适配层、只读数据库连接、只读角色授权与拒绝写入验证的检查点位置。它们没有作为完整包测试过，也未经安全评审，落地前需要补充认证实现、连接池、审计落库 schema、错误映射与测试，并按客户环境改造；这些片段不构成生产就绪承诺。
+
+</Callout>
+
+### 7.1 适配层路由：认证、角色校验、schema 校验、幂等键与审计
+
+FastAPI 的依赖注入与安全工具可以承接认证与权限检查 [7]。下面的路由展示一次写操作在适配层里依次经过的检查：认证依赖、权限校验、人工确认标记、幂等键查询、审计记录与上游错误映射。
+
+```python title="adapter/main.py（参考草稿）"
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
+
+app = FastAPI()
+
+class DraftOrder(BaseModel):
+    customer_id: str = Field(pattern=r"^C-[0-9]{6}$")
+    sku: str = Field(min_length=3, max_length=32)
+    qty: int = Field(gt=0, le=1000)
+    reason: str = Field(max_length=200)
+
+def current_principal(authorization: str = Header(...)) -> dict:
+    # 参考草稿：校验 JWT 的 iss / aud / exp，并映射到本地角色与数据范围
+    return verify_and_load_principal(authorization)
+
+def require_perm(principal: dict, perm: str) -> None:
+    if perm not in principal["permissions"]:
+        raise HTTPException(status_code=403, detail="permission_denied")
+
+@app.post("/v1/tools/erp.create_order_draft")
+def create_order_draft(
+    body: DraftOrder,
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
+    principal: dict = Depends(current_principal),
+):
+    require_perm(principal, "erp.order.write")
+    if not principal.get("confirmed_by"):
+        raise HTTPException(status_code=409, detail="human_confirmation_required")
+    replay = lookup_idempotent(idempotency_key)
+    if replay is not None:
+        return replay
+    audit_id = write_audit(
+        actor=principal["sub"],
+        tool="erp.create_order_draft",
+        params_hash=hash_params(body.model_dump()),
+        scope=principal["data_scope"],
+        outcome="started",
+    )
+    try:
+        result = erp_client.create_draft(body.model_dump(), scope=principal["data_scope"])
+    except UpstreamError as exc:
+        finish_audit(audit_id, outcome=exc.code)
+        raise HTTPException(status_code=502, detail="upstream_failed") from exc
+    save_idempotent(idempotency_key, result)
+    finish_audit(audit_id, outcome="ok", target_id=result["order_id"])
+    return result
+```
+
+### 7.2 只读数据库连接：只读事务、语句超时与行数上限
+
+```python title="adapter/readonly_db.py（参考草稿）"
+import psycopg
+
+# 参考草稿：连接串不含口令，口令由 Secret Store 注入环境或挂载文件
+READONLY_DSN = "postgresql://ai_reader@replica.internal:5432/erp"
+
+def query_orders(scope: dict, limit: int = 200) -> list[dict]:
+    limit = max(1, min(limit, 200))
+    with psycopg.connect(READONLY_DSN, autocommit=False) as conn:
+        conn.execute("SET TRANSACTION READ ONLY")
+        conn.execute("SET LOCAL statement_timeout = '3s'")
+        conn.execute("SET LOCAL lock_timeout = '1s'")
+        rows = conn.execute(
+            """
+            SELECT order_id, customer_id, status, amount
+            FROM sales.sales_orders
+            WHERE region = %(region)s
+            ORDER BY updated_at DESC
+            LIMIT %(limit)s
+            """,
+            {"region": scope["region"], "limit": limit},
+        ).fetchall()
+        conn.rollback()
+        return rows
+```
+
+### 7.3 PostgreSQL 只读角色与 GRANT SELECT
+
+PostgreSQL 的 GRANT 语法与角色属性见官方文档 [6]。只读角色只授予所需 schema 的 USAGE 与目标表的 SELECT，并把默认事务设为只读、设置语句超时。
+
+```sql title="db/readonly_role.sql（参考草稿）"
+-- 参考草稿：在只读副本上执行，账号口令由 Secret Store 管理
+CREATE ROLE ai_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+REVOKE ALL ON SCHEMA public FROM ai_reader;
+GRANT USAGE ON SCHEMA sales TO ai_reader;
+GRANT SELECT ON sales.sales_orders, sales.customers TO ai_reader;
+ALTER ROLE ai_reader SET default_transaction_read_only = on;
+ALTER ROLE ai_reader SET statement_timeout = '3s';
+ALTER ROLE ai_reader SET lock_timeout = '1s';
+```
+
+### 7.4 拒绝写入验证
+
+```bash title="db/verify_readonly.sh（参考草稿）"
+# 期望失败：ERROR: permission denied for table sales_orders
+psql "$READONLY_DSN" -c "UPDATE sales.sales_orders SET status = 'cancelled' WHERE order_id = 'SO-00000001';"
+# 期望输出：on（只读事务默认开启）
+psql "$READONLY_DSN" -c "SHOW default_transaction_read_only;"
+# 期望失败：cannot execute UPDATE in a read-only transaction
+psql "$READONLY_DSN" -c "BEGIN READ WRITE; UPDATE sales.sales_orders SET status = 'x' WHERE order_id = 'SO-00000001';"
+```
+
+检查点与验收方式对照如下：
+
+| 检查点         | 对应片段  | 验收方式                                           |
+| -------------- | --------- | -------------------------------------------------- |
+| 认证与角色校验 | 7.1       | 无令牌返回 401，无权限返回 403                     |
+| schema 校验    | 7.1       | 非法参数返回 422，不触发下游调用                   |
+| 幂等键         | 7.1       | 同一 Idempotency-Key 重复提交返回首次结果          |
+| 审计记录       | 7.1       | 每次调用有 started 与终态记录，含 actor 与参数哈希 |
+| 只读事务与超时 | 7.2 / 7.3 | SHOW default_transaction_read_only 返回 on         |
+| 拒绝写入       | 7.4       | UPDATE 返回 permission denied 或只读事务错误       |
+
+## 8. 反模式与联调清单
+
+系统集成项目里的常见问题集中在几类反模式，评审时可以直接对照：
+
+| 反模式              | 常见表现                                                 | 后果                                       | 替代做法                                               |
+| ------------------- | -------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------ |
+| 共享管理员密钥      | 多个服务共用一个高权限账号，密钥写在配置或环境变量明文里 | 无法定位操作者，泄露影响面大，轮换困难     | 每服务独立最小权限账号，凭据由 Secret Store 注入并轮换 |
+| 让 LLM 决定授权     | 把角色与权限规则写进提示词，由模型判断能不能看           | 提示注入或幻觉导致越权，审计无法复核       | 授权在 PDP 与数据层执行，模型只生成工具参数            |
+| 无界查询            | 查询没有 LIMIT、没有语句超时，批量拉全表                 | 拖慢生产库，触发上游限流或故障             | 强制分页与行数上限，设置语句超时与只读事务             |
+| 静默失败            | 上游报错时返回空列表或让模型自行编造结果                 | 用户误以为数据为空，问题难以发现           | 明确错误分类与降级提示，记录 trace_id 并告警           |
+| 日志里写 PII 与密钥 | 调试日志打印完整请求体、令牌与手机号                     | 泄露个人信息与凭据，违反合规要求           | 参数哈希与掩码，日志字段白名单，密钥不进日志           |
+| 没有迁移与切换计划  | 新旧流程直接切换，没有双跑与回滚开关                     | 上线失败时无法退回，业务中断               | 双跑比对、灰度开关、回滚脚本与责任人                   |
+| AI 应用直连旧系统   | 为省事让应用直接连数据库或旧接口                         | 绕过适配层的权限过滤与审计，网络暴露面扩大 | 所有访问经适配层，旧系统只接受适配层来源               |
+
+联调阶段按清单逐项验证，每项留下记录与负责人：
+
+- [ ] 双跑：新旧流程并行至少一个完整业务周期（假设示例 2 周），逐单比对结果与差异。
+- [ ] 回滚：准备功能开关、数据回滚脚本与旧流程恢复步骤，明确回滚决策人与时限。
+- [ ] 权限矩阵：按角色 × 数据范围 × 动作列出测试用例，覆盖允许、拒绝与越权尝试。
+- [ ] 负载上限：验证单页上限、并发上限、批量任务与限流触发，记录 P95 延迟与错误率。
+- [ ] 故障演练：注入超时、429、500、连接失败与熔断，确认降级与转人工路径可用。
+- [ ] 审批链路：验证预演结果、人工确认、双人复核与超时提醒。
+- [ ] 审计抽查：随机抽取调用记录，核对 actor、参数哈希、数据范围、结果与 trace_id。
+- [ ] 脱敏抽查：检查日志、追踪、审计与导出文件中的 PII 与密钥是否已掩码。
+- [ ] 证书与 DNS：确认私有 CA、证书有效期与内部域名解析在部署环境中生效。
+- [ ] 权限回收：项目结束或人员变更后回收临时账号、令牌与 VPN 权限。
+
+权限矩阵可以按角色整理成表，作为联调与验收的共同依据（假设示例）：
+
+| 角色       | 可读范围         | 可写动作         | 审批要求       |
+| ---------- | ---------------- | ---------------- | -------------- |
+| 销售       | 本大区客户与订单 | 创建订单草稿     | 主管确认后提交 |
+| 计划员     | 本厂工单与库存   | 无               | 不开放写接口   |
+| 质量工程师 | 本厂检验与批次   | 创建不合格品草稿 | 质量主管复核   |
+| 系统管理员 | 配置与审计日志   | 角色与密钥配置   | 双人复核并留痕 |
+
+联调清单与权限矩阵可以作为验收材料的一部分，验收指标与签字流程可参考[《FDE 的验收与评测：把「效果不错」变成可签字的指标》](/zh/posts/fde-acceptance-and-evaluation)；应用与 LLM 风险控制可对照 OWASP ASVS [4] 与 OWASP Top 10 for LLM Applications [5]。
+
+## 9. 结语
+
+把 AI 接进旧系统的难点分布在接口、权限、审计、网络与可靠性五处，任何一处缺失都会在验收或上线后暴露。清单的作用是把这些检查项提前到方案与联调阶段：六种集成模式按数据新鲜度与写回要求选型，契约与错误在开发前定稿，身份与权限由 SSO、服务身份、PDP 与行级过滤共同执行，审计与密钥覆盖每次调用，网络分区与可靠调用保证故障可控。
+
+模型在整个链路里只生成工具参数与草稿，授权判断、数据过滤与写回确认由适配层、策略点与人完成。按第 8 章的联调清单完成双跑、回滚、权限矩阵与故障演练，再进入灰度上线；项目交接时把适配层、审计记录、权限矩阵与运行手册一并交给客户团队。
+
+下一步可以从三件事开始：画出目标场景涉及的旧系统与数据流并选定集成模式；写出工具 schema 与错误分类表；用第 7 章的参考草稿搭出最小适配层并完成拒绝写入验证。角色与交付循环见[《FDE 前沿部署工程师：现场交付循环、团队编制与产品回流》](/zh/posts/forward-deployed-engineer-guide)。
+
+## 参考资料
+
+1. Internet Engineering Task Force. The OAuth 2.0 Authorization Framework (RFC 6749). 2012-10. [rfc-editor.org](https://www.rfc-editor.org/rfc/rfc6749)
+2. Internet Engineering Task Force. JSON Web Token (JWT) (RFC 7519). 2015-05. [rfc-editor.org](https://www.rfc-editor.org/rfc/rfc7519)
+3. OpenID Foundation. OpenID Connect Core 1.0. [openid.net](https://openid.net/specs/openid-connect-core-1_0.html)
+4. OWASP Foundation. OWASP Application Security Verification Standard. [owasp.org](https://owasp.org/www-project-application-security-verification-standard/)
+5. OWASP Gen AI Security Project. OWASP Top 10 for LLM Applications (2025). [genai.owasp.org](https://genai.owasp.org/llm-top-10/)
+6. PostgreSQL Global Development Group. GRANT. PostgreSQL Documentation. [postgresql.org](https://www.postgresql.org/docs/current/sql-grant.html)
+7. FastAPI. Security. FastAPI Documentation. [fastapi.tiangolo.com](https://fastapi.tiangolo.com/tutorial/security/)
+8. Kubernetes. Using RBAC Authorization. Kubernetes Documentation. [kubernetes.io](https://kubernetes.io/docs/reference/access-authn-authz/rbac/)

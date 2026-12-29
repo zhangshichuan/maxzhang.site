@@ -1,0 +1,373 @@
+---
+title: 'Connecting AI to Legacy Systems: An FDE Integration and Permission Checklist'
+summary: 'A system integration and permission design checklist for FDEs: compares six integration modes (API, read-only database, SFTP files, message queue, webhook, and MCP tool), covers contracts and error handling, identity and permissions, audit and secrets, network zones, and reliable calls, with reference sketches for a FastAPI adapter and a read-only SQL role, plus anti-patterns and a joint-test checklist.'
+category: 'AI'
+tags: ['FDE', 'System Integration', 'Permissions', 'Audit', 'Private Deployment']
+author: 'Max Zhang'
+date: '2026-12-29'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+A model that works in a demo often stalls at legacy systems first when it enters a customer's production environment. ERP, CRM, OA, MES, WMS, and internal data stores each have their own interface shape, account system, permission model, and change window. However strong the model is, an AI application cannot go live if it cannot reach the data, if permission boundaries are unclear, or if failed calls leave no record. For the shop-floor terms and system map in manufacturing, start with [A Manufacturing FDE's First Lesson: 12 Terms from ERP/MES to the AI Shop Floor and 4 High-Value Scenarios](/posts/fde-manufacturing-first-lesson); for the role and delivery loop, see [FDE: Forward Deployed Engineers, the Field Delivery Loop, and Product Feedback](/posts/forward-deployed-engineer-guide).
+
+System integration and permission design decide whether an AI application can go live: which data it can read, whose identity it reads with, which filters run before data enters model context, what record each call leaves, and how failures roll back. These questions look trivial during solution design and turn into sign-off items during acceptance.
+
+This article gives FDEs an integration and permission design checklist they can use directly in a project, split into nine chapters in delivery order. Chapter 1 compares six integration modes and how to select them; Chapter 2 defines contracts, versions, and errors; Chapter 3 covers identity, permissions, and data boundaries; Chapter 4 covers audit, secrets, and redaction; Chapter 5 covers network zones and transport; Chapter 6 handles idempotency, retries, rate limits, and degradation; Chapter 7 gives reference sketches for a FastAPI adapter and a read-only SQL role; Chapter 8 lists anti-patterns and a joint-test checklist; Chapter 9 concludes.
+
+<Callout type="note" title="A note on scope and examples">
+
+The code snippets in Chapter 7 are reference sketches that show where structural and control checkpoints belong. They have not been tested as a complete package, and before adoption they need adaptation to the customer environment and a security review; they are not production-ready code. Thresholds, fields, row counts, durations, and role settings are hypothetical examples used to demonstrate checklist wording and calculation methods; they are not industry statistics or customer benchmarks. Public specifications and documentation are listed at the end; before adoption, confirm details with the customer's IT and security teams, contract terms, and system documentation.
+
+</Callout>
+
+<Takeaways>
+
+- Choose the integration mode by where the data lives, how often it updates, and whether writes are allowed; keep access read-only where possible and route through an adapter rather than letting the AI application connect directly to legacy systems.
+- Permissions are decided jointly by SSO, service identity, the RBAC / ABAC policy point, and row-level filtering; the model only generates tool parameters and never makes authorization decisions.
+- Write operations require a dry-run and human confirmation, run with an idempotency key, and leave an audit record; on failure, degrade to read-only or hand off to a person.
+
+</Takeaways>
+
+## 1. Integration Patterns and Selection
+
+Legacy integration usually falls into six modes: API, read-only replica or database, SFTP file drop, message queue, webhook, and MCP tool. Selection answers four questions: where the data lives, how fresh it is, who owns the system, and whether the scenario needs writes. Figure 1.1 places the read and write paths between the AI application, the integration adapter, and legacy systems on one canvas, and marks the checks every call must pass.
+
+<FdeIntegIntegrationFlowFigure lang="en" />
+
+Read Figure 1.1 from the left and middle first: the AI application calls the integration adapter through MCP tools; on every call the adapter applies authentication, timeout and retry, idempotency key, permission filter, and audit record, then reaches ERP, CRM, OA, MES, WMS, database, and file share through API, read-only database, SFTP, message queue, or webhook depending on the system. The amber path at the bottom is the write path: the model only produces a write draft, which runs through dry-run and human confirmation before the adapter writes it back with an idempotency key. The red area lists blocked practices: a model writing directly to legacy systems around the gateway, shared admin keys, bulk updates without human confirmation, and writes without audit.
+
+The six modes differ in data freshness, coupling, security boundary, implementation effort, and typical failure modes:
+
+| Mode                   | Data freshness               | Coupling                                    | Security boundary                              | Effort                                        | Typical failure modes                                                   |
+| ---------------------- | ---------------------------- | ------------------------------------------- | ---------------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------- |
+| API (REST / SOAP)      | Real time to minutes         | Medium, depends on API version              | Good, per-interface and token grants           | Medium: pagination, rate limits, retry        | API changes, missing fields, timeouts, rate limits                      |
+| Read-only replica / DB | Seconds to minutes (lag)     | Low to medium, depends on schema            | Good, read-only account plus row views         | Medium: understand tables and definitions     | Slow queries, replication lag, schema changes                           |
+| SFTP file drop         | Batch (daily / hourly)       | Low, depends on file format                 | Medium, directory and key isolation            | Low to medium: parsing and reconciliation     | Late files, encoding and format drift, duplicates                       |
+| Message queue (MQ)     | Near-real-time events        | Medium, depends on topic and message format | Medium: ACLs and dead-letter handling          | Medium to high: idempotent consume and replay | Duplicate delivery, ordering, backlog, unhandled dead letters           |
+| Webhook                | Event-driven, near real time | High, callback URL and signature coupling   | Medium: signature verification and anti-replay | Low, receiver must retry                      | Missing signature checks, replay, lost events not backfilled            |
+| MCP tool               | Depends on backend           | Medium, tool schema is the contract         | Good, unified adapter and policy point         | Medium: tool descriptions and versioning      | Tool description drift, over-privileged parameters, raw SQL passthrough |
+
+Use this order when selecting a mode:
+
+- For read-heavy, write-light scenarios where the upstream has a stable API, prefer API; for cross-table aggregation or large-volume analysis, use a read-only replica with a read-only account, statement timeout, and row limit.
+- For batch reconciliation or external institutions that only provide files, use SFTP and agree on file names, encoding, arrival time, checksums, and duplicate delivery handling.
+- For timely reaction to state changes, use MQ or webhook; a webhook only notifies and needs a compensating pull on failure; MQ consumers deduplicate by business key.
+- For a unified entry point for the frontend or agents, use MCP tools implemented by the adapter; the tool calls APIs or read-only databases internally and never exposes database connections to the model.
+
+Hybrid patterns are common in projects: API for details with a read-only replica for aggregation; MQ for change events with an API read-back for details; SFTP for daily full reconciliation with API increments; webhook notifications that enqueue jobs.
+
+Hypothetical example: a manufacturing company (hypothetical example) exposes ERP through a REST API, opens a read-only MES replica, drops WMS inventory reconciliation files over SFTP every night, wraps OA approval queries as an MCP tool, and pushes CRM customer changes through a webhook. The AI application only talks to the adapter; the five modes stay isolated behind it, so an upstream timeout or rate limit affects only the matching tool and does not bring down the whole conversation path.
+
+## 2. Contract First: Schema, Versions, and Errors
+
+Once the integration mode is chosen, the next step is to write the interface contract. Tool parameters produced by the model, results the adapter returns to the model, and error structures and user-facing messages all need to be fixed before development.
+
+Structured output and JSON Schema are the starting point. Each tool defines an input schema and a return schema, and the server validates with the same schema (for example Pydantic in Python or Zod in TypeScript). Model output is only a candidate parameter set: a validation failure returns a readable error and never triggers a downstream call. For model output and type boundaries, see [End-to-End Type Safety: Boundary Design with Prisma, TypeScript, and Zod](/posts/prisma-zod-type-safety).
+
+```json title="Tool schema example (hypothetical example)"
+{
+  "name": "erp.get_order",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "order_id": { "type": "string", "pattern": "^SO-[0-9]{8}$" },
+      "dry_run": { "type": "boolean", "default": true }
+    },
+    "required": ["order_id"],
+    "additionalProperties": false
+  }
+}
+```
+
+Versioning and compatibility need an upfront agreement: API paths carry a version (for example /v1), fields are only added, and deprecated fields are marked first with a migration window (hypothetical example: at least 90 days). Tool schema changes also carry a version, and the adapter stays compatible with older parameters so the model side and adapter never wait on each other during an upgrade.
+
+Pagination and rate limits follow upstream capability: list interfaces use cursor pagination with a per-page cap of 200 rows (hypothetical example); when upstream returns 429, read Retry-After instead of retrying immediately.
+
+Error classes map to user-facing messages in the contract:
+
+| Class             | Status example | Scenario                           | Retry?                                   | User-facing message                                      |
+| ----------------- | -------------- | ---------------------------------- | ---------------------------------------- | -------------------------------------------------------- |
+| Validation        | 400            | Missing required field, bad format | No                                       | Name the missing or malformed field and ask to retry     |
+| Authentication    | 401            | Token expired, credential rotated  | Once after refreshing token              | Session expired, please sign in again                    |
+| Permission denied | 403            | Role or data scope not allowed     | No                                       | This account cannot view that data; handed to the owner  |
+| Not found         | 404            | Wrong ID or deleted record         | No                                       | No matching record; check the ID                         |
+| State conflict    | 409            | Duplicate submit, version conflict | No; idempotency hit returns prior result | Already processed or record changed; refresh and confirm |
+| Rate limited      | 429            | Upstream quota exhausted           | Yes, back off per Retry-After            | System busy; retrying shortly                            |
+| Upstream timeout  | 504            | Legacy system timed out            | Yes, bounded attempts                    | Upstream is slow; logged and retried shortly             |
+| Internal error    | 500            | Adapter or dependency failure      | Bounded retries plus alert               | Service temporarily unavailable; on-call notified        |
+
+Error messages never expose stack traces, SQL, table names, or internal addresses; users get a next step, and logs keep the trace_id and detailed error code.
+
+Idempotency keys apply to write operations: requests carry an Idempotency-Key generated and stored by the adapter (hypothetical example: kept for 24 hours); resubmitting the same key returns the first result without executing again.
+
+Timeouts, compensation, and contract tests are designed together: every downstream call sets a connect timeout and a total timeout (hypothetical example: 1 second connect, 3 seconds total); failures map to a business-defined compensation action (cancel draft, reverse, hand off to a person); contract tests validate schemas and sample responses in CI and run a regression before upstream upgrades. For more on tool failures and permissions, see [Tool Calling and MCP: Failures, Permissions, and Auditing](/posts/function-call-and-mcp).
+
+## 3. Identity, Permissions, and Data Boundaries
+
+Identity and permissions are the part of an AI application's go-live review most likely to draw follow-up questions. Three identities need to be separated: user identity, service identity, and data access identity.
+
+User authentication goes through the customer's SSO, usually OIDC or SAML [3]; the AI application validates the token's issuer, audience, expiry, and nonce, and does not trust unvalidated role fields from the frontend. For storing and refreshing tokens and session cookies, see [Login and Tokens: Password Storage, JWT Issuance, and Refresh Rotation](/posts/nextjs-jwt-auth-guide).
+
+Service identity is what the AI application uses to reach legacy systems, preferring the OAuth2 client credentials grant [1] or a scoped service account. Access token audience points at the target legacy system, scope grants only a minimal read-only set, and token claims and validation follow the JWT specification [2]. Service identities are not shared with personal accounts and are rotated separately when people leave or hand over.
+
+RBAC and ABAC together define permission scope: RBAC grants permissions to roles, and ABAC decides the reachable range by attributes such as department, tenant, data classification, and project; Kubernetes RBAC Role / RoleBinding and least-privilege practice offer a reference for role design [8]. Policy decisions live in the policy decision point (PDP), and business code only consumes the decision.
+
+Row-level and document-level filtering finish before data enters model context: row-level filtering appends tenant, department, or classification predicates before SQL execution, or reads through filtered read-only views; document-level filtering applies ACL metadata before ranking and recall. The model sees a row set already trimmed by permissions.
+
+Delegation exchanges a user token for a service token that keeps user identity and a restricted scope, so audit retains the real user; impersonation lets a service account act fully as the user, which is more powerful and needs a bounded time window, approval, and complete audit trail. Prefer delegation in most scenarios; background batch jobs use a least-privilege service account.
+
+Least privilege and separation of duties land on accounts: authorization configuration, approval, and business calls use different accounts; admin actions (changing roles, widening data scope, rotating keys) need two-person review and separate audit. Figure 3.1 draws the trust boundaries, policy point, row-level filter, audit sink, and secret store along this chain.
+
+<FdeIntegTrustBoundaryFigure lang="en" />
+
+Read Figure 3.1 along the top from left to right: the user browser hands user identity only to SSO; SSO issues an ID Token through OIDC or SAML; the AI application validates issuer, audience, and expiry, then reaches legacy APIs or read-only databases through a service identity. The three boundaries marked at the top are the user token, service token, and data access boundary. Below are the policy decision point, row- and document-level filtering, the secret store, and the append-only audit sink; the red area marks that the model never makes authorization decisions and only generates tool parameters and query intent. Only filtered rows enter model context, credentials are injected into the service identity from the secret store, and every decision and call lands in the audit sink.
+
+Hypothetical example: in a sales assistant scenario (hypothetical example), sales reps from the East and South regions ask the same question; the AI application reads the region attribute from SSO claims, the PDP outputs the filter region = 'east' or 'south', and row-level filtering returns customer lists for each region; the audit record keeps two different actors and the same tool name.
+
+## 4. Audit, Secrets, and Redaction
+
+An audit record answers five questions: who, when, with which tool, on which data, did what, and with what outcome. The field design can follow the table below:
+
+| Field          | Hypothetical example              | Notes                                               |
+| -------------- | --------------------------------- | --------------------------------------------------- |
+| Timestamp      | 2026-12-29T10:15:03+08:00         | Unified time zone and format, generated by server   |
+| Actor          | user:u-2041 + svc:erp-reader      | Records both user identity and service identity     |
+| Action / tool  | erp.search_orders                 | Tool name and version                               |
+| Parameter hash | sha256:9f2c…                      | Store only a hash or redacted digest, never raw PII |
+| Data scope     | region=east; rows=42              | Actual returned or written range and row count      |
+| Approval       | approved_by:u-1180                | Required for writes and high-privilege actions      |
+| Outcome        | ok / denied / timeout / error:429 | Unified enum for statistics and alerts              |
+| trace_id       | tr-7c1e… · 412 ms                 | Links call chain and monitoring                     |
+
+Tamper evidence and retention follow compliance requirements: audit writes go to append-only storage, using object lock or WORM storage, hash chains, or scheduled signature checks; retention is 180 days in the hypothetical example, or a year or longer in regulated settings; reading and exporting audit logs are themselves audited.
+
+Secrets live in a secret manager or the platform's Secret Store and are injected into containers through mounted volumes or workload identity; credentials never appear in repositories, images, plaintext config files, prompts, or logs; they rotate on a schedule (hypothetical example: 90 days) and immediately when people leave or hand over. For secrets and input protection on the Node.js side, see [Node.js Application Security: Input, Dependencies, and Runtime Protection](/posts/nodejs-security-guide).
+
+Model context contains only tool names, parameter schemas, and necessary business fields; credentials are injected by the adapter before the call. System prompts, conversation logs, and debug logs all filter tokens, cookies, and connection strings.
+
+PII redaction covers logs, traces, and audit: phone numbers, national IDs, email addresses, and bank card numbers are masked or hashed by rule; the presentation layer decides by role whether to show full fields; exported files are encrypted and registered.
+
+Data minimization and deletion requests go together: read only the fields and time range the scenario needs; register retention consistently across vector stores, caches, logs, and backups; when a deletion request arrives, clean each store from the data map and keep a handling record.
+
+## 5. Network Zones and Transport
+
+Network zoning puts the AI application, adapter, and legacy systems in separate trust zones and limits what each layer can reach:
+
+| Zone              | Components                                      | Allowed inbound                    | Allowed outbound                                  |
+| ----------------- | ----------------------------------------------- | ---------------------------------- | ------------------------------------------------- |
+| User zone         | Browsers, mobile clients                        | User endpoints                     | Only SSO and the AI application entry             |
+| Application       | AI application, tool orchestration              | Reverse proxy                      | Only adapter and model gateway                    |
+| Adapter / DMZ     | Integration adapter, API gateway                | Application zone and jump host     | Only allowlisted legacy systems and audit storage |
+| Internal services | ERP, CRM, OA, MES, WMS                          | Adapter and existing clients       | As business requires                              |
+| Data zone         | Read-only replicas, object storage, file shares | Read-only accounts and backup jobs | Replication and backup paths                      |
+
+A reverse proxy and API gateway serve as the single entry point for TLS termination, authentication, rate limiting, and access logs; internal services listen only on internal addresses, and admin ports are not exposed.
+
+Between adapter and legacy systems, enable mTLS or IP allowlists; container and host egress allows only the target list with default deny; proxy environment variables (HTTPS_PROXY, NO_PROXY) go into deployment manifests and are verified rather than set by hand at runtime.
+
+Certificates and private DNS need early checks: internal CA chains go into the trust store with expiry monitoring; private domains resolve through internal DNS, and a script verifies resolution before deployment so container DNS never points to the public internet.
+
+Legacy systems accept connections only from the adapter. An AI application connecting directly to databases or legacy interfaces bypasses the adapter's authentication, permission filtering, and audit, and makes prompt injection easier to turn into real operations; tightening both network policy and account permissions closes that path. For network isolation and troubleshooting in private deployments, see [Field Troubleshooting for Private Deployments: Network Isolation, Dependency Conflicts, Permissions, and VRAM](/posts/fde-private-deployment-troubleshooting); for gateway and reverse proxy high-availability topology, see [High Availability for Production Middleware: Topology, Failover, and Capacity](/posts/production-middleware-ha-guide).
+
+## 6. Reliable Calls: Idempotency, Retries, Rate Limits, and Degradation
+
+Legacy systems usually offer lower response time, rate-limit quota, and availability than internal services; the adapter keeps these differences away from the AI application.
+
+Retries target only retryable errors (timeouts, 429, 502/503/504); backoff uses exponential backoff with random jitter, delay = min(cap, base × 2^attempt) + random(0, jitter), with hypothetical values base = 200 ms, cap = 5 s, and at most 3 attempts; write retries must reuse the same idempotency key.
+
+Circuit breaking tracks error rate per tool: in the hypothetical example, the breaker opens when the error rate exceeds 50% in a 30-second window with at least 20 requests, stays open for 30 seconds, then enters half-open to admit probe requests; while open, the adapter returns a degraded message directly and alerts.
+
+Long tasks go to a queue: tasks exceeding the synchronous timeout (hypothetical example: 10 seconds) are submitted to a queue and return a task ID, with results fetched by polling or callback; queue consumers are idempotent, and failures move to a retry queue and dead-letter queue.
+
+The outbox pattern handles cross-system writes: a local database transaction writes the business table and an outbox table together, and a background dispatcher sends in order and marks completion, guaranteeing at-least-once delivery; consumers deduplicate by business key.
+
+Write operations run a dry-run first, returning affected row count, before/after diff, and validation result; an approver confirms and the write executes with an idempotency key; high-privilege actions (bulk updates, amount adjustments, status releases) require two-person approval.
+
+Compensation and failure experience must be clear in the interface: failures show an explicit state (not executed / partially executed / rolled back), offer read-only degradation (last synced result or a read-only query), and provide a handoff to a person (ticket, on-call channel, email); the conversation UI must never show success when nothing was written.
+
+Observability records call volume, error rate, P95 latency, retry count, breaker state, queue backlog, and approval wait time; trace_id spans the AI application, adapter, and legacy systems; threshold alerts route to the on-call channel. For MCP transport, timeouts, and lifecycle details, see [MCP Protocol Details: JSON-RPC, Lifecycle, and Transport](/posts/mcp-technical-details).
+
+## 7. Reference Implementation: FastAPI Adapter, Read-Only SQL Role, and Audit
+
+<Callout type="warning" title="Code snippets are reference sketches">
+
+The four snippets below show where the adapter, read-only database connection, read-only role grants, and deny-write verification checkpoints belong. They have not been tested as a complete package and have not been security reviewed; before adoption they need an authentication implementation, connection pooling, an audit storage schema, error mapping, and tests, adapted to the customer environment. These snippets are not a production-readiness commitment.
+
+</Callout>
+
+### 7.1 Adapter Route: Auth, Role Check, Schema Validation, Idempotency Key, and Audit
+
+FastAPI's dependency injection and security utilities can carry authentication and permission checks [7]. The route below shows the checks a write operation passes through inside the adapter: auth dependency, permission check, human-confirmation flag, idempotency lookup, audit records, and upstream error mapping.
+
+```python title="adapter/main.py (reference sketch)"
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
+
+app = FastAPI()
+
+class DraftOrder(BaseModel):
+    customer_id: str = Field(pattern=r"^C-[0-9]{6}$")
+    sku: str = Field(min_length=3, max_length=32)
+    qty: int = Field(gt=0, le=1000)
+    reason: str = Field(max_length=200)
+
+def current_principal(authorization: str = Header(...)) -> dict:
+    # Reference sketch: validate JWT iss / aud / exp and map to local roles and data scope
+    return verify_and_load_principal(authorization)
+
+def require_perm(principal: dict, perm: str) -> None:
+    if perm not in principal["permissions"]:
+        raise HTTPException(status_code=403, detail="permission_denied")
+
+@app.post("/v1/tools/erp.create_order_draft")
+def create_order_draft(
+    body: DraftOrder,
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
+    principal: dict = Depends(current_principal),
+):
+    require_perm(principal, "erp.order.write")
+    if not principal.get("confirmed_by"):
+        raise HTTPException(status_code=409, detail="human_confirmation_required")
+    replay = lookup_idempotent(idempotency_key)
+    if replay is not None:
+        return replay
+    audit_id = write_audit(
+        actor=principal["sub"],
+        tool="erp.create_order_draft",
+        params_hash=hash_params(body.model_dump()),
+        scope=principal["data_scope"],
+        outcome="started",
+    )
+    try:
+        result = erp_client.create_draft(body.model_dump(), scope=principal["data_scope"])
+    except UpstreamError as exc:
+        finish_audit(audit_id, outcome=exc.code)
+        raise HTTPException(status_code=502, detail="upstream_failed") from exc
+    save_idempotent(idempotency_key, result)
+    finish_audit(audit_id, outcome="ok", target_id=result["order_id"])
+    return result
+```
+
+### 7.2 Read-Only Database Connection: Read-Only Transaction, Statement Timeout, and Row Limit
+
+```python title="adapter/readonly_db.py (reference sketch)"
+import psycopg
+
+# Reference sketch: the DSN carries no password; the secret is injected from Secret Store via env or mounted file
+READONLY_DSN = "postgresql://ai_reader@replica.internal:5432/erp"
+
+def query_orders(scope: dict, limit: int = 200) -> list[dict]:
+    limit = max(1, min(limit, 200))
+    with psycopg.connect(READONLY_DSN, autocommit=False) as conn:
+        conn.execute("SET TRANSACTION READ ONLY")
+        conn.execute("SET LOCAL statement_timeout = '3s'")
+        conn.execute("SET LOCAL lock_timeout = '1s'")
+        rows = conn.execute(
+            """
+            SELECT order_id, customer_id, status, amount
+            FROM sales.sales_orders
+            WHERE region = %(region)s
+            ORDER BY updated_at DESC
+            LIMIT %(limit)s
+            """,
+            {"region": scope["region"], "limit": limit},
+        ).fetchall()
+        conn.rollback()
+        return rows
+```
+
+### 7.3 PostgreSQL Read-Only Role and GRANT SELECT
+
+PostgreSQL GRANT syntax and role attributes are documented officially [6]. The read-only role receives only USAGE on the needed schema and SELECT on target tables, with the default transaction set to read-only and a statement timeout configured.
+
+```sql title="db/readonly_role.sql (reference sketch)"
+-- Reference sketch: run on the read-only replica; the password is managed by Secret Store
+CREATE ROLE ai_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+REVOKE ALL ON SCHEMA public FROM ai_reader;
+GRANT USAGE ON SCHEMA sales TO ai_reader;
+GRANT SELECT ON sales.sales_orders, sales.customers TO ai_reader;
+ALTER ROLE ai_reader SET default_transaction_read_only = on;
+ALTER ROLE ai_reader SET statement_timeout = '3s';
+ALTER ROLE ai_reader SET lock_timeout = '1s';
+```
+
+### 7.4 Deny-Write Verification
+
+```bash title="db/verify_readonly.sh (reference sketch)"
+# Expected failure: ERROR: permission denied for table sales_orders
+psql "$READONLY_DSN" -c "UPDATE sales.sales_orders SET status = 'cancelled' WHERE order_id = 'SO-00000001';"
+# Expected output: on (read-only transactions enabled by default)
+psql "$READONLY_DSN" -c "SHOW default_transaction_read_only;"
+# Expected failure: cannot execute UPDATE in a read-only transaction
+psql "$READONLY_DSN" -c "BEGIN READ WRITE; UPDATE sales.sales_orders SET status = 'x' WHERE order_id = 'SO-00000001';"
+```
+
+Checkpoints map to verification methods as follows:
+
+| Checkpoint                        | Snippet   | Verification method                                                          |
+| --------------------------------- | --------- | ---------------------------------------------------------------------------- |
+| Auth and role check               | 7.1       | No token returns 401, missing permission returns 403                         |
+| Schema validation                 | 7.1       | Invalid parameters return 422 and trigger no downstream call                 |
+| Idempotency key                   | 7.1       | Resubmitting the same Idempotency-Key returns the first result               |
+| Audit record                      | 7.1       | Every call has a started and a terminal record with actor and parameter hash |
+| Read-only transaction and timeout | 7.2 / 7.3 | SHOW default_transaction_read_only returns on                                |
+| Deny write                        | 7.4       | UPDATE returns permission denied or a read-only transaction error            |
+
+## 8. Anti-Patterns and Joint-Test Checklist
+
+Common integration problems cluster into a few anti-patterns that reviews can check directly:
+
+| Anti-pattern                                 | Common symptom                                                                                 | Consequence                                                             | Alternative                                                                            |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Shared admin key                             | Several services share one high-privilege account with secrets in plaintext config or env vars | No attribution, large blast radius on leak, hard rotation               | One least-privilege account per service, injected from Secret Store and rotated        |
+| Letting the LLM decide authorization         | Role and permission rules written into the prompt and judged by the model                      | Prompt injection or hallucination causes overreach; audit cannot verify | Authorization runs in the PDP and data layer; the model only generates tool parameters |
+| Unbounded queries                            | Queries with no LIMIT and no statement timeout, pulling whole tables                           | Slows the production database, triggers upstream rate limits or outages | Enforce pagination and row caps, statement timeouts, and read-only transactions        |
+| Silent failure                               | Returning an empty list on upstream error or letting the model invent a result                 | Users think data is empty; problems go unnoticed                        | Explicit error classes and degraded messages, trace_id logging, and alerts             |
+| PII and secrets in logs                      | Debug logs print full request bodies, tokens, and phone numbers                                | Leaks personal data and credentials, breaks compliance                  | Parameter hashes and masking, log field allowlists, secrets never logged               |
+| No migration or cutover plan                 | Switching old and new flows directly with no dual-run or rollback switch                       | Cannot revert on failed launch; business interruption                   | Dual-run comparison, gradual rollout switch, rollback scripts, and owners              |
+| AI app connecting directly to legacy systems | App connects straight to databases or legacy interfaces for convenience                        | Bypasses adapter permission filters and audit; expands network exposure | All access through the adapter; legacy systems accept only adapter sources             |
+
+During joint testing, verify each checklist item and record the result and owner:
+
+- [ ] Dual-run: old and new flows run in parallel for at least one full business cycle (hypothetical example: 2 weeks), comparing results and differences case by case.
+- [ ] Rollback: prepare a feature switch, data rollback scripts, and old-flow recovery steps, and name the rollback decision maker and deadline.
+- [ ] Permission matrix: list test cases by role × data scope × action, covering allow, deny, and overreach attempts.
+- [ ] Load limits: verify page caps, concurrency caps, batch jobs, and rate-limit triggers; record P95 latency and error rate.
+- [ ] Failure drills: inject timeouts, 429, 500, connection failures, and circuit breaking; confirm degradation and handoff paths work.
+- [ ] Approval chain: verify dry-run results, human confirmation, two-person review, and timeout reminders.
+- [ ] Audit spot check: sample call records and verify actor, parameter hash, data scope, outcome, and trace_id.
+- [ ] Redaction spot check: inspect logs, traces, audit, and export files for masked PII and secrets.
+- [ ] Certificates and DNS: confirm the private CA, certificate validity, and internal domain resolution work in the deployment environment.
+- [ ] Permission cleanup: reclaim temporary accounts, tokens, and VPN access after project end or staff changes.
+
+The permission matrix can be organized by role as a shared reference for joint testing and acceptance (hypothetical example):
+
+| Role             | Read scope                          | Write actions                 | Approval requirement           |
+| ---------------- | ----------------------------------- | ----------------------------- | ------------------------------ |
+| Sales            | Own region customers and orders     | Create order draft            | Manager confirms before submit |
+| Planner          | Own plant work orders and inventory | None                          | No write interface exposed     |
+| Quality engineer | Own plant inspections and lots      | Create nonconformance draft   | Quality manager reviews        |
+| System admin     | Configuration and audit logs        | Role and secret configuration | Two-person review with audit   |
+
+The joint-test checklist and permission matrix can be part of acceptance materials; for acceptance metrics and sign-off flow, see [FDE Acceptance and Evaluation: Turning 'Looks Good' into Signable Metrics](/posts/fde-acceptance-and-evaluation); for application and LLM risk controls, compare OWASP ASVS [4] and the OWASP Top 10 for LLM Applications [5].
+
+## 9. Conclusion
+
+The difficulty of connecting AI to legacy systems sits in five places: interfaces, permissions, audit, network, and reliability; a gap in any one shows up at acceptance or after launch. The checklist moves these checks forward into design and joint testing: six integration modes are selected by data freshness and write requirements, contracts and errors are finalized before development, identity and permissions are enforced jointly by SSO, service identity, the PDP, and row-level filtering, audit and secrets cover every call, and network zoning and reliable calls keep failures bounded.
+
+The model only generates tool parameters and drafts along the whole chain; authorization decisions, data filtering, and write confirmation are done by the adapter, the policy point, and people. Complete dual-run, rollback, permission matrix, and failure drills from the Chapter 8 checklist before gradual rollout; at handover, deliver the adapter, audit records, permission matrix, and runbook to the customer team together.
+
+Three steps make a practical next move: draw the legacy systems and data flows in the target scenario and pick integration modes; write the tool schemas and error class table; build a minimal adapter from the Chapter 7 reference sketches and complete the deny-write verification. For the role and delivery loop, see [FDE: Forward Deployed Engineers, the Field Delivery Loop, and Product Feedback](/posts/forward-deployed-engineer-guide).
+
+## References
+
+1. Internet Engineering Task Force. The OAuth 2.0 Authorization Framework (RFC 6749). 2012-10. [rfc-editor.org](https://www.rfc-editor.org/rfc/rfc6749)
+2. Internet Engineering Task Force. JSON Web Token (JWT) (RFC 7519). 2015-05. [rfc-editor.org](https://www.rfc-editor.org/rfc/rfc7519)
+3. OpenID Foundation. OpenID Connect Core 1.0. [openid.net](https://openid.net/specs/openid-connect-core-1_0.html)
+4. OWASP Foundation. OWASP Application Security Verification Standard. [owasp.org](https://owasp.org/www-project-application-security-verification-standard/)
+5. OWASP Gen AI Security Project. OWASP Top 10 for LLM Applications (2025). [genai.owasp.org](https://genai.owasp.org/llm-top-10/)
+6. PostgreSQL Global Development Group. GRANT. PostgreSQL Documentation. [postgresql.org](https://www.postgresql.org/docs/current/sql-grant.html)
+7. FastAPI. Security. FastAPI Documentation. [fastapi.tiangolo.com](https://fastapi.tiangolo.com/tutorial/security/)
+8. Kubernetes. Using RBAC Authorization. Kubernetes Documentation. [kubernetes.io](https://kubernetes.io/docs/reference/access-authn-authz/rbac/)

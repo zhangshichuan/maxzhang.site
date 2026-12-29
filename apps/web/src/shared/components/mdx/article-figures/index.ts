@@ -166,6 +166,7 @@ export {
   FdeSampleDeployTopologyFigure,
 } from './fde-private-rag-agent-sample'
 export { FdeCapSixAbilityFigure, FdeCapPracticeLadderFigure } from './fde-six-field-capabilities'
+export { FdeIntegIntegrationFlowFigure, FdeIntegTrustBoundaryFigure } from './fde-system-integration-checklist'
 export {
   FdeRoleBoundaryFigure,
   FdeInstitutionalTimelineFigure,
