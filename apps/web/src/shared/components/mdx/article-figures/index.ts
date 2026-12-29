@@ -160,6 +160,7 @@ export { FdeAdoptStakeholderTiersFigure, FdeAdoptHandoffLoopFigure } from './fde
 export { FdeNativeDeliveryLoopFigure, FdeNativeReviewGateFigure } from './fde-ai-native-delivery'
 export { FdeTrainTwelveWeekFigure, FdeTrainPortfolioEvidenceFigure } from './fde-capability-training-handbook'
 export { FdeKitArtifactChainFigure, FdeKitNinetyDayFigure } from './fde-delivery-toolkit'
+export { FdeInterviewQuestionMapFigure, FdeInterviewCaseFlowFigure } from './fde-interview-questions'
 export { FdeMfgSystemMapFigure, FdeMfgScenarioFitFigure } from './fde-manufacturing-first-lesson'
 export { FdeTroubleTriageFigure, FdeTroubleNetworkBoundaryFigure } from './fde-private-deployment-troubleshooting'
 export {
