@@ -155,6 +155,7 @@ export {
   DockerK3dClusterTopologyFigure,
   DockerK3dCostLedgerFigure,
 } from './docker-k3d-frontend-guide'
+export { FdeEvalGateFlowFigure, FdeEvalMetricLayersFigure } from './fde-acceptance-and-evaluation'
 export { FdeKitArtifactChainFigure, FdeKitNinetyDayFigure } from './fde-delivery-toolkit'
 export { FdeTroubleTriageFigure, FdeTroubleNetworkBoundaryFigure } from './fde-private-deployment-troubleshooting'
 export {
