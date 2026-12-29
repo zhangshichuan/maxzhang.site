@@ -1,0 +1,394 @@
+---
+title: 'Field Troubleshooting for Private Deployments: Network Isolation, Dependency Conflicts, Permissions, and VRAM'
+summary: 'A field troubleshooting handbook for private intranet deployments: a symptom-to-layer triage order and evidence checklist, network isolation and proxies, dependency conflicts and offline installation, SELinux, container, and Kubernetes permissions, VRAM and memory crashes, a worked VRAM sizing example, an incident record template, and a pre-delivery checklist.'
+category: 'AI'
+tags: ['FDE', 'Private Deployment', 'Field Troubleshooting', 'Network Isolation', 'Container Permissions', 'VRAM']
+author: 'Max Zhang'
+date: '2026-12-29'
+aiAssisted: true
+---
+
+## 0. Introduction
+
+Installing the sample from [Delivering a Privatizable Enterprise RAG/Agent Sample: Architecture, Data, Tools, and Acceptance](/posts/fde-private-rag-agent-sample) into a customer intranet makes the demo phase a small share of the work. The rest of the time goes to matters like these: an offline host cannot install dependencies, an intranet port is not open, a reverse proxy buffers a streaming response until it times out, SELinux rejects a mounted directory, a container process cannot read the model weights, GPU VRAM runs out under load, and logs were never kept so the problem cannot be reproduced. These failures rarely come from the model itself; most come from environment differences and boundary constraints.
+
+This article is the field troubleshooting handbook for that sample, written for engineers who install, integrate, and hand over AI systems in intranet environments. Chapter 1 gives the triage order, evidence checklist, and minimal reproduction method; Chapter 2 covers network isolation, ports, proxies, and TLS; Chapter 3 handles dependency conflicts and offline installation; Chapter 4 organizes SELinux, container, and Kubernetes permissions; Chapter 5 analyzes VRAM, memory, and crashes; Chapter 6 gives logs, monitoring, and an incident record template; Chapter 7 is the pre-delivery checklist; Chapter 8 concludes. For roles and the delivery loop, see [FDE: Forward Deployed Engineers, the Field Delivery Loop, and Product Feedback](/posts/forward-deployed-engineer-guide); for the capability framework, see [The Six Field Capabilities of a Forward Deployed Engineer: From Problem Framing to Reusable Assets](/posts/fde-six-field-capabilities).
+
+Field troubleshooting follows four principles:
+
+- Capture before changing: before editing configuration, restarting a service, or reinstalling dependencies, save logs, command output, and current versions so the problem does not disappear without explanation.
+- Change one variable at a time: adjust one thing, retest immediately, and confirm the link between the change and the result.
+- Minimal reproduction: narrow the problem to one command, one request, or one container, removing the UI, caches, and unrelated components from the picture.
+- Prepare rollback: before touching anything, confirm the previous image, configuration backup, and rollback steps are available.
+
+<Callout type="note" title="A note on numbers and commands">
+  Company names, IP addresses, ports, VRAM, concurrency, and timing numbers in this article are hypothetical examples
+  used to show inspection methods and estimation criteria; they are not industry statistics or product benchmarks.
+  Commands are standard Linux, Docker, Kubernetes, and NVIDIA container toolchain commands; check versions and
+  permissions in the customer environment before running them. Public specifications and documentation cited in the text
+  are listed at the end.
+</Callout>
+
+## 1. Triage Order: Layer First, Then Minimal Reproduction
+
+A common move in the field is to change configuration by instinct; after three or four edits the service recovers, and nobody knows which change did the job. Layered triage turns guesswork into repeatable steps: decide which layer the symptom sits in, capture evidence at that layer, confirm the cause, then change one variable and retest.
+
+### 1.1 From Symptom to Starting Layer
+
+Figure 1.1 strings five entry symptoms and nine checks into one decision flow. The left side lists cannot start, unreachable, slow, wrong answer, and crash under load, each pointing to a starting layer: cannot start begins at L1 process, unreachable at L2 listen and port, slow at L4 network and proxy, crash under load at L7 resources and VRAM, and wrong answer at L8 model and data. The nine middle layers follow dependency order: process, listen and port, host firewall, network and DNS proxy, dependencies and runtime, permissions, resources and VRAM, model and data, and app logic.
+
+<FdeTroubleTriageFigure lang="en" />
+
+Read Figure 1.1 from the failure branch on each check node: when a layer passes, follow the left arrow down to the next layer; on failure, capture evidence in the right column first, then decide whether to fix locally or escalate. The bottom bar lists stop conditions: when two retests on the same layer still fail, or a change exceeds the delivery team's permission scope, keep the scene and escalate to the owner. The layer order follows dependencies; skipping an unconfirmed upper layer to change configuration at a lower layer lets several variables move at once, and later nobody can tell which change fixed the problem.
+
+| Symptom          | Starting layer                   | Capture first                              | Common cause                                    | Owner                    |
+| ---------------- | -------------------------------- | ------------------------------------------ | ----------------------------------------------- | ------------------------ |
+| Cannot start     | L1 process, L5 dependencies      | Exit code, `journalctl`, `docker logs`     | Port in use, missing dependency, CUDA mismatch  | Platform or image owner  |
+| Unreachable      | L2 listen, L3 firewall, L4 proxy | `ss -lntp`, `curl -v`, `env`               | Bound to 127.0.0.1, rule missing, proxy hijack  | Customer network team    |
+| Slow             | L4 network, L7 resources         | Segment timings, `nvidia-smi`, queue depth | Proxy timeout, DNS retries, VRAM queueing       | Network team or platform |
+| Wrong answer     | L8 model and data                | Weight hash, eval samples, prompt version  | Weight or index mismatch, context truncated     | Model or data owner      |
+| Crash under load | L7 resources and VRAM            | `dmesg`, OOM records, VRAM curve           | Too much concurrency, KV cache over limit, leak | Platform or engineering  |
+
+### 1.2 Capture Evidence Before Changing Anything
+
+Save the scene before making changes. A usable evidence pack contains at least six kinds of information:
+
+- Timeline: first occurrence, most recent change, maintenance window, and when impact began.
+- Version list: container image digest, model weight hash, driver and CUDA versions, Python and Node dependency versions.
+- Commands and output: full output of `docker ps`, `ss -lntp`, `nvidia-smi`, `kubectl describe pod`, and similar commands.
+- Log excerpts: application logs with timestamps and `trace_id`, reverse proxy access and error logs.
+- Differences from a working host: configuration file `diff`, image manifest differences, environment variable differences.
+- Impact scope: one user or a whole department, one node or the whole cluster, continuous or intermittent.
+
+Keep evidence where the delivery team can access it. Content that includes keys, tokens, personal information, or customer-sensitive data is redacted according to the contract; keep the field mapping table separate and secure. Redaction details are in Chapter 6.
+
+### 1.3 Minimal Reproduction and Stop Conditions
+
+Minimal reproduction shrinks the problem to one command or one request: call the API with `curl -vk` to bypass the browser; connect straight to the app port to bypass the reverse proxy; call the model with fixed input and fixed parameters; reproduce a dependency or permission problem in a single container. The reproduction record states steps, expected result, and actual result so the next person can rerun it within minutes. Record which operations did not affect the result as well; these exclusions narrow the search.
+
+Stop guessing and escalate in three cases:
+
+- Two retests on the same layer still fail and the evidence does not point to a clear cause.
+- The change requires modifying customer network, security policy, data permissions, or a production database.
+- The operation requires restarting shared equipment, affects other business systems, or exceeds the agreed maintenance window.
+
+When stopping, hand the evidence pack, changes already made, rollback steps, and open questions to the owner. Escalation means handing a decision that needs customer permissions to someone who has them; the delivery team keeps preparing reproduction and verification steps.
+
+Deployment faults and model quality issues need separate records. A service that will not start, requests that time out, permission denials, and VRAM exhaustion are deployment and runtime environment issues; answer quality that fluctuates with the same model, same data, and same parameters is an evaluation and data issue. Mixing the two makes it easy to hide an environment fault behind prompt tweaks, or to handle an evaluation problem by restarting the service repeatedly. For evaluation and operations methods, see [Getting Started with LLMOps: Model Integration, Evaluation, and Operations](/posts/llmops-getting-started-guide).
+
+## 2. Network Isolation, Ports, and Proxies
+
+Connection failures inside an intranet usually come from four segments: the listen address inside the host, the host firewall, zone boundaries and security groups, and proxies and DNS. When any segment is closed or misconfigured, the outside symptom is the same: connection refused or timeout. This chapter checks each segment along the request path.
+
+### 2.1 Zones, Allowed Flows, and Blocked Flows
+
+Figure 2.1 is a hypothetical example of customer intranet zones and access boundaries. On the left, the user workstation in the IT intranet reaches only the reverse proxy on port 443, and the ops workstation reaches only monitoring on ports 3000 and 9090. Inside the server zone, the reverse proxy forwards requests to the app on port 8000, and the app calls the model service on port 8001 and the database on port 5432. The plant DMZ collector pushes read-only data one way, OT equipment is read only through the DMZ, and both direct writes from IT to OT and internet egress are blocked. TLS terminates at the reverse proxy, and `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` take effect on the app and worker.
+
+<FdeTroubleNetworkBoundaryFigure lang="en" />
+
+Read Figure 2.1 along the arrows to confirm three things: which zones and ports a request crosses, which directions are blocked at the boundary, and where TLS and proxy variables apply. Hosts, IPs, and ports in the figure are hypothetical examples; a real project checks them line by line against the customer firewall request form. The OT/IT boundary is usually managed by the customer's production security team, so the delivery team submits a one-way read-only data flow description and avoids mixing write or remote-control ports into the request.
+
+### 2.2 Listeners, Ports, and Firewalls
+
+First confirm on the host that the service is actually listening. `ss -lntp` lists all TCP listen ports and their processes, `docker port <container>` shows container-to-host port mappings, and `kubectl get svc,endpoints <name>` confirms that both the Service and Endpoints have addresses. A common basic mistake is an app bound only to `127.0.0.1`: listening inside the container works, while the host and the outside cannot reach it. Another common mistake is a mismatch between container and host ports, where the firewall allows the host port while the app configuration still names the container port.
+
+After confirming listeners, check firewalls segment by segment. Host firewalls can be inspected with `firewall-cmd --list-all`, `nft list ruleset`, or `ufw status`. When Docker publishes ports, it writes its own NAT and filter rules; on some distributions whether `ufw` allows a port does not reflect the final result, so check `nft list ruleset` or `iptables -t nat -L` as well; see the Docker documentation for port publishing and network rules[3]. Security groups and ACLs between zones are requested item by item with source address, destination address, port, and protocol; the request states purpose and expiry, and temporary entries are removed after the project.
+
+Verifying from both the client and the host quickly separates a local problem from a path problem:
+
+```bash
+# Test the entry point from the client zone
+curl -vk https://portal.corp.internal/health
+
+# Test the local listener on the server host
+curl -v http://127.0.0.1:8000/health
+ss -lntp | grep 8000
+
+# Inspect container port mappings
+docker port app
+```
+
+If `127.0.0.1:8000` is reachable locally while the client times out on 443, the problem sits in the reverse proxy, host firewall, or zone boundary; if the local call also fails, go back to L1 and L2 to check the process and listener.
+
+### 2.3 DNS, Proxies, and TLS
+
+Split-horizon DNS is common on intranets: the same domain resolves to an intranet address inside and another address on the office network. Check resolution with `getent hosts <name>` and `dig +short <name>`, and inspect the `search` domain and `options timeout` in `/etc/resolv.conf`. When resolution fails or returns an old address, confirm the record and TTL first, then check whether the host uses a cache or hosts file.
+
+Proxy environment variables are another frequent failure point. `HTTP_PROXY` and `HTTPS_PROXY` point to the customer proxy, and `NO_PROXY` must include localhost, intranet ranges, internal domains, and the model, database, and monitoring service addresses. When `NO_PROXY` misses an internal address, requests from the app to the model service go to the corporate proxy and show up as 403, 502, or long timeouts. Check `env | grep -i proxy` and watch for `Uses proxy env variable` in `curl -v` output. Upper- and lowercase variables do not have the same precedence in every tool; set both or declare them in the service configuration.
+
+For TLS, confirm the certificate chain and trust anchor first. Use `openssl s_client -connect portal.corp.internal:443 -servername portal.corp.internal -CAfile corp-ca.pem` to inspect the chain, expiry, and hostname match; after the client trusts the internal CA, `curl --cacert corp-ca.pem` should pass. Disabling certificate verification hides the problem and carries the risk into production; delivery configuration should not keep an option that disables verification.
+
+Reverse proxy timeouts and headers directly affect streaming responses and large requests. Under the RFC 9110 definitions of status codes and header semantics[7], 502 usually means an upstream connection failure, 504 an upstream timeout, and 413 a request body over the limit. An Nginx-style proxy needs `proxy_read_timeout` and `proxy_send_timeout` checked, `proxy_buffering` turned off for streaming, and `Host`, `X-Forwarded-For`, and `X-Forwarded-Proto` forwarded so redirects and audit records built by the app see the original client.
+
+| Symptom                | Check point                             | Common cause                                              |
+| ---------------------- | --------------------------------------- | --------------------------------------------------------- |
+| Connection refused     | `ss -lntp`, `docker port`               | Bound to 127.0.0.1, missing port mapping                  |
+| Connection timeout     | Host firewall, security group, zone ACL | Rule missing, allowed port differs from listen port       |
+| 403 or 502 proxy error | `env`, `curl -v`, `NO_PROXY`            | Internal address missing from `NO_PROXY`, hit proxy       |
+| Certificate error      | `openssl s_client`, CA trust store      | Internal CA not imported, expired cert, hostname mismatch |
+| Buffered streaming     | Reverse proxy buffering and timeouts    | `proxy_buffering` on, read timeout too short              |
+
+### 2.4 Offline Bundles, Images, and Egress
+
+An isolated intranet has no internet egress, so any runtime attempt to download dependencies, pull base images, or reach a model repository fails or waits a long time. Before delivery, pack images, model weights, tokenizer configuration, Python wheels, and Node dependencies into an offline bundle with a manifest and SHA-256 checksums; installation imports only from the bundle and the private registry.
+
+Typical symptoms of blocked egress include `pip install` or `npm install` stuck on DNS resolution, an app trying to download a tokenizer or model config at startup, the container runtime trying to pull a base image, and license checks or telemetry timing out and slowing startup. The responses are to pre-stage all dependencies, package tokenizers and configs with the weights, use complete images from the private registry, and turn off auto-update and telemetry in configuration. When an intranet model gateway or object storage is needed, add its address to `NO_PROXY` and to the firewall request.
+
+The OT/IT boundary usually uses a one-way or read-only design: the plant DMZ collector reads from the OT side and pushes one way into the server zone, while IT never opens write or control connections directly to OT devices. The delivery team submits the data flow description and port list at design time for the customer production security team to approve; field troubleshooting respects the same boundary and does not bypass the DMZ by opening temporary ports to test a problem.
+
+## 3. Dependency Conflicts and Offline Installation
+
+Dependency problems in the field often look like "works on the dev machine, will not start on the customer machine." The causes usually come from four places: unlocked versions, differences in system libraries and runtimes, mismatched GPU driver and CUDA runtime, and missing build artifacts in an offline environment. This chapter gives the checks in order: pinning, runtime, native modules, image archiving, and verification.
+
+### 3.1 Pinning Versions and Lockfiles
+
+Reproducible installation starts with pinned versions. Objects to pin include container images by digest rather than floating tags; Python dependencies via `uv.lock`, `poetry.lock`, or hashed `requirements.txt`; Node dependencies via `pnpm-lock.yaml` or `package-lock.json`; system packages via an exported `rpm -qa` or `dpkg -l` snapshot; and model weights with file name, version, and SHA-256. Write every version into the delivery manifest and archive it with the images and offline bundle.
+
+Separate build and run stages: a multi-stage image installs the compiler toolchain and build dependencies in the build stage, and the run stage keeps only the binaries, dependencies, and configuration needed at runtime. This reduces image size and avoids native module installation failures when the customer environment lacks a compiler.
+
+### 3.2 Python, System Libraries, and the CUDA Driver Matrix
+
+Python services use a dedicated virtual environment or the interpreter inside the container, never installing into the system Python. Check `python -V`, `pip freeze`, and `pip check` for conflicts; use `ldd` to check key binaries for missing shared libraries and `ldd --version` to confirm the glibc version meets the manylinux requirement of the wheels.
+
+GPU version relationships need checking layer by layer. The host NVIDIA driver sets the highest supported CUDA runtime version; the `CUDA Version` at the top right of `nvidia-smi` marks that ceiling. The container image ships a CUDA runtime and cuDNN, and the inference framework or PyTorch requires a matching CUDA build. When the driver is older than the image's CUDA runtime requires, the container fails at startup with `CUDA driver version is insufficient for CUDA runtime version`; when the driver is fine but `libcuda.so.1` is missing inside the container, the NVIDIA container runtime is usually not installed or not mounted.
+
+| Component              | Command                                               | Hypothetical customer value | Requirement and notes                                |
+| ---------------------- | ----------------------------------------------------- | --------------------------- | ---------------------------------------------------- |
+| NVIDIA driver          | `nvidia-smi`                                          | 550.54.15 (hypothetical)    | Supports up to CUDA 12.4; check before image upgrade |
+| Container CUDA runtime | `nvcc --version`, image manifest                      | CUDA 12.4 (hypothetical)    | Not above the driver ceiling                         |
+| Inference framework    | `python -c "import torch; print(torch.version.cuda)"` | cu124 (hypothetical)        | Matches container CUDA runtime                       |
+| System library         | `ldd --version`                                       | glibc 2.35 (hypothetical)   | Meets the wheel manylinux tag                        |
+
+The versions in the table are hypothetical examples that show the check order. A real project puts the customer machine's `nvidia-smi`, `ldd --version`, and image manifest into the same table; any mismatched row should be resolved before departure, never by upgrading the driver onsite.
+
+### 3.3 Node Native Modules and Build Toolchain
+
+Node native modules compile against the Node ABI and platform architecture; packages such as `better-sqlite3`, `sharp`, and `bcrypt` break easily when moved between images. Check the Node major version, `process.versions.modules`, CPU architecture, and libc type (glibc or musl). An Alpine base image uses musl, so prebuilt linux-x64-gnu binaries do not run directly. Without a build toolchain, compiling native modules from source also needs `python3`, `make`, and `g++`.
+
+Fix the Node major version of the base image, install the build toolchain in the build stage and copy `node_modules` into the run stage, or pick prebuilt binaries that match the target platform. For offline environments, package the npm cache or pnpm store as well and install in offline mode so nothing fetches from the internet on the customer machine.
+
+### 3.4 Image Archiving, Private Registries, and Offline Installation
+
+Offline environments export images to archive files with `docker save`[8] and import them on the customer machine with `docker load`. Verify the archive SHA-256 before import, and after import check that digests match the manifest with `docker image inspect --format '{{.RepoDigests}}'` or `docker images --digests`. When there are many images, archive them in batches by app, model service, and monitoring component so no single archive becomes too large to transfer and verify.
+
+When a private registry is required, retag the imported images and push them to the customer's intranet registry, for example `docker tag app:1.0 registry.corp.internal/ai/app:1.0`, then run `docker push`. The offline install order is fixed: verify the bundle, load images, check digests, start orchestration, run smoke tests. Rehearse the install script once in a network-free environment to confirm no step triggers a remote pull.
+
+```bash
+# Verify the offline bundle and load images
+sha256sum -c bundle.sha256
+docker load -i images/app-1.0.tar
+docker load -i images/model-1.0.tar
+docker images --digests
+docker image inspect registry.corp.internal/ai/app:1.0 --format '{{.RepoDigests}}'
+```
+
+### 3.5 Minimal Reproducible Environment and Verification Commands
+
+Keep a minimal verification flow on the customer machine so environment checks become a few fixed commands. Rerun it after every image, driver, or model weight upgrade and attach the output to the delivery record.
+
+| Check            | Command                                         | Pass criteria                           |
+| ---------------- | ----------------------------------------------- | --------------------------------------- |
+| Python deps      | `python -V && pip check`                        | No version conflicts                    |
+| System library   | `ldd --version`                                 | Meets wheel and binary requirements     |
+| GPU visibility   | `docker run --rm --gpus all <image> nvidia-smi` | Prints GPU model, driver, and VRAM      |
+| Node environment | `node -v && npm ls --depth=0`                   | No missing or incompatible dependencies |
+| Service health   | `curl -fsS http://127.0.0.1:8000/health`        | Returns 200 and version info            |
+
+Image names and ports in the table are examples; replace them for the customer environment. Run integration only after every verification command passes; this keeps dependency and runtime problems ahead of business integration.
+
+## 4. Permissions: SELinux, Containers, and Kubernetes
+
+Permission problems often show up in contradictory ways: the same image runs on the test machine but cannot read a mounted directory on the customer machine, or fails to bind port 443. Permissions inside a container come from host file ownership, SELinux and AppArmor, Linux capabilities, the container runtime, and the Kubernetes security context. Checking layer by layer locates the cause more reliably than opening everything up, and fits customer security requirements better.
+
+### 4.1 File Ownership and Modes
+
+Mounted volumes keep the host's file ownership and modes. When a container process runs as some UID, that UID needs read and write permission on the directory; if the host directory belongs to root with mode `0750`, a non-root container process gets permission denied. Use `ls -ln` for numeric UID and GID, `id` for the process identity inside the container, and `stat` to check directory permissions.
+
+Delivery configuration follows least privilege: data and log directories are owned by the service user, with modes `0640` and `0750` instead of `0777` or world-writable directories; configuration and keys are mounted read-only; volumes that need no writes use `:ro`. Mount log and cache directories separately so the container does not fail to start when the root filesystem is read-only.
+
+### 4.2 SELinux Labels and Volume Mounts
+
+When SELinux is in enforcing mode, a label mismatch is denied even with correct ownership and modes. Check `getenforce` and `ls -Z` for the target directory's `type` context; inspect denials with `ausearch -m avc -ts recent` or `sealert -a /var/log/audit/audit.log`[5]. When a container mounts a host directory, Docker's `:z` relabels it shared and `:Z` relabels it private; forgetting the label is a common cause of bind mount permission denials.
+
+Set the right label and run `restorecon -R`, or mount with `:Z`. Switching to permissive mode temporarily is a diagnostic step only; restore enforcing before delivery and record the required labels or booleans in the delivery notes.
+
+### 4.3 Privileged Ports, Capabilities, and Rootless Containers
+
+Linux reserves ports below 1024 for privileged processes by default. A non-root container can bind port 80 or 443 in two compliant ways: let a reverse proxy listen on the privileged port and forward to a high port; or grant only `CAP_NET_BIND_SERVICE`, or adjust the threshold with `net.ipv4.ip_unprivileged_port_start`. Setting a container to `--privileged` opens all devices and kernel capabilities, conflicts with customer security baselines, and makes diagnosis harder.
+
+Grant capabilities as needed: after `--cap-drop ALL`, add back only what is required, along with `--read-only`, `--security-opt no-new-privileges`, and a dedicated user. Rootless containers map container root to an ordinary host user, cannot bind privileged ports directly, and cannot reach some devices; rootless mode requires adjusting the port plan and GPU device mounting together.
+
+### 4.4 Kubernetes: ServiceAccounts, RBAC, PVCs, and Read-Only Root Filesystems
+
+In Kubernetes, an app uses a dedicated ServiceAccount, and RBAC grants only the required resources and verbs[1]. Check actual permissions with `kubectl auth can-i --list --as=system:serviceaccount:<namespace>:<sa>`, and avoid binding `cluster-admin` for convenience. Secret read permissions go through separate approval, and the app mounts only the Secrets it needs.
+
+Set the Pod security context as needed[2]: `runAsNonRoot: true` with a fixed `runAsUser`; when mounting a PVC, use `fsGroup` so files in the volume belong to the given group, and use an init container to adjust ownership when necessary; with `readOnlyRootFilesystem: true`, mount `/tmp`, cache, and log directories as `emptyDir` or volumes; disable `allowPrivilegeEscalation` and drop unneeded capabilities. Mount Secrets as read-only files with `defaultMode` set to `0400` to reduce exposure through environment variables.
+
+PVC access modes and permissions need confirming together with the storage type: a `ReadWriteOnce` volume cannot attach to several nodes at once, and `ReadWriteMany` depends on storage plugin support; `fsGroup` does not take effect on some storage backends, so an init container runs `chown`. On a read-only root filesystem the app may still try to write to a temporary directory; confirm write paths with `kubectl logs` and events before starting.
+
+| Symptom                             | Check point                            | Resolution                                                    |
+| ----------------------------------- | -------------------------------------- | ------------------------------------------------------------- |
+| Mounted directory permission denied | `ls -ln`, `id`, `ls -Z`                | Fix owner and mode; set SELinux label or `:Z`                 |
+| Binding 80 or 443 fails             | Process UID, capabilities              | Forward through a reverse proxy; grant `CAP_NET_BIND_SERVICE` |
+| Pod rejected by security policy     | `kubectl describe pod`, events, policy | Complete `securityContext`, tighten to least privilege        |
+| Secret unreadable after mount       | `defaultMode`, `fsGroup`, volume modes | Set `0400` and `fsGroup`, check file ownership                |
+| Read-only root filesystem fails     | Write path in logs                     | Mount `/tmp` and cache directories as writable volumes        |
+
+## 5. VRAM, Memory, and Crashes
+
+Crashes in large model services usually come from three resources: GPU VRAM, container memory, and disk. Their log signatures look alike (process exit, container marked `OOMKilled`, request returns 500), so diagnosis checks them separately.
+
+### 5.1 GPU Visibility Inside Containers
+
+The host can see a GPU while the container cannot. The NVIDIA Container Toolkit exposes driver libraries and devices to containers[4]; Docker uses `--gpus all` or `--gpus '"device=0"'`, and Kubernetes requests `nvidia.com/gpu` as a resource through the device plugin. Check in order: whether `nvidia-smi` works on the host; whether `/etc/docker/daemon.json` configures the `nvidia` runtime; whether `docker run --rm --gpus all <image> nvidia-smi` sees the GPU inside a container; whether the Pod requests `nvidia.com/gpu` and schedules onto a GPU node.
+
+Three mistakes are common: the driver version is older than the image CUDA runtime requires; the image is based on a non-GPU base image or lacks `NVIDIA_VISIBLE_DEVICES` configuration; or Kubernetes requests the resource without the device plugin installed. For multi-tenant GPU sharing, also confirm whether MIG or time-slicing is configured; without it a card can only be allocated whole.
+
+### 5.2 VRAM Sizing Hypothetical Example
+
+VRAM use has three parts: model weights, KV cache, and runtime overhead (activations, CUDA context, and communication buffers). The estimate formulas are:
+
+- Weight VRAM ≈ parameters × bytes per parameter. fp16 uses 2 bytes; 4-bit quantization uses about 0.5 bytes, with about 10% added for quantization constants and alignment.
+- KV cache ≈ 2 × layers × hidden dimension × bytes per element × context tokens × concurrency.
+- Runtime overhead is estimated at 2 GiB; the actual value depends on the framework, batch size, and whether graph capture is enabled.
+
+The hypothetical example uses these model shapes: the 7B model has 32 layers and hidden dimension 4096, so fp16 KV cache is about 0.5 MiB per token and one 8k-context request is about 4 GiB; the 14B model has 40 layers and hidden dimension 5120, about 0.78 MiB per token and about 6.4 GiB for one 8k-context request. Weights are estimated at 14 GiB for 7B fp16, 4 GiB for 7B 4-bit, 28 GiB for 14B fp16, and 8 GiB for 14B 4-bit. The table compares combinations against 24 GB, 48 GB, and 80 GB cards.
+
+| Configuration (hypothetical) | Weights | KV cache (8k × concurrency) | Overhead | Total | 24 GB     | 48 GB     | 80 GB    |
+| ---------------------------- | ------: | --------------------------: | -------: | ----: | --------- | --------- | -------- |
+| 7B fp16, 8k, concurrency 1   |      14 |                       4 GiB |        2 |    20 | Fits      | Headroom  | Headroom |
+| 7B fp16, 8k, concurrency 2   |      14 |                       8 GiB |        2 |    24 | Tight     | Headroom  | Headroom |
+| 7B 4-bit, 8k, concurrency 8  |       4 |                      32 GiB |        2 |    38 | Too small | Fits      | Headroom |
+| 14B 4-bit, 8k, concurrency 4 |       8 |                    25.6 GiB |        2 |  35.6 | Too small | Fits      | Headroom |
+| 14B fp16, 8k, concurrency 4  |      28 |                    25.6 GiB |        2 |  55.6 | Too small | Too small | Fits     |
+
+All numbers in the table are in GiB and are hypothetical examples. Note that KV cache grows linearly with context length and concurrency, while weights are only part of the total. At a realistic average context of 2k tokens, the KV cache of a 7B 4-bit model at concurrency 8 drops from 32 GiB to 8 GiB, about 14 GiB in total, which a 24 GB card can carry; the few long requests that fill 8k still trigger preemption or VRAM exhaustion. Tunable parameters include `max_model_len`, `max_num_seqs`, KV cache quantization, paged attention, and continuous batching; measure the real request length distribution before changing them, and write VRAM use and concurrency limits into the capacity record. For inference deployment and compute estimates, see [Fine-Tuning and Compute: Data, Methods, and Deployment Costs](/posts/llm-finetuning-compute-deployment).
+
+### 5.3 Memory, OOMKilled, Disk, and Restart Policies
+
+Container memory and GPU VRAM are two separate limits. When container memory exceeds the cgroup limit, the kernel kills the process and leaves exit code 137; `kubectl describe pod` shows `OOMKilled`, `docker inspect --format '{{.State.OOMKilled}}'` returns true, and `dmesg -T` shows the kernel kill record. First confirm whether the peak comes from model loading, batching, or a memory leak, then raise the memory limit or lower concurrency, rather than only raising the limit and hiding a leak.
+
+A full disk triggers a chain of seemingly unrelated failures: image import fails, log writes error, the database cannot write, health checks time out. Use `df -h` and `du -sh` to locate the consumer, checking images and dangling layers, model weight copies, backups, and logs. Log rotation must cover application logs, container logs, and `journald`; Docker accepts `--log-opt max-size` and `--log-opt max-file`, and `journald` limits `SystemMaxUse` in its configuration file.
+
+Restart policies and health checks need to separate "process alive" from "service ready." Model loading can take minutes; a liveness probe with too short a delay restarts the container before loading finishes, creating a restart loop that hides the real cause. Configure a startup probe or a sufficient initial delay, let the readiness probe pass traffic only after model loading completes, and put restart counts and last exit reason into monitoring to expose restart loops. For systemd-managed services, use `systemctl status` and `journalctl -u <service> --since` to inspect restart records[6].
+
+| Symptom                | Check point                               | Resolution                                                           |
+| ---------------------- | ----------------------------------------- | -------------------------------------------------------------------- |
+| Exit code 137          | `docker inspect`, `kubectl describe pod`  | Check memory limit and peak; locate load or concurrency              |
+| GPU OOM                | `nvidia-smi`, inference service logs      | Lower concurrency or context, enable quantization or paged attention |
+| Disk full              | `df -h`, `du -sh`                         | Prune dangling images and old backups; configure log rotation        |
+| Container restart loop | Restart count, probe config, startup logs | Add startup probe and delay; find the exit cause first               |
+| Healthy but queueing   | Queue depth, GPU utilization, concurrency | Tune concurrency and batching; scale out or rate limit               |
+
+## 6. Logs, Monitoring, and Incident Records
+
+After an incident ends, the value it leaves depends on record quality. A complete incident record lets the same problem be searched and reused at the next customer site, and turns individual experience into team checklists.
+
+### 6.1 Evidence Pack and Redaction
+
+The evidence pack is archived in a fixed layout: timeline, version list, commands and output, logs, differences from a working host, impact scope, actions taken, and rollback record. Log sources include application logs, reverse proxy access and error logs, container logs (`docker logs --since`), systemd service logs (`journalctl -u <service> --since`)[6], Kubernetes events (`kubectl get events --sort-by=.lastTimestamp`), and kernel logs (`dmesg -T`). Keep timestamps and time zones on every log line, align clocks across hosts before correlating, since NTP drift scrambles the timeline.
+
+Redact before archiving: replace tokens, passwords, private keys, connection strings, personal information, and customer-sensitive fields with placeholders; handle customer names, intranet IPs, and hostnames per contract. Store the replacement mapping in a separate table that does not travel with the evidence pack. Keep `trace_id` and request identifiers in logs so one request can still be followed after redaction.
+
+### 6.2 Incident Record Template and Hypothetical Example
+
+Incident records use a fixed structure for cross-project comparison:
+
+| Field        | Content                                                                    |
+| ------------ | -------------------------------------------------------------------------- |
+| ID           | Date plus sequence number, linked to change ticket and issue               |
+| Timeline     | First occurrence, detection, localization, mitigation, recovery, review    |
+| Environment  | Host, image digest, model weights, driver and CUDA versions                |
+| Symptom      | What users saw, error codes, impact scope                                  |
+| Localization | Layer-by-layer commands and output, exclusions                             |
+| Root cause   | Direct cause and trigger, separating environment, configuration, and code  |
+| Handling     | Actual changes, rollback steps, verification result                        |
+| Follow-up    | Checklist items, alerts, offline bundle or doc updates, owner and due date |
+
+Here is a filled hypothetical example:
+
+- ID and time: hypothetical example, 2026-11-18, first seen at 14:05, recovered at 14:50.
+- Environment: Hengyuan Equipment intranet host (hypothetical example), app image digest starting with `sha256:4f2a…`, 7B 4-bit model, driver 550.54.15, CUDA 12.4.
+- Symptom: the quality department reported the QA API returning 502 continuously, affecting about 40 users.
+- Localization: at 14:10 the reverse proxy error log showed `upstream timed out`; at 14:15 `docker ps` showed the app container had restarted 4 times; at 14:20 `docker inspect` showed `OOMKilled=true` with a 4 GiB container memory limit and a rerank model load peak of about 5.2 GiB.
+- Root cause: the app container memory limit was below the rerank model load peak, and health checks did not separate loading from ready, triggering a restart loop.
+- Handling: at 14:30 raised the container memory limit to 8 GiB and added startup delay; at 14:40 health checks passed after restart; at 14:45 smoke tests passed; at 14:50 business recovery was confirmed.
+- Follow-up: add a memory peak baseline to the pre-delivery checklist; add an 85% container memory alert; add a startup probe template.
+
+### 6.3 Monitoring Metrics and Review
+
+Monitoring metrics are collected at four layers: the entry layer records request volume, status code distribution, and p50, p95, p99 latency; the service layer records queue depth, concurrency, error types, and tool call failure rate; the resource layer records GPU VRAM and utilization, container memory and CPU, and disk usage; the platform layer records container restarts, node status, and certificate expiry. Alerts are set around actionable symptoms: 5xx ratio over threshold, latency over budget, GPU VRAM above 90% for 10 minutes, disk usage above 85%, and more than 3 restarts in 15 minutes. For metrics and log integration, see [Getting Started with LLMOps: Model Integration, Evaluation, and Operations](/posts/llmops-getting-started-guide).
+
+The review produces three kinds of actions: update the runbook and pre-delivery checklist; add monitoring alerts or automated checks; add model- or data-related failing cases to regression evaluation. Assign an owner and due date to each action and check closure before the next delivery. For deployments involving high availability and failover, see [High Availability for Production Middleware: Topology, Failover, and Capacity](/posts/production-middleware-ha-guide).
+
+## 7. Pre-Delivery Checklist
+
+A checklist turns field lessons into items that can be ticked before departure. It is organized into eight groups (environment survey, offline bundle, network and ports, driver matrix, permission matrix, smoke tests, backup and rollback, and handover); confirm each item and attach evidence before delivery.
+
+### 7.1 Environment Survey Form
+
+| Item                    | What to confirm                                                    | Hypothetical example                           |
+| ----------------------- | ------------------------------------------------------------------ | ---------------------------------------------- |
+| Host                    | OS, kernel, CPU, memory, disk, GPU model and driver                | 16 vCPU, 64 GB, 1 TB NVMe, 24 GB GPU           |
+| Network                 | Zone layout, proxy address, DNS, internal CA, NTP                  | Isolated intranet, customer proxy, internal CA |
+| Container platform      | Docker or containerd version, Kubernetes version and storage class | Docker Engine and Compose                      |
+| Security policy         | SELinux or AppArmor mode, port approval, data egress rules         | SELinux enforcing, per-port approval           |
+| Existing systems        | Monitoring stack, log platform, backup system, registry            | Customer monitoring and backup directory       |
+| Contacts and escalation | Network, platform, security, model, and business owners            | Network and platform on-call rosters           |
+
+### 7.2 Offline Bundle and Image Manifest
+
+- Images archived with `docker save`, with digests and archive SHA-256 recorded.
+- Model weights, tokenizers, and config files complete, with hashes verified.
+- Python and Node offline dependency packages match lockfiles; build toolchain included.
+- Install script rehearsed end to end in a network-free environment.
+- Licenses, version manifest, and known limitations archived with the bundle.
+
+### 7.3 Port Requests, Driver Matrix, and Permission Matrix
+
+The port request lists source zone, destination zone, target service, port and protocol, direction, purpose, and expiry item by item:
+
+| Source zone | Destination zone   | Target service          | Port and protocol | Direction | Purpose                  |
+| ----------- | ------------------ | ----------------------- | ----------------- | --------- | ------------------------ |
+| User zone   | Server zone        | Reverse proxy           | 443/TCP           | One-way   | Browser access           |
+| Ops zone    | Server zone        | Monitoring and logs     | 3000, 9090/TCP    | One-way   | Dashboard and scraping   |
+| Server zone | Model and database | Model service, database | 8001, 5432/TCP    | Internal  | App calls                |
+| Plant DMZ   | Server zone        | Read-only push API      | 8000/TCP          | One-way   | Read-only collector push |
+| Server zone | Internet           | Any                     | Any               | Blocked   | No internet egress       |
+
+The driver and CUDA matrix reuses the table in Section 3.2, filled with measured customer versions. The permission matrix lists owner, mode, container user, SELinux label, and notes by path and resource:
+
+| Path or resource  | Owner and mode         | Container user | SELinux label      | Notes                   |
+| ----------------- | ---------------------- | -------------- | ------------------ | ----------------------- |
+| `/models`         | `root:root`, `0750`    | `10001:10001`  | `container_file_t` | Read-only mount         |
+| `/data/pgdata`    | `999:999`, `0700`      | `999:999`      | `container_file_t` | Database container only |
+| `/var/log/app`    | `10001:10001`, `0750`  | `10001:10001`  | `container_file_t` | Log rotation            |
+| `/etc/app/secret` | `root:10001`, `0640`   | `10001:10001`  | `container_file_t` | Read-only mount         |
+| Kubernetes Secret | Read-only file, `0400` | `fsGroup` set  | Not applicable     | Not placed in env vars  |
+
+Paths, UIDs, and modes in the table are hypothetical examples; adjust them to the customer security baseline.
+
+### 7.4 Smoke Tests, Backup and Rollback Drill, and Handover
+
+Smoke tests cover six items: health check returns 200 and a version number; one cited QA response succeeds; one tool call succeeds and writes the audit log; the permission-denied path returns a clear message; the monitoring dashboard shows metrics from this request; the log platform can find this `trace_id`. Record the command, result, and a screenshot or output excerpt for each item.
+
+Complete and time the backup and rollback drill before delivery: back up the database, index, and configuration, and confirm the backup restores; keep the previous image and configuration, switch back by the rollback steps, and run smoke tests, recording rollback time. High availability and failover design is out of scope here; for topology and capacity math, see [High Availability for Production Middleware: Topology, Failover, and Capacity](/posts/production-middleware-ha-guide); for container orchestration and Compose basics, see [Frontend Containerization: Docker, Compose, and k3d in Practice](/posts/docker-k3d-frontend-guide).
+
+At handover, give the customer team the runbook, contacts, known limitations, version manifest, backup and restore steps, and monitoring and evaluation entry points, and arrange one independent customer operation drill. Customer staff run one restart, one rollback check, and one log query from the runbook while the delivery team stands by and answers questions.
+
+## 8. Conclusion
+
+Field failures in private deployments mostly concern environment, boundaries, and resources. The troubleshooting method reduces to a fixed set of actions: find the starting layer from the symptom, capture evidence at each layer before changing it, change one variable at a time, keep a minimal reproduction, and stop and escalate when a decision lies beyond your permissions or boundary. Network, dependency, permission, and VRAM problems take most of the field time; the chapters above give the check order, standard commands, and hypothetical worked examples for each.
+
+Company names, IPs, ports, VRAM, and timing numbers in this article are hypothetical examples, and commands need version and permission checks in the customer environment before execution. Put the checklist, incident records, and offline bundle manifest into the project documents, and the next delivery starts from checks that are already verified. For the overall sample architecture and acceptance criteria, see [Delivering a Privatizable Enterprise RAG/Agent Sample: Architecture, Data, Tools, and Acceptance](/posts/fde-private-rag-agent-sample); for container orchestration basics, see [Frontend Containerization: Docker, Compose, and k3d in Practice](/posts/docker-k3d-frontend-guide); for compute and deployment costs, see [Fine-Tuning and Compute: Data, Methods, and Deployment Costs](/posts/llm-finetuning-compute-deployment).
+
+## References
+
+1. Kubernetes. RBAC Authorization. [kubernetes.io](https://kubernetes.io/docs/reference/access-authn-authz/rbac/)
+2. Kubernetes. Configure a Security Context for a Pod or Container. [kubernetes.io](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/)
+3. Docker. Networking overview. [docs.docker.com](https://docs.docker.com/engine/network/)
+4. NVIDIA. NVIDIA Container Toolkit Documentation. [docs.nvidia.com](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/)
+5. SELinux Project. SELinux Documentation. [selinuxproject.org](https://selinuxproject.org/page/Main_Page)
+6. systemd. journalctl. [freedesktop.org](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html)
+7. Fielding, R., Nottingham, M., Reschke, J. HTTP Semantics (RFC 9110). 2022. [rfc-editor.org](https://www.rfc-editor.org/rfc/rfc9110.html)
+8. Docker. docker image save. [docs.docker.com](https://docs.docker.com/reference/cli/docker/image/save/)

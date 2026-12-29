@@ -156,6 +156,7 @@ export {
   DockerK3dCostLedgerFigure,
 } from './docker-k3d-frontend-guide'
 export { FdeKitArtifactChainFigure, FdeKitNinetyDayFigure } from './fde-delivery-toolkit'
+export { FdeTroubleTriageFigure, FdeTroubleNetworkBoundaryFigure } from './fde-private-deployment-troubleshooting'
 export {
   FdeSampleArchitectureFigure,
   FdeSampleDataFlowFigure,
