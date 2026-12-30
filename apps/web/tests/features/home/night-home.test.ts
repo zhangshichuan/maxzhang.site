@@ -19,9 +19,7 @@ vi.mock('@/src/i18n/client', () => {
     hero: { titleLead: 'BUILD HARDER.', titleAccent: 'GLITCH LOUDER.', contactCta: 'Contact' },
     personnel: {
       live: 'Based in Chengdu',
-      fig: 'Fig. 01',
       name: 'Max Zhang',
-      location: 'Chengdu, China',
     },
   }
   return {
@@ -60,20 +58,19 @@ describe('NightHome hero', () => {
     const { NightHome } = await import('@/src/features/home/components/night-home')
     const html = renderToStaticMarkup(createElement(NightHome, {}))
 
-    expect(html).toContain('Fig. 01')
+    expect(html).toContain('Based in Chengdu')
+    expect(html).not.toContain('Fig. 01')
     expect(html).not.toContain('ni-tag')
-    expect(html).toContain('Chengdu, China')
     expect(html).toContain('ni-personnel-photo')
     expect(html).toContain('ni-hero-cta-icon')
     expect(html).toContain('aria-label="Max Zhang"')
   })
 
-  it('renders the location kicker above the slogan and wraps the portrait', async () => {
+  it('omits the hero kicker and wraps the portrait', async () => {
     const { NightHome } = await import('@/src/features/home/components/night-home')
     const html = renderToStaticMarkup(createElement(NightHome, {}))
 
-    expect(html).toContain('<p class="ni-kicker ni-mono">Chengdu, China</p>')
-    expect(html.indexOf('<p class="ni-kicker ni-mono">')).toBeLessThan(html.indexOf('<h1'))
+    expect(html).not.toContain('ni-kicker')
     expect(html).toContain('ni-personnel-wrap')
     expect(html.indexOf('ni-personnel-wrap')).toBeLessThan(html.indexOf('class="ni-personnel"'))
   })

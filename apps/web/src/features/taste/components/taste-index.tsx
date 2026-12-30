@@ -123,7 +123,6 @@ export function TasteIndex({ works, commentCounts }: TasteIndexProps) {
     <div className="ni-page ni-page--compact ni-taste">
       <header className="ni-page-head ni-page-head--compact">
         <div className="ni-page-head-lead">
-          <span className="ni-kicker">{t('kicker')}</span>
           <h1 className="ni-compact-title">{t('title')}</h1>
         </div>
       </header>
@@ -144,7 +143,6 @@ export function TasteIndex({ works, commentCounts }: TasteIndexProps) {
       {works.length === 0 ? (
         <section className="ni-section" aria-label={t('title')}>
           <div className="ni-empty">
-            <span className="ni-empty-code ni-mono">{t('emptyCode')}</span>
             <p className="ni-empty-title">{t('empty')}</p>
             <p className="ni-empty-text">{t('emptyText')}</p>
           </div>

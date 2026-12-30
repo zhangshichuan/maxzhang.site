@@ -22,7 +22,6 @@ export function CategoryPage({ category, posts, counts }: CategoryPageProps) {
     <div className="ni-page ni-page--compact ni-category-page">
       <header className="ni-page-head ni-page-head--compact">
         <div className="ni-page-head-lead">
-          <span className="ni-kicker">{t('kicker')}</span>
           <h1 className="ni-compact-title">{title}</h1>
         </div>
         <div className="ni-page-head-meta">

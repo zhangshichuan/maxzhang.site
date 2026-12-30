@@ -63,7 +63,6 @@ export function PostsClient({ posts, initialSearch }: PostsClientProps) {
     <div className="ni-page ni-page--compact ni-notes-page">
       <header className="ni-page-head ni-page-head--compact">
         <div className="ni-page-head-lead">
-          <span className="ni-kicker">{t('kicker')}</span>
           <h1 className="ni-compact-title">{t('title')}</h1>
         </div>
         <div className="ni-page-head-meta">
@@ -123,7 +122,6 @@ export function PostsClient({ posts, initialSearch }: PostsClientProps) {
           filteredPosts.map((post, idx) => <PostItem key={post.slug} post={post} idx={idx} />)
         ) : trimmed ? (
           <div className="ni-empty">
-            <span className="ni-empty-code">{t('searchNoMatchCode')}</span>
             <p className="ni-empty-title">{t('searchNoResults')}</p>
             <button type="button" onClick={() => setQuery('')} className="ni-btn">
               {t('searchClearFilters')}
@@ -131,7 +129,6 @@ export function PostsClient({ posts, initialSearch }: PostsClientProps) {
           </div>
         ) : (
           <div className="ni-empty">
-            <span className="ni-empty-code">{t('emptyCode')}</span>
             <p className="ni-empty-title">{t('noPosts')}</p>
           </div>
         )}

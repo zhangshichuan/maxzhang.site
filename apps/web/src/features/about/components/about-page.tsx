@@ -24,16 +24,12 @@ export function AboutPage() {
     <div className="ni-page ni-page--compact">
       <header className="ni-page-head ni-page-head--compact">
         <div className="ni-page-head-lead">
-          <span className="ni-kicker">{t('kicker')}</span>
           <h1 className="ni-compact-title">{t('heading')}</h1>
         </div>
       </header>
 
-      <section className="ni-about-intro" aria-labelledby="ni-about-intro-label">
+      <section className="ni-about-intro" aria-label={t('heading')}>
         <div className="ni-about-copy">
-          <p className="ni-kicker ni-mono" id="ni-about-intro-label">
-            <span className="ni-index">01</span> / {t('introLabel')}
-          </p>
           {intro.map((paragraph) => (
             <p key={paragraph}>{paragraph}</p>
           ))}
@@ -43,14 +39,12 @@ export function AboutPage() {
           <img src={Avatar} alt="Max Zhang" width={800} height={800} />
           <figcaption>
             <span>Max Zhang</span>
-            <span>{t('portraitPlate')}</span>
           </figcaption>
         </figure>
       </section>
 
       <section className="ni-section" aria-labelledby="ni-about-facts-title">
         <header className="ni-section-head">
-          <span className="ni-index ni-mono">02</span>
           <h2 id="ni-about-facts-title">{t('factsTitle')}</h2>
           <span className="ni-section-link" aria-hidden="true">
             {t('factsCount', { facts: facts.length, entries: timeline.length })}
@@ -89,7 +83,6 @@ export function AboutPage() {
 
       <section className="ni-section" id="contact" aria-labelledby="ni-about-contact-title">
         <header className="ni-section-head">
-          <span className="ni-index ni-mono">03</span>
           <h2 id="ni-about-contact-title">{t('contactLabel')}</h2>
           <span className="ni-section-link" aria-hidden="true">
             {t('contactEmail')}

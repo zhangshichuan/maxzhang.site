@@ -6,7 +6,6 @@ import { Menu, X } from 'lucide-react'
 import { useTranslations } from '@/src/i18n/client'
 import { cn } from '@/src/shared/utils/cn'
 import { NightFooter } from './night-footer'
-import { NightMeta } from './night-meta'
 import { NightRail } from './night-rail'
 import { NightTabBar } from './night-tabbar'
 
@@ -89,7 +88,6 @@ export function NightShell({ children, variant = 'page' }: { children: ReactNode
         <NightRail onClose={closeRail} />
         <main className="ni-main" id="ni-content" tabIndex={-1} inert={railOpen}>
           <div className={cn('ni-inner', variant === 'auth' && 'ni-inner--auth')}>
-            <NightMeta />
             {children}
             {variant === 'page' ? <NightFooter /> : null}
           </div>

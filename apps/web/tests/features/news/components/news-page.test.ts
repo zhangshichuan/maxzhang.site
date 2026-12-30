@@ -7,7 +7,6 @@ vi.mock('@/src/i18n/client', () => ({
   useLocale: () => 'zh',
   useTranslations: (namespace: string) => (key: string, values?: Record<string, string | number>) => {
     if (namespace === 'NewsPage') {
-      if (key === 'kicker') return '资讯 003 / 每日日报'
       if (key === 'title') return '日报'
       return key
     }
@@ -60,7 +59,7 @@ describe('/news 日报页', () => {
     const { NewsPage } = await import('@/src/features/news')
     const html = renderToStaticMarkup(createElement(NewsPage, { feed: feedWithDigests }))
 
-    expect(html).toContain('资讯 003 / 每日日报')
+    expect(html).not.toContain('资讯 003')
     expect(html).toContain('日报')
     expect(html).toContain('ni-brief')
     expect(html).toContain('推理降价与机器人落地并进')

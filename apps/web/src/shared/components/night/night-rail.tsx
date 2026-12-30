@@ -100,7 +100,6 @@ export function NightRail({ onClose }: { onClose?: () => void } = {}) {
           </Link>
           <ThemeToggle />
         </div>
-        <span>N°01</span>
       </div>
     </aside>
   )

@@ -15,7 +15,6 @@ export function NewsPage({ feed }: { feed: NewsFeedData }) {
     <div className="ni-page ni-page--compact">
       <header className="ni-page-head ni-page-head--compact">
         <div className="ni-page-head-lead">
-          <span className="ni-kicker">{t('kicker')}</span>
           <h1 className="ni-compact-title">{t('title')}</h1>
         </div>
         <div className="ni-page-head-meta">

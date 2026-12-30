@@ -215,10 +215,9 @@ html[data-theme='light'] {
 - **Rail background:** `--ni-panel-2`; right border `1px solid --ni-line`.
 - **Main column:** starts after the rail; inner content centered inside the
   1160px column with `clamp(22px, 4vw, 58px)` gutters and 34px top padding.
-- **Meta row:** 34px top padding, bottom hairline; a single mono path label with
-  a mint dot on the left. There is no status or action cluster in the meta row;
-  the Day/Night and locale controls live in the rail.
-- **Footer:** hairline top, mono links, always at the end of the content column.
+  There is no static path/year meta row above the page content.
+- **Footer:** hairline top, mono brand, links, and dynamic copyright, always at
+  the end of the content column; no location line.
 - **Breakpoints:** `900px` legacy two-column blocks stack; `700px` hero stacks to
   one column. Below `1120px` or on touch-first tablets the desktop rail is
   replaced by the app shell described below.
@@ -244,9 +243,9 @@ html[data-theme='light'] {
   destination and lives in the top-bar avatar instead of a fifth tab. The
   `/login` auth variant renders no tab bar.
 - **Content plate:** `.ni-inner` uses `clamp(16px, 4vw, 32px)` gutters, 20px
-  top padding, and bottom padding of `tab bar + safe-area + 32px`. The meta row
-  is hidden. Scroll padding accounts for both bars so anchors clear the app bar
-  and the final comments clear the tab bar.
+  top padding, and bottom padding of `tab bar + safe-area + 32px`. Scroll
+  padding accounts for both bars so anchors clear the app bar and the final
+  comments clear the tab bar.
 - **Floating controls:** the article TOC trigger and back-to-top sit 14px above
   the tab bar on the left and right edges. TOC sheets, selection comments, quote
   popovers, and dialogs keep their z-index above the tab bar (z-index 50).
@@ -258,9 +257,9 @@ html[data-theme='light'] {
   a full-bleed scroll-snap row of cards sized `min(42vw, 156px)`. Hub tabs are
   full-bleed single-row scroll strips on the app shell, with 44px touch targets.
 - **Footer:** the app shell tightens footer spacing into a single line and drops
-  what the shell already shows: the brand line (app bar), the nav links (tab
-  bar), and the location (home hero). The row keeps only the GitHub and email
-  links plus the copyright, so it never wraps on phones.
+  what the shell already shows: the brand line (app bar) and the nav links (tab
+  bar). The row keeps only the GitHub and email links plus the copyright, so it
+  never wraps on phones.
 - **PWA:** `manifest.webmanifest` declares standalone display, theme and
   background `#000000`, and 192/512/maskable icons; the root document adds
   apple/mobile web-app meta tags, a 180px apple-touch-icon, and updates
@@ -280,28 +279,15 @@ html[data-theme='light'] {
    The active destination uses `--ni-mint`, a 2px mint left rule, and
    `aria-current="page"`. Hover and focus are color-only—no translation, scale,
    or floating.
-3. Bottom preferences: locale switch and Day/Night toggle (`ni-rail-prefs`), and
-   `N°01` at the end.
+3. Bottom preferences: locale switch and Day/Night toggle (`ni-rail-prefs`).
 4. On app-shell devices (see above): the rail is replaced by the sticky top app
    bar, and primary navigation moves to the fixed bottom tab bar.
 
-### Meta row copy
+### Page headers
 
-| Page        | Left label                    |
-| ----------- | ----------------------------- |
-| Home        | `Chengdu / 2026`              |
-| Notes       | `Notes / 2026 / Index`        |
-| News        | `News / 2026 / Index`         |
-| Article     | `Notes / 2026 / Article`      |
-| About       | `Profile / 2026 / About`      |
-| Collection  | `Archive / 2026 / Collection` |
-| Admin       | `Private / 2026 / Admin`      |
-| Login       | `Private / 2026 / Access`     |
-| MDX gallery | `Lab / 2026 / MDX components` |
-
-Chinese pages mirror these labels through `Common.meta.labels` in
-`apps/web/messages/zh.json`. The path label starts with a mint dot; no right-side
-status text is shown.
+No page renders a static path/year label above its content. Compact pages open
+with the H1 and, where useful, real counts, dates, or links; no hardcoded year,
+archive number, or repeated location is shown.
 
 ---
 
@@ -318,9 +304,7 @@ the shell, then the shared footer:
    - **Grid:** `minmax(0, 1fr) clamp(280px, 32%, 348px)`, align center, gap
      `clamp(24px, 3.2vw, 46px)`; padding `clamp(34px, 4.2vw, 56px)` top and `0`
      bottom.
-   - **Left copy column:** the kicker (reuse `.ni-kicker`: 28px mint rule plus
-     mono 10px muted label) reads `{role} · {location}`, or just `{location}`
-     when no role is set; below it the two-line
+   - **Left copy column:** opens directly with the two-line
      uppercase slogan `BUILD HARDER.` (ink, weight 450) and `GLITCH LOUDER.`
      (mint, weight 330), `lang="en"` in both locales, at the Homepage 2.0 Hero
      H1 scale (`clamp(42px, 5.7vw, 84px)`, line-height 0.95, tracking
@@ -332,9 +316,9 @@ the shell, then the shared footer:
      (`::before`, 1px `--ni-line`, 10px out on top/left and 10px in on
      right/bottom). The portrait crop is `4 / 5.15` on desktop and `4 / 4.3` on
      mobile (`object-position: 50% 22%`); caption name 26px desktop and 20px
-     mobile. The existing dark top/bottom scrim, top row (`● Based in Chengdu`,
-     `Fig. 01`), optional white hairline tag (omitted when no tag is set),
-     pointer spotlight, and pointer-reactive details stay.
+     mobile. The existing dark top/bottom scrim, top row (`● Based in Chengdu`
+     only; no figure number), caption name only (no role, location line, plate
+     number, or tag), pointer spotlight, and pointer-reactive details stay.
    - **Contents index strip:** `<nav class="ni-hero-index"
      aria-label="{HomePage.hero.indexLabel}">` spans both columns as a third
      grid row with `margin-top: clamp(26px, 3vw, 38px)`. Three equal cells are
@@ -429,17 +413,18 @@ on the homepage; the contact CTA stays in the hero.
 
 ### Kicker
 
-Mono, uppercase, muted; preceded by a 28px mint rule. Used at the top of every
-page and major section intro.
+Mono, uppercase, muted; preceded by a 28px mint rule. Used for detail metadata
+(album/film/book kickers, cast viewer) and structured labels, never as a
+redundant page-head eyebrow.
 
 ### Compact masthead
 
 List and utility pages (`/posts`, `/news`, `/taste`, `/about` and category
 pages) use `.ni-page--compact` and `.ni-page-head--compact`:
 page top padding drops to `clamp(16px, 1.8vw, 26px)`, the head has a single row
-with the kicker and compact H1 on the left and optional mono metadata or counts
-on the right, and its bottom padding is `clamp(14px, 1.6vw, 20px)`. The default
-head stays reserved for article and collection detail pages.
+with the compact H1 on the left and optional real metadata or counts on the
+right, and its bottom padding is `clamp(14px, 1.6vw, 20px)`. The head carries no
+kicker. The default head stays reserved for article and collection detail pages.
 
 ### Button
 
@@ -562,16 +547,17 @@ separate visual systems.
 
 ### Notes index (`/posts`)
 
-1. Compact page head: kicker `Notes 002 / Index`, H1 `Notes`, and a right-side
-   mono meta pair with entry count and latest date. No metric cards and no second
-   `Index` section header.
+1. Compact page head: H1 `Notes`, and a right-side mono meta pair with entry
+   count and latest date. No kicker, metric cards, or second `Index` section
+   header.
 2. Toolbar row: category navigation chips with counts on the left and the search
    field on the right, sharing one hairline row (they stack below 900px).
 3. Search filters titles and summaries with Fuse and keeps `?q=` in the URL.
    When a query is active, a status row shows the result count and a clear
    action; results reuse the list-row layout (index, title, summary, meta,
    category, tags, mint arrow).
-4. Empty states: `000 / No notes` and `000 / No match` panels.
+4. Empty states: quiet hairline panels with a title (and a clear-search action
+   for no match); no numeric code.
 5. Legacy `/search?q=` redirects to `/posts?q=`; there is no separate search
    page.
 
@@ -583,11 +569,10 @@ separate visual systems.
    inline in the same mono metadata style; wraps naturally on narrow screens.
 4. Reading layout: at `min-width: 1680px` the fixed rail stays visible in a
    1640px shell (216px rail plus a 1404px content column). The article layout
-   is a 200px TOC rail, a 28px gap and a 1120px prose column; the meta row
-   keeps its path label. From 1121px to 1679px the rail leaves the page and
-   becomes an overlay drawer, opened by a fixed 40px menu button at the
-   top-left; the meta row keeps only the path label and the same 200px TOC +
-   28px gap + 1120px prose column fills the 1404px canvas. Chinese prose is
+   is a 200px TOC rail, a 28px gap and a 1120px prose column. From 1121px to
+   1679px the rail leaves the page and becomes an overlay drawer, opened by a
+   fixed 40px menu button at the top-left; the same 200px TOC + 28px gap +
+   1120px prose column fills the 1404px canvas. Chinese prose is
    1120px at 19px / 1.8 and English prose is 1040px at 18px / 1.75. MDX
    figures are 100% of the prose measure, so text and instruments share
    identical edges. The back-to-top control sits at the bottom of the sticky
@@ -613,9 +598,10 @@ separate visual systems.
 
 ### About (`/about`)
 
-1. Compact page head: kicker `Personnel file 001 / Details`, H1 `About`.
-2. `01 Details`: two-column copy on the left and a full-color portrait panel
-   on the right with `Max Zhang` / `Plate 01` caption. The copy is three plain
+1. Compact page head: H1 `About` (no kicker or archive number).
+2. Details: two-column copy on the left and a full-color portrait panel on the
+   right with a `Max Zhang` caption only (no plate number, no numbered intro
+   label). The copy is three plain
    first-person paragraphs: (1) base and current Tencent Kaiwu role (LLM
    auto-grading, multi-agent evaluation and leaderboard, teaching AI assistant,
    RAG retrieval and community content moderation); (2) 2016–2020 as a
@@ -628,19 +614,20 @@ separate visual systems.
    paragraph (10 reviewers: 5 designers and 5 video producers; 200 game-ad
    briefs; hidden model names and parameters; randomized order; 62%→84% ship
    rate; 35% lower cost per usable video). Keep the prose plain and factual:
-   full metrics live in `02 Record` instead of repeating here; no reflective
+   full metrics live in `Record` instead of repeating here; no reflective
    life-lesson lines, brochure descriptions, or colloquial filler. Cost
    reductions are stated in percent, not unit prices.
-3. `02 Record`: facts list on the left (mono labels, ink values), experience
-   timeline on the right (period, role, company, note). Hairline rows. The
-   Shulian Yixin entry states ownership explicitly.
-4. `03 Contact`: the site's contact panel — large statement, underlined email,
+3. `Record`: facts list on the left (mono labels, ink values; base value is
+   `Chengdu` / `成都`), experience timeline on the right (period, role, company,
+   note). Hairline rows; no section number. The Shulian Yixin entry states
+   ownership explicitly.
+4. `Contact`: the site's contact panel — large statement, underlined email,
    status and short body on the right, with a GitHub link. Contact lives here
    and in the homepage hero CTA, not in a separate page.
 
 ### News (`/news`)
 
-1. Compact page head: kicker `Feed 003 / Daily brief`, H1 `Daily brief` (zh `日报`), and the mono update/status label on the right. The page opens directly on the day's AI brief; there is no item list, category filter, or per-item action.
+1. Compact page head: H1 `Daily brief` (zh `日报`) and the mono update/status label on the right. The page opens directly on the day's AI brief; there is no item list, category filter, or per-item action.
 2. `NewsBrief` renders directly below: an inset report card (`.ni-brief`) with a `--ni-panel-2` surface, a hairline border, and 16–20px inset padding. Its header row holds a small mono label `Daily brief` / `每日日报` and, on the right, a compact archive of date buttons (`.ni-brief-dates`, newest first). Each button shows `MM.DD` in 10px mono, carries the full ISO date as its accessible name, uses `aria-pressed`, and sits inside a `role="group"` labelled `Brief dates` / `日报日期`; the newest date is selected by default. Buttons stay quiet (transparent, `--ni-muted`) and turn mint border/background on hover, focus, or selection; they wrap on narrow screens instead of overflowing.
 3. The report body shows a mono meta row with the full date (`YYYY.MM.DD`) and `{count} items summarized` / `汇总 {count} 条资讯`, then the display headline (`.ni-brief-title`, clamp 22–30px, 1.25 line-height), 1–2 lead paragraphs (`.ni-brief-lead`, 15px/1.75, max-width 78ch, ink), and 1–8 thematic sections. Each section (`.ni-brief-section`) starts with a 24px top gap and a hairline top rule, followed by a 15px ink section heading (`.ni-brief-section-title`, weight 500, 1.4 line-height) and 1–8 prose paragraphs (`.ni-brief-p`, 14.5px/1.75, max-width 78ch, ink). The brief is a full daily report covering every item of the day, not a summary card; it has no per-item cards or lists. A hairline-separated footer closes the report. Its source line (`.ni-brief-sources`) starts with `Sources:` / `数据源：` in 10px muted mono and lists each distinct outlet used that day as a quiet link (`name ↗`, `rel="nofollow noopener noreferrer"`, separated by `·`, wrapping on narrow screens, turning mint on hover/focus); outlets without a valid http(s) origin show as plain text. The report contains no interactive elements besides the date buttons and source links.
 4. Empty and unavailable states replace the report card with a quiet hairline block (`.ni-news-empty`) directly below the page head: when the service is reachable but no brief exists yet, show `The daily brief is still being prepared. Check back shortly.` / `今日日报还在生成，稍后再来看看。`; when the service is unavailable, show `The news service is temporarily unavailable. The next refresh will restore the brief.` / `资讯服务暂时不可用，下次刷新后恢复。`. No placeholder title, fake paragraphs, sources, or item list is shown.
@@ -655,7 +642,7 @@ The artwork — sleeves, posters, book covers, cast portraits — is the only
 saturated colour on the page; the Night Instrument frame stays monochrome
 around it.
 
-1. Compact page head: kicker `Archive 004 / Collection` and H1 `Collection`.
+1. Compact page head: H1 `Collection` (no kicker or archive number).
    No lede or tagline copy while the owner has not written one.
 2. Compact metrics row (`.ni-metrics--compact`): `Records` (albums), `Screen`
    (films and series), `Books` (books), `Plates` (curated cast portraits), and
@@ -704,8 +691,9 @@ around it.
    centred, with index (`C-01`) top left. Below: title, author · year, and a
    mono footer with page count and comment count. Hover/focus turns the frame
    and title mint on fine pointers; touch uses the pressed frame.
-7. Empty state: `000 / Archive empty` panel with a short line. A category tab
-   with zero entries shows its own short empty line inside the active panel.
+7. Empty state: quiet hairline panel with a short title and line (no numeric
+   code). A category tab with zero entries shows its own short empty line inside
+   the active panel.
 8. Footer line: curator credit and the artwork credit (record covers from
    Apple Music, screen posters from TMDB, book covers from Douban, and cast
    portraits from TMDB and Douban; shown for personal curation only).

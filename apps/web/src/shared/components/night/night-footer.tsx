@@ -22,10 +22,7 @@ export function NightFooter() {
           </a>{' '}
           · <a href="mailto:zsc.guru@qq.com">{t('email')}</a>
         </span>
-        <span className="ni-foot-legal">
-          {t('copyright', { year: new Date().getFullYear() })}
-          <span className="ni-foot-loc"> · {t('location')}</span>
-        </span>
+        <span className="ni-foot-legal">{t('copyright', { year: new Date().getFullYear() })}</span>
       </div>
     </footer>
   )

@@ -13,7 +13,6 @@ export function NotFoundPage() {
   return (
     <div className="ni-page">
       <div className="ni-404">
-        <p className="ni-kicker ni-mono">{t('kicker')}</p>
         <p className="ni-404-code" aria-hidden="true">
           404
         </p>
