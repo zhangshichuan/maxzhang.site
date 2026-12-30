@@ -464,8 +464,9 @@ func latestDigestDate(digests []DailyDigest) string {
 }
 
 type digestStyleRule struct {
-	Name string
-	Re   *regexp.Regexp
+	Name        string
+	Re          *regexp.Regexp
+	HeadingOnly bool
 }
 
 var digestStyleRules = []digestStyleRule{
@@ -489,6 +490,7 @@ var digestStyleRules = []digestStyleRule{
 	{Name: "破折号", Re: regexp.MustCompile(`—`)},
 	{Name: "原因在于", Re: regexp.MustCompile(`原因在于`)},
 	{Name: "更是", Re: regexp.MustCompile(`(?:^|[^变])更是`)},
+	{Name: "先…再…口号标题", Re: regexp.MustCompile(`(?:^|[^优首事预原率领抢争])先[^验。！？\n][^。！？\n]{0,23}?再`), HeadingOnly: true},
 	{Name: "综上所述/总而言之", Re: regexp.MustCompile(`综上所述|总而言之|总的来说`)},
 	{Name: "首先/其次/最后", Re: regexp.MustCompile(`(?:^|[。！？；\n])\s*(?:首先|其次|最后)[，、]`)},
 	{Name: "not X but Y", Re: regexp.MustCompile(`(?i)\bnot\s+just\s+[^.!?\n]{1,40},?\s+but\b|\bnot\s+[^.!?\n]{1,40}\bbut\s+(?:rather\s+)?`)},
@@ -519,10 +521,13 @@ func digestStyleSnippet(match string) string {
 	return snippet
 }
 
-func digestStyleIssues(text string) []string {
+func digestStyleIssuesFor(text string, headingOnly bool) []string {
 	issues := make([]string, 0, 4)
 	seen := make(map[string]bool)
 	for _, rule := range digestStyleRules {
+		if rule.HeadingOnly != headingOnly {
+			continue
+		}
 		loc := rule.Re.FindStringIndex(text)
 		if loc == nil {
 			continue
@@ -538,6 +543,16 @@ func digestStyleIssues(text string) []string {
 		}
 	}
 	return issues
+}
+
+func digestStyleIssues(text string) []string {
+	return digestStyleIssuesFor(text, false)
+}
+
+// digestHeadingStyleIssues checks rules that apply only to headlines and
+// section headings, not to body paragraphs.
+func digestHeadingStyleIssues(text string) []string {
+	return digestStyleIssuesFor(text, true)
 }
 
 func digestRunes(values []string) int {
@@ -726,6 +741,12 @@ func digestContentIssues(titleZh, titleEn string, leadZh, leadEn []string, secti
 	}
 	issues = append(issues, digestStyleIssues(strings.Join(styleZh, "\n"))...)
 	issues = append(issues, digestStyleIssues(strings.Join(styleEn, "\n"))...)
+	headingsZh := make([]string, 0, len(sections)+1)
+	headingsZh = append(headingsZh, titleZh)
+	for _, section := range sections {
+		headingsZh = append(headingsZh, section.HeadingZh)
+	}
+	issues = append(issues, digestHeadingStyleIssues(strings.Join(headingsZh, "\n"))...)
 	if titleZh == titleEn || strings.Join(allZh, " ") == strings.Join(allEn, " ") {
 		issues = append(issues, "Chinese and English briefs must be written separately, not identical")
 	}
@@ -1149,7 +1170,7 @@ Structure and length:
 - On busy days, write concise 2-3 sentence paragraphs and stay close to the target rather than the maximum so every item index is covered before the token limit.
 - Length targets for this day are in the user JSON under lengthTargets (zh and en, each with min, target, max). Total length counts all lead and section paragraphs in that language. Aim near target, cover every item, and never pad beyond what the items support.
 
-Style rules: write like a sharp human editor, plain and specific, with varied sentence length. No emojis, no markdown, no lists, no headings, no hashtags, no links, no exclamation marks, no em dash (— or ——), no customer-service politeness, no hype, no filler, no first person. Ban Chinese AI-style patterns including: 不是……而是……, 而是, 而非, 而不是, 不在…而在, 与其……不如, 不只是……更是, 不仅……还, 真正的, 真正……的是, 这才是, 这正是, 恰恰是, 核心在于, 关键在于, 这意味着, 这说明, 也就是说, 换句话说, 简单来说, 简而言之, 值得注意的是, 值得一提的是, 需要指出的是, 需要注意的是, 不难看出, 由此可见, 更重要的是, 更关键的是, 更值得关注的是, 所谓, 本质上, 原因在于, 更是, 综上所述, 总而言之, 总的来说, and opening sentences with 首先/其次/最后. Ban English AI-style patterns including: "not X but Y", "not just X, but Y", "It's not just X, it's Y", "In today's fast-paced world", "delve", "landscape", "game-changer", "seamless", "cutting-edge", "transformative", "revolutionize", "unprecedented", "moreover", "furthermore", "notably", "in conclusion", "in summary", "ultimately", "it's worth noting", "paradigm shift", "testament to". After drafting, scan the finished text once for every banned phrase above, especially 而非, 而是, 而不是, 这意味着, 值得注意的是 in Chinese and "unprecedented", "landscape", "seamless", "delve", "cutting-edge", "transformative" in English, and rewrite any sentence that uses one in plain words. Do not write political advocacy or personal attacks, and never claim that a real person endorsed something. Chinese and English must carry the same facts and the same item coverage while reading as native prose in each language.
+Style rules: write like a sharp human editor, plain and specific, with varied sentence length. No emojis, no markdown, no lists, no headings, no hashtags, no links, no exclamation marks, no em dash (— or ——), no customer-service politeness, no hype, no filler, no first person. Ban Chinese AI-style patterns including: 不是……而是……, 而是, 而非, 而不是, 不在…而在, 与其……不如, 不只是……更是, 不仅……还, 真正的, 真正……的是, 这才是, 这正是, 恰恰是, 核心在于, 关键在于, 这意味着, 这说明, 也就是说, 换句话说, 简单来说, 简而言之, 值得注意的是, 值得一提的是, 需要指出的是, 需要注意的是, 不难看出, 由此可见, 更重要的是, 更关键的是, 更值得关注的是, 所谓, 本质上, 原因在于, 更是, 先……再……式的对仗口号标题（如 先量现状，再谈方案）, 综上所述, 总而言之, 总的来说, and opening sentences with 首先/其次/最后. Ban English AI-style patterns including: "not X but Y", "not just X, but Y", "It's not just X, it's Y", "In today's fast-paced world", "delve", "landscape", "game-changer", "seamless", "cutting-edge", "transformative", "revolutionize", "unprecedented", "moreover", "furthermore", "notably", "in conclusion", "in summary", "ultimately", "it's worth noting", "paradigm shift", "testament to". After drafting, scan the finished text once for every banned phrase above, especially 而非, 而是, 而不是, 这意味着, 值得注意的是 in Chinese and "unprecedented", "landscape", "seamless", "delve", "cutting-edge", "transformative" in English, and rewrite any sentence that uses one in plain words. Do not write political advocacy or personal attacks, and never claim that a real person endorsed something. Chinese and English must carry the same facts and the same item coverage while reading as native prose in each language.
 
 Before returning, walk indices 1..itemCount in ascending order and verify that each one appears in covers in both editions, re-checking the middle of long batches; confirm the section count stays within 1-8, each section has at most 8 paragraphs per language, the body totals sit inside lengthTargets, and no banned phrase appears.
 

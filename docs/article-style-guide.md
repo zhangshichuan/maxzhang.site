@@ -19,28 +19,29 @@ languages.
 
 ## 2. Target Sentence Patterns (Must Be Cleared)
 
-| ID  | Pattern                                                                                     | Typical phrasing                | Rewrite direction                                                                       |
-| --- | ------------------------------------------------------------------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------- |
-| R01 | `而是`                                                                                      | `不是 A，而是 B`                | State B directly; if needed, add that A does not ... (`A 并不……`)                       |
-| R02 | `而非`                                                                                      | `用 A，而非 B`                  | Say “use A, replacing or not using B”, or split into two sentences                      |
-| R03 | `而不是`                                                                                    | `A，而不是 B`                   | State directly what should be done, then add a sentence noting that B is not suitable   |
-| R04 | `不在…而在` / `不在于…而在于`                                                               | `难点不在 A，而在 B`            | The difficulty is B; A itself is not difficult                                          |
-| R05 | `与其…不如`                                                                                 | `与其写 A，不如写 B`            | Ask directly for B and point out the problem with A                                     |
-| R06 | `不只是` / `不仅仅是` / `不仅是` / `不光` … `而是` / `更是` / `还是` / `也是` / `更` / `也` | `不只是 A，更是 B`              | Replace with a parallel or progressive statement of fact                                |
-| R07 | `不仅…还` / `也` / `更` / `而且` / `并且`                                                   | `不仅 A，还 B`                  | State the two facts directly                                                            |
-| R08 | `真正的`                                                                                    | `真正的价值` / `真正的竞争对手` | Remove `真正的`, or replace it with `实际` (“actual”) or `主要` (“main”)                |
-| R09 | `真正…的是` / `真正是`                                                                      | `真正决定结论的是 A`            | What mainly decides the conclusion is A; state A directly                               |
-| R10 | `这才是` / `这正是` / `恰恰是` / `恰恰相反`                                                 | `这正是…的前提`                 | Use direct wording such as `这为…提供了前提` (“this provides the precondition for ...”) |
-| R11 | `核心` / `关键` / `问题` / `答案` / `要点在于`                                              | `关键在于 A`                    | Rewrite as `A 需要……` (“A needs ...”) or `难点是 A` (“the difficulty is A”)             |
-| R12 | `这意味着` / `这说明` / `这解释了` / `这表明`                                               | `这意味着 A`                    | Use “therefore” / “so”, or state the result directly                                    |
-| R13 | `也就是说` / `换句话说` / `简单来说` / `简而言之`                                           | `也就是说，A`                   | Remove the lead-in and state A directly                                                 |
-| R14 | `值得注意的是` / `值得一提的是` / `需要指出的是` / `需要注意的是` / `不难看出` / `由此可见` | `值得注意的是 A`                | Remove the lead-in and go straight to the content                                       |
-| R15 | `更重要的是` / `更关键的是` / `更值得关注的是`                                              | `更重要的是 A`                  | Coordinate A directly or add it as a supplement                                         |
-| R16 | `所谓` / `所谓的`                                                                           | `出现所谓 A`                    | Rewrite as `被称为 A 的……` (“what is called A ...”) or `这条 A` (“this A”)              |
-| R17 | `本质上`                                                                                    | `A 本质上是 B`                  | Rewrite as `A 的实质是 B` (“the substance of A is B”) or `A 就是 B` (“A is B”)          |
-| R18 | Em dash `——`                                                                                | `A——例子——B`                    | Split the sentence, or use commas, colons, or parentheses                               |
-| R19 | `原因在于`                                                                                  | `原因在于 A`                    | Rewrite as `这是因为 A` (“this is because A”) or explain the mechanism directly         |
-| R20 | `更是`                                                                                      | `A 更是如此`                    | Rewrite as `A 也一样` / `同样如此` (“A is the same” / “likewise”)                       |
+| ID  | Pattern                                                                                     | Typical phrasing                | Rewrite direction                                                                                                              |
+| --- | ------------------------------------------------------------------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| R01 | `而是`                                                                                      | `不是 A，而是 B`                | State B directly; if needed, add that A does not ... (`A 并不……`)                                                              |
+| R02 | `而非`                                                                                      | `用 A，而非 B`                  | Say “use A, replacing or not using B”, or split into two sentences                                                             |
+| R03 | `而不是`                                                                                    | `A，而不是 B`                   | State directly what should be done, then add a sentence noting that B is not suitable                                          |
+| R04 | `不在…而在` / `不在于…而在于`                                                               | `难点不在 A，而在 B`            | The difficulty is B; A itself is not difficult                                                                                 |
+| R05 | `与其…不如`                                                                                 | `与其写 A，不如写 B`            | Ask directly for B and point out the problem with A                                                                            |
+| R06 | `不只是` / `不仅仅是` / `不仅是` / `不光` … `而是` / `更是` / `还是` / `也是` / `更` / `也` | `不只是 A，更是 B`              | Replace with a parallel or progressive statement of fact                                                                       |
+| R07 | `不仅…还` / `也` / `更` / `而且` / `并且`                                                   | `不仅 A，还 B`                  | State the two facts directly                                                                                                   |
+| R08 | `真正的`                                                                                    | `真正的价值` / `真正的竞争对手` | Remove `真正的`, or replace it with `实际` (“actual”) or `主要` (“main”)                                                       |
+| R09 | `真正…的是` / `真正是`                                                                      | `真正决定结论的是 A`            | What mainly decides the conclusion is A; state A directly                                                                      |
+| R10 | `这才是` / `这正是` / `恰恰是` / `恰恰相反`                                                 | `这正是…的前提`                 | Use direct wording such as `这为…提供了前提` (“this provides the precondition for ...”)                                        |
+| R11 | `核心` / `关键` / `问题` / `答案` / `要点在于`                                              | `关键在于 A`                    | Rewrite as `A 需要……` (“A needs ...”) or `难点是 A` (“the difficulty is A”)                                                    |
+| R12 | `这意味着` / `这说明` / `这解释了` / `这表明`                                               | `这意味着 A`                    | Use “therefore” / “so”, or state the result directly                                                                           |
+| R13 | `也就是说` / `换句话说` / `简单来说` / `简而言之`                                           | `也就是说，A`                   | Remove the lead-in and state A directly                                                                                        |
+| R14 | `值得注意的是` / `值得一提的是` / `需要指出的是` / `需要注意的是` / `不难看出` / `由此可见` | `值得注意的是 A`                | Remove the lead-in and go straight to the content                                                                              |
+| R15 | `更重要的是` / `更关键的是` / `更值得关注的是`                                              | `更重要的是 A`                  | Coordinate A directly or add it as a supplement                                                                                |
+| R16 | `所谓` / `所谓的`                                                                           | `出现所谓 A`                    | Rewrite as `被称为 A 的……` (“what is called A ...”) or `这条 A` (“this A”)                                                     |
+| R17 | `本质上`                                                                                    | `A 本质上是 B`                  | Rewrite as `A 的实质是 B` (“the substance of A is B”) or `A 就是 B` (“A is B”)                                                 |
+| R18 | Em dash `——`                                                                                | `A——例子——B`                    | Split the sentence, or use commas, colons, or parentheses                                                                      |
+| R19 | `原因在于`                                                                                  | `原因在于 A`                    | Rewrite as `这是因为 A` (“this is because A”) or explain the mechanism directly                                                |
+| R20 | `更是`                                                                                      | `A 更是如此`                    | Rewrite as `A 也一样` / `同样如此` (“A is the same” / “likewise”)                                                              |
+| R21 | Heading `先…，再…` slogan pair (Markdown headings only)                                     | `先量现状，再谈方案`            | Rewrite as a descriptive heading naming the section's subject and scope, e.g. `测量现状与确认边界`; procedural body steps stay |
 
 The sole implementation of the patterns and regular expressions is `scripts/check-ai-style.mjs`; when you change the list, update that script and this table together.
 
@@ -60,6 +61,7 @@ The following expressions are not AI-style sentence patterns; do not delete them
 - Standalone ordinary negation: `不是`, `并非`, `并不` (when not part of the `不是 A 而是 B` or `并非 A 而是 B` construction).
 - Natural Chinese connectives: `前者/后者`, `越…越`, `无论…都/还是`, `本章/下一章/下一节`.
 - Technical terms: `闭环` (e.g., closed-loop stress-test models and feedback loops), `协调遗漏` (coordinated omission), and similar domain terms.
+- Procedural order in body text: `先……，再……` / `先……，然后……` (for example `先过滤权限，再进入召回`). Rule R21 applies to Markdown headings only; body steps are normal Chinese and must not be rewritten.
 - Text inside code blocks, inline code, and frontmatter.
 
 ## 5. Examples
@@ -82,6 +84,9 @@ The following expressions are not AI-style sentence patterns; do not delete them
 - **R18**
   - Before: `需要单独设置暴露上限——例如允许暴露多少天——超过上限就触发处理。`
   - After: `需要单独设置暴露上限，例如允许暴露多少天，超过上限就触发处理。`
+- **R21**
+  - Before: `### 3.2 界定：先量现状，再谈方案`
+  - After: `### 3.2 界定：测量现状与确认边界`
 
 ## 6. Checking Workflow
 

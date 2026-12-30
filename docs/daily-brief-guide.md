@@ -161,8 +161,9 @@ those rules and adds rules specific to the brief; see Section 6.
   `核心在于`, `这意味着/这说明`, `也就是说/换句话说/简单来说/简而言之`,
   `值得注意的是/值得一提的是/需要指出的是/需要注意的是/不难看出/由此可见`,
   `更重要的是/更关键的是/更值得关注的是`, `所谓`, `本质上`, em dash,
-  `原因在于`, `更是`, `综上所述/总而言之/总的来说`, and sentence-opening
-  `首先/其次/最后`.
+  `原因在于`, `更是`, `先……再……` slogan headings (headlines and section
+  headings only; procedural body steps such as `先过滤权限，再进入召回` stay),
+  `综上所述/总而言之/总的来说`, and sentence-opening `首先/其次/最后`.
 - Both languages also ban: markdown headings, lists or code fences; links;
   emoji; exclamation marks; em dashes (`—` or `——`).
 - Banned English patterns: `not X but Y`, `not just X, but Y`,

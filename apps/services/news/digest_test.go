@@ -856,6 +856,7 @@ func TestDigestStyleRulesCoverEveryArticleRule(t *testing.T) {
 		"破折号":         {"进展——比预期更快。"},
 		"原因在于":        {"原因在于供应链恢复。"},
 		"更是":          {"这对小团队更是好消息。"},
+		"先…再…口号标题":    {"先量现状，再谈方案。"},
 		"综上所述/总而言之":   {"综上所述，成本已经下降。"},
 		"首先/其次/最后":    {"进展很快。首先，价格下降了。"},
 		"not X but Y": {
@@ -900,6 +901,9 @@ func TestDigestStyleRulesCoverEveryArticleRule(t *testing.T) {
 				t.Errorf("style rule %q did not match sample %q", rule.Name, sample)
 			}
 			issues := digestStyleIssues(sample)
+			if rule.HeadingOnly {
+				issues = digestHeadingStyleIssues(sample)
+			}
 			wantPrefix := "banned AI-style pattern: " + rule.Name + " (matched "
 			wantSnippet := digestStyleSnippet(rule.Re.FindString(sample))
 			found := false
@@ -934,6 +938,23 @@ func TestDigestStyleRulesCoverEveryArticleRule(t *testing.T) {
 	} {
 		if issues := digestStyleIssues(sample); len(issues) != 0 {
 			t.Fatalf("neutral sentence %q should not match style rules: %v", sample, issues)
+		}
+	}
+	for _, sample := range []string{
+		"先过滤权限，再进入召回。",
+		"先核对来源，再发布结果。",
+	} {
+		if issues := digestStyleIssues(sample); len(issues) != 0 {
+			t.Fatalf("procedural body sentence %q should not match style rules: %v", sample, issues)
+		}
+	}
+	for _, sample := range []string{
+		"测量现状与确认边界",
+		"优先级与再排序",
+		"先验与再训练",
+	} {
+		if issues := digestHeadingStyleIssues(sample); len(issues) != 0 {
+			t.Fatalf("plain heading %q should not match heading style rules: %v", sample, issues)
 		}
 	}
 }
@@ -1041,6 +1062,8 @@ func TestDigestValidationAndStyleRejection(t *testing.T) {
 		{"zh pattern 值得注意的是", func(c *digestCandidate) { c.LeadZh[0].Text += "值得注意的是，进度很快。" }, []string{"banned AI-style pattern: 值得注意的是/由此可见"}},
 		{"zh pattern em dash", func(c *digestCandidate) { c.LeadZh[0].Text += "进展——很快。" }, []string{"banned AI-style pattern: 破折号"}},
 		{"zh pattern enumeration", func(c *digestCandidate) { c.LeadZh[0].Text += "首先，降价很快。" }, []string{"banned AI-style pattern: 首先/其次/最后"}},
+		{"zh heading slogan 先…再…", func(c *digestCandidate) { c.Sections[0].HeadingZh = "先量现状再谈方案" }, []string{"banned AI-style pattern: 先…再…口号标题"}},
+		{"zh title slogan 先…再…", func(c *digestCandidate) { c.TitleZh = "先量现状，再谈方案" }, []string{"banned AI-style pattern: 先…再…口号标题"}},
 		{"en pattern not just", func(c *digestCandidate) { c.LeadEn[0].Text += " This is not just a tool, but a platform." }, []string{"banned AI-style pattern: not X but Y"}},
 		{"en pattern delve", func(c *digestCandidate) { c.LeadEn[0].Text += " Teams delve into the details." }, []string{"banned AI-style pattern: delve"}},
 		{"en pattern seamless", func(c *digestCandidate) { c.LeadEn[0].Text += " A seamless workflow." }, []string{"banned AI-style pattern: AI buzzword"}},
