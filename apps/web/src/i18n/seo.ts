@@ -54,13 +54,13 @@ export const OG_IMAGE: Record<Locale, SeoImage> = {
     url: '/og-image.png',
     width: 1200,
     height: 630,
-    alt: 'Max Zhang — AI Product Manager, Chengdu',
+    alt: 'Max Zhang — Product Manager & Full-Stack Engineer, Chengdu',
   },
   zh: {
     url: '/og-image-zh.png',
     width: 1200,
     height: 630,
-    alt: 'Max Zhang — AI 产品经理 · 成都',
+    alt: 'Max Zhang — Product Manager & Full-Stack Engineer · 成都',
   },
 }
 
@@ -255,7 +255,7 @@ function personNode(locale: Locale): JsonLdObject {
     '@type': 'Person',
     name: SITE_NAME,
     url: absoluteUrl(locale, '/about'),
-    jobTitle: getMessage(locale, 'Common.rail.subRole') ?? 'AI Product Manager',
+    jobTitle: getMessage(locale, 'Common.rail.subRole') ?? 'Product Manager & Full-Stack Engineer',
     sameAs: [...AUTHOR_SAME_AS],
   }
 }
