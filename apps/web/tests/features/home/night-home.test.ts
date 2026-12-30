@@ -21,9 +21,7 @@ vi.mock('@/src/i18n/client', () => {
       live: 'Based in Chengdu',
       fig: 'Fig. 01',
       name: 'Max Zhang',
-      role: 'Product Manager & Full-Stack Engineer',
       location: 'Chengdu, China',
-      tag: 'Open to Product Manager, Full-Stack Engineer & FDE roles',
     },
   }
   return {
@@ -63,20 +61,18 @@ describe('NightHome hero', () => {
     const html = renderToStaticMarkup(createElement(NightHome, {}))
 
     expect(html).toContain('Fig. 01')
-    expect(html).toContain('Open to Product Manager, Full-Stack Engineer &amp; FDE roles')
+    expect(html).not.toContain('ni-tag')
     expect(html).toContain('Chengdu, China')
     expect(html).toContain('ni-personnel-photo')
     expect(html).toContain('ni-hero-cta-icon')
     expect(html).toContain('aria-label="Max Zhang"')
   })
 
-  it('renders the identity kicker above the slogan and wraps the portrait', async () => {
+  it('renders the location kicker above the slogan and wraps the portrait', async () => {
     const { NightHome } = await import('@/src/features/home/components/night-home')
     const html = renderToStaticMarkup(createElement(NightHome, {}))
 
-    expect(html).toContain(
-      '<p class="ni-kicker ni-mono">Product Manager &amp; Full-Stack Engineer · Chengdu, China</p>',
-    )
+    expect(html).toContain('<p class="ni-kicker ni-mono">Chengdu, China</p>')
     expect(html.indexOf('<p class="ni-kicker ni-mono">')).toBeLessThan(html.indexOf('<h1'))
     expect(html).toContain('ni-personnel-wrap')
     expect(html.indexOf('ni-personnel-wrap')).toBeLessThan(html.indexOf('class="ni-personnel"'))

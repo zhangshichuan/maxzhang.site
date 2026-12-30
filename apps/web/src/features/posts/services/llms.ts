@@ -54,9 +54,9 @@ export function buildLlmsTxt(): string {
   const zh = getAllPostSummaries('zh')
 
   const lines: string[] = [
-    '# Max Zhang — Product Manager & Full-Stack Engineer',
+    '# Max Zhang',
     '',
-    '> Product manager and full-stack engineer based in Chengdu, China. Bilingual (English / 简体中文) field notes on AI products, LLM evaluation, agents, RAG, MCP and A2A protocol engineering, plus backend, frontend and DevOps practice.',
+    '> Based in Chengdu, China. Bilingual (English / 简体中文) field notes on AI products, LLM evaluation, agents, RAG, MCP and A2A protocol engineering, plus backend, frontend and DevOps practice.',
     '',
     '## Core pages',
     '',

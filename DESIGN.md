@@ -319,7 +319,8 @@ the shell, then the shared footer:
      `clamp(24px, 3.2vw, 46px)`; padding `clamp(34px, 4.2vw, 56px)` top and `0`
      bottom.
    - **Left copy column:** the kicker (reuse `.ni-kicker`: 28px mint rule plus
-     mono 10px muted label) reads `{role} · {location}`; below it the two-line
+     mono 10px muted label) reads `{role} · {location}`, or just `{location}`
+     when no role is set; below it the two-line
      uppercase slogan `BUILD HARDER.` (ink, weight 450) and `GLITCH LOUDER.`
      (mint, weight 330), `lang="en"` in both locales, at the Homepage 2.0 Hero
      H1 scale (`clamp(42px, 5.7vw, 84px)`, line-height 0.95, tracking
@@ -332,8 +333,8 @@ the shell, then the shared footer:
      right/bottom). The portrait crop is `4 / 5.15` on desktop and `4 / 4.3` on
      mobile (`object-position: 50% 22%`); caption name 26px desktop and 20px
      mobile. The existing dark top/bottom scrim, top row (`● Based in Chengdu`,
-     `Fig. 01`), white hairline tag, pointer spotlight, and pointer-reactive
-     details stay.
+     `Fig. 01`), optional white hairline tag (omitted when no tag is set),
+     pointer spotlight, and pointer-reactive details stay.
    - **Contents index strip:** `<nav class="ni-hero-index"
      aria-label="{HomePage.hero.indexLabel}">` spans both columns as a third
      grid row with `margin-top: clamp(26px, 3vw, 38px)`. Three equal cells are

@@ -14,9 +14,9 @@ interface PersonnelCopy {
   live: string
   fig: string
   name: string
-  role: string
+  role?: string
   location: string
-  tag: string
+  tag?: string
 }
 
 export interface NightHomeIndex {
@@ -39,6 +39,7 @@ export function NightHome({ index }: NightHomeProps) {
   const personnel = t.raw<PersonnelCopy>('personnel')
   const lead = hero.titleLead.trim()
   const accent = hero.titleAccent.trim()
+  const kicker = personnel.role ? `${personnel.role} · ${personnel.location}` : personnel.location
   const indexCells = [
     {
       key: 'notes',
@@ -171,9 +172,7 @@ export function NightHome({ index }: NightHomeProps) {
   return (
     <section ref={heroRef} className="ni-hero" aria-labelledby="ni-hero-title">
       <div className="ni-hero-copy">
-        <p className="ni-kicker ni-mono">
-          {personnel.role} · {personnel.location}
-        </p>
+        <p className="ni-kicker ni-mono">{kicker}</p>
         <h1 ref={titleRef} id="ni-hero-title" className="ni-hero-title" lang="en" aria-label={lead + ' ' + accent}>
           <span className="ni-hero-line">{lead}</span>
           <span className="ni-hero-line ni-hero-line--accent">{accent}</span>
@@ -207,12 +206,16 @@ export function NightHome({ index }: NightHomeProps) {
               <div>
                 <h2>{personnel.name}</h2>
                 <p>
-                  {personnel.role}
-                  <br />
+                  {personnel.role ? (
+                    <>
+                      {personnel.role}
+                      <br />
+                    </>
+                  ) : null}
                   {personnel.location}
                 </p>
               </div>
-              <span className="ni-tag ni-mono">{personnel.tag}</span>
+              {personnel.tag ? <span className="ni-tag ni-mono">{personnel.tag}</span> : null}
             </div>
           </div>
         </aside>
