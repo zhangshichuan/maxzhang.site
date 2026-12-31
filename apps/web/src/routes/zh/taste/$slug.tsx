@@ -1,5 +1,5 @@
 import { createFileRoute, notFound } from '@tanstack/react-router'
-import { loadTasteWorkFn, TasteDetail } from '@/src/features/taste'
+import { loadTasteWorkFn, primaryStill, TasteDetail } from '@/src/features/taste'
 import { getMessage } from '@/src/i18n/messages'
 import { breadcrumbJsonLd, buildSeoHead, privateHead, webPageJsonLd } from '@/src/i18n/seo'
 import { NotFoundPage } from '@/src/shared/components'
@@ -35,13 +35,23 @@ export const Route = createFileRoute('/zh/taste/$slug')({
           : [work.originalTitle, tr(work.creator)]),
       ...work.tags.map((tag) => tr(tag)),
     ]
+    const still = work.kind === 'screen' ? primaryStill(work) : undefined
+    const image =
+      work.kind === 'screen'
+        ? still
+          ? { url: still.src, alt: tr(still.alt) }
+          : work.cover
+            ? { url: work.cover, alt: tr(work.coverAlt ?? work.title) }
+            : undefined
+        : { url: work.cover, alt: tr(work.coverAlt) }
     return buildSeoHead({
       locale: 'zh',
       path,
       title: `${title} — ${section} — Max Zhang`,
       description,
       keywords,
-      image: { url: work.cover, alt: tr(work.coverAlt) },
+      image,
+
       jsonLd: [
         webPageJsonLd('zh', { path, name: title, description }),
         breadcrumbJsonLd('zh', [

@@ -1,5 +1,5 @@
 export { CastViewer } from './cast-viewer'
-export { PosterCard } from './poster-card'
+export { LeadCard } from './lead-card'
 export { RecordDetail } from './record-detail'
 export { RecordStage } from './record-stage'
 export { ScreenDetail } from './screen-detail'

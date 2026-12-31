@@ -2,7 +2,7 @@ import { useRef, useState, type KeyboardEvent } from 'react'
 import { useTranslations } from '@/src/i18n/client'
 import {
   archiveSpan,
-  countCastPhotos,
+  countLeadStills,
   padTwo,
   splitTasteWorks,
   tasteTabTarget,
@@ -10,7 +10,7 @@ import {
   type TasteWork,
 } from '../model'
 import { BookCard } from './book-card'
-import { PosterCard } from './poster-card'
+import { LeadCard } from './lead-card'
 import { SleeveCard } from './sleeve-card'
 
 interface TasteIndexProps {
@@ -22,8 +22,8 @@ type TasteTabKey = 'records' | 'screen' | 'books'
 
 /**
  * Taste archive index: records, screen and books are three tab panels behind a
- * hairline selector. Only the active category is visible; the artwork is the
- * only saturated colour on the page.
+ * hairline selector. Only the active category is visible; album sleeves, lead
+ * stills and book covers are the only saturated colour on the page.
  */
 export function TasteIndex({ works, commentCounts }: TasteIndexProps) {
   const t = useTranslations('TastePage')
@@ -34,7 +34,7 @@ export function TasteIndex({ works, commentCounts }: TasteIndexProps) {
     { key: 'records', value: padTwo(records.length), text: false },
     { key: 'screens', value: padTwo(screens.length), text: false },
     { key: 'books', value: padTwo(books.length), text: false },
-    { key: 'plates', value: padTwo(countCastPhotos(works)), text: false },
+    { key: 'stills', value: padTwo(countLeadStills(works)), text: false },
     { key: 'span', value: archiveSpan(works), text: true },
   ] as const
 
@@ -92,9 +92,9 @@ export function TasteIndex({ works, commentCounts }: TasteIndexProps) {
     if (key === 'screen') {
       if (screens.length === 0) return <p className="ni-taste-tab-empty">{t('tabEmpty')}</p>
       return (
-        <div className="ni-poster-grid">
+        <div className="ni-lead-grid">
           {screens.map((work) => (
-            <PosterCard
+            <LeadCard
               key={work.slug}
               work={work}
               label={tasteWingLabel(work, works)}

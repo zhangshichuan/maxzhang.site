@@ -13,12 +13,16 @@ export interface TasteWorkBase {
   kind: TasteKind
   title: LocalizedText
   year: number
-  cover: string
-  coverAlt: LocalizedText
-  coverCredit: string
   /** Official synopsis or catalogue introduction. */
   note: LocalizedText
   tags: LocalizedText[]
+}
+
+/** Cover artwork for records and books. Screen works are shown through lead stills. */
+export interface TasteCover {
+  cover: string
+  coverAlt: LocalizedText
+  coverCredit: string
 }
 
 export interface TasteTrack {
@@ -32,13 +36,29 @@ export interface TasteTrack {
 }
 
 /** A record: one album on the shelf. Its songs live in `tracks`. */
-export interface TasteAlbum extends TasteWorkBase {
+export interface TasteAlbum extends TasteWorkBase, TasteCover {
   kind: 'music'
   artist: LocalizedText
   genre: LocalizedText
   tracks: TasteTrack[]
 }
 
+/** One in-scene still of a screen lead. */
+export interface TasteStill {
+  src: string
+  alt: LocalizedText
+  credit: string
+}
+
+/** A lead character of a screen work, with 0..n stills picked by the curator. */
+export interface TasteLead {
+  id: string
+  character: LocalizedText
+  actor?: LocalizedText
+  stills: TasteStill[]
+}
+
+/** Legacy cast data, kept until the cleanup issue; no longer rendered. */
 export interface TasteCastPhoto {
   src: string
   alt: LocalizedText
@@ -64,10 +84,17 @@ export interface TasteScreenWork extends TasteWorkBase {
   seasons?: number
   episodes?: number
   runtimeMinutes?: number
+  /** Legacy poster fields, kept optional and no longer rendered on screen pages. */
+  cover?: string
+  coverAlt?: LocalizedText
+  coverCredit?: string
+  /** Legacy cast list, kept until the cleanup issue; no longer rendered. */
   cast: TasteCastMember[]
+  /** Lead characters whose in-scene stills are the screen wing's primary artwork. */
+  leads: TasteLead[]
 }
 
-export interface TasteBook extends TasteWorkBase {
+export interface TasteBook extends TasteWorkBase, TasteCover {
   kind: 'book'
   author: LocalizedText
   /** Original-language title, shown when it differs from the localized title. */
@@ -93,9 +120,18 @@ export function tasteCommentSlug(slug: string): string {
   return TASTE_COMMENT_PREFIX + slug
 }
 
-/** Comment thread for one cast member of a screen work. */
+/**
+ * Comment thread for one screen lead. The historical `:cast:` segment is kept
+ * so threads written before leads existed stay reachable when a lead reuses
+ * the original cast member id.
+ */
+export function tasteLeadCommentSlug(workSlug: string, leadId: string): string {
+  return TASTE_COMMENT_PREFIX + workSlug + ':cast:' + leadId
+}
+
+/** Historical name for the same thread format as `tasteLeadCommentSlug`. */
 export function tasteCastCommentSlug(workSlug: string, memberId: string): string {
-  return TASTE_COMMENT_PREFIX + workSlug + ':cast:' + memberId
+  return tasteLeadCommentSlug(workSlug, memberId)
 }
 
 export function localized(text: LocalizedText, locale: Locale | string): string {
@@ -155,11 +191,20 @@ export function tasteWingLabel(work: TasteWork, works: TasteWork[]): string {
   return WING_LETTERS[work.kind] + '-' + padTwo(position + 1)
 }
 
-export function countCastPhotos(works: TasteWork[]): number {
+/** The first still in lead order, skipping leads whose stills are still empty. */
+export function primaryStill(work: TasteScreenWork): TasteStill | undefined {
+  for (const lead of work.leads) {
+    const still = lead.stills[0]
+    if (still) return still
+  }
+  return undefined
+}
+
+export function countLeadStills(works: TasteWork[]): number {
   let total = 0
   for (const work of works) {
     if (work.kind !== 'screen') continue
-    for (const member of work.cast) total += member.photos.length
+    for (const lead of work.leads) total += lead.stills.length
   }
   return total
 }

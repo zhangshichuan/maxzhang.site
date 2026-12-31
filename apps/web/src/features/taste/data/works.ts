@@ -330,6 +330,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美剧', en: 'TV series' },
       { zh: '谍战', en: 'Espionage' },
     ],
+    leads: [],
     cast: [
       {
         id: 'claire-danes',
@@ -451,6 +452,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '日本电影', en: 'Japanese film' },
       { zh: '爱情', en: 'Romance' },
     ],
+    leads: [],
     cast: [
       {
         id: 'miho-nakayama',
@@ -555,6 +557,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '日本电影', en: 'Japanese film' },
       { zh: '动画', en: 'Animation' },
     ],
+    leads: [],
     cast: [
       {
         id: 'ryunosuke-kamiki',
@@ -642,6 +645,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美剧', en: 'TV series' },
       { zh: '律政', en: 'Legal' },
     ],
+    leads: [],
     cast: [
       {
         id: 'bob-odenkirk',
@@ -746,6 +750,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美剧', en: 'TV series' },
       { zh: '犯罪', en: 'Crime' },
     ],
+    leads: [],
     cast: [
       {
         id: 'bryan-cranston',
@@ -851,6 +856,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '冒险', en: 'Adventure' },
       { zh: '史诗', en: 'Epic' },
     ],
+    leads: [],
     cast: [
       {
         id: 'elijah-wood',
@@ -954,6 +960,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '日本电影', en: 'Japanese film' },
       { zh: '爱情', en: 'Romance' },
     ],
+    leads: [],
     cast: [
       {
         id: 'masaki-suda',
@@ -1058,6 +1065,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '日本电影', en: 'Japanese film' },
       { zh: '动画', en: 'Animation' },
     ],
+    leads: [],
     cast: [
       {
         id: 'miyu-irino',
@@ -1144,6 +1152,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '韩剧', en: 'Korean drama' },
       { zh: '复仇', en: 'Revenge' },
     ],
+    leads: [],
     cast: [
       {
         id: 'song-hye-kyo',
@@ -1248,6 +1257,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '韩国电影', en: 'Korean film' },
       { zh: '黑色幽默', en: 'Black comedy' },
     ],
+    leads: [],
     cast: [
       {
         id: 'song-kang-ho',
@@ -1353,6 +1363,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '韩剧', en: 'Korean drama' },
       { zh: '家庭', en: 'Family' },
     ],
+    leads: [],
     cast: [
       {
         id: 'lee-hye-ri',
@@ -1458,6 +1469,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '友谊', en: 'Friendship' },
       { zh: '音乐', en: 'Music' },
     ],
+    leads: [],
     cast: [
       {
         id: 'ivan-labanda',
@@ -1542,6 +1554,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '歌舞', en: 'Musical' },
     ],
+    leads: [],
     cast: [
       {
         id: 'ryan-gosling',
@@ -1645,6 +1658,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '法国电影', en: 'French film' },
       { zh: '友情', en: 'Friendship' },
     ],
+    leads: [],
     cast: [
       {
         id: 'francois-cluzet',
@@ -1744,6 +1758,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '公路', en: 'Road movie' },
     ],
+    leads: [],
     cast: [
       {
         id: 'viggo-mortensen',
@@ -1843,6 +1858,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '印度电影', en: 'Indian film' },
       { zh: '运动', en: 'Sports' },
     ],
+    leads: [],
     cast: [
       {
         id: 'aamir-khan',
@@ -1947,6 +1963,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '日本电影', en: 'Japanese film' },
       { zh: '动画', en: 'Animation' },
     ],
+    leads: [],
     cast: [
       {
         id: 'chieko-baisho',
@@ -2045,6 +2062,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '中国电影', en: 'Chinese film' },
       { zh: '现实题材', en: 'Social realism' },
     ],
+    leads: [],
     cast: [
       {
         id: 'xu-zheng',
@@ -2148,6 +2166,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '青春', en: 'Coming of age' },
     ],
+    leads: [],
     cast: [
       {
         id: 'madeline-carroll',
@@ -2248,6 +2267,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '成长', en: 'Coming of age' },
     ],
+    leads: [],
     cast: [
       {
         id: 'matt-damon',
@@ -2352,6 +2372,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '英国电影', en: 'British film' },
       { zh: '战争', en: 'War' },
     ],
+    leads: [],
     cast: [
       {
         id: 'asa-butterfield',
@@ -2457,6 +2478,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '中国香港电影', en: 'Hong Kong film' },
       { zh: '功夫', en: 'Kung fu' },
     ],
+    leads: [],
     cast: [
       {
         id: 'stephen-chow',
@@ -2550,6 +2572,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '爱情', en: 'Romance' },
     ],
+    leads: [],
     cast: [
       {
         id: 'leonardo-dicaprio',
@@ -2655,6 +2678,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '日本电影', en: 'Japanese film' },
       { zh: '动画', en: 'Animation' },
     ],
+    leads: [],
     cast: [
       {
         id: 'rumi-hiiragi',
@@ -2754,6 +2778,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '科幻', en: 'Science Fiction' },
     ],
+    leads: [],
     cast: [
       {
         id: 'matthew-mcconaughey',
@@ -2853,6 +2878,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '科幻', en: 'Science Fiction' },
     ],
+    leads: [],
     cast: [
       {
         id: 'leonardo-dicaprio',
@@ -2956,6 +2982,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '意大利电影', en: 'Italian film' },
       { zh: '亲情', en: 'Family' },
     ],
+    leads: [],
     cast: [
       {
         id: 'roberto-benigni',
@@ -3055,6 +3082,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '历史', en: 'History' },
     ],
+    leads: [],
     cast: [
       {
         id: 'liam-neeson',
@@ -3160,6 +3188,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '动画', en: 'Animation' },
     ],
+    leads: [],
     cast: [
       {
         id: 'ginnifer-goodwin',
@@ -3263,6 +3292,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '印度电影', en: 'Indian film' },
       { zh: '教育', en: 'Education' },
     ],
+    leads: [],
     cast: [
       {
         id: 'aamir-khan',
@@ -3362,6 +3392,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '法国电影', en: 'French film' },
       { zh: '音乐', en: 'Music' },
     ],
+    leads: [],
     cast: [
       {
         id: 'gerard-jugnot',
@@ -3462,6 +3493,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '美国电影', en: 'American film' },
       { zh: '动画', en: 'Animation' },
     ],
+    leads: [],
     cast: [
       {
         id: 'anthony-gonzalez',
@@ -3566,6 +3598,7 @@ export const TASTE_WORKS: TasteWork[] = [
       { zh: '中国香港电影', en: 'Hong Kong film' },
       { zh: '警匪', en: 'Crime thriller' },
     ],
+    leads: [],
     cast: [
       {
         id: 'andy-lau-tak-wah',
