@@ -748,7 +748,9 @@ clicking a highlight opens the annotation popover.
    the displayed still's credit (`Photo: TMDB`) or `Lead stills to come`, and an
    `Open still & comments →` text button (`Open comments →` when the lead has
    no stills). With no leads the plate and placeholder line show without the
-   viewer button. No separate cast or lead grid follows the spread.
+   viewer button. No separate cast or lead grid follows the spread. Stills
+   live at `/media/taste/<slug>/<leadId>-still-<n>.jpg`, distinct from the
+   legacy `<memberId>-<n>.jpg` cast portrait filenames.
 2. Right: kicker `Series / 2011 / United States`, H1 title, original
    title in mono uppercase, the official synopsis paragraph, and a `Title card`
    hairline table (creator, genres, country, seasons / episodes or runtime, year). No

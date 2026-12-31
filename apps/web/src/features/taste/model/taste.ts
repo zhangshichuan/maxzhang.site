@@ -43,14 +43,22 @@ export interface TasteAlbum extends TasteWorkBase, TasteCover {
   tracks: TasteTrack[]
 }
 
-/** One in-scene still of a screen lead. */
+/**
+ * One in-scene still of a screen lead. Stills live at
+ * `/media/taste/<slug>/<leadId>-still-<n>.jpg`, distinct from the legacy cast
+ * portrait filenames (`<memberId>-<n>.jpg`) kept on disk.
+ */
 export interface TasteStill {
   src: string
   alt: LocalizedText
   credit: string
 }
 
-/** A lead character of a screen work, with 0..n stills picked by the curator. */
+/**
+ * A lead character of a screen work, with 0..n stills picked by the curator.
+ * A lead id reuses the original cast member id when one exists so the
+ * historical comment thread (`taste:<slug>:cast:<leadId>`) stays reachable.
+ */
 export interface TasteLead {
   id: string
   character: LocalizedText

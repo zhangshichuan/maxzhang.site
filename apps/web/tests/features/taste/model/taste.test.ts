@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest'
 import { commentAllowsAiReplies } from '@/src/features/engagement/model'
 import { TASTE_WORKS } from '@/src/features/taste/data/works'
 import {
+  COLLECTION_PREVIEW_SLUGS,
   archiveSpan,
   countLeadStills,
   formatClock,
   padTwo,
   primaryStill,
+  selectCollectionPreview,
   splitTasteWorks,
   tasteCastCommentSlug,
   tasteCommentSlug,
@@ -20,7 +22,7 @@ import {
 } from '@/src/features/taste/model'
 
 const still = (slug: string, leadId: string, index: number): TasteStill => ({
-  src: `/media/taste/${slug}/${leadId}-${index}.jpg`,
+  src: `/media/taste/${slug}/${leadId}-still-${index}.jpg`,
   alt: { zh: '剧照', en: 'Still' },
   credit: 'TMDB',
 })
@@ -84,7 +86,7 @@ describe('taste archive model', () => {
           }
           const srcs = new Set<string>()
           for (const photo of lead.stills) {
-            expect(photo.src.startsWith(`/media/taste/${work.slug}/${lead.id}-`)).toBe(true)
+            expect(photo.src.startsWith(`/media/taste/${work.slug}/${lead.id}-still-`)).toBe(true)
             expect(srcs.has(photo.src)).toBe(false)
             srcs.add(photo.src)
             expect(photo.alt.zh).toBeTruthy()
@@ -154,7 +156,28 @@ describe('taste archive model', () => {
       },
     ])
     expect(countLeadStills([empty, one, two, TASTE_WORKS[0]])).toBe(3)
-    expect(primaryStill(two)?.src).toBe('/media/taste/two-leads/lead-1.jpg')
+    expect(primaryStill(two)?.src).toBe('/media/taste/two-leads/lead-still-1.jpg')
+  })
+
+  it('keeps homepage preview covers and falls back to a lead still only without a cover', () => {
+    const preview = selectCollectionPreview(TASTE_WORKS, 'zh')
+    expect(preview.map((item) => item.slug)).toEqual([...COLLECTION_PREVIEW_SLUGS])
+    const robot = preview.find((item) => item.slug === 'robot-dreams')
+    expect(robot?.cover).toBe('/media/taste/robot-dreams/cover.jpg')
+
+    const withStill = screenWork('no-cover-work', [
+      { id: 'lead', character: { zh: '主角', en: 'Lead' }, stills: [still('no-cover-work', 'lead', 1)] },
+    ])
+    delete withStill.cover
+    delete withStill.coverAlt
+    const fallback = selectCollectionPreview([withStill], 'zh')[0]
+    expect(fallback.cover).toBe('/media/taste/no-cover-work/lead-still-1.jpg')
+    expect(fallback.coverAlt).toBe('剧照')
+
+    const bare = screenWork('bare-work', [])
+    delete bare.cover
+    delete bare.coverAlt
+    expect(selectCollectionPreview([bare], 'zh')[0].cover).toBe('')
   })
 
   it('wraps prev/next inside the same category only', () => {

@@ -15,7 +15,7 @@ export interface CollectionPreviewItem {
   kind: TasteWork['kind']
   title: string
   meta: string
-  /** Empty when a screen work has neither a lead still nor a legacy cover yet. */
+  /** Empty when a screen work has neither a legacy cover nor a lead still yet. */
   cover: string
   coverAlt: string
 }
@@ -42,13 +42,17 @@ export function selectCollectionPreview(works: readonly TasteWork[], locale: Loc
     let cover = ''
     let coverAlt = title
     if (work.kind === 'screen') {
-      const still = primaryStill(work)
-      if (still) {
-        cover = still.src
-        coverAlt = localized(still.alt, locale)
-      } else if (work.cover) {
+      // The homepage mat is portrait (4 / 5.35, object-fit: contain), so an
+      // existing cover keeps the fit; a lead still is only the fallback.
+      if (work.cover) {
         cover = work.cover
         coverAlt = localized(work.coverAlt ?? work.title, locale)
+      } else {
+        const still = primaryStill(work)
+        if (still) {
+          cover = still.src
+          coverAlt = localized(still.alt, locale)
+        }
       }
     } else {
       cover = work.cover
