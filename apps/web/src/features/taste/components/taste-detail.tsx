@@ -15,7 +15,7 @@ interface TasteDetailProps {
   locale: Locale
 }
 
-/** One work page: the work itself first (lead stills for screen works), then comments. */
+/** One work page: the work itself first, cast plates for screen works, then comments. */
 export function TasteDetail({ work, label, prev, next, locale }: TasteDetailProps) {
   const t = useTranslations('TasteDetail')
   const commentSlug = tasteCommentSlug(work.slug)

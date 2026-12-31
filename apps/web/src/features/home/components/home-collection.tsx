@@ -37,7 +37,7 @@ export function HomeCollection({ items }: { items: CollectionPreviewItem[] }) {
               <span className="ni-home-work-kind">{tTaste(KIND_LABEL_KEY[item.kind])}</span>
             </span>
             <span className="ni-home-work-mat">
-              {item.cover && <img src={item.cover} alt={item.coverAlt} loading="lazy" />}
+              <img src={item.cover} alt={item.coverAlt} loading="lazy" />
             </span>
             <span className="ni-home-work-title">{item.title}</span>
             <span className="ni-home-work-meta">{item.meta}</span>

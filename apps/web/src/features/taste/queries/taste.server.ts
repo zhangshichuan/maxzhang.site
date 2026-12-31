@@ -2,8 +2,8 @@ import { getCommentCount, getCommentCounts } from '@/src/features/engagement/que
 import type { Locale } from '@/i18n/routing'
 import { TASTE_WORKS } from '../data/works'
 import {
+  tasteCastCommentSlug,
   tasteCommentSlug,
-  tasteLeadCommentSlug,
   tasteNeighbors,
   tasteWingLabel,
   type TasteNeighbor,
@@ -24,11 +24,11 @@ export interface TasteWorkPageData {
   next: TasteNeighbor | null
 }
 
-/** A work's own thread plus one thread per lead for screen works. */
+/** A work's own thread plus one thread per cast member for screen works. */
 function commentSlugsFor(work: TasteWork): string[] {
   const slugs = [tasteCommentSlug(work.slug)]
   if (work.kind === 'screen') {
-    for (const lead of work.leads) slugs.push(tasteLeadCommentSlug(work.slug, lead.id))
+    for (const member of work.cast) slugs.push(tasteCastCommentSlug(work.slug, member.id))
   }
   return slugs
 }

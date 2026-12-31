@@ -70,7 +70,7 @@ the interface only points attention at the right place.
 - No Bodoni, fashion mastheads, vermilion rules, or magazine issue numbers.
 - No card shadows, large rounded corners, or floating glass toolbars.
 - No fake live data, fake terminals, or fake monitoring walls.
-- Artwork — album sleeves, screen stills, book covers — stays in full color.
+- Artwork — album sleeves, posters, cast portraits — stays in full color.
   Never grayscale or invert it.
 - Every animation has a `prefers-reduced-motion` fallback.
 
@@ -414,7 +414,7 @@ on the homepage; the contact CTA stays in the hero.
 ### Kicker
 
 Mono, uppercase, muted; preceded by a 28px mint rule. Used for detail metadata
-(album/film/book kickers, lead viewer) and structured labels, never as a
+(album/film/book kickers, cast viewer) and structured labels, never as a
 redundant page-head eyebrow.
 
 ### Compact masthead
@@ -638,14 +638,14 @@ separate visual systems.
 ### Collection (`/taste`)
 
 A curated collection of the records, screens and books that shaped Max's taste.
-The artwork — sleeves, lead stills, book covers — is the only
+The artwork — sleeves, posters, book covers, cast portraits — is the only
 saturated colour on the page; the Night Instrument frame stays monochrome
 around it.
 
 1. Compact page head: H1 `Collection` (no kicker or archive number).
    No lede or tagline copy while the owner has not written one.
 2. Compact metrics row (`.ni-metrics--compact`): `Records` (albums), `Screen`
-   (films and series), `Books` (books), `Stills` (curated lead stills), and
+   (films and series), `Books` (books), `Plates` (curated cast portraits), and
    `Span` (earliest–latest year). Five equal columns; labels 9px mono, values
    `clamp(18px, 1.8vw, 24px)`, row padding 10px, height around 72px. At 640px
    and below it becomes four columns plus the `Span` cell on a second row
@@ -676,18 +676,16 @@ around it.
    hairline. Below: album title (16–17px), artist · year in muted, and a mono
    footer with track count and comment count. Songs live inside the album page,
    not on the shelf.
-5. `B — Screen` panel: lead-still grid `repeat(auto-fill, minmax(260px, 1fr))`
-   (one column at 700px and below). Each card is a 16 / 9 hairline frame with
-   a mono format chip (`Film` / `Series`) top left and index (`B-01`) top
-   right, showing the first available lead still (`object-fit: cover`). A work
-   without a still yet shows a quiet `--ni-panel-2` hairline placeholder with
-   the title's first-character monogram — never the old poster. On fine
-   pointers, hover/focus lifts a dark caption veil (always black, white mono
-   text, mint cue) from the bottom listing the lead character names and
-   `View lead stills →`; works without leads skip the veil. Touch devices skip
-   the veil; the pressed frame turns mint and the stills wait on the detail
-   page. Below: title, original title (when different), year · country, and a
-   mono footer with format and comment count.
+5. `B — Screen` panel: poster grid `repeat(auto-fill, minmax(210px, 1fr))`.
+   Each poster is a 2 / 3 hairline frame with a mono format chip
+   (`Film` / `Series`) top left and index (`B-01`) top right. On fine pointers,
+   hover/focus lifts a dark caption veil (always black, white mono text, mint
+   cue) from the bottom listing the first cast names and
+   `View cast plates →`. A title without cast plates (an animated film, for
+   example) lists its genres and uses `View details →` instead. Touch devices
+   skip the veil and keep the poster clean; the pressed frame turns mint and
+   the plates wait on the detail page. Below: title, original title,
+   year · creator, comment count.
 6. `C — Books` panel: grid `repeat(auto-fill, minmax(190px, 1fr))`. Each tile
    is a 2 / 3 hairline mat (`--ni-panel-2`) holding the uncropped cover
    centred, with index (`C-01`) top left. Below: title, author · year, and a
@@ -697,8 +695,8 @@ around it.
    code). A category tab with zero entries shows its own short empty line inside
    the active panel.
 8. Footer line: curator credit and the artwork credit (record covers from
-   Apple Music, book covers from Douban, and screen stills from TMDB and
-   Douban; shown for personal curation only).
+   Apple Music, screen posters from TMDB, book covers from Douban, and cast
+   portraits from TMDB and Douban; shown for personal curation only).
 
 ### Collection detail (`/taste/$slug`)
 
@@ -706,7 +704,7 @@ All kinds share a hairline back link (`← Collection`), a two-column spread
 (`minmax(0, 0.92fr) minmax(0, 1fr)`, 28–56px gap; one column at 900px), a
 hairline meta table, an official synopsis or catalogue introduction, tag chips,
 quote annotations on the text, prev/next rows limited to the work's own
-category, and the shared comment section at the bottom. Comments on taste works, quotes and lead
+category, and the shared comment section at the bottom. Comments on taste works, quotes and cast plate
 threads never trigger AI replies.
 
 Text inside the notes column (`.ni-taste-quotable`) supports the article quote
@@ -736,45 +734,36 @@ clicking a highlight opens the annotation popover.
 
 **Screen (`kind: screen`)**
 
-1. Left: the lead stage. A 16 / 9 hairline frame up to 560px shows the active
-   lead's selected still; when a work has no leads yet, or the active lead has
-   no stills, it shows a `--ni-panel-2` hairline placeholder with the character
-   or title monogram — the legacy poster is never used as a fallback. A work
-   with two or more leads puts a character-name switch above the frame
-   (`aria-pressed`, 44px targets); a lead with two or more stills puts a
-   thumbnail strip below it (`aria-pressed`, 44px targets) and a mono
-   `01 / 02` counter chip on the frame. Beneath the frame: the mono index plate
-   (`B-03 · Series`), the character name, optional `Played by <actor>` line,
-   the displayed still's credit (`Photo: TMDB`) or `Lead stills to come`, and an
-   `Open still & comments →` text button (`Open comments →` when the lead has
-   no stills). With no leads the plate and placeholder line show without the
-   viewer button. No separate cast or lead grid follows the spread. Stills
-   live at `/media/taste/<slug>/<leadId>-still-<n>.jpg`, distinct from the
-   legacy `<memberId>-<n>.jpg` cast portrait filenames.
+1. Left: the poster at up to 400px in a 2 / 3 hairline frame with a mono index
+   plate beneath it (`B-03 · Series`).
 2. Right: kicker `Series / 2011 / United States`, H1 title, original
    title in mono uppercase, the official synopsis paragraph, and a `Title card`
    hairline table (creator, genres, country, seasons / episodes or runtime, year). No
-   external rating is shown; this is a personal canon, not a review.
-3. Lead viewer: a portal dialog with a dim backdrop, stills left (max 78vh,
-   contained) and instrument rail right: `Still 01 / 02`, character name,
-   `Played by <actor>` when known, photo credit, a 16 / 9 thumbnail strip when
-   the lead has more than one still, prev/next, and the lead's own comment
-   thread (compact shared comment UI, slug `taste:<slug>:cast:<leadId>`, the
-   historical key shape kept so older threads stay reachable). A lead with no
-   stills opens the same dialog over a monogram placeholder stage for its
-   comments. While focus is in a comment field the viewer hotkeys (Esc, ←/→)
-   are suspended. ESC closes, ←/→ move through the lead's stills, body scroll
-   locks, and focus returns to the triggering button. At 700px and below it
-   becomes a bottom sheet (stills on top, rail below).
+   external rating is shown; this is a personal canon, not a review. A title
+   with no cast plates skips step 3 entirely.
+3. `01 Cast plates`: section title `Cast`, right label `n people / m plates`.
+   Grid `repeat(auto-fill, minmax(168px, 1fr))`; 4 / 5 portrait frames with a
+   1px hairline. Each plate is a button holding the curated portrait, mono
+   index (`P-01`), then the actor's name, Latin name in mono, and `as <role>`.
+   A member without a photo falls back to a hairline monogram panel.
+4. Cast viewer: a portal dialog with a dim backdrop, photo left (max 76vh) and
+   instrument rail right: `Plate 01 / 02`, actor name, role, photo credit, a
+   thumbnail strip of that actor's selected photos, prev/next, and the member's
+   own comment thread (compact shared comment UI, slug
+   `taste:<slug>:cast:<memberId>`). While focus is in a
+   comment field the viewer hotkeys (Esc, ←/→) are suspended. ESC closes, ←/→
+   move through the actor's photos, body scroll locks, and focus returns to the
+   triggering plate. At 700px and below it becomes a bottom sheet (photo on top,
+   rail below).
    Desktop and touch are two interaction models. Fine pointers keep visible
    prev/next arrows, the `Esc to close · ← → to switch` hint, and the
    thumbnail buttons. On touch pointers the arrows are not rendered at all: the
-   stills become a wrap-around track that follows the finger and settles
-   toward the chosen neighbouring still on a 48–96px drag or a quick flick
+   photo becomes a wrap-around track that follows the finger and settles
+   toward the chosen neighbouring plate on a 48–96px drag or a quick flick
    (`transform 0.26s cubic-bezier(0.22, 0.61, 0.36, 1)`), and shows a mono
    `01 / 02` counter chip on the stage. Every slide keeps a stable key and the
    track carries matching clones at both ends, so a swipe only moves the track
-   and never swaps image sources: the still that follows the finger lands in
+   and never swaps image sources: the plate that follows the finger lands in
    place without a flash, and a wrap-around commit jumps from a clone to its
    identical twin before the next frame. In the phone sheet a sticky 48px drag
    bar with a centred grip and the close button at its right stays pinned above
@@ -786,9 +775,9 @@ clicking a highlight opens the annotation popover.
    apply. On touch the close button is 44px, comment textareas inside the
    portalled viewer stay at 16px so iOS never zooms, `touch-action: pan-y`
    keeps vertical sheet scrolling native, and image drag and callout are
-   disabled. `prefers-reduced-motion` swaps stills instantly and closes
+   disabled. `prefers-reduced-motion` swaps plates instantly and closes
    without the slide animation.
-4. Prev/next rows at the bottom stay inside the same category: albums wrap
+5. Prev/next rows at the bottom stay inside the same category: albums wrap
    through albums, screen works wrap through screen works and books wrap
    through books; a category with a single work shows no rows.
 
@@ -852,12 +841,12 @@ moderation; its stream endpoint, host routing, and persona prompts are removed.
 - Collection: on fine-pointer hover/focus a sleeve's vinyl disc slides out
   `34%` to the right over 0.7s `cubic-bezier(0.16, 1, 0.3, 1)`; while a
   30-second preview plays, the disc turns at 12s per revolution and stops on
-  pause. Lead caption veils rise 8px and fade in over 0.35s; lead stills
+  pause. Poster caption veils rise 8px and fade in over 0.35s; cast portraits
   scale 1.02 and turn their hairline mint over 0.45s. Touch pointers skip the
   hover reveals and answer with pressed mint borders and fills instead. Detail
-  spreads enter once with a 10px rise and fade. In the lead viewer a finger
-  drag moves the still track 1:1 and a committed swipe settles over 0.26s
-  `cubic-bezier(0.22, 0.61, 0.36, 1)`;
+  spreads enter once with a 10px rise and fade, cast plates staggered 40ms
+  apart. In the cast viewer a finger drag moves the plate track 1:1 and a
+  committed swipe settles over 0.26s `cubic-bezier(0.22, 0.61, 0.36, 1)`;
   dragging the sheet drag bar moves the sheet 1:1, and release eases back over
   0.24s or dismisses over 0.2s. Category tabs switch panels with an 8px rise
   and fade over 0.25s; reduced motion shows the new panel instantly.
@@ -889,7 +878,7 @@ moderation; its stream endpoint, host routing, and persona prompts are removed.
 - Theme toggle is a single real `<button>` with a destination label; it shares
   the locale switch's size and interaction.
 - Minimum 44px touch targets on the app shell, including top-bar controls,
-  bottom tabs, hub chips, brief date buttons, track play buttons, lead viewer
+  bottom tabs, hub chips, brief date buttons, track play buttons, cast viewer
   controls, the viewer close button, and homepage contents-index links. Small
   inline targets (section links, the article category and comment links, the
   contact email, footer links) keep their type size and grow a transparent hit
@@ -935,9 +924,9 @@ moderation; its stream endpoint, host routing, and persona prompts are removed.
   scrolling with contained overscroll.
 - Every primary control is at least 44×44px; text inputs and textareas are at
   least 16px to prevent iOS zoom, including the comment form inside the
-  portalled lead viewer.
+  portalled cast viewer.
 - Pointer type decides the interaction model, not only the width: touch-first
-  devices hide lead viewer arrows in favour of swipe, drag the sheet header to
+  devices hide cast viewer arrows in favour of swipe, drag the sheet header to
   dismiss, and get pressed states where desktop gets hover; fine pointers keep
   arrows, hover reveals, and keyboard shortcuts.
 - The daily brief fills the content column without horizontal overflow; date
