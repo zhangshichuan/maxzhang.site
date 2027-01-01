@@ -1,7 +1,7 @@
 // 评论服务
 //
 // 给网站文章批注提供 AI 回复，并对评论内容做合规审核。两条路由都只调用
-// DeepSeek 的非流式补全（deepseek-v4-flash，关闭思考模式），返回普通 JSON。
+// DeepSeek 的非流式补全（deepseek-v4.1-flash-eco-1214，关闭思考模式），返回普通 JSON。
 package main
 
 import (
@@ -24,7 +24,7 @@ import (
 
 const (
 	defaultPort           = "9000"
-	defaultModel          = "deepseek-v4-flash"
+	defaultModel          = "deepseek-v4.1-flash-eco-1214"
 	defaultBaseURL        = "https://api.deepseek.com"
 	defaultCommentTimeout = 30 * time.Second
 

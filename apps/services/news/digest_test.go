@@ -211,7 +211,7 @@ func newDigestMock(t *testing.T, reply func(call int, req digestMockRequest) (in
 			http.Error(w, "bad json", http.StatusBadRequest)
 			return
 		}
-		if payload.Model != "deepseek-v4-flash" || payload.Stream || payload.ResponseFormat["type"] != "json_object" {
+		if payload.Model != "deepseek-v4.1-flash-eco-1214" || payload.Stream || payload.ResponseFormat["type"] != "json_object" {
 			http.Error(w, "unexpected request", http.StatusBadRequest)
 			return
 		}
@@ -328,7 +328,7 @@ func newDigestTestService(t *testing.T, feeds *httptest.Server, mockURL string, 
 	cfg := testConfig(t, feeds.URL, "")
 	cfg.DeepSeekAPIKey = key
 	cfg.DeepSeekBaseURL = mockURL
-	cfg.DeepSeekModel = "deepseek-v4-flash"
+	cfg.DeepSeekModel = "deepseek-v4.1-flash-eco-1214"
 	cfg.TranslateTimeout = 2 * time.Second
 	cfg.DigestTimeout = 2 * time.Second
 	svc := newService(cfg)
@@ -679,7 +679,7 @@ func TestDigestWaitsForTranslationAndRequiresKey(t *testing.T) {
 		DataFile:         filepath.Join(t.TempDir(), "news.json"),
 		DeepSeekAPIKey:   "test-key",
 		DeepSeekBaseURL:  server.URL,
-		DeepSeekModel:    "deepseek-v4-flash",
+		DeepSeekModel:    "deepseek-v4.1-flash-eco-1214",
 		TranslateTimeout: 2 * time.Second,
 		DigestTimeout:    2 * time.Second,
 		MaxItems:         10,
@@ -1218,7 +1218,7 @@ func TestDigestPromptPayloadIncludesBoundedContent(t *testing.T) {
 				DataFile:         filepath.Join(t.TempDir(), "news.json"),
 				DeepSeekAPIKey:   "test-key",
 				DeepSeekBaseURL:  server.URL,
-				DeepSeekModel:    "deepseek-v4-flash",
+				DeepSeekModel:    "deepseek-v4.1-flash-eco-1214",
 				TranslateTimeout: 2 * time.Second,
 				DigestTimeout:    2 * time.Second,
 			})
@@ -1455,7 +1455,7 @@ func TestDigestBackfillsNewestFirstAcrossDays(t *testing.T) {
 		DataFile:         filepath.Join(t.TempDir(), "news.json"),
 		DeepSeekAPIKey:   "test-key",
 		DeepSeekBaseURL:  server.URL,
-		DeepSeekModel:    "deepseek-v4-flash",
+		DeepSeekModel:    "deepseek-v4.1-flash-eco-1214",
 		TranslateTimeout: 2 * time.Second,
 		DigestTimeout:    2 * time.Second,
 		MaxItems:         50,
@@ -1557,7 +1557,7 @@ func TestDigestPerDayBackoffAndChangedItemsRetryImmediately(t *testing.T) {
 		DataFile:         filepath.Join(t.TempDir(), "news.json"),
 		DeepSeekAPIKey:   "test-key",
 		DeepSeekBaseURL:  server.URL,
-		DeepSeekModel:    "deepseek-v4-flash",
+		DeepSeekModel:    "deepseek-v4.1-flash-eco-1214",
 		TranslateTimeout: 2 * time.Second,
 		DigestTimeout:    2 * time.Second,
 		MaxItems:         20,
@@ -1704,7 +1704,7 @@ func TestDigestRejectsTruncatedCompletion(t *testing.T) {
 		DataFile:         filepath.Join(t.TempDir(), "news.json"),
 		DeepSeekAPIKey:   "test-key",
 		DeepSeekBaseURL:  server.URL,
-		DeepSeekModel:    "deepseek-v4-flash",
+		DeepSeekModel:    "deepseek-v4.1-flash-eco-1214",
 		TranslateTimeout: 2 * time.Second,
 		DigestTimeout:    2 * time.Second,
 		MaxItems:         10,
@@ -1856,7 +1856,7 @@ func TestDigestFetchesArticlesBeforeGenerationAndPersistsOnModelFailure(t *testi
 		DataFile:         filepath.Join(t.TempDir(), "news.json"),
 		DeepSeekAPIKey:   "test-key",
 		DeepSeekBaseURL:  server.URL,
-		DeepSeekModel:    "deepseek-v4-flash",
+		DeepSeekModel:    "deepseek-v4.1-flash-eco-1214",
 		TranslateTimeout: 2 * time.Second,
 		DigestTimeout:    2 * time.Second,
 		MaxItems:         10,
@@ -1973,7 +1973,7 @@ func TestDigestArticleFetchFailureFallsBackToSummary(t *testing.T) {
 		DataFile:         filepath.Join(t.TempDir(), "news.json"),
 		DeepSeekAPIKey:   "test-key",
 		DeepSeekBaseURL:  server.URL,
-		DeepSeekModel:    "deepseek-v4-flash",
+		DeepSeekModel:    "deepseek-v4.1-flash-eco-1214",
 		TranslateTimeout: 2 * time.Second,
 		DigestTimeout:    2 * time.Second,
 		MaxItems:         10,
@@ -2202,7 +2202,7 @@ func TestServiceStartRetriesFailedDigestImmediately(t *testing.T) {
 	cfg.DataFile = statePath
 	cfg.DeepSeekAPIKey = "test-key"
 	cfg.DeepSeekBaseURL = server.URL
-	cfg.DeepSeekModel = "deepseek-v4-flash"
+	cfg.DeepSeekModel = "deepseek-v4.1-flash-eco-1214"
 	cfg.TranslateTimeout = 2 * time.Second
 	cfg.DigestTimeout = 2 * time.Second
 	cfg.MaxItems = 10

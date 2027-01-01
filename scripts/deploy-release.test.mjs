@@ -23,6 +23,7 @@ const COMPOSE_FILE = path.join(ROOT, 'docker-compose.yml')
 const SECRETS = [
   'DATABASE_URL=file:./fake-prod.db',
   'DEEPSEEK_API_KEY=test-deepseek-key',
+  'DEEPSEEK_BASE_URL=https://gateway.example.test/v1',
   'STORAGE_API_KEY=test-storage-key',
   'ADMIN_PASSWORD=test-admin-password',
   'NEWS_REFRESH_TOKEN=test-news-token',
@@ -30,6 +31,7 @@ const SECRETS = [
 const SECRET_VALUES = [
   'file:./fake-prod.db',
   'test-deepseek-key',
+  'https://gateway.example.test/v1',
   'test-storage-key',
   'test-admin-password',
   'test-news-token',
@@ -40,6 +42,7 @@ const BASE_ENV =
   [
     'DATABASE_URL=old-db',
     'DEEPSEEK_API_KEY=old-deepseek',
+    'DEEPSEEK_BASE_URL=https://old-gateway.example.test/v1',
     'STORAGE_API_KEY=old-storage',
     'ADMIN_PASSWORD=old-admin',
     'NEWS_REFRESH_TOKEN=old-news',
@@ -203,6 +206,8 @@ test('news-only release pulls and starts only news while preserving other tags a
     assert.match(env, /^NEWS_MAX_ITEMS=50$/m)
     assert.match(env, /^DATABASE_URL=file:\.\/fake-prod\.db$/m)
     assert.doesNotMatch(env, /old-deepseek/)
+    assert.ok(env.split('\n').includes('DEEPSEEK_BASE_URL=https://gateway.example.test/v1'))
+    assert.doesNotMatch(env, /old-gateway/)
     assert.doesNotMatch(env, /^IMAGE_TAG=/m)
 
     const args = result.dockerArgs
@@ -531,6 +536,34 @@ test('invalid service names, invalid flags, and malformed secrets fail closed', 
     assert.equal(badSecrets.envContent, BASE_ENV)
     assert.equal(badSecrets.leftovers.length, 0)
     assert.deepEqual(badSecrets.dockerLines, [])
+
+    const missingGateway = runDeploy(fixture, {
+      envFile: BASE_ENV,
+      env: { SERVICES: 'news' },
+      secrets: SECRETS.filter((line) => !line.startsWith('DEEPSEEK_BASE_URL=')),
+    })
+    assert.equal(missingGateway.status, 1)
+    assert.match(missingGateway.stderr, /must contain each managed key exactly once/)
+    assert.equal(missingGateway.envContent, BASE_ENV)
+    assert.equal(missingGateway.leftovers.length, 0)
+    assert.deepEqual(missingGateway.dockerLines, [])
+  } finally {
+    rmSync(fixture.dir, { recursive: true, force: true })
+  }
+})
+
+test('empty DEEPSEEK_BASE_URL secret is accepted and persisted so Compose falls back to the default', () => {
+  const fixture = setup()
+  try {
+    const result = runDeploy(fixture, {
+      envFile: BASE_ENV,
+      env: { SERVICES: 'news', IMAGE_TAG: 'sha-news-new' },
+      secrets: SECRETS.map((line) => (line.startsWith('DEEPSEEK_BASE_URL=') ? 'DEEPSEEK_BASE_URL=' : line)),
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assertNoSecretLeaks(result)
+    assert.ok(result.envContent.split('\n').includes('DEEPSEEK_BASE_URL='))
+    assert.doesNotMatch(result.envContent, /old-gateway/)
   } finally {
     rmSync(fixture.dir, { recursive: true, force: true })
   }

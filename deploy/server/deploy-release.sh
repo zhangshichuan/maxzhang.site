@@ -143,14 +143,15 @@ write_env() {
   chmod 600 "$ENV_TMP"
 
   if [ -f .env ]; then
-    grep -v -E '^(DATABASE_URL|DEEPSEEK_API_KEY|STORAGE_API_KEY|ADMIN_PASSWORD|NEWS_REFRESH_TOKEN|IMAGE_TAG|WEB_IMAGE_TAG|MIGRATE_IMAGE_TAG|CHAT_IMAGE_TAG|NEWS_IMAGE_TAG|STORAGE_IMAGE_TAG|TTS_IMAGE_TAG)=' .env > "$ENV_TMP" || true
+    grep -v -E '^(DATABASE_URL|DEEPSEEK_API_KEY|DEEPSEEK_BASE_URL|STORAGE_API_KEY|ADMIN_PASSWORD|NEWS_REFRESH_TOKEN|IMAGE_TAG|WEB_IMAGE_TAG|MIGRATE_IMAGE_TAG|CHAT_IMAGE_TAG|NEWS_IMAGE_TAG|STORAGE_IMAGE_TAG|TTS_IMAGE_TAG)=' .env > "$ENV_TMP" || true
   fi
 
-  local line seen_database=0 seen_deepseek=0 seen_storage=0 seen_admin=0 seen_news=0
+  local line seen_database=0 seen_deepseek=0 seen_deepseek_base_url=0 seen_storage=0 seen_admin=0 seen_news=0
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
       DATABASE_URL=*) seen_database=$((seen_database + 1)); printf '%s\n' "$line" >> "$ENV_TMP" ;;
       DEEPSEEK_API_KEY=*) seen_deepseek=$((seen_deepseek + 1)); printf '%s\n' "$line" >> "$ENV_TMP" ;;
+      DEEPSEEK_BASE_URL=*) seen_deepseek_base_url=$((seen_deepseek_base_url + 1)); printf '%s\n' "$line" >> "$ENV_TMP" ;;
       STORAGE_API_KEY=*) seen_storage=$((seen_storage + 1)); printf '%s\n' "$line" >> "$ENV_TMP" ;;
       ADMIN_PASSWORD=*) seen_admin=$((seen_admin + 1)); printf '%s\n' "$line" >> "$ENV_TMP" ;;
       NEWS_REFRESH_TOKEN=*) seen_news=$((seen_news + 1)); printf '%s\n' "$line" >> "$ENV_TMP" ;;
@@ -163,7 +164,7 @@ write_env() {
     esac
   done < "$SECRETS_FILE"
 
-  if [ "$seen_database" -ne 1 ] || [ "$seen_deepseek" -ne 1 ] || [ "$seen_storage" -ne 1 ] ||
+  if [ "$seen_database" -ne 1 ] || [ "$seen_deepseek" -ne 1 ] || [ "$seen_deepseek_base_url" -ne 1 ] || [ "$seen_storage" -ne 1 ] ||
     [ "$seen_admin" -ne 1 ] || [ "$seen_news" -ne 1 ]; then
     rm -f "$ENV_TMP"
     ENV_TMP=""

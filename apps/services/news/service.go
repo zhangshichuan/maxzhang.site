@@ -30,7 +30,7 @@ const (
 	defaultTranslateTimeout = 30 * time.Second
 	defaultDigestTimeout    = 300 * time.Second
 	defaultDeepSeekBaseURL  = "https://api.deepseek.com"
-	defaultDeepSeekModel    = "deepseek-v4-flash"
+	defaultDeepSeekModel    = "deepseek-v4.1-flash-eco-1214"
 )
 
 // Config 控制资讯服务的抓取、存储与 HTTP 行为。

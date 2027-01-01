@@ -48,7 +48,7 @@ func mockTranslator(t *testing.T, failStatus int, calls *int32) *httptest.Server
 			_, _ = w.Write([]byte(`{"error":{"message":"upstream down"}}`))
 			return
 		}
-		if req.Model != "deepseek-v4-flash" || req.Stream || req.ResponseFormat["type"] != "json_object" {
+		if req.Model != "deepseek-v4.1-flash-eco-1214" || req.Stream || req.ResponseFormat["type"] != "json_object" {
 			http.Error(w, "unexpected request", http.StatusBadRequest)
 			return
 		}
@@ -114,7 +114,7 @@ func TestTranslateItemsWithMockDeepSeek(t *testing.T) {
 	svc := newService(Config{
 		DeepSeekAPIKey:   "test-key",
 		DeepSeekBaseURL:  server.URL,
-		DeepSeekModel:    "deepseek-v4-flash",
+		DeepSeekModel:    "deepseek-v4.1-flash-eco-1214",
 		TranslateTimeout: 2 * time.Second,
 		MaxItems:         120,
 	})
@@ -157,7 +157,7 @@ func TestRefreshTranslatesPersistsAndSkipsDone(t *testing.T) {
 	cfg := testConfig(t, feeds.URL, "")
 	cfg.DeepSeekAPIKey = "test-key"
 	cfg.DeepSeekBaseURL = translator.URL
-	cfg.DeepSeekModel = "deepseek-v4-flash"
+	cfg.DeepSeekModel = "deepseek-v4.1-flash-eco-1214"
 	cfg.TranslateTimeout = 2 * time.Second
 	svc := newService(cfg)
 	svc.now = func() time.Time { return fixedNow }
@@ -256,7 +256,7 @@ func TestTranslatePendingMigratesExistingAndRetriesWithBackoff(t *testing.T) {
 		DataFile:         filepath.Join(t.TempDir(), "news.json"),
 		DeepSeekAPIKey:   "test-key",
 		DeepSeekBaseURL:  translator.URL,
-		DeepSeekModel:    "deepseek-v4-flash",
+		DeepSeekModel:    "deepseek-v4.1-flash-eco-1214",
 		TranslateTimeout: 2 * time.Second,
 		MaxItems:         10,
 	}
