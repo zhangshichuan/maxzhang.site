@@ -6,7 +6,7 @@ import readingTime from 'reading-time'
 import { getCommentCounts } from '@/src/features/engagement/queries'
 import { getViewCounts } from '@/src/features/engagement/queries'
 import type { Post, PostSummary, PostSummaryWithViews } from '@/src/features/posts/model'
-import { routing } from '@/i18n/routing'
+import { isLocale, routing } from '@/i18n/routing'
 
 /**
  * 文章查询模块
@@ -15,6 +15,66 @@ import { routing } from '@/i18n/routing'
  * 解析 frontmatter，并合并阅读量与评论数等互动指标。
  */
 const postsDirectory = path.join(process.cwd(), 'articles')
+const postsRoot = path.resolve(postsDirectory)
+const SAFE_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+const POST_EXTENSIONS = ['.mdx', '.md'] as const
+
+function assertValidLocale(locale: string): void {
+  if (typeof locale !== 'string' || !isLocale(locale)) {
+    throw new Error(`Invalid locale: ${String(locale)}`)
+  }
+}
+
+/**
+ * 解码并校验调用方传入的 slug，拒绝解码失败及任何非法字符/路径片段。
+ */
+function parseSafeSlug(slug: string, locale: string): string {
+  if (typeof slug !== 'string') {
+    throw new Error(`Post not found: ${String(slug)} in locale: ${locale}`)
+  }
+
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(slug)
+  } catch {
+    throw new Error(`Post not found: ${slug} in locale: ${locale}`)
+  }
+
+  const realSlug = decoded.replace(/\.mdx?$/, '')
+  if (!SAFE_SLUG_PATTERN.test(realSlug)) {
+    throw new Error(`Post not found: ${decoded} in locale: ${locale}`)
+  }
+
+  return realSlug
+}
+
+/**
+ * 解析候选文章路径；必须位于允许的根目录内且以 .md/.mdx 结尾，否则视为不存在。
+ */
+function resolvePostPath(root: string, realSlug: string, extension: string): string | null {
+  const resolvedRoot = path.resolve(root)
+  const resolved = path.resolve(resolvedRoot, `${realSlug}${extension}`)
+  if (!resolved.startsWith(resolvedRoot + path.sep)) return null
+  if (!resolved.endsWith(extension)) return null
+  return resolved
+}
+
+/**
+ * 先查语言目录，再回退根目录；两种扩展名按 .mdx → .md 顺序尝试。
+ */
+function findPostFile(realSlug: string, locale: string): string {
+  const roots = [path.resolve(postsDirectory, locale), postsRoot]
+
+  for (const root of roots) {
+    for (const extension of POST_EXTENSIONS) {
+      const candidate = resolvePostPath(root, realSlug, extension)
+      if (!candidate) continue
+      if (fs.existsSync(candidate)) return candidate
+    }
+  }
+
+  throw new Error(`Post not found: ${realSlug} in locale: ${locale}`)
+}
 
 /**
  * 将文章摘要与互动指标合并，并按发布日期倒序输出。
@@ -44,6 +104,7 @@ function normalizeDate(value: unknown): string | undefined {
  * 如果对应语言目录不存在，则回退到文章根目录，兼容旧的非多语言结构。
  */
 export function getPostSlugs(locale: string = routing.defaultLocale) {
+  assertValidLocale(locale)
   const localeDir = path.join(postsDirectory, locale)
 
   if (!fs.existsSync(localeDir)) {
@@ -67,25 +128,9 @@ export function getPostBySlug(
   locale: string = routing.defaultLocale,
   includeContent: boolean = true,
 ): Post | PostSummary {
-  const realSlug = decodeURIComponent(slug).replace(/\.mdx?$/, '')
-
-  // 先查找当前语言目录中的文章文件。
-  let fullPath = path.join(postsDirectory, locale, `${realSlug}.mdx`)
-  if (!fs.existsSync(fullPath)) {
-    fullPath = path.join(postsDirectory, locale, `${realSlug}.md`)
-  }
-
-  // 语言目录下不存在时，回退到根目录，兼容未迁移的旧文章。
-  if (!fs.existsSync(fullPath)) {
-    fullPath = path.join(postsDirectory, `${realSlug}.mdx`)
-    if (!fs.existsSync(fullPath)) {
-      fullPath = path.join(postsDirectory, `${realSlug}.md`)
-    }
-  }
-
-  if (!fs.existsSync(fullPath)) {
-    throw new Error(`Post not found: ${realSlug} in locale: ${locale}`)
-  }
+  assertValidLocale(locale)
+  const realSlug = parseSafeSlug(slug, locale)
+  const fullPath = findPostFile(realSlug, locale)
 
   const fileContents = fs.readFileSync(fullPath, 'utf8')
   const { data, content } = matter(fileContents)

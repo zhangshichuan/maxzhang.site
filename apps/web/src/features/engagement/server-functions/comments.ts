@@ -5,13 +5,19 @@ import {
   getComments as getCommentsQuery,
   getRemainingComments as getRemainingCommentsQuery,
 } from '@/src/features/engagement/queries/comments.server'
-import { engagementRules, type QuoteAnchorInput } from '@/src/features/engagement/services/comment-validation'
+import { engagementRules } from '@/src/features/engagement/services/comment-validation'
 import { getAiReplyStatusForComment } from '@/src/features/engagement/services/ai-reply.server'
 import { addComment as addCommentService } from '@/src/features/engagement/services/comments.server'
 import type { AddCommentResult } from '@/src/features/engagement/services/comments.server'
 import { scheduleModerationProcessing } from '@/src/features/engagement/services/moderation.server'
 import { consumeRateLimit } from '@/src/server/rate-limit.server'
 import { getClientIp } from '@/src/server/request-ip.server'
+import {
+  parseAddCommentInput,
+  parseAiReplyStatusInput,
+  parseCommentSlugInput,
+  parseRemainingCommentsInput,
+} from '@/src/server/validation.server'
 
 /**
  * 评论相关 Server Actions
@@ -22,11 +28,11 @@ import { getClientIp } from '@/src/server/request-ip.server'
  */
 
 export const getCommentCount = createServerFn({ method: 'GET' })
-  .validator((data: { slug: string }) => data)
+  .validator(parseCommentSlugInput)
   .handler(async ({ data }) => getCommentCountQuery(data.slug))
 
 export const getComments = createServerFn({ method: 'GET' })
-  .validator((data: { slug: string }) => data)
+  .validator(parseCommentSlugInput)
   .handler(async ({ data }): Promise<CommentWithReplies[]> => {
     const comments = await getCommentsQuery(data.slug)
     // 打开评论区时顺手唤醒审核队列，进程重启后遗留的任务也能继续处理。
@@ -38,7 +44,7 @@ export const getComments = createServerFn({ method: 'GET' })
  * 返回当前用户针对某篇文章剩余的评论配额。
  */
 export const getRemainingComments = createServerFn({ method: 'GET' })
-  .validator((data: { slug: string; fingerprint: string }) => data)
+  .validator(parseRemainingCommentsInput)
   .handler(async ({ data }) =>
     getRemainingCommentsQuery(data.slug, data.fingerprint, engagementRules.maxCommentsPerDay),
   )
@@ -47,31 +53,14 @@ export const getRemainingComments = createServerFn({ method: 'GET' })
  * 查询某条评论的 AI 回复状态（仅返回状态，不包含回复正文）。
  */
 export const getAiReplyStatus = createServerFn({ method: 'GET' })
-  .validator((data: { commentId: number }) => {
-    const commentId =
-      data && typeof data.commentId === 'number' && Number.isInteger(data.commentId) && data.commentId > 0
-        ? data.commentId
-        : 0
-    return { commentId }
-  })
+  .validator(parseAiReplyStatusInput)
   .handler(async ({ data }) => getAiReplyStatusForComment(data.commentId))
 
 /**
  * 新增评论或回复。
  */
 export const addComment = createServerFn({ method: 'POST' })
-  .validator(
-    (
-      data: {
-        slug: string
-        content: string
-        fingerprint: string
-        parentId?: number
-        quote?: string
-        locale?: string
-      } & QuoteAnchorInput,
-    ) => data,
-  )
+  .validator(parseAddCommentInput)
   .handler(async ({ data }): Promise<AddCommentResult> => {
     const ip = getClientIp()
     if (!consumeRateLimit('addComment', ip)) {
