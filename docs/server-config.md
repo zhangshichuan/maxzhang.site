@@ -39,9 +39,9 @@ Fallback: `workflow_dispatch`, a missing or all-zero `github.event.before`, or a
 
 ## Deploy flow
 
-1. The `verify` job runs change detection, `node --test scripts/ci-changes.test.mjs scripts/deploy-release.test.mjs scripts/cache-maintenance.test.mjs`, `bash -n` on `deploy/server/apply-server-config.sh`, `deploy/server/deploy-release.sh`, and `deploy/server/cache-maintenance.sh`, JSON validation of `deploy/docker/daemon.json`, and the pnpm install, lint, test, and build steps. The `go` matrix runs in parallel.
+1. The `verify` job runs change detection, `node --test scripts/ci-changes.test.mjs scripts/deploy-release.test.mjs scripts/cache-maintenance.test.mjs scripts/issue-workflow.test.mjs scripts/deploy-workflow.test.mjs`, `bash -n` on `deploy/server/apply-server-config.sh`, `deploy/server/deploy-release.sh`, and `deploy/server/cache-maintenance.sh`, JSON validation of `deploy/docker/daemon.json`, and the pnpm install, lint, test, and build steps. The `go` matrix runs in parallel.
 2. `build-images` runs only when the plan lists images; it builds and pushes only those multi-arch images to GHCR.
-3. The `deploy` job runs only when `should_deploy` is true (images, Compose, host config, or deploy server scripts changed), `verify` and `go` succeeded, and `build-images` succeeded or was skipped. Config-only changes therefore deploy even when `build-images` is skipped. Pull requests and docs-only changes skip deploy.
+3. The `deploy` job runs only when `should_deploy` is true (images, Compose, host config, or deploy server scripts changed), `verify` and `go` succeeded, and `build-images` succeeded or was skipped. Config-only changes therefore deploy even when `build-images` is skipped. Pull requests and docs-only changes skip deploy. The job targets the `production` environment, so GitHub holds it for required-reviewer approval once that protection is configured (see Deploy approval and Action pinning).
 4. The job SCPs `docker-compose.yml` and the `deploy/` directory to `$DEPLOY_PATH`, writes the managed secrets into a mode-600 temporary file, and runs `deploy/server/deploy-release.sh`.
 5. `deploy-release.sh`:
    - Runs `sudo -n bash deploy/server/apply-server-config.sh` only when host configuration changed. The script copies existing files to `/var/backups/maxzhang/<UTC timestamp>-config/`, installs the managed files, enables the daily cache-maintenance timer, and rolls back Nginx, sshd, or the timer automatically when validation, reload, or enable fails. A failed apply aborts the deployment with the old containers still serving.
@@ -54,6 +54,20 @@ Fallback: `workflow_dispatch`, a missing or all-zero `github.event.before`, or a
 6. IndexNow is notified for changed URLs.
 
 Images are built only in CI, so the host never needs build cache; pruning before pulling keeps the 59 GB system disk healthy.
+
+## Deploy approval and Action pinning
+
+The `deploy` job declares `environment: production`, so a production deployment waits for approval from the required reviewers configured on that GitHub Environment. **The approval gate stays inactive until the repository owner adds a reviewer in GitHub settings**: the reviewer list is repository configuration and is not managed by workflow code or the GitHub API, and GitHub auto-creates the `production` environment unprotected the first time a workflow run references it, so deploys proceed without waiting for approval until the environment is protected.
+
+To activate the approval gate:
+
+1. Open the repository on GitHub and go to **Settings → Environments → `production`** (GitHub creates the environment automatically, unprotected, once the workflow first references it; edit that environment if it already exists).
+2. Under **Deployment protection rules**, enable **Required reviewers** and add at least one reviewer or team.
+3. Save the protection rules.
+
+No workflow change is needed afterwards: every run of the `deploy` job pauses for approval before it starts. If the environment has no required reviewers, the job runs without waiting.
+
+Every Action in `.github/workflows/deploy.yml` is pinned to a full 40-character lowercase commit SHA, with the release tag kept as a trailing YAML comment (`uses: owner/repo@<sha> # vX.Y.Z`). To bump an action, resolve the new tag to its commit SHA (`gh api repos/<owner>/<repo>/git/ref/tags/<tag>`; when `object.type` is `tag`, dereference the annotated tag through `gh api repos/<owner>/<repo>/git/tags/<object.sha>` and use its `object.sha`), update the `uses:` line, and keep the tag in the comment. Floating tags and branches are not allowed. `scripts/deploy-workflow.test.mjs` runs in the `verify` job and fails when a `uses:` line is not pinned to a 40-character commit SHA with a tag comment, when the `deploy` job does not declare `environment: production`, when another job declares an environment, or when the test is dropped from the `verify` command.
 
 ## Cache and retention
 
