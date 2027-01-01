@@ -52,4 +52,17 @@ describe('指纹登记服务', () => {
       },
     })
   })
+
+  it('会在指纹非法时直接返回且不访问数据库', async () => {
+    const invalidFingerprints = ['bad fp', 'a'.repeat(129)]
+
+    for (const fingerprint of invalidFingerprints) {
+      vi.clearAllMocks()
+
+      await expect(registerFingerprint(fingerprint, 'zh')).resolves.toBeUndefined()
+
+      expect(findFirstMock).not.toHaveBeenCalled()
+      expect(createMock).not.toHaveBeenCalled()
+    }
+  })
 })

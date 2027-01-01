@@ -1,3 +1,4 @@
+import { isValidFingerprint } from '@/src/features/engagement/services/comment-validation'
 import { prisma } from '@/src/server/db'
 
 /**
@@ -7,7 +8,7 @@ import { prisma } from '@/src/server/db'
  * 同一指纹只登记一次，不影响文章阅读数。
  */
 export async function registerFingerprint(fingerprint: string, locale: string) {
-  if (!fingerprint) return
+  if (!isValidFingerprint(fingerprint)) return
 
   const existingLog = await prisma.viewLog.findFirst({
     where: { fingerprint },

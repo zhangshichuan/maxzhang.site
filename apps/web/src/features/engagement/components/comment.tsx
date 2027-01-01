@@ -305,7 +305,7 @@ export function Comment({ slug, locale }: CommentProps) {
           }
           setTimeout(() => setSuccess(false), 3000)
         } else {
-          setError(result.error || t('error'))
+          setError(result.error === 'RATE_LIMITED' ? t('rateLimited') : result.error || t('error'))
         }
       } catch (err) {
         console.error('Failed to post comment:', err)
@@ -353,7 +353,7 @@ export function Comment({ slug, locale }: CommentProps) {
           }
           setTimeout(() => setReplySuccess(false), 3000)
         } else {
-          setReplyError(result.error || t('error'))
+          setReplyError(result.error === 'RATE_LIMITED' ? t('rateLimited') : result.error || t('error'))
         }
       } catch {
         setReplyError(t('error'))

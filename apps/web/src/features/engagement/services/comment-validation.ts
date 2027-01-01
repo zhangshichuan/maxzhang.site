@@ -7,6 +7,19 @@ const MAX_COMMENT_LENGTH = 1000
 const MAX_COMMENTS_PER_DAY = 30
 const MAX_COMMENTS_PER_FINGERPRINT_PER_DAY = 50
 const MAX_QUOTE_CONTEXT_LENGTH = 64
+export const MAX_FINGERPRINT_LENGTH = 128
+
+// 与 MAX_FINGERPRINT_LENGTH 保持一致
+const FINGERPRINT_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
+
+/**
+ * 校验客户端传来的匿名指纹
+ *
+ * 只接受 1-128 位 [A-Za-z0-9_-] 字符；thumbmark 真实输出为 32 位十六进制。
+ */
+export function isValidFingerprint(value: unknown): value is string {
+  return typeof value === 'string' && FINGERPRINT_PATTERN.test(value)
+}
 
 export interface QuoteAnchorInput {
   quoteStart?: unknown
@@ -70,7 +83,7 @@ export function validateCommentInput(
       ok: false
       error: string
     } {
-  if (!fingerprint) {
+  if (!isValidFingerprint(fingerprint)) {
     return { ok: false, error: 'Invalid fingerprint' }
   }
 

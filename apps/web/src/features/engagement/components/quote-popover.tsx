@@ -304,7 +304,7 @@ export function QuotePopover({
         if (!result.success) {
           setContent(submitted)
           setPendingReply(null)
-          setError(result.error || t('error'))
+          setError(result.error === 'RATE_LIMITED' ? t('rateLimited') : result.error || t('error'))
           return
         }
 

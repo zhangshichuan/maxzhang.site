@@ -85,4 +85,17 @@ describe('阅读数服务', () => {
     })
     expect(transactionMock).toHaveBeenCalledWith(['upsert-op', 'create-log-op'])
   })
+
+  it('会在指纹非法时返回 null 且不访问数据库', async () => {
+    const invalidFingerprints = ['bad fp', 'a'.repeat(129), '<script>']
+
+    for (const fingerprint of invalidFingerprints) {
+      vi.clearAllMocks()
+
+      await expect(incrementView('post-1', 'en', fingerprint)).resolves.toBeNull()
+
+      expect(findFirstMock).not.toHaveBeenCalled()
+      expect(transactionMock).not.toHaveBeenCalled()
+    }
+  })
 })

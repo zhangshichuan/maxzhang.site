@@ -10,6 +10,8 @@ import { getAiReplyStatusForComment } from '@/src/features/engagement/services/a
 import { addComment as addCommentService } from '@/src/features/engagement/services/comments.server'
 import type { AddCommentResult } from '@/src/features/engagement/services/comments.server'
 import { scheduleModerationProcessing } from '@/src/features/engagement/services/moderation.server'
+import { consumeRateLimit } from '@/src/server/rate-limit.server'
+import { getClientIp } from '@/src/server/request-ip.server'
 
 /**
  * 评论相关 Server Actions
@@ -70,8 +72,13 @@ export const addComment = createServerFn({ method: 'POST' })
       } & QuoteAnchorInput,
     ) => data,
   )
-  .handler(async ({ data }): Promise<AddCommentResult> =>
-    addCommentService(
+  .handler(async ({ data }): Promise<AddCommentResult> => {
+    const ip = getClientIp()
+    if (!consumeRateLimit('addComment', ip)) {
+      return { success: false, error: 'RATE_LIMITED' }
+    }
+
+    return addCommentService(
       data.slug,
       data.content,
       data.fingerprint,
@@ -84,5 +91,5 @@ export const addComment = createServerFn({ method: 'POST' })
         quoteSuffix: data.quoteSuffix,
       },
       data.locale,
-    ),
-  )
+    )
+  })

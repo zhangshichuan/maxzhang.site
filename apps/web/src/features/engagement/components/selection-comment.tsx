@@ -197,7 +197,7 @@ export function SelectionComment({
           setSelected(null)
           window.getSelection()?.removeAllRanges()
         } else {
-          setError(result.error || t('error'))
+          setError(result.error === 'RATE_LIMITED' ? t('rateLimited') : result.error || t('error'))
         }
       } catch (err) {
         console.error('Failed to post selection comment:', err)

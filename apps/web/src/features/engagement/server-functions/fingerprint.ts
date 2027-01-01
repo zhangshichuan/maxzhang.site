@@ -1,5 +1,7 @@
 import { createServerFn } from '@tanstack/react-start'
 import { registerFingerprint as registerFingerprintService } from '@/src/features/engagement/services/fingerprint.server'
+import { consumeRateLimit } from '@/src/server/rate-limit.server'
+import { getClientIp } from '@/src/server/request-ip.server'
 
 /**
  * 首页指纹登记（TanStack Server Function）
@@ -8,4 +10,8 @@ import { registerFingerprint as registerFingerprintService } from '@/src/feature
  */
 export const registerFingerprint = createServerFn({ method: 'POST' })
   .validator((data: { fingerprint: string; locale: string }) => data)
-  .handler(async ({ data }) => registerFingerprintService(data.fingerprint, data.locale))
+  .handler(async ({ data }) => {
+    if (!consumeRateLimit('registerFingerprint', getClientIp())) return
+
+    return registerFingerprintService(data.fingerprint, data.locale)
+  })
