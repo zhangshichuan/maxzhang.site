@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 const {
   commentFindUniqueMock,
   commentFindManyMock,
+  commentUpdateManyMock,
   commentDeleteManyMock,
   moderationFindManyMock,
   moderationUpdateManyMock,
@@ -13,6 +14,7 @@ const {
 } = vi.hoisted(() => ({
   commentFindUniqueMock: vi.fn(),
   commentFindManyMock: vi.fn(),
+  commentUpdateManyMock: vi.fn(),
   commentDeleteManyMock: vi.fn(),
   moderationFindManyMock: vi.fn(),
   moderationUpdateManyMock: vi.fn(),
@@ -27,6 +29,7 @@ vi.mock('@/src/server/db', () => {
     comment: {
       findUnique: commentFindUniqueMock,
       findMany: commentFindManyMock,
+      updateMany: commentUpdateManyMock,
       deleteMany: commentDeleteManyMock,
     },
     commentModeration: {
@@ -80,6 +83,7 @@ describe('评论异步审核', () => {
       return { count: 0 }
     })
     moderationDeleteManyMock.mockResolvedValue({ count: 0 })
+    commentUpdateManyMock.mockResolvedValue({ count: 1 })
     commentDeleteManyMock.mockResolvedValue({ count: 1 })
     aiReplyDeleteManyMock.mockResolvedValue({ count: 0 })
     commentFindManyMock.mockResolvedValue([])
@@ -88,6 +92,7 @@ describe('评论异步审核', () => {
         comment: {
           findUnique: commentFindUniqueMock,
           findMany: commentFindManyMock,
+          updateMany: commentUpdateManyMock,
           deleteMany: commentDeleteManyMock,
         },
         commentModeration: {
@@ -161,6 +166,11 @@ describe('评论异步审核', () => {
       where: { id: 1, status: 'pending' },
       data: { status: 'processing', attempts: { increment: 1 } },
     })
+    expect(transactionMock).toHaveBeenCalledTimes(1)
+    expect(commentUpdateManyMock).toHaveBeenCalledWith({
+      where: { id: 10 },
+      data: { moderationStatus: 'approved' },
+    })
     expect(moderationUpdateManyMock).toHaveBeenCalledWith({
       where: { id: 1, status: 'processing' },
       data: { status: 'done' },
@@ -229,17 +239,45 @@ describe('评论异步审核', () => {
       where: { id: 1, status: 'processing' },
       data: { status: 'failed' },
     })
+    expect(commentUpdateManyMock).not.toHaveBeenCalled()
     expect(commentDeleteManyMock).not.toHaveBeenCalled()
   })
 
-  it('AI 回复不调用审核模型，直接标记完成', async () => {
+  it('终态失败命中规则兜底时硬删除子树', async () => {
+    // 与 moderation-rules.ts 中反转存储的词项保持一致，测试里不出现敏感词明文。
+    const blockedContent = Array.from('府政翻推').reverse().join('')
+    moderationFindManyMock.mockResolvedValue([job({ attempts: moderationRules.maxAttempts - 1 })])
+    commentFindUniqueMock.mockResolvedValue({ id: 10, content: blockedContent, quote: null, isAi: false })
+    stubFetchOutcome({ error: 'UPSTREAM_ERROR' }, 502)
+
+    const result = await processModerationQueueOnce()
+
+    expect(result).toEqual({ processed: 1, allowed: 0, blocked: 1, failed: 0, skipped: false })
+    expect(transactionMock).toHaveBeenCalledTimes(1)
+    expect(aiReplyDeleteManyMock).toHaveBeenCalledWith({ where: { triggerCommentId: { in: [10] } } })
+    expect(moderationDeleteManyMock).toHaveBeenCalledWith({ where: { commentId: { in: [10] } } })
+    expect(commentDeleteManyMock).toHaveBeenCalledWith({ where: { id: 10 } })
+    expect(commentUpdateManyMock).not.toHaveBeenCalled()
+    expect(moderationUpdateManyMock).not.toHaveBeenCalledWith({
+      where: { id: 1, status: 'processing' },
+      data: { status: 'failed' },
+    })
+  })
+
+  it('AI 回复同样调用审核服务，审核通过后置为 approved 并标记 done', async () => {
     moderationFindManyMock.mockResolvedValue([job()])
     commentFindUniqueMock.mockResolvedValue({ id: 10, content: 'AI reply', quote: null, isAi: true })
+    stubFetchOutcome({ verdict: 'allow' })
 
     const result = await processModerationQueueOnce()
 
     expect(result).toEqual({ processed: 1, allowed: 1, blocked: 0, failed: 0, skipped: false })
-    expect(fetchMock).not.toHaveBeenCalled()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(transactionMock).toHaveBeenCalledTimes(1)
+    expect(commentUpdateManyMock).toHaveBeenCalledWith({
+      where: { id: 10 },
+      data: { moderationStatus: 'approved' },
+    })
     expect(moderationUpdateManyMock).toHaveBeenCalledWith({
       where: { id: 1, status: 'processing' },
       data: { status: 'done' },
@@ -257,7 +295,7 @@ describe('评论异步审核', () => {
     expect(moderationDeleteManyMock).toHaveBeenCalledWith({ where: { id: 1 } })
   })
 
-  it('清理超过七天的 done 记录', async () => {
+  it('清理超过七天的 done 记录不影响评论可见性', async () => {
     moderationFindManyMock.mockResolvedValue([])
     moderationTestUtils.resetDoneCleanupForTest()
 
@@ -267,5 +305,7 @@ describe('评论异步审核', () => {
     const call = moderationDeleteManyMock.mock.calls[0][0]
     expect(call.where.status).toBe('done')
     expect(call.where.updatedAt.lt).toBeInstanceOf(Date)
+    expect(commentUpdateManyMock).not.toHaveBeenCalled()
+    expect(commentDeleteManyMock).not.toHaveBeenCalled()
   })
 })

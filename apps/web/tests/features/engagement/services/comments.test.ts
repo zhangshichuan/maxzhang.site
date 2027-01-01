@@ -57,6 +57,7 @@ function createdComment(overrides: Record<string, unknown> = {}) {
     quotePrefix: null,
     quoteSuffix: null,
     isAi: false,
+    moderationStatus: 'pending',
     createdAt,
     parentId: null,
     ...overrides,
@@ -109,7 +110,25 @@ describe('评论服务', () => {
     })
 
     expect(findFirstMock).toHaveBeenCalledWith({
-      where: { id: 42, slug: 'post-1' },
+      where: { id: 42, slug: 'post-1', moderationStatus: 'approved' },
+    })
+    expect(transactionMock).not.toHaveBeenCalled()
+  })
+
+  it('只会把已审核通过的评论当作可回复的父评论', async () => {
+    const pendingParent = createdComment({ id: 42, moderationStatus: 'pending' })
+    // 模拟数据库按 where 过滤：查询带 moderationStatus: 'approved'，待审核父评论不会命中。
+    findFirstMock.mockImplementation(async ({ where }: { where: { moderationStatus?: string } }) =>
+      where.moderationStatus === pendingParent.moderationStatus ? pendingParent : null,
+    )
+
+    await expect(addComment('post-1', 'reply', 'fp-1', 42)).resolves.toEqual({
+      success: false,
+      error: 'Parent comment not found',
+    })
+
+    expect(findFirstMock).toHaveBeenCalledWith({
+      where: { id: 42, slug: 'post-1', moderationStatus: 'approved' },
     })
     expect(transactionMock).not.toHaveBeenCalled()
   })
@@ -166,6 +185,7 @@ describe('评论服务', () => {
         quotePrefix: null,
         quoteSuffix: null,
         parentId: null,
+        moderationStatus: 'pending',
         moderation: {
           create: { slug: 'post-1', fingerprint: 'fp-1' },
         },
@@ -210,6 +230,7 @@ describe('评论服务', () => {
         quotePrefix: null,
         quoteSuffix: null,
         parentId: null,
+        moderationStatus: 'pending',
         moderation: {
           create: { slug: 'post-1', fingerprint: 'fp-1' },
         },
@@ -219,8 +240,8 @@ describe('评论服务', () => {
   })
 
   it('会在引用讨论里回复读者和回复 AI 时都继续触发 AI', async () => {
-    const humanParent = createdComment({ id: 2 })
-    const aiParent = createdComment({ id: 3, isAi: true })
+    const humanParent = createdComment({ id: 2, moderationStatus: 'approved' })
+    const aiParent = createdComment({ id: 3, isAi: true, moderationStatus: 'approved' })
     const reply = createdComment({ id: 9, parentId: 2 })
     commentCreateMock.mockReturnValue('comment-create-op')
     commentLogCreateMock.mockReturnValue('comment-log-op')
@@ -238,7 +259,7 @@ describe('评论服务', () => {
   })
 
   it('会在品味档案命名空间里回复读者时不触发 AI', async () => {
-    const humanParent = createdComment({ id: 2, slug: 'taste:bu-wo-pei' })
+    const humanParent = createdComment({ id: 2, slug: 'taste:bu-wo-pei', moderationStatus: 'approved' })
     const reply = createdComment({ id: 11, slug: 'taste:bu-wo-pei', parentId: 2 })
     commentCreateMock.mockReturnValue('comment-create-op')
     commentLogCreateMock.mockReturnValue('comment-log-op')
@@ -289,6 +310,7 @@ describe('评论服务', () => {
         quotePrefix: null,
         quoteSuffix: null,
         parentId: null,
+        moderationStatus: 'pending',
         moderation: {
           create: { slug: 'taste:homeland', fingerprint: 'fp-1' },
         },

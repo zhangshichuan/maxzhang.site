@@ -12,6 +12,7 @@
  */
 
 import { MAX_AI_REPLY_LENGTH, type Comment } from '@/src/features/engagement/model'
+import { COMMENT_MODERATION_STATUS } from '@/src/features/engagement/model/comment'
 import { escapeHtml, unescapeHtml } from '@/src/shared/utils'
 import { prisma } from '@/src/server/db'
 
@@ -202,7 +203,10 @@ async function loadThreadPath(trigger: Comment): Promise<Comment[]> {
 
   while (cursor.parentId !== null && path.length < 30) {
     if (seen.has(cursor.parentId)) break
-    const parent = await prisma.comment.findUnique({ where: { id: cursor.parentId } })
+    // 只沿审核通过的祖先向上取，未审核的评论不能进入 AI 上下文。
+    const parent = await prisma.comment.findFirst({
+      where: { id: cursor.parentId, moderationStatus: COMMENT_MODERATION_STATUS.approved },
+    })
     if (!parent) break
     seen.add(parent.id)
     path.unshift(parent)
@@ -230,7 +234,8 @@ async function loadThreadContext(root: Comment, path: Comment[], trigger: Commen
     for (const id of next) expanded.add(id)
 
     const children = await prisma.comment.findMany({
-      where: { parentId: { in: next } },
+      // 未审核通过的评论不能进入 AI 上下文。
+      where: { parentId: { in: next }, moderationStatus: COMMENT_MODERATION_STATUS.approved },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: MAX_CONTEXT_COMMENTS,
     })
@@ -469,6 +474,12 @@ async function completeAiReply(
         content: escapeHtml(content),
         isAi: true,
         parentId: triggerCommentId,
+        // AI 回复和读者评论一样先审后发，审核通过前对读者隐藏。
+        moderationStatus: COMMENT_MODERATION_STATUS.pending,
+        // 同一事务写入审核队列，由审核 worker 统一处理。
+        moderation: {
+          create: { slug, fingerprint: AI_FINGERPRINT },
+        },
       },
     })
   })
@@ -546,4 +557,7 @@ export const aiReplyTestUtils = {
   reserveAiReply,
   releaseAiReply,
   localDateKey,
+  completeAiReply,
+  loadThreadPath,
+  loadThreadContext,
 }

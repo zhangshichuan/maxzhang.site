@@ -13,6 +13,16 @@ export function commentAllowsAiReplies(slug: string): boolean {
   return !HUMAN_ONLY_COMMENT_PREFIXES.some((prefix) => slug.startsWith(prefix))
 }
 
+/** Moderation lifecycle for a comment; only `approved` is reader-visible. */
+export const COMMENT_MODERATION_STATUS = {
+  pending: 'pending',
+  approved: 'approved',
+  blocked: 'blocked',
+} as const
+export type CommentModerationStatus = (typeof COMMENT_MODERATION_STATUS)[keyof typeof COMMENT_MODERATION_STATUS]
+/** The single status that makes a comment visible to readers and public counts. */
+export const VISIBLE_COMMENT_MODERATION_STATUS: CommentModerationStatus = COMMENT_MODERATION_STATUS.approved
+
 export interface Comment {
   id: number
   slug: string
@@ -24,6 +34,8 @@ export interface Comment {
   quotePrefix: string | null
   quoteSuffix: string | null
   isAi: boolean
+  /** Optional so older callers/tests that build Comment literals keep compiling. */
+  moderationStatus?: string
   createdAt: Date
   parentId: number | null
 }

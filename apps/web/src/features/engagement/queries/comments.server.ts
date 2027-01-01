@@ -1,4 +1,5 @@
 import type { CommentWithReplies } from '@/src/features/engagement/model'
+import { VISIBLE_COMMENT_MODERATION_STATUS } from '@/src/features/engagement/model/comment'
 import { prisma } from '@/src/server/db'
 
 /**
@@ -43,7 +44,7 @@ export function buildCommentTree(flatComments: Array<Omit<CommentWithReplies, 'r
  */
 export async function getCommentCount(slug: string): Promise<number> {
   return prisma.comment.count({
-    where: { slug },
+    where: { slug, moderationStatus: VISIBLE_COMMENT_MODERATION_STATUS },
   })
 }
 
@@ -52,7 +53,7 @@ export async function getCommentCount(slug: string): Promise<number> {
  */
 export async function getComments(slug: string): Promise<CommentWithReplies[]> {
   const flatComments = await prisma.comment.findMany({
-    where: { slug },
+    where: { slug, moderationStatus: VISIBLE_COMMENT_MODERATION_STATUS },
     orderBy: { createdAt: 'asc' },
   })
 
@@ -68,7 +69,7 @@ export async function getCommentCounts(slugs: string[]): Promise<Record<string, 
   const comments = await prisma.comment.groupBy({
     by: ['slug'],
     _count: { id: true },
-    where: { slug: { in: slugs } },
+    where: { slug: { in: slugs }, moderationStatus: VISIBLE_COMMENT_MODERATION_STATUS },
   })
 
   return comments.reduce<Record<string, number>>((accumulator, comment) => {

@@ -1,19 +1,22 @@
 /**
  * 评论异步审核
  *
- * 人类评论入库时在同一个事务里写入 CommentModeration 队列，接口立即返回。
+ * 评论（含 AI 回复）入库时在同一个事务里写入 CommentModeration 队列，接口立即返回。
  * 后台按队列调用 Go 服务的 /api/v1/comment/moderate：
- * - allow：标记 done，保留评论；
+ * - allow：在同一个事务里把评论置为 approved 并标记 job done；
  * - block：在事务里从数据库硬删除整棵评论子树（含 AI 回复与审核记录）；
- * - 上游失败、超时、限流：按退避重新排队，多次失败后标记 failed，
- *   不会在没有明确判定时误删评论。
+ * - 上游失败、超时、限流：按退避重新排队；达到终态失败时评论保持 pending 隐藏，
+ *   由规则兜底决定硬删除子树或标记 failed，绝不自动放行。
  *
+ * 读者可见性只由 Comment.moderationStatus 决定，清理旧的 done 队列记录不影响可见性。
  * 队列记录只保存 commentId、slug、fingerprint 和状态，不保存评论正文。
  * 日志里也不打印评论内容。
  */
 
 import { unescapeHtml } from '@/src/shared/utils'
 import { prisma } from '@/src/server/db'
+import { COMMENT_MODERATION_STATUS } from '../model/comment'
+import { evaluateModerationFallback } from './moderation-rules'
 
 const MODERATION_PENDING = 'pending'
 const MODERATION_PROCESSING = 'processing'
@@ -198,27 +201,65 @@ async function cleanupOldDoneJobs(now: Date): Promise<void> {
   }
 }
 
-async function markJobDone(jobId: number): Promise<void> {
-  await prisma.commentModeration.updateMany({
-    where: { id: jobId, status: MODERATION_PROCESSING },
-    data: { status: MODERATION_DONE },
+async function approveCommentAndMarkJobDone(jobId: number, commentId: number): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    await tx.comment.updateMany({
+      where: { id: commentId },
+      data: { moderationStatus: COMMENT_MODERATION_STATUS.approved },
+    })
+    await tx.commentModeration.updateMany({
+      where: { id: jobId, status: MODERATION_PROCESSING },
+      data: { status: MODERATION_DONE },
+    })
   })
 }
 
-async function retryOrFailJob(
+async function finalizeTerminalFailure(
   jobId: number,
-  attempts: number,
+  commentId: number,
   reason: string,
-  now: Date,
-  retryAfterMs?: number,
-): Promise<'retry' | 'failed'> {
-  if (attempts >= moderationRules.maxAttempts) {
+): Promise<'failed' | 'blocked'> {
+  const comment = await prisma.comment.findUnique({
+    where: { id: commentId },
+    select: { id: true, content: true, quote: true },
+  })
+  if (!comment) {
     await prisma.commentModeration.updateMany({
       where: { id: jobId, status: MODERATION_PROCESSING },
       data: { status: MODERATION_FAILED },
     })
-    console.error('Moderation job failed after max attempts:', jobId, reason)
     return 'failed'
+  }
+
+  const content = unescapeHtml(comment.content).trim()
+  const quote = comment.quote ? unescapeHtml(comment.quote).trim() : ''
+  const verdict = evaluateModerationFallback(content, quote)
+  if (verdict === 'block') {
+    await prisma.$transaction(async (tx) => {
+      await hardDeleteCommentSubtree(commentId, tx)
+    })
+    console.warn('Moderation fallback removed comment subtree:', jobId)
+    return 'blocked'
+  }
+
+  await prisma.commentModeration.updateMany({
+    where: { id: jobId, status: MODERATION_PROCESSING },
+    data: { status: MODERATION_FAILED },
+  })
+  console.error('Moderation job failed after max attempts:', jobId, reason)
+  return 'failed'
+}
+
+async function retryOrFailJob(
+  jobId: number,
+  commentId: number,
+  attempts: number,
+  reason: string,
+  now: Date,
+  retryAfterMs?: number,
+): Promise<'retry' | 'failed' | 'blocked'> {
+  if (attempts >= moderationRules.maxAttempts) {
+    return finalizeTerminalFailure(jobId, commentId, reason)
   }
   const delay = Math.max(delayForAttempt(attempts), retryAfterMs ?? 0)
   await prisma.commentModeration.updateMany({
@@ -240,36 +281,27 @@ async function processSingleJob(
 ): Promise<'allowed' | 'blocked' | 'failed' | 'retry' | 'gone'> {
   const attempts = job.attempts + 1
   if (attempts > moderationRules.maxAttempts) {
-    await prisma.commentModeration.updateMany({
-      where: { id: job.id, status: MODERATION_PROCESSING },
-      data: { status: MODERATION_FAILED },
-    })
-    return 'failed'
+    return finalizeTerminalFailure(job.id, job.commentId, 'MAX_ATTEMPTS_EXCEEDED')
   }
 
   const comment = await prisma.comment.findUnique({
     where: { id: job.commentId },
-    select: { id: true, content: true, quote: true, isAi: true },
+    select: { id: true, content: true, quote: true },
   })
   if (!comment) {
     await prisma.commentModeration.deleteMany({ where: { id: job.id } })
     return 'gone'
   }
-  if (comment.isAi) {
-    await markJobDone(job.id)
-    return 'allowed'
-  }
 
   const content = unescapeHtml(comment.content).trim().slice(0, 1200)
   const quote = comment.quote ? unescapeHtml(comment.quote).trim().slice(0, 600) : ''
   if (!content) {
-    await markJobDone(job.id)
-    return 'allowed'
+    return finalizeTerminalFailure(job.id, job.commentId, 'EMPTY_CONTENT')
   }
 
   const outcome = await callModerationService(content, quote)
   if (outcome.kind === 'allow') {
-    await markJobDone(job.id)
+    await approveCommentAndMarkJobDone(job.id, job.commentId)
     return 'allowed'
   }
   if (outcome.kind === 'block') {
@@ -279,8 +311,7 @@ async function processSingleJob(
     console.warn('Moderation removed comment subtree:', job.id, 'category=' + outcome.category)
     return 'blocked'
   }
-  const retryResult = await retryOrFailJob(job.id, attempts, outcome.reason, now, outcome.retryAfterMs)
-  return retryResult === 'failed' ? 'failed' : 'retry'
+  return retryOrFailJob(job.id, job.commentId, attempts, outcome.reason, now, outcome.retryAfterMs)
 }
 
 let inFlight = false
@@ -328,7 +359,20 @@ export async function processModerationQueueOnce(): Promise<ModerationBatchResul
       } catch (error) {
         console.error('Moderation job processing error:', job.id, error instanceof Error ? error.message : 'UNKNOWN')
         try {
-          await retryOrFailJob(job.id, job.attempts + 1, 'PROCESSING_ERROR', new Date())
+          const retryOutcome = await retryOrFailJob(
+            job.id,
+            job.commentId,
+            job.attempts + 1,
+            'PROCESSING_ERROR',
+            new Date(),
+          )
+          if (retryOutcome === 'blocked') {
+            result.blocked += 1
+            result.processed += 1
+          } else if (retryOutcome === 'failed') {
+            result.failed += 1
+            result.processed += 1
+          }
         } catch (retryError) {
           console.error(
             'Failed to reschedule moderation job:',

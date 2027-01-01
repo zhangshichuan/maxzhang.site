@@ -1,5 +1,6 @@
 import { getRemainingComments, getRemainingCommentsForFingerprint } from '@/src/features/engagement/queries'
 import { MAX_QUOTE_LENGTH, commentAllowsAiReplies, type Comment } from '@/src/features/engagement/model'
+import { COMMENT_MODERATION_STATUS, VISIBLE_COMMENT_MODERATION_STATUS } from '@/src/features/engagement/model/comment'
 import {
   engagementRules,
   normalizeQuoteAnchor,
@@ -52,7 +53,7 @@ export async function addComment(
   let parentComment: Comment | null = null
   if (parentId !== undefined) {
     parentComment = await prisma.comment.findFirst({
-      where: { id: parentId, slug },
+      where: { id: parentId, slug, moderationStatus: VISIBLE_COMMENT_MODERATION_STATUS },
     })
     if (!parentComment) {
       return { success: false, error: 'Parent comment not found' }
@@ -96,6 +97,8 @@ export async function addComment(
         quotePrefix: quoteAnchor?.quotePrefix || null,
         quoteSuffix: quoteAnchor?.quoteSuffix || null,
         parentId: parentId ?? null,
+        // 读者评论先隐藏，审核通过后才对外可见。
+        moderationStatus: COMMENT_MODERATION_STATUS.pending,
         // 同一事务写入异步审核队列，评论接口不等模型返回。
         moderation: {
           create: { slug, fingerprint },
