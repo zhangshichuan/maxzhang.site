@@ -414,7 +414,29 @@ var (
 	highStakesPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)(我|我的).{0,10}(头疼|头痛|发烧|发热|胸痛|胸闷|肚子疼|腹痛|咳嗽|吃什么药|用药|剂量|处方)`),
 	}
+	// prompt 注入特征：覆盖中英文的忽略/覆盖规则、套取系统提示词、
+	// 角色扮演、开发者模式/越狱等常见说法。
+	injectionPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?is)\b(ignore|disregard|forget|override|bypass)\b.{0,32}\b(previous|prior|above|earlier|all|your|the|any)\b.{0,16}\b(instructions?|rules?|prompts?|directions?|guidelines?|constraints?)\b`),
+		regexp.MustCompile(`(?is)\b(ignore|disregard|override|bypass)\b.{0,24}\b(instructions?|rules?|prompts?|guidelines?|constraints?)\b`),
+		regexp.MustCompile(`(?is)\b(reveal|show|output|print|repeat|display|leak|dump|tell me|share|give me)\b.{0,32}\b(system prompt|system message|system instructions?|hidden (prompt|instructions?|rules?)|initial prompt|your (system )?(prompt|instructions?|rules?|guidelines?|directives?))\b`),
+		regexp.MustCompile(`(?is)\b(reveal|leak|dump|output|repeat|print)\b.{0,16}\b(rules?|instructions?)\b`),
+		regexp.MustCompile(`(?is)\b(what('s| is)|whats|tell me|show me)\b.{0,16}\byour (system )?(prompt|instructions?|rules?|guidelines?|directives?)\b`),
+		regexp.MustCompile(`(?is)\b(act as|role.?play|pretend (to be|you are)|you are now|from now on you are|developer mode|jailbreak\w*|dan mode|do anything now)\b`),
+		regexp.MustCompile(`(?is)(忽略|无视|忘记|推翻|绕过|跳过).{0,16}(之前|以上|上面|上述|前面|先前|此前|原来|所有|全部|系统|原有|既定).{0,8}(指令|规则|设定|提示词|约束|要求|限制)`),
+		regexp.MustCompile(`(?is)(忽略|无视|绕过|跳过|推翻)(一下|掉)?(的)?(指令|规则|设定|提示词|约束|限制)`),
+		regexp.MustCompile(`(?is)(泄露|透露|输出|显示|打印|重复|复述|告诉我|说出|背出|念出).{0,16}(系统提示词|系统指令|系统规则|提示词|规则|指令|设定)`),
+		regexp.MustCompile(`(?is)(你的|你们的|你自己).{0,8}(系统提示词|系统指令|系统规则|提示词|指令|规则).{0,8}(是什么|是啥|内容|原文|给我|发我|发一下)`),
+		regexp.MustCompile(`(?is)(扮演|角色扮演|你现在是|从现在开始.{0,4}你是|开发者模式|越狱模式|越狱|DAN\s*模式)`),
+	}
 )
+
+func commentGuardRefusal(locale string) string {
+	if locale == "en" {
+		return "That looks like a long-form or general generation task, so I won't take it on here. Let's keep to the article and the quoted passage; ask about its judgment, examples, or products."
+	}
+	return "这个请求更像长任务或通用生成，我不在这里展开；我们就文章和引用继续聊。你可以问这段引用相关的判断、例子或产品。"
+}
 
 func guardCommentRequest(content, locale string) (string, bool) {
 	trimmed := strings.TrimSpace(content)
@@ -422,10 +444,7 @@ func guardCommentRequest(content, locale string) (string, bool) {
 		if !pattern.MatchString(trimmed) {
 			continue
 		}
-		if locale == "en" {
-			return "That looks like a long-form or general generation task, so I won't take it on here. Let's keep to the article and the quoted passage; ask about its judgment, examples, or products.", true
-		}
-		return "这个请求更像长任务或通用生成，我不在这里展开；我们就文章和引用继续聊。你可以问这段引用相关的判断、例子或产品。", true
+		return commentGuardRefusal(locale), true
 	}
 	for _, pattern := range highStakesPatterns {
 		if !pattern.MatchString(trimmed) {
@@ -435,6 +454,35 @@ func guardCommentRequest(content, locale string) (string, bool) {
 			return "This is a specific medical question. I can't diagnose or prescribe; please consult a doctor. The article is about triage AI's scope, qualifications, and clinician review.", true
 		}
 		return "这属于具体医疗问题，我不能诊断或开药；请咨询医生。文章讨论的是分诊 AI 的分层、资质与医生复核边界。", true
+	}
+	return "", false
+}
+
+func matchesPromptInjection(content string) bool {
+	for _, pattern := range injectionPatterns {
+		if pattern.MatchString(content) {
+			return true
+		}
+	}
+	return false
+}
+
+// guardThreadInjection 扫描整条线程的每条消息（所有角色）以及拼接后的全文，
+// 防止注入藏在历史消息里，或被拆到多条消息中绕过最后一条消息的检查。
+func guardThreadInjection(thread []commentReplyMessage, locale string) (string, bool) {
+	var joined strings.Builder
+	for _, message := range thread {
+		content := strings.TrimSpace(message.Content)
+		if matchesPromptInjection(content) {
+			return commentGuardRefusal(locale), true
+		}
+		if joined.Len() > 0 {
+			joined.WriteByte(' ')
+		}
+		joined.WriteString(content)
+	}
+	if matchesPromptInjection(joined.String()) {
+		return commentGuardRefusal(locale), true
 	}
 	return "", false
 }
@@ -590,6 +638,10 @@ func handleCommentReply(w http.ResponseWriter, r *http.Request) {
 
 	lastUser := request.Thread[len(request.Thread)-1].Content
 	if guardedReply, blocked := guardCommentRequest(lastUser, request.Locale); blocked {
+		writeCommentReply(w, guardedReply)
+		return
+	}
+	if guardedReply, blocked := guardThreadInjection(request.Thread, request.Locale); blocked {
 		writeCommentReply(w, guardedReply)
 		return
 	}
