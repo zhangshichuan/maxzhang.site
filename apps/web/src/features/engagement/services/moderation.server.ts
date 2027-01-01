@@ -16,6 +16,7 @@
 import { unescapeHtml } from '@/src/shared/utils'
 import { prisma } from '@/src/server/db'
 import { COMMENT_MODERATION_STATUS } from '../model/comment'
+import { scheduleAiReplyProcessing } from './ai-reply.server'
 import { evaluateModerationFallback } from './moderation-rules'
 
 const MODERATION_PENDING = 'pending'
@@ -302,6 +303,8 @@ async function processSingleJob(
   const outcome = await callModerationService(content, quote)
   if (outcome.kind === 'allow') {
     await approveCommentAndMarkJobDone(job.id, job.commentId)
+    // 审核通过后尽快唤醒 AI 回复队列，让因触发评论未过审而延后的任务及时运行。
+    scheduleAiReplyProcessing()
     return 'allowed'
   }
   if (outcome.kind === 'block') {

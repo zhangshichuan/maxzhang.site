@@ -7,7 +7,7 @@ const {
   commentCreateMock,
   commentLogCreateMock,
   transactionMock,
-  generateArticleReplyMock,
+  enqueueAiReplyMock,
 } = vi.hoisted(() => ({
   getRemainingCommentsMock: vi.fn(),
   getRemainingCommentsForFingerprintMock: vi.fn(),
@@ -15,7 +15,7 @@ const {
   commentCreateMock: vi.fn(),
   commentLogCreateMock: vi.fn(),
   transactionMock: vi.fn(),
-  generateArticleReplyMock: vi.fn(),
+  enqueueAiReplyMock: vi.fn(),
 }))
 
 vi.mock('@/src/features/engagement/queries', () => ({
@@ -24,7 +24,7 @@ vi.mock('@/src/features/engagement/queries', () => ({
 }))
 
 vi.mock('@/src/features/engagement/services/ai-reply.server', () => ({
-  generateArticleReply: generateArticleReplyMock,
+  enqueueAiReply: enqueueAiReplyMock,
 }))
 
 vi.mock('@/src/server/db', () => ({
@@ -67,7 +67,7 @@ function createdComment(overrides: Record<string, unknown> = {}) {
 describe('评论服务', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    generateArticleReplyMock.mockResolvedValue({ status: 'skipped' })
+    enqueueAiReplyMock.mockResolvedValue({ status: 'skipped' })
     getRemainingCommentsForFingerprintMock.mockResolvedValue(50)
   })
 
@@ -198,16 +198,15 @@ describe('评论服务', () => {
       },
     })
     expect(transactionMock).toHaveBeenCalledWith(['comment-create-op', 'comment-log-op'])
-    expect(generateArticleReplyMock).not.toHaveBeenCalled()
+    expect(enqueueAiReplyMock).not.toHaveBeenCalled()
   })
 
   it('会在写入前转义引用内容并触发 AI 回复', async () => {
     const comment = createdComment({ quote: '&lt;b&gt;Quote&lt;/b&gt;' })
-    const aiComment = createdComment({ id: 8, isAi: true, parentId: 7, content: 'AI reply' })
     commentCreateMock.mockReturnValue('comment-create-op')
     commentLogCreateMock.mockReturnValue('comment-log-op')
     transactionMock.mockResolvedValue([comment])
-    generateArticleReplyMock.mockResolvedValue({ status: 'replied', comment: aiComment })
+    enqueueAiReplyMock.mockResolvedValue({ status: 'queued' })
     getRemainingCommentsMock.mockResolvedValue(3)
 
     await expect(
@@ -216,7 +215,7 @@ describe('评论服务', () => {
       success: true,
       remaining: 2,
       comment,
-      aiReply: aiComment,
+      aiQueued: true,
     })
 
     expect(commentCreateMock).toHaveBeenCalledWith({
@@ -236,7 +235,48 @@ describe('评论服务', () => {
         },
       },
     })
-    expect(generateArticleReplyMock).toHaveBeenCalledWith(7, 'zh')
+    expect(enqueueAiReplyMock).toHaveBeenCalledWith(7, 'zh')
+  })
+
+  it('会在 AI 回复超出额度时返回额度原因', async () => {
+    const comment = createdComment({ quote: '&lt;b&gt;Quote&lt;/b&gt;' })
+    commentCreateMock.mockReturnValue('comment-create-op')
+    commentLogCreateMock.mockReturnValue('comment-log-op')
+    transactionMock.mockResolvedValue([comment])
+    enqueueAiReplyMock.mockResolvedValue({ status: 'limited', reason: 'DAILY_LIMIT' })
+    getRemainingCommentsMock.mockResolvedValue(3)
+
+    await expect(
+      addComment('post-1', 'hello', 'fp-1', undefined, ' <b>Quote</b> ', { quoteStart: 10, quoteEnd: 25 }, 'zh'),
+    ).resolves.toEqual({
+      success: true,
+      remaining: 2,
+      comment,
+      aiError: 'DAILY_LIMIT',
+    })
+
+    expect(enqueueAiReplyMock).toHaveBeenCalledWith(7, 'zh')
+  })
+
+  it('会在已有 AI 回复时返回已存在的回复', async () => {
+    const comment = createdComment({ quote: '&lt;b&gt;Quote&lt;/b&gt;' })
+    const aiComment = createdComment({ id: 8, isAi: true, parentId: 7, content: 'AI reply' })
+    commentCreateMock.mockReturnValue('comment-create-op')
+    commentLogCreateMock.mockReturnValue('comment-log-op')
+    transactionMock.mockResolvedValue([comment])
+    enqueueAiReplyMock.mockResolvedValue({ status: 'existing', comment: aiComment })
+    getRemainingCommentsMock.mockResolvedValue(3)
+
+    await expect(
+      addComment('post-1', 'hello', 'fp-1', undefined, ' <b>Quote</b> ', { quoteStart: 10, quoteEnd: 25 }, 'zh'),
+    ).resolves.toEqual({
+      success: true,
+      remaining: 2,
+      comment,
+      aiReply: aiComment,
+    })
+
+    expect(enqueueAiReplyMock).toHaveBeenCalledWith(7, 'zh')
   })
 
   it('会在引用讨论里回复读者和回复 AI 时都继续触发 AI', async () => {
@@ -250,12 +290,12 @@ describe('评论服务', () => {
 
     findFirstMock.mockResolvedValueOnce(humanParent)
     await addComment('post-1', 'reply', 'fp-1', 2)
-    expect(generateArticleReplyMock).toHaveBeenCalledWith(9, undefined)
+    expect(enqueueAiReplyMock).toHaveBeenCalledWith(9, undefined)
 
     findFirstMock.mockResolvedValueOnce(aiParent)
     await addComment('post-1', 'reply', 'fp-1', 3)
-    expect(generateArticleReplyMock).toHaveBeenCalledTimes(2)
-    expect(generateArticleReplyMock).toHaveBeenLastCalledWith(9, undefined)
+    expect(enqueueAiReplyMock).toHaveBeenCalledTimes(2)
+    expect(enqueueAiReplyMock).toHaveBeenLastCalledWith(9, undefined)
   })
 
   it('会在品味档案命名空间里回复读者时不触发 AI', async () => {
@@ -273,7 +313,7 @@ describe('评论服务', () => {
       comment: reply,
     })
 
-    expect(generateArticleReplyMock).not.toHaveBeenCalled()
+    expect(enqueueAiReplyMock).not.toHaveBeenCalled()
   })
 
   it('会在品味档案命名空间里引用留言时不触发 AI', async () => {
@@ -316,7 +356,7 @@ describe('评论服务', () => {
         },
       },
     })
-    expect(generateArticleReplyMock).not.toHaveBeenCalled()
+    expect(enqueueAiReplyMock).not.toHaveBeenCalled()
   })
 
   it('会只在非品味命名空间允许 AI 回复', () => {

@@ -7,7 +7,7 @@ import {
   validateCommentInput,
   type QuoteAnchorInput,
 } from '@/src/features/engagement/services/comment-validation'
-import { generateArticleReply } from '@/src/features/engagement/services/ai-reply.server'
+import { enqueueAiReply } from '@/src/features/engagement/services/ai-reply.server'
 import { scheduleModerationProcessing } from '@/src/features/engagement/services/moderation.server'
 import { escapeHtml } from '@/src/shared/utils'
 import { prisma } from '@/src/server/db'
@@ -19,6 +19,7 @@ export interface AddCommentResult {
   comment?: Comment
   aiReply?: Comment
   aiError?: string
+  aiQueued?: boolean
 }
 
 function normalizeQuote(quote?: string): string | null {
@@ -124,10 +125,14 @@ export async function addComment(
   const shouldAskAi = commentAllowsAiReplies(slug) && (parentId !== undefined || safeQuote !== null)
   if (shouldAskAi) {
     try {
-      const aiResult = await generateArticleReply(createdComment.id, locale)
-      if (aiResult.status === 'replied' || aiResult.status === 'existing') {
+      const aiResult = await enqueueAiReply(createdComment.id, locale)
+      if (aiResult.status === 'queued') {
+        result.aiQueued = true
+      } else if (aiResult.status === 'existing') {
         result.aiReply = aiResult.comment
-      } else if (aiResult.status === 'limited' || aiResult.status === 'error') {
+      } else if (aiResult.status === 'limited') {
+        result.aiError = aiResult.reason
+      } else if (aiResult.status === 'error') {
         result.aiError = aiResult.error
       }
     } catch (error) {

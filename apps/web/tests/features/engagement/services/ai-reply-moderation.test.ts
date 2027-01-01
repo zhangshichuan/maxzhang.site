@@ -123,7 +123,7 @@ describe('AI 回复先审后发', () => {
       parentId: 5,
       moderationStatus: 'pending',
     })
-    aiReplyFindUniqueMock.mockResolvedValue({ id: 1, status: 'pending' })
+    aiReplyFindUniqueMock.mockResolvedValue({ id: 1, status: 'processing' })
     aiReplyUpdateManyMock.mockResolvedValue({ count: 1 })
     commentCreateMock.mockResolvedValue(created)
 
@@ -131,7 +131,7 @@ describe('AI 回复先审后发', () => {
 
     expect(result).toBe(created)
     expect(aiReplyUpdateManyMock).toHaveBeenCalledWith({
-      where: { id: 1, status: 'pending' },
+      where: { id: 1, status: 'processing' },
       data: { status: 'done', error: null },
     })
     expect(commentCreateMock).toHaveBeenCalledTimes(1)

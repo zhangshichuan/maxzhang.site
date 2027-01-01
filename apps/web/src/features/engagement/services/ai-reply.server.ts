@@ -12,14 +12,17 @@
  */
 
 import { MAX_AI_REPLY_LENGTH, type Comment } from '@/src/features/engagement/model'
-import { COMMENT_MODERATION_STATUS } from '@/src/features/engagement/model/comment'
+import { COMMENT_MODERATION_STATUS, type AiReplyStatus } from '@/src/features/engagement/model/comment'
 import { escapeHtml, unescapeHtml } from '@/src/shared/utils'
 import { prisma } from '@/src/server/db'
 
 const AI_FINGERPRINT = 'night-instrument-ai'
 const AI_REPLY_PENDING = 'pending'
+const AI_REPLY_PROCESSING = 'processing'
 const AI_REPLY_DONE = 'done'
 const AI_REPLY_FAILED = 'failed'
+const AI_REPLY_LIMITED = 'limited'
+const AI_REPLY_COUNTED_STATUSES = [AI_REPLY_PENDING, AI_REPLY_PROCESSING, AI_REPLY_DONE]
 
 const DEFAULT_DAILY_LIMIT = 500
 const DEFAULT_PER_USER_DAILY_LIMIT = 30
@@ -44,11 +47,11 @@ export const aiReplyRules = {
   perUserDailyLimit: envNonNegativeInt('AI_COMMENT_PER_USER_DAILY_LIMIT', DEFAULT_PER_USER_DAILY_LIMIT),
   perArticleDailyLimit: envNonNegativeInt('AI_COMMENT_PER_ARTICLE_DAILY_LIMIT', DEFAULT_PER_ARTICLE_DAILY_LIMIT),
   timeoutMs: Math.max(1_000, envNonNegativeInt('AI_COMMENT_TIMEOUT_MS', DEFAULT_TIMEOUT_MS)),
+  tickMs: Math.max(1_000, envNonNegativeInt('AI_REPLY_TICK_MS', 3_000)),
+  batchSize: Math.max(1, envNonNegativeInt('AI_REPLY_BATCH_SIZE', 2)),
+  deadlineMs: Math.max(30_000, envNonNegativeInt('AI_REPLY_QUEUE_DEADLINE_MS', 600_000)),
+  deferMs: Math.max(1_000, envNonNegativeInt('AI_REPLY_DEFER_MS', 5_000)),
 }
-
-const AI_REPLY_PENDING_TTL_MS = aiReplyRules.timeoutMs * 2 + 30_000
-const AI_REPLY_CLEANUP_INTERVAL_MS = 60_000
-let lastAiReplyCleanupAt = 0
 
 function localDateKey(): string {
   const now = new Date()
@@ -255,7 +258,7 @@ async function loadThreadContext(root: Comment, path: Comment[], trigger: Commen
   )
 }
 
-function toThreadMessages(path: Comment[]): ThreadMessage[] {
+export function toThreadMessages(path: Comment[]): ThreadMessage[] {
   const messages: ThreadMessage[] = []
   let total = 0
 
@@ -275,7 +278,7 @@ function toThreadMessages(path: Comment[]): ThreadMessage[] {
   return messages.slice(-MAX_THREAD_MESSAGES)
 }
 
-async function callCommentReplyService(
+export async function callCommentReplyService(
   article: ArticleContext,
   quote: string,
   thread: ThreadMessage[],
@@ -318,11 +321,16 @@ async function callCommentReplyService(
   }
 }
 
-type ReservationFailure = 'DAILY_LIMIT' | 'USER_LIMIT' | 'ARTICLE_LIMIT' | 'DUPLICATE' | 'PENDING'
+export type ReservationFailure = 'DAILY_LIMIT' | 'USER_LIMIT' | 'ARTICLE_LIMIT' | 'DUPLICATE' | 'PENDING'
 
 type Reservation = { ok: true; id: number } | { ok: false; reason: ReservationFailure }
 
-async function reserveAiReply(triggerCommentId: number, fingerprint: string, slug: string): Promise<Reservation> {
+async function reserveAiReply(
+  triggerCommentId: number,
+  fingerprint: string,
+  slug: string,
+  locale = 'zh',
+): Promise<Reservation> {
   if (aiReplyRules.dailyLimit <= 0 || aiReplyRules.perUserDailyLimit <= 0) {
     return { ok: false, reason: 'DAILY_LIMIT' }
   }
@@ -332,34 +340,55 @@ async function reserveAiReply(triggerCommentId: number, fingerprint: string, slu
 
   const date = localDateKey()
 
-  return prisma.$transaction(async (tx) => {
+  return prisma.$transaction(async (tx): Promise<Reservation> => {
+    // 超限时不占用额度，但记录 limited 状态，让轮询能区分「超出额度」和「从未排队」。
+    const recordLimited = async (reason: ReservationFailure): Promise<Reservation> => {
+      const data = {
+        fingerprint,
+        slug,
+        date,
+        status: AI_REPLY_LIMITED,
+        error: reason,
+        locale,
+      }
+      await tx.aiReply.upsert({
+        where: { triggerCommentId },
+        create: { triggerCommentId, ...data },
+        update: data,
+      })
+      return { ok: false, reason }
+    }
+
     const existing = await tx.aiReply.findUnique({ where: { triggerCommentId } })
     if (existing) {
       if (existing.status === AI_REPLY_DONE) return { ok: false, reason: 'DUPLICATE' }
-      if (existing.status === AI_REPLY_PENDING) return { ok: false, reason: 'PENDING' }
+      if (existing.status === AI_REPLY_PENDING || existing.status === AI_REPLY_PROCESSING) {
+        return { ok: false, reason: 'PENDING' }
+      }
+      // failed / limited 允许重新尝试；额度足够时下面会把它更新回 pending。
     }
 
     const perUserCount = await tx.aiReply.count({
       where: {
         fingerprint,
         date,
-        status: { in: [AI_REPLY_PENDING, AI_REPLY_DONE] },
+        status: { in: AI_REPLY_COUNTED_STATUSES },
       },
     })
     if (perUserCount >= aiReplyRules.perUserDailyLimit) {
-      return { ok: false, reason: 'USER_LIMIT' }
+      return recordLimited('USER_LIMIT')
     }
 
     // 单篇文章按最近 24 小时滑动计数，而不是按自然日。
     const perArticleCount = await tx.aiReply.count({
       where: {
         slug,
-        status: { in: [AI_REPLY_PENDING, AI_REPLY_DONE] },
+        status: { in: AI_REPLY_COUNTED_STATUSES },
         createdAt: { gte: new Date(Date.now() - SLIDING_WINDOW_MS) },
       },
     })
     if (perArticleCount >= aiReplyRules.perArticleDailyLimit) {
-      return { ok: false, reason: 'ARTICLE_LIMIT' }
+      return recordLimited('ARTICLE_LIMIT')
     }
 
     await tx.aiReplyQuota.upsert({
@@ -373,72 +402,52 @@ async function reserveAiReply(triggerCommentId: number, fingerprint: string, slu
       data: { used: { increment: 1 } },
     })
     if (quotaUpdate.count === 0) {
-      return { ok: false, reason: 'DAILY_LIMIT' }
+      return recordLimited('DAILY_LIMIT')
     }
 
+    const now = new Date()
+    const reservationData = {
+      fingerprint,
+      slug,
+      date,
+      locale,
+      status: AI_REPLY_PENDING,
+      error: null,
+      attempts: 0,
+      nextAttemptAt: now,
+      createdAt: now,
+    }
     const reservation = existing
-      ? await tx.aiReply.update({
-          where: { triggerCommentId },
-          data: {
-            fingerprint,
-            slug,
-            date,
-            status: AI_REPLY_PENDING,
-            error: null,
-            createdAt: new Date(),
-          },
-        })
-      : await tx.aiReply.create({
-          data: { triggerCommentId, fingerprint, slug, date },
-        })
+      ? await tx.aiReply.update({ where: { triggerCommentId }, data: reservationData })
+      : await tx.aiReply.create({ data: { triggerCommentId, ...reservationData } })
 
     return { ok: true, id: reservation.id }
   })
 }
 
-async function releaseAiReply(reservationId: number, error: string): Promise<void> {
-  await prisma.$transaction(async (tx) => {
-    const reservation = await tx.aiReply.findUnique({ where: { id: reservationId } })
-    if (!reservation || reservation.status !== AI_REPLY_PENDING) return
+async function releaseAiReply(reservationId: number, error: string): Promise<boolean> {
+  return prisma.$transaction(async (tx): Promise<boolean> => {
+    const reservation = await tx.aiReply.findUnique({
+      where: { id: reservationId },
+      select: { date: true },
+    })
+    if (!reservation) return false
 
     const updated = await tx.aiReply.updateMany({
-      where: { id: reservationId, status: AI_REPLY_PENDING },
+      where: {
+        id: reservationId,
+        status: { in: [AI_REPLY_PENDING, AI_REPLY_PROCESSING] },
+      },
       data: { status: AI_REPLY_FAILED, error: error.slice(0, 300) },
     })
-    if (updated.count === 0) return
+    if (updated.count === 0) return false
 
     await tx.aiReplyQuota.updateMany({
       where: { date: reservation.date, used: { gt: 0 } },
       data: { used: { decrement: 1 } },
     })
+    return true
   })
-}
-
-/**
- * 进程在 reserve 之后、complete/release 之前被杀掉时，会留下永远 pending
- * 的占坑记录。定期把超过两倍超时时间的 pending 标记为 failed 并释放额度。
- */
-async function cleanupStaleAiReplies(): Promise<void> {
-  const now = Date.now()
-  if (now - lastAiReplyCleanupAt < AI_REPLY_CLEANUP_INTERVAL_MS) return
-  lastAiReplyCleanupAt = now
-
-  try {
-    const cutoff = new Date(now - AI_REPLY_PENDING_TTL_MS)
-    const stale = await prisma.aiReply.findMany({
-      where: { status: AI_REPLY_PENDING, createdAt: { lt: cutoff } },
-      select: { id: true },
-    })
-    for (const reservation of stale) {
-      try {
-        await releaseAiReply(reservation.id, 'STALE_TIMEOUT')
-      } catch (error) {
-        console.error('Failed to release stale AI reply reservation:', error)
-      }
-    }
-  } catch (error) {
-    console.error('Failed to clean stale AI reply reservations:', error)
-  }
 }
 
 async function completeAiReply(
@@ -454,7 +463,7 @@ async function completeAiReply(
     }
 
     const updated = await tx.aiReply.updateMany({
-      where: { id: reservationId, status: AI_REPLY_PENDING },
+      where: { id: reservationId, status: AI_REPLY_PROCESSING },
       data: { status: AI_REPLY_DONE, error: null },
     })
 
@@ -485,72 +494,291 @@ async function completeAiReply(
   })
 }
 
-export type AiReplyResult =
-  | { status: 'replied'; comment: Comment }
+export type AiReplyEnqueueResult =
+  | { status: 'queued' }
   | { status: 'existing'; comment: Comment }
   | { status: 'skipped' }
-  | { status: 'limited'; error: ReservationFailure }
+  | { status: 'limited'; reason: ReservationFailure }
   | { status: 'error'; error: string }
 
 /**
- * 为一条评论生成 AI 回复。调用方必须传入文章语言；照片等其他 slug 会因为
- * 找不到文章而直接跳过，不会触发模型。
+ * 把一条评论的 AI 回复排入队列：校验触发评论、引用根和文章上下文后原子预留额度，
+ * 实际生成与审核由后台队列 worker 完成。普通评论线程不会进入队列，也不消耗额度。
  */
-export async function generateArticleReply(
+export async function enqueueAiReply(
   triggerCommentId: number,
   locale: string | undefined,
-): Promise<AiReplyResult> {
-  const trigger = await prisma.comment.findUnique({ where: { id: triggerCommentId } })
-  if (!trigger || trigger.isAi) return { status: 'skipped' }
-
-  if (trigger.parentId === null && !trigger.quote) return { status: 'skipped' }
-
-  const existing = await prisma.comment.findFirst({
-    where: { parentId: trigger.id, isAi: true },
-    orderBy: { id: 'asc' },
-  })
-  if (existing) return { status: 'existing', comment: existing }
-
-  const path = await loadThreadPath(trigger)
-  const root = path[0]
-  if (!root?.quote) return { status: 'skipped' }
-
-  const quote = unescapeHtml(root.quote).trim()
-  if (!quote) return { status: 'skipped' }
-
-  const article = await loadArticleContext(trigger.slug, locale ?? 'zh', quote)
-  if (!article) return { status: 'skipped' }
-
-  await cleanupStaleAiReplies()
-  const reservation = await reserveAiReply(trigger.id, trigger.fingerprint, trigger.slug)
-  if (!reservation.ok) {
-    if (reservation.reason === 'DUPLICATE') {
-      const replied = await prisma.comment.findFirst({
-        where: { parentId: trigger.id, isAi: true },
-        orderBy: { id: 'asc' },
-      })
-      if (replied) return { status: 'existing', comment: replied }
-    }
-    if (reservation.reason === 'PENDING') return { status: 'skipped' }
-    return { status: 'limited', error: reservation.reason }
-  }
-
+): Promise<AiReplyEnqueueResult> {
   try {
-    const threadContext = await loadThreadContext(root, path, trigger)
-    const raw = await callCommentReplyService(article, quote, toThreadMessages(threadContext))
-    const content = sanitizeAiReply(raw)
-    if (!content) {
-      await releaseAiReply(reservation.id, 'EMPTY_REPLY')
-      return { status: 'error', error: 'EMPTY_REPLY' }
+    const trigger = await prisma.comment.findUnique({ where: { id: triggerCommentId } })
+    if (!trigger || trigger.isAi) return { status: 'skipped' }
+
+    if (trigger.parentId === null && !trigger.quote) return { status: 'skipped' }
+
+    const existing = await prisma.comment.findFirst({
+      where: { parentId: trigger.id, isAi: true },
+      orderBy: { id: 'asc' },
+    })
+    if (existing) return { status: 'existing', comment: existing }
+
+    const path = await loadThreadPath(trigger)
+    const root = path[0]
+    if (!root?.quote) return { status: 'skipped' }
+
+    const quote = unescapeHtml(root.quote).trim()
+    if (!quote) return { status: 'skipped' }
+
+    const article = await loadArticleContext(trigger.slug, locale ?? 'zh', quote)
+    if (!article) return { status: 'skipped' }
+
+    const reservation = await reserveAiReply(trigger.id, trigger.fingerprint, trigger.slug, normalizeLocale(locale))
+    if (!reservation.ok) {
+      if (reservation.reason === 'DUPLICATE') {
+        const replied = await prisma.comment.findFirst({
+          where: { parentId: trigger.id, isAi: true },
+          orderBy: { id: 'asc' },
+        })
+        if (replied) return { status: 'existing', comment: replied }
+        return { status: 'error', error: reservation.reason }
+      }
+      if (reservation.reason === 'PENDING') {
+        scheduleAiReplyProcessing()
+        return { status: 'queued' }
+      }
+      return { status: 'limited', reason: reservation.reason }
     }
 
-    const comment = await completeAiReply(reservation.id, trigger.id, trigger.slug, content)
-    return { status: 'replied', comment }
+    scheduleAiReplyProcessing()
+    return { status: 'queued' }
   } catch (error) {
     const message = error instanceof Error ? error.message : 'UNKNOWN_ERROR'
-    await releaseAiReply(reservation.id, message)
-    return { status: 'error', error: 'UPSTREAM_ERROR' }
+    return { status: 'error', error: message }
   }
+}
+
+/**
+ * 查询一条评论的 AI 回复状态。只返回状态枚举，绝不返回回复或评论正文，
+ * 供前端轮询使用。
+ */
+export async function getAiReplyStatusForComment(commentId: number): Promise<{ state: AiReplyStatus }> {
+  if (!Number.isInteger(commentId) || commentId <= 0) return { state: 'none' }
+
+  const aiComment = await prisma.comment.findFirst({
+    where: { parentId: commentId, isAi: true },
+    orderBy: { id: 'asc' },
+    select: { id: true, moderationStatus: true },
+  })
+  if (aiComment) {
+    return {
+      state: aiComment.moderationStatus === COMMENT_MODERATION_STATUS.approved ? 'ready' : 'moderating',
+    }
+  }
+
+  const job = await prisma.aiReply.findUnique({ where: { triggerCommentId: commentId } })
+  if (!job) return { state: 'none' }
+  if (job.status === AI_REPLY_LIMITED) return { state: 'limited' }
+  // done 却没有 AI 评论（或已失败）都按超时处理，让前端停止轮询。
+  if (job.status === AI_REPLY_DONE || job.status === AI_REPLY_FAILED) return { state: 'timeout' }
+  if (job.status === AI_REPLY_PENDING || job.status === AI_REPLY_PROCESSING) {
+    if (Date.now() - new Date(job.createdAt).getTime() > aiReplyRules.deadlineMs) {
+      return { state: 'timeout' }
+    }
+    return { state: job.status === AI_REPLY_PENDING ? 'queued' : 'generating' }
+  }
+  return { state: 'timeout' }
+}
+
+export interface AiReplyQueueBatchResult {
+  processed: number
+  replied: number
+  failed: number
+  deferred: number
+  skipped: boolean
+}
+
+interface AiReplyQueueJob {
+  id: number
+  triggerCommentId: number
+  slug: string
+  locale: string
+  attempts: number
+}
+
+type AiReplyJobOutcome = 'replied' | 'failed' | 'deferred'
+
+async function processSingleAiReplyJob(job: AiReplyQueueJob, now: Date): Promise<AiReplyJobOutcome> {
+  try {
+    const trigger = await prisma.comment.findUnique({ where: { id: job.triggerCommentId } })
+    if (!trigger) {
+      await releaseAiReply(job.id, 'TRIGGER_DELETED')
+      return 'failed'
+    }
+
+    if (trigger.moderationStatus !== COMMENT_MODERATION_STATUS.approved) {
+      await prisma.aiReply.updateMany({
+        where: { id: job.id, status: AI_REPLY_PROCESSING },
+        data: {
+          status: AI_REPLY_PENDING,
+          nextAttemptAt: new Date(now.getTime() + aiReplyRules.deferMs),
+        },
+      })
+      return 'deferred'
+    }
+
+    const path = await loadThreadPath(trigger)
+    const root = path[0]
+    const quote = root?.quote ? unescapeHtml(root.quote).trim() : ''
+    if (!quote) {
+      await releaseAiReply(job.id, 'MISSING_QUOTE')
+      return 'failed'
+    }
+
+    const article = await loadArticleContext(job.slug, job.locale ?? 'zh', quote)
+    if (!article) {
+      await releaseAiReply(job.id, 'MISSING_ARTICLE')
+      return 'failed'
+    }
+
+    const thread = await loadThreadContext(root, path, trigger)
+    const raw = await callCommentReplyService(article, quote, toThreadMessages(thread))
+    const content = sanitizeAiReply(raw)
+    if (!content) {
+      await releaseAiReply(job.id, 'EMPTY_REPLY')
+      return 'failed'
+    }
+
+    await completeAiReply(job.id, trigger.id, job.slug, content)
+    return 'replied'
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'UNKNOWN_ERROR'
+    console.error('AI reply job failed:', job.id, message)
+    try {
+      await releaseAiReply(job.id, message)
+    } catch (releaseError) {
+      console.error(
+        'AI reply release failed:',
+        job.id,
+        releaseError instanceof Error ? releaseError.message : 'UNKNOWN',
+      )
+    }
+    return 'failed'
+  }
+}
+
+let aiReplyInFlight = false
+
+/**
+ * 处理一批到期或超时的 AI 回复任务，仿照审核队列 worker 的 inFlight 防重入。
+ * 测试与手动触发直接调用它，不依赖定时器。
+ */
+export async function processAiReplyQueueOnce(): Promise<AiReplyQueueBatchResult> {
+  const empty: AiReplyQueueBatchResult = { processed: 0, replied: 0, failed: 0, deferred: 0, skipped: false }
+  if (aiReplyInFlight) return { ...empty, skipped: true }
+  aiReplyInFlight = true
+  try {
+    const now = new Date()
+    const staleMs = Math.max(aiReplyRules.timeoutMs * 2 + 30_000, 60_000)
+    const result: AiReplyQueueBatchResult = { ...empty }
+
+    // 进程中断留下的 processing 行：超过 stale 阈值后放回 pending 重新领取。
+    await prisma.aiReply.updateMany({
+      where: { status: AI_REPLY_PROCESSING, updatedAt: { lt: new Date(now.getTime() - staleMs) } },
+      data: { status: AI_REPLY_PENDING, nextAttemptAt: now },
+    })
+
+    // 超过队列 deadline 仍未完成的任务：标记 failed 并回退额度。
+    const expired = await prisma.aiReply.findMany({
+      where: {
+        status: { in: [AI_REPLY_PENDING, AI_REPLY_PROCESSING] },
+        createdAt: { lt: new Date(now.getTime() - aiReplyRules.deadlineMs) },
+      },
+      select: { id: true, date: true },
+    })
+    for (const job of expired) {
+      const timedOut = await prisma.$transaction(async (tx) => {
+        const updated = await tx.aiReply.updateMany({
+          where: { id: job.id, status: { in: [AI_REPLY_PENDING, AI_REPLY_PROCESSING] } },
+          data: { status: AI_REPLY_FAILED, error: 'TIMEOUT' },
+        })
+        if (updated.count === 0) return false
+        await tx.aiReplyQuota.updateMany({
+          where: { date: job.date, used: { gt: 0 } },
+          data: { used: { decrement: 1 } },
+        })
+        return true
+      })
+      if (timedOut) {
+        result.failed += 1
+        result.processed += 1
+      }
+    }
+
+    const due = await prisma.aiReply.findMany({
+      where: { status: AI_REPLY_PENDING, nextAttemptAt: { lte: now } },
+      orderBy: [{ nextAttemptAt: 'asc' }, { id: 'asc' }],
+      take: aiReplyRules.batchSize,
+      select: { id: true, triggerCommentId: true, slug: true, locale: true, attempts: true },
+    })
+
+    for (const job of due) {
+      const claimed = await prisma.aiReply.updateMany({
+        where: { id: job.id, status: AI_REPLY_PENDING },
+        data: { status: AI_REPLY_PROCESSING, attempts: { increment: 1 } },
+      })
+      if (claimed.count === 0) continue
+
+      const outcome = await processSingleAiReplyJob(job, now)
+      if (outcome === 'replied') {
+        result.replied += 1
+      } else if (outcome === 'deferred') {
+        result.deferred += 1
+      } else {
+        result.failed += 1
+      }
+      result.processed += 1
+    }
+
+    return result
+  } finally {
+    aiReplyInFlight = false
+  }
+}
+
+const globalForAiReply = globalThis as unknown as {
+  aiReplyTimer?: ReturnType<typeof setInterval>
+  aiReplyKick?: ReturnType<typeof setTimeout> | null
+}
+
+function unrefTimer(handle: { unref?: () => void }): void {
+  handle.unref?.()
+}
+
+function runAiReplyQueueSafely(): void {
+  void processAiReplyQueueOnce().catch((error: unknown) => {
+    console.error('AI reply queue tick failed:', error instanceof Error ? error.message : 'UNKNOWN')
+  })
+}
+
+function ensureAiReplyWorkerTimer(): void {
+  if (globalForAiReply.aiReplyTimer) return
+  const timer = setInterval(runAiReplyQueueSafely, aiReplyRules.tickMs)
+  unrefTimer(timer as { unref?: () => void })
+  globalForAiReply.aiReplyTimer = timer
+}
+
+/**
+ * 入队或审核通过后调用：确保后台定时器在跑，并尽快处理一次。测试环境不启动定时器。
+ */
+export function scheduleAiReplyProcessing(): void {
+  if (process.env.VITEST || process.env.NODE_ENV === 'test' || typeof window !== 'undefined') return
+  ensureAiReplyWorkerTimer()
+  if (globalForAiReply.aiReplyKick) return
+  const kick = setTimeout(() => {
+    globalForAiReply.aiReplyKick = null
+    runAiReplyQueueSafely()
+  }, 0)
+  unrefTimer(kick as { unref?: () => void })
+  globalForAiReply.aiReplyKick = kick
 }
 
 export const aiReplyTestUtils = {
@@ -560,4 +788,18 @@ export const aiReplyTestUtils = {
   completeAiReply,
   loadThreadPath,
   loadThreadContext,
+  enqueueAiReply,
+  getAiReplyStatusForComment,
+  processAiReplyQueueOnce,
+  scheduleAiReplyProcessing,
+  stopWorkerTimerForTest(): void {
+    if (globalForAiReply.aiReplyTimer) {
+      clearInterval(globalForAiReply.aiReplyTimer)
+      globalForAiReply.aiReplyTimer = undefined
+    }
+    if (globalForAiReply.aiReplyKick) {
+      clearTimeout(globalForAiReply.aiReplyKick)
+      globalForAiReply.aiReplyKick = null
+    }
+  },
 }

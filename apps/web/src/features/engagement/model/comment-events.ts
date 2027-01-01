@@ -1,6 +1,9 @@
 export interface CommentAddedEvent {
   slug: string
   remaining?: number
+  aiCommentId?: number
+  aiQueued?: boolean
+  aiError?: string
 }
 
 type Listener = (event: CommentAddedEvent) => void

@@ -12,6 +12,7 @@ import { getThumbmark } from '@thumbmarkjs/thumbmarkjs'
 import { AlertCircle, GripHorizontal, MessageSquare, Sparkles, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { AiReplyStatusHint, useAiReplyStatus } from './ai-reply-status'
 import { quotePanelStyle } from './floating-panel-style'
 
 interface QuotePopoverProps {
@@ -114,6 +115,7 @@ export function QuotePopover({
   const [frame, setFrame] = useState<PanelFrame>(() => frameFromStyle(quotePanelStyle(anchorRect)))
   const [isDragging, setIsDragging] = useState(false)
   const [pendingReply, setPendingReply] = useState<string | null>(null)
+  const [aiCommentId, setAiCommentId] = useState<number | null>(null)
   const [quoteExpanded, setQuoteExpanded] = useState(false)
   const mobile = useMediaQuery('(max-width: 700px)')
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -135,6 +137,11 @@ export function QuotePopover({
   const canExpandQuote = quoteText.length > 120
 
   useBodyScrollLock(mobile)
+  const aiStatus = useAiReplyStatus(aiCommentId, {
+    onReady: () => {
+      void onRefresh()
+    },
+  })
 
   useEffect(() => {
     if (!thread.some((item) => item.comment.id === replyTo)) setReplyTo(root.id)
@@ -280,6 +287,7 @@ export function QuotePopover({
       setPendingReply(submitted)
       setIsSubmitting(true)
       setError(null)
+      setAiCommentId(null)
 
       try {
         const { thumbmark } = await getThumbmark()
@@ -300,6 +308,8 @@ export function QuotePopover({
           return
         }
 
+        if (result.aiQueued && result.comment?.id) setAiCommentId(result.comment.id)
+
         if (typeof result.remaining === 'number') setRemaining(result.remaining)
         if (result.aiError === 'ARTICLE_LIMIT') {
           setError(t('aiArticleLimit'))
@@ -308,7 +318,13 @@ export function QuotePopover({
         } else if (result.aiError) {
           setError(t('aiUnavailable'))
         }
-        notifyCommentAdded({ slug, remaining: result.remaining })
+        notifyCommentAdded({
+          slug,
+          remaining: result.remaining,
+          aiCommentId: result.aiQueued ? result.comment?.id : undefined,
+          aiQueued: result.aiQueued,
+          aiError: result.aiError,
+        })
         await onRefresh()
       } catch {
         setContent(submitted)
@@ -417,20 +433,8 @@ export function QuotePopover({
             </div>
           )}
 
-          {isSubmitting && (
-            <div className="ni-quote-message is-ai is-pending" role="status" aria-label={t('aiReplying')}>
-              <div className="ni-quote-message-head">
-                <span className="ni-quote-message-author">
-                  <Sparkles className="size-3" aria-hidden="true" />
-                  {t('aiAuthor')}
-                </span>
-              </div>
-              <div className="ni-quote-typing" aria-hidden="true">
-                <span />
-                <span />
-                <span />
-              </div>
-            </div>
+          {aiCommentId && (
+            <AiReplyStatusHint state={aiStatus ?? 'queued'} className="ni-quote-message is-ai is-pending" />
           )}
         </div>
 
@@ -464,7 +468,7 @@ export function QuotePopover({
           <div className="ni-quote-reply-foot">
             <span>{remaining !== null && remaining <= 0 ? t('noRemaining') : `${content.length}/1000`}</span>
             <button type="submit" disabled={!content.trim() || isSubmitting || remaining === 0}>
-              {isSubmitting ? t('aiReplying') : t('submit')}
+              {isSubmitting ? t('submitting') : t('submit')}
             </button>
           </div>
         </form>

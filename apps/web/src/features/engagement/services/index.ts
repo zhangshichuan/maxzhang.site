@@ -1,3 +1,4 @@
+export { enqueueAiReply, getAiReplyStatusForComment } from './ai-reply.server'
 export { addComment } from './comments.server'
 export { engagementRules, validateCommentInput } from './comment-validation'
 export { registerFingerprint } from './fingerprint.server'

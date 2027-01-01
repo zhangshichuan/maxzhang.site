@@ -185,7 +185,13 @@ export function SelectionComment({
         })
 
         if (result.success) {
-          notifyCommentAdded({ slug, remaining: result.remaining })
+          notifyCommentAdded({
+            slug,
+            remaining: result.remaining,
+            aiCommentId: result.aiQueued ? result.comment?.id : undefined,
+            aiQueued: result.aiQueued,
+            aiError: result.aiError,
+          })
           setIsComposing(false)
           setContent('')
           setSelected(null)
@@ -292,7 +298,7 @@ export function SelectionComment({
             disabled={!content.trim() || isSubmitting}
             className="btn btn-primary selection-comment-submit"
           >
-            {isSubmitting ? t('aiReplying') : t('submit')}
+            {isSubmitting ? t('submitting') : t('submit')}
           </button>
         </div>
       </form>

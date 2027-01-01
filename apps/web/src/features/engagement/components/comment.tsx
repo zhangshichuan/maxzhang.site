@@ -11,6 +11,7 @@ import { getThumbmark } from '@thumbmarkjs/thumbmarkjs'
 import { AlertCircle, Clock, Reply, Sparkles, X } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { notifyCommentAdded, subscribeCommentAdded } from '../model/comment-events'
+import { AiReplyStatusHint, useAiReplyStatus } from './ai-reply-status'
 
 interface CommentProps {
   slug: string
@@ -166,7 +167,7 @@ function CommentItem({
                   disabled={!replyContent.trim() || isReplying}
                   className="btn btn-ghost flex cursor-pointer items-center gap-1 px-2 py-1 text-xs disabled:opacity-50"
                 >
-                  {isReplying ? (comment.isAi ? t('aiReplying') : t('submitting')) : t('submit')}
+                  {isReplying ? t('submitting') : t('submit')}
                 </button>
               </div>
             </div>
@@ -223,6 +224,7 @@ export function Comment({ slug, locale }: CommentProps) {
   const [isReplying, setIsReplying] = useState(false)
   const [replyError, setReplyError] = useState<string | null>(null)
   const [replySuccess, setReplySuccess] = useState(false)
+  const [aiCommentId, setAiCommentId] = useState<number | null>(null)
 
   const refreshComments = useCallback(async () => {
     const [loadedComments, commentCount] = await Promise.all([
@@ -233,12 +235,20 @@ export function Comment({ slug, locale }: CommentProps) {
     setCount(commentCount)
   }, [slug])
 
+  const aiStatus = useAiReplyStatus(aiCommentId, {
+    onReady: () => {
+      void refreshComments()
+    },
+  })
+
   useEffect(
     () =>
       subscribeCommentAdded((event) => {
         if (event.slug !== slug) return
         void refreshComments()
         if (typeof event.remaining === 'number') setRemaining(event.remaining)
+        // 其他入口（如引用评论）触发的 AI 回复，也在评论区跟随状态
+        if (event.aiQueued && typeof event.aiCommentId === 'number') setAiCommentId(event.aiCommentId)
       }),
     [slug, refreshComments],
   )
@@ -270,6 +280,7 @@ export function Comment({ slug, locale }: CommentProps) {
       setIsSubmitting(true)
       setError(null)
       setSuccess(false)
+      setAiCommentId(null)
 
       try {
         const response = await getThumbmark()
@@ -282,6 +293,9 @@ export function Comment({ slug, locale }: CommentProps) {
           await refreshComments()
           notifyCommentAdded({ slug, remaining: result.remaining })
           setRemaining(result.remaining ?? 0)
+          if (result.aiQueued && result.comment?.id) {
+            setAiCommentId(result.comment.id)
+          }
           if (result.aiError === 'ARTICLE_LIMIT') {
             setError(t('aiArticleLimit'))
           } else if (result.aiError === 'DAILY_LIMIT' || result.aiError === 'USER_LIMIT') {
@@ -311,6 +325,7 @@ export function Comment({ slug, locale }: CommentProps) {
       setIsReplying(true)
       setReplyError(null)
       setReplySuccess(false)
+      setAiCommentId(null)
 
       try {
         const response = await getThumbmark()
@@ -326,6 +341,9 @@ export function Comment({ slug, locale }: CommentProps) {
           await refreshComments()
           notifyCommentAdded({ slug, remaining: result.remaining })
           setRemaining(result.remaining ?? 0)
+          if (result.aiQueued && result.comment?.id) {
+            setAiCommentId(result.comment.id)
+          }
           if (result.aiError === 'ARTICLE_LIMIT') {
             setReplyError(t('aiArticleLimit'))
           } else if (result.aiError === 'DAILY_LIMIT' || result.aiError === 'USER_LIMIT') {
@@ -412,6 +430,9 @@ export function Comment({ slug, locale }: CommentProps) {
 
       {/* Reply Success Message */}
       {replySuccess && <div className="alert alert-success mb-4">{t('replySuccess')}</div>}
+
+      {/* AI 回复状态提示：首次轮询前先显示排队中 */}
+      <AiReplyStatusHint state={aiStatus ?? (aiCommentId ? 'queued' : null)} className="mb-4 text-xs" />
 
       {/* Comments List */}
       {count !== null && count > 0 ? (

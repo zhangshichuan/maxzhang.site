@@ -6,6 +6,7 @@ import {
   getRemainingComments as getRemainingCommentsQuery,
 } from '@/src/features/engagement/queries/comments.server'
 import { engagementRules, type QuoteAnchorInput } from '@/src/features/engagement/services/comment-validation'
+import { getAiReplyStatusForComment } from '@/src/features/engagement/services/ai-reply.server'
 import { addComment as addCommentService } from '@/src/features/engagement/services/comments.server'
 import type { AddCommentResult } from '@/src/features/engagement/services/comments.server'
 import { scheduleModerationProcessing } from '@/src/features/engagement/services/moderation.server'
@@ -39,6 +40,19 @@ export const getRemainingComments = createServerFn({ method: 'GET' })
   .handler(async ({ data }) =>
     getRemainingCommentsQuery(data.slug, data.fingerprint, engagementRules.maxCommentsPerDay),
   )
+
+/**
+ * 查询某条评论的 AI 回复状态（仅返回状态，不包含回复正文）。
+ */
+export const getAiReplyStatus = createServerFn({ method: 'GET' })
+  .validator((data: { commentId: number }) => {
+    const commentId =
+      data && typeof data.commentId === 'number' && Number.isInteger(data.commentId) && data.commentId > 0
+        ? data.commentId
+        : 0
+    return { commentId }
+  })
+  .handler(async ({ data }) => getAiReplyStatusForComment(data.commentId))
 
 /**
  * 新增评论或回复。

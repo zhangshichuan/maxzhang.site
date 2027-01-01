@@ -43,3 +43,6 @@ export interface Comment {
 export interface CommentWithReplies extends Comment {
   replies: CommentWithReplies[]
 }
+
+/** Polling state of an AI reply for a comment; never carries reply or comment text. */
+export type AiReplyStatus = 'queued' | 'generating' | 'moderating' | 'ready' | 'limited' | 'timeout' | 'none'
