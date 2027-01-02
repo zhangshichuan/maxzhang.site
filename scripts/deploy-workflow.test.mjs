@@ -69,7 +69,7 @@ test('every uses: line pins a full 40-char commit SHA and keeps the tag as a com
   }
 })
 
-test('only the deploy job declares environment: production', () => {
+test('no job declares an environment so pushes to main deploy without approval', () => {
   const jobs = parseJobs(workflowLines())
   assert.ok(jobs.has('deploy'), 'deploy.yml must define a deploy job')
 
@@ -79,11 +79,7 @@ test('only the deploy job declares environment: production', () => {
       .filter((match) => match !== null)
       .map((match) => match[1])
 
-    if (name === 'deploy') {
-      assert.deepEqual(environments, ['production'], 'the deploy job must declare environment: production')
-    } else {
-      assert.deepEqual(environments, [], `job ${name} must not declare an environment`)
-    }
+    assert.deepEqual(environments, [], `job ${name} must not declare an environment`)
   }
 })
 
